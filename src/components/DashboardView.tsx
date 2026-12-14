@@ -172,50 +172,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onOpenUpgradeModal={onOpenUpgradeModal}
       />
 
-      {(staleDeals.length > 0 || staleSweepFeedback) && (
-        <div
-          data-testid="dashboard-stale-deal-banner"
-          className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-            staleDeals.length > 0
-              ? 'bg-amber-50/90 border-amber-200 text-amber-950'
-              : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-          }`}
-        >
-          <div className="flex items-start gap-2.5 min-w-0">
-            <AlertTriangle
-              className={`w-4 h-4 mt-0.5 shrink-0 ${
-                staleDeals.length > 0 ? 'text-amber-600' : 'text-emerald-600'
-              }`}
-            />
-            <div className="min-w-0">
-              <p className="text-xs font-semibold tabular-nums">
-                {staleDeals.length > 0
-                  ? `${staleDeals.length} open ${staleDeals.length === 1 ? 'deal has' : 'deals have'} had no activity in 5+ days`
-                  : 'Follow-Up Sweep Complete'}
-              </p>
-              <p className="text-xs opacity-85 mt-0.5 truncate tabular-nums">
-                {staleSweepFeedback ||
-                  staleDeals
-                    .slice(0, 3)
-                    .map((item) => `${item.deal.title} (${item.daysInactive}d inactive)`)
-                    .join(' · ')}
-              </p>
-            </div>
-          </div>
-          {staleDeals.length > 0 && (
-            <button
-              type="button"
-              data-testid="dashboard-stale-sweep-btn"
-              disabled={sweepingStale}
-              onClick={() => void handleRunStaleSweep()}
-              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {sweepingStale ? 'Creating Tasks...' : 'Auto-Create Follow-Up Tasks'}
-            </button>
-          )}
-        </div>
-      )}
-
       {/* Empty Workspace Quick Start Prompt */}
       {contacts.length === 0 &&
         companies.length === 0 &&

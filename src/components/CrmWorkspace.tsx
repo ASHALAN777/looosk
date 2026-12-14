@@ -209,7 +209,6 @@ export function CrmWorkspace() {
     bookingLinks,
     webhooks,
     webhookLogs,
-    staleDeals,
     teamMembers,
     workspaceMembers,
     inviteCodes,
@@ -1087,7 +1086,6 @@ export function CrmWorkspace() {
                           isDemoMode={demoEntryActive}
                           isAuthenticated={Boolean(user)}
                           onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
-                          staleDeals={staleDeals}
                         />
                       ))}
 
@@ -1224,7 +1222,6 @@ export function CrmWorkspace() {
                         isCompanyAdmin={isCompanyAdmin}
                         webhooks={webhooks}
                         webhookLogs={webhookLogs}
-                        staleDeals={staleDeals}
                       />
                     )}
 
