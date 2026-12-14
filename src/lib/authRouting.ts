@@ -67,8 +67,13 @@ export function buildAuthUrl(mode: AuthViewMode, search = ''): string {
 }
 
 export function buildWorkspaceExitAuthUrl(pathname: string, search = ''): string {
-  const nextPath = isAuthPathname(pathname) ? '/' : normalizePathname(pathname);
+  const normalized = normalizePathname(pathname);
+  const nextPath =
+    isAuthPathname(normalized) || normalized === '/live' || normalized === '/dashboard'
+      ? '/'
+      : normalized;
   const params = new URLSearchParams(search || '');
+  params.delete('demo');
   const query = params.toString();
   return query ? `${nextPath}?${query}` : nextPath;
 }

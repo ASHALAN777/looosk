@@ -57,6 +57,10 @@ describe('authRouting', () => {
 
     expect(buildWorkspaceExitAuthUrl('/signup', '')).toBe('/');
     expect(buildWorkspaceExitAuthUrl('/login', '')).toBe('/');
+    expect(buildWorkspaceExitAuthUrl('/live', '')).toBe('/');
+    expect(buildWorkspaceExitAuthUrl('/live', '?demo=1')).toBe('/');
+    expect(buildWorkspaceExitAuthUrl('/dashboard', '?demo=true')).toBe('/');
+    expect(buildWorkspaceExitAuthUrl('/', '?demo=1&invite=KST-AB12')).toBe('/?invite=KST-AB12');
     expect(buildWorkspaceExitAuthUrl('/reset-password', '?foo=bar')).toBe('/?foo=bar');
     expect(buildWorkspaceExitAuthUrl('/', '?billing=success')).toBe('/?billing=success');
   });

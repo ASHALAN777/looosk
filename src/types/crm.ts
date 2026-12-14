@@ -354,7 +354,6 @@ export type NavSection =
   | 'quotes'
   | 'campaigns'
   | 'scheduler'
-  | 'automations'
   | 'files'
   | 'reports'
   | 'billing'

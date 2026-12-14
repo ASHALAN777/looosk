@@ -25,7 +25,7 @@ import { TopBar } from './TopBar';
 import type { SettingsTabId } from './SettingsView';
 import { WorkspaceSkeleton } from './WorkspaceSkeleton';
 import { useBackgroundJobs } from '../hooks/useBackgroundJobs';
-import { useCrmData } from '../hooks/useCrmData';
+import { hasPendingOAuthRedirect, useCrmData } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { canOperateMasterConsole } from '../lib/adminConfig';
 import { useByokApiKey } from '../lib/byokKeyMemory';
@@ -69,9 +69,6 @@ const CampaignsView = lazyWithRetry(() =>
 );
 const SchedulerView = lazyWithRetry(() =>
   import('./SchedulerView').then((m) => ({ default: m.SchedulerView }))
-);
-const AutomationsView = lazyWithRetry(() =>
-  import('./AutomationsView').then((m) => ({ default: m.AutomationsView }))
 );
 const FilesView = lazyWithRetry(() =>
   import('./FilesView').then((m) => ({ default: m.FilesView }))
@@ -160,15 +157,26 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'activities',
   'campaigns',
   'scheduler',
-  'automations',
   'files',
   'reports',
   'billing',
   'settings',
 ]);
 
+function isLegacyAutomationsLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  const normalizedPath = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+  if (normalizedPath === '/automations') return true;
+  const params = new URLSearchParams(window.location.search);
+  if ((params.get('section') || '').toLowerCase() === 'automations') return true;
+  const hashClean = window.location.hash.replace(/^#\/?/, '').toLowerCase();
+  if (hashClean === 'automations') return true;
+  return false;
+}
+
 function parseSectionFromLocation(): NavSection | null {
   if (typeof window === 'undefined') return null;
+  if (isLegacyAutomationsLocation()) return 'dashboard';
   const params = new URLSearchParams(window.location.search);
   const querySec = params.get('section') as NavSection | null;
   if (querySec && VALID_NAV_SECTIONS.has(querySec)) return querySec;
@@ -181,7 +189,6 @@ export function CrmWorkspace() {
   usePerformanceMonitor('CrmWorkspace');
   const [demoEntryActive, setDemoEntryActive] = useState<boolean>(() => checkDirectDemoUrl());
   const demoSignOutTriggeredRef = useRef(false);
-  const autoRoutedToBillingRef = useRef(false);
   const [authPortalMode, setAuthPortalMode] = useState<AuthViewMode | null>(() =>
     parseCurrentAuthRoute()
   );
@@ -192,6 +199,7 @@ export function CrmWorkspace() {
     needsEmailVerification,
     authReady,
     authError,
+    oauthRedirectCompleted,
     loadingData,
     workspace,
     pendingInviteCode,
@@ -205,10 +213,7 @@ export function CrmWorkspace() {
     activities,
     campaigns,
     quotes,
-    automations,
     bookingLinks,
-    webhooks,
-    webhookLogs,
     teamMembers,
     workspaceMembers,
     inviteCodes,
@@ -276,13 +281,29 @@ export function CrmWorkspace() {
   >([]);
 
   useEffect(() => {
+    if (!user) {
+      demoSignOutTriggeredRef.current = false;
+    }
+  }, [user]);
+
+  useEffect(() => {
     if (!demoEntryActive || !authReady) return;
+    if ((oauthRedirectCompleted || hasPendingOAuthRedirect()) && user) {
+      demoSignOutTriggeredRef.current = false;
+      setDemoEntryActive(false);
+      setAuthPortalMode(null);
+      if (typeof window !== 'undefined') {
+        const exitUrl = buildWorkspaceExitAuthUrl(window.location.pathname, window.location.search);
+        window.history.replaceState(null, '', exitUrl);
+      }
+      return;
+    }
     setAuthPortalMode(null);
     if (user && !demoSignOutTriggeredRef.current) {
       demoSignOutTriggeredRef.current = true;
       void actions.signOut();
     }
-  }, [demoEntryActive, authReady, user, actions]);
+  }, [demoEntryActive, authReady, user, oauthRedirectCompleted, actions]);
 
   useEffect(() => {
     let active = true;
@@ -332,12 +353,13 @@ export function CrmWorkspace() {
   }, []);
 
   const closeAuthPortal = useCallback(() => {
+    setDemoEntryActive(false);
     setAuthPortalMode(null);
     if (typeof window !== 'undefined') {
       const exitUrl = buildWorkspaceExitAuthUrl(window.location.pathname, window.location.search);
       const currentUrl = window.location.pathname + window.location.search + window.location.hash;
       if (currentUrl !== exitUrl) {
-        window.history.pushState(null, '', exitUrl);
+        window.history.replaceState(null, '', exitUrl);
       }
     }
   }, []);
@@ -354,26 +376,44 @@ export function CrmWorkspace() {
   }, []);
 
   useEffect(() => {
-    if (
-      authReady &&
-      user &&
-      !needsEmailVerification &&
-      authPortalMode &&
-      authPortalMode !== 'reset'
-    ) {
-      setAuthPortalMode(null);
+    if (authReady && user && !needsEmailVerification && !demoEntryActive) {
+      if (authPortalMode && authPortalMode !== 'reset') {
+        setAuthPortalMode(null);
+      }
       if (typeof window !== 'undefined') {
         const exitUrl = buildWorkspaceExitAuthUrl(window.location.pathname, window.location.search);
-        window.history.replaceState(null, '', exitUrl);
+        const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+        if (currentUrl !== exitUrl && (authPortalMode || isDirectDemoLocation(window.location.pathname, window.location.search))) {
+          window.history.replaceState(null, '', exitUrl);
+        }
       }
     }
-  }, [authReady, user, needsEmailVerification, authPortalMode]);
+  }, [authReady, user, needsEmailVerification, demoEntryActive, authPortalMode]);
 
   useEffect(() => {
     const syncSectionFromLocation = () => {
+      if (isLegacyAutomationsLocation()) {
+        const normalizedPath = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+        const basePath = normalizedPath === '/automations' ? '/dashboard' : window.location.pathname;
+        const params = new URLSearchParams(window.location.search);
+        if ((params.get('section') || '').toLowerCase() === 'automations') {
+          params.delete('section');
+        }
+        const remainingQuery = params.toString();
+        const nextHash =
+          window.location.hash.replace(/^#\/?/, '').toLowerCase() === 'automations'
+            ? ''
+            : window.location.hash;
+        const targetUrl = `${basePath}${remainingQuery ? `?${remainingQuery}` : ''}${nextHash}`;
+        if (targetUrl !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+          window.history.replaceState(null, '', targetUrl);
+        }
+        setActiveSection('dashboard');
+        return;
+      }
       const requested = parseSectionFromLocation();
       if (!requested) return;
-      if (isPassLocked && requested !== 'billing' && requested !== 'settings') {
+      if (isPassLocked && requested !== 'billing' && requested !== 'settings' && requested !== 'dashboard') {
         setActiveSection('billing');
         const params = new URLSearchParams(window.location.search);
         params.set('section', 'billing');
@@ -429,7 +469,7 @@ export function CrmWorkspace() {
     setQuoteDealIdToCreate(null);
     setUpgradeModalOpen(false);
 
-    if (activeSection !== 'billing' && activeSection !== 'settings') {
+    if (activeSection !== 'billing' && activeSection !== 'settings' && activeSection !== 'dashboard') {
       setActiveSection('billing');
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
@@ -582,34 +622,9 @@ export function CrmWorkspace() {
   const customFields = workspace?.customFields || DEFAULT_CUSTOM_FIELDS;
   const userName = user?.displayName || user?.email?.split('@')[0] || 'Workspace Owner';
 
-  useEffect(() => {
-    if (!authReady || demoEntryActive || !user || needsEmailVerification || loadingData || !workspace) {
-      if (!user) autoRoutedToBillingRef.current = false;
-      return;
-    }
-    const operator = canOperateMasterConsole(platformOperatorRole);
-    if (!operator && !billingSummary.isPlanActive && workspace.onboardingSetupCompleted !== false) {
-      if (!autoRoutedToBillingRef.current) {
-        autoRoutedToBillingRef.current = true;
-        setActiveSection('billing');
-      }
-    } else if (billingSummary.isPlanActive) {
-      autoRoutedToBillingRef.current = false;
-    }
-  }, [
-    authReady,
-    demoEntryActive,
-    user,
-    needsEmailVerification,
-    loadingData,
-    workspace,
-    platformOperatorRole,
-    billingSummary.isPlanActive,
-  ]);
-
   const handleSelectSection = useCallback(
     (next: NavSection) => {
-      if (isPassLocked && next !== 'billing' && next !== 'settings') {
+      if (isPassLocked && next !== 'billing' && next !== 'settings' && next !== 'dashboard') {
         setActiveSection('billing');
         return;
       }
@@ -621,7 +636,9 @@ export function CrmWorkspace() {
   const effectiveSection: NavSection = isPassLocked
     ? activeSection === 'settings'
       ? 'settings'
-      : 'billing'
+      : activeSection === 'dashboard'
+        ? 'dashboard'
+        : 'billing'
     : interfaceMode === 'simple' && !SIMPLE_ALLOWED_SECTIONS.includes(activeSection)
       ? 'dashboard'
       : activeSection;
@@ -663,7 +680,6 @@ export function CrmWorkspace() {
         ...(result.storageProvider ? { storageProvider: result.storageProvider } : {}),
         onboardingSetupCompleted: true,
       });
-      autoRoutedToBillingRef.current = true;
       setActiveSection(result.goToBilling ? 'billing' : 'dashboard');
     },
     [actions]
@@ -676,7 +692,6 @@ export function CrmWorkspace() {
         ...(partial?.storageProvider ? { storageProvider: partial.storageProvider } : {}),
         onboardingSetupCompleted: true,
       });
-      autoRoutedToBillingRef.current = true;
       setActiveSection('dashboard');
     },
     [actions]
@@ -707,7 +722,7 @@ export function CrmWorkspace() {
           onPlatformInviteCodeChange={actions.setPendingPlatformInviteCode}
           onModeChange={switchAuthPortalMode}
           onTryLiveDemo={enterLiveDemo}
-          onClose={user ? closeAuthPortal : enterLiveDemo}
+          onClose={closeAuthPortal}
           actions={actions}
         />
       </Suspense>
@@ -1045,50 +1060,72 @@ export function CrmWorkspace() {
                 />
               )}
 
+              {effectiveSection === 'dashboard' &&
+                (interfaceMode === 'simple' ? (
+                  <SimpleWorkspaceView
+                    workspace={workspace}
+                    contacts={isPassLocked ? [] : contacts}
+                    deals={isPassLocked ? [] : deals}
+                    activities={isPassLocked ? [] : activities}
+                    quotes={isPassLocked ? [] : quotes}
+                    actions={actions}
+                    onNavigate={handleSelectSection}
+                    onSelectRecord={(rec) => {
+                      if (!isPassLocked) setSelectedRecord(rec);
+                    }}
+                    onQuickCreate={(type) => {
+                      if (isPassLocked) {
+                        setActiveSection('billing');
+                        return;
+                      }
+                      setActiveModal({ kind: type });
+                    }}
+                    onOpenAiCopilot={() => {
+                      if (isPassLocked) {
+                        setActiveSection('billing');
+                        return;
+                      }
+                      setAiCopilotOpen(true);
+                    }}
+                    aiLocked={effectiveWorkspaceAiLocked}
+                    isDemoMode={demoEntryActive}
+                    onRequireAuth={requireAuthForDemo}
+                    billingSummary={billingSummary}
+                    isCompanyAdmin={isCompanyAdmin}
+                    isAuthenticated={Boolean(user)}
+                    onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                  />
+                ) : (
+                  <DashboardView
+                    workspace={workspace}
+                    contacts={isPassLocked ? [] : contacts}
+                    companies={isPassLocked ? [] : companies}
+                    deals={isPassLocked ? [] : deals}
+                    activities={isPassLocked ? [] : activities}
+                    actions={actions}
+                    onNavigate={handleSelectSection}
+                    onSelectRecord={(rec) => {
+                      if (!isPassLocked) setSelectedRecord(rec);
+                    }}
+                    onQuickCreate={(type) => {
+                      if (isPassLocked) {
+                        setActiveSection('billing');
+                        return;
+                      }
+                      setActiveModal({ kind: type });
+                    }}
+                    billingSummary={billingSummary}
+                    isCompanyAdmin={isCompanyAdmin}
+                    isDemoMode={demoEntryActive}
+                    isAuthenticated={Boolean(user)}
+                    onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                  />
+                ))}
+
               {effectiveSection !== 'billing' &&
                 effectiveSection !== 'settings' &&
                 !isPassLocked && (
                   <>
-                    {effectiveSection === 'dashboard' &&
-                      (interfaceMode === 'simple' ? (
-                        <SimpleWorkspaceView
-                          workspace={workspace}
-                          contacts={contacts}
-                          deals={deals}
-                          activities={activities}
-                          quotes={quotes}
-                          actions={actions}
-                          onNavigate={setActiveSection}
-                          onSelectRecord={setSelectedRecord}
-                          onQuickCreate={(type) => setActiveModal({ kind: type })}
-                          onOpenAiCopilot={() => setAiCopilotOpen(true)}
-                          aiLocked={effectiveWorkspaceAiLocked}
-                          isDemoMode={demoEntryActive}
-                          onRequireAuth={requireAuthForDemo}
-                          billingSummary={billingSummary}
-                          isCompanyAdmin={isCompanyAdmin}
-                          isAuthenticated={Boolean(user)}
-                          onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
-                        />
-                      ) : (
-                        <DashboardView
-                          workspace={workspace}
-                          contacts={contacts}
-                          companies={companies}
-                          deals={deals}
-                          activities={activities}
-                          actions={actions}
-                          onNavigate={setActiveSection}
-                          onSelectRecord={setSelectedRecord}
-                          onQuickCreate={(type) => setActiveModal({ kind: type })}
-                          billingSummary={billingSummary}
-                          isCompanyAdmin={isCompanyAdmin}
-                          isDemoMode={demoEntryActive}
-                          isAuthenticated={Boolean(user)}
-                          onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
-                        />
-                      ))}
-
                     {effectiveSection === 'pipeline' && (
                       <PipelineView
                         deals={deals}
@@ -1210,18 +1247,6 @@ export function CrmWorkspace() {
                           setPendingBookingSnippet(bookingUrl);
                           setActiveSection('campaigns');
                         }}
-                      />
-                    )}
-
-                    {effectiveSection === 'automations' && (
-                      <AutomationsView
-                        automations={automations}
-                        pipelines={pipelines}
-                        campaigns={campaigns}
-                        actions={actions}
-                        isCompanyAdmin={isCompanyAdmin}
-                        webhooks={webhooks}
-                        webhookLogs={webhookLogs}
                       />
                     )}
 

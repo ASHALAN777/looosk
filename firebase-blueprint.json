@@ -45,6 +45,24 @@
       },
       "required": ["ownerId", "ownerEmail", "ownerName", "name", "industry", "currency", "monthlyGoal", "interfaceMode", "customStages", "pipelines", "customFields", "dashboardLayout", "seeded", "createdAt", "updatedAt"]
     },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile document initialized and updated on first sign-in or sign-up.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "providerId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "emailVerified": { "type": "boolean" },
+        "defaultWorkspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "providerId", "emailVerified", "defaultWorkspaceId", "createdAt", "updatedAt", "lastLoginAt"]
+    },
     "Company": {
       "title": "Company",
       "description": "B2B Account / Company record representing a customer or prospect organization.",
@@ -576,6 +594,10 @@
     }
   },
   "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Self-owned user profile document readable and writable by the matching authenticated UID."
+    },
     "/workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/Workspace" },
       "description": "Root workspace profile and customization settings owned by the authenticated user."

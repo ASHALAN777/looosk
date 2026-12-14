@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   User,
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut as firebaseSignOut,
   updateProfile,
 } from 'firebase/auth';
@@ -89,7 +91,6 @@ import {
 import {
   buildPublicFormDocPayload,
   detectBookingProvider,
-  detectStaleDeals,
   sanitizeLeadFormConfig,
   validateExternalBookingUrl,
 } from '../lib/formConfig';
@@ -101,7 +102,6 @@ import {
   AuditLogAction,
   AuditLogEntry,
   AuditLogEntityType,
-  AutomationRule,
   BookingLink,
   BookingProvider,
   CAMPAIGN_KINDS,
@@ -130,7 +130,6 @@ import {
   LEAD_STATUSES,
   LIFECYCLE_STAGES,
   LifecycleStage,
-  OutboundWebhookConfig,
   PRIORITIES,
   PaymentRecord,
   PipelineDefinition,
@@ -143,14 +142,10 @@ import {
   SavedCustomView,
   ServiceCatalogItem,
   StaffInvite,
-  StaleDealItem,
   StorageProviderId,
   SyncStatus,
   TEAM_ROLES,
   TeamMember,
-  WEBHOOK_EVENT_TYPES,
-  WebhookDeliveryLog,
-  WebhookEventType,
   Workspace,
   WorkspaceBackupSnapshot,
   WorkspaceMember,
@@ -176,39 +171,6 @@ import { buildInitialSeedData } from '../lib/seedData';
 
 export { computeQuoteTotal };
 
-function validateClientWebhookUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    throw new Error('Webhook URL cannot be empty.');
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error('Webhook URL is not a valid URL.');
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Webhook URL must use HTTPS (https://).');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Webhook URL cannot include embedded credentials.');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (
-    !host ||
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === 'metadata.google.internal' ||
-    !host.includes('.') ||
-    /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.)/.test(host)
-  ) {
-    throw new Error('Webhook URL must target a public HTTPS domain.');
-  }
-  return parsed.toString().slice(0, 500);
-}
-
 function formatAuthError(err: unknown, providerLabel?: string): string {
   const code =
     err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
@@ -233,15 +195,47 @@ function formatAuthError(err: unknown, providerLabel?: string): string {
       return 'Another sign-in popup is already open. Complete or close it and try again.';
     case 'auth/account-exists-with-different-credential':
       return 'An account already exists with this email using a different sign-in provider. Sign in with your original method first.';
+    case 'auth/invalid-api-key':
+      return 'The configured Firebase API key was rejected. Verify VITE_FIREBASE_API_KEY in your environment settings.';
+    case 'auth/unauthorized-domain': {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+      return `Domain "${host}" is not authorized for Firebase sign-in. Add it in Firebase Console → Authentication → Settings → Authorized domains.`;
+    }
+    case 'auth/user-disabled':
+      return 'This account has been disabled. Contact your workspace or platform administrator.';
+    case 'auth/requires-recent-login':
+      return 'Please sign in again to complete this security-sensitive action.';
     case 'auth/operation-not-allowed':
     case 'auth/configuration-not-found':
       return providerLabel
         ? `${providerLabel} sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method).`
         : 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method).';
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'Browser storage or popup restrictions prevented this sign-in method. Allow cookies/popups or use Email & Password.';
     case 'auth/network-request-failed':
       return 'Network error contacting authentication service. Check your connection and retry.';
-    default:
-      return err instanceof Error ? err.message : 'Authentication request failed.';
+    case 'auth/internal-error':
+      return 'Firebase Authentication encountered an internal error. Verify your Firebase project settings and retry.';
+    default: {
+      if (err instanceof Error) {
+        if (err.message.startsWith('{') && err.message.includes('"operationType"')) {
+          try {
+            const parsed = JSON.parse(err.message) as {
+              error?: string;
+              operationType?: string;
+              path?: string | null;
+            };
+            if (parsed.error) {
+              return `Workspace setup failed (${parsed.operationType || 'write'}${parsed.path ? ` on ${parsed.path}` : ''}): ${parsed.error}`;
+            }
+          } catch {
+            // fall through to raw message
+          }
+        }
+        return err.message;
+      }
+      return 'Authentication request failed.';
+    }
   }
 }
 
@@ -468,6 +462,38 @@ function sanitizeExchangeRateSnapshot(raw: unknown) {
 
 export const PENDING_INVITE_STORAGE_KEY = 'kestrel_pending_invite_code';
 export const PENDING_PLATFORM_INVITE_STORAGE_KEY = 'kestrel_pending_platform_invite_code';
+export const OAUTH_REDIRECT_PENDING_KEY = 'kestrel_oauth_redirect_pending';
+
+export function hasPendingOAuthRedirect(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.sessionStorage.getItem(OAUTH_REDIRECT_PENDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setPendingOAuthRedirect(pending: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (pending) {
+      window.sessionStorage.setItem(OAUTH_REDIRECT_PENDING_KEY, '1');
+    } else {
+      window.sessionStorage.removeItem(OAUTH_REDIRECT_PENDING_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isPopupFallbackError(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
+  return (
+    code === 'auth/popup-blocked' ||
+    code === 'auth/operation-not-supported-in-this-environment'
+  );
+}
 
 export function normalizeInviteCode(raw: string | null | undefined): string {
   if (typeof raw !== 'string') return '';
@@ -544,8 +570,8 @@ function clearStoredPendingPlatformInviteCode(): void {
 }
 
 export interface CrmActions {
-  signInWithGoogle: () => Promise<boolean>;
-  signInWithMicrosoft: () => Promise<boolean>;
+  signInWithGoogle: () => Promise<{ ok: boolean; redirected?: boolean }>;
+  signInWithMicrosoft: () => Promise<{ ok: boolean; redirected?: boolean }>;
   signInWithEmail: (email: string, password: string) => Promise<{ needsVerification: boolean }>;
   signUpWithEmail: (
     fullName: string,
@@ -701,23 +727,6 @@ export interface CrmActions {
   updateQuoteStatus: (id: string, status: QuoteStatus) => Promise<void>;
   convertQuoteToInvoice: (id: string) => Promise<void>;
   deleteQuote: (id: string) => Promise<void>;
-  createAutomation: (
-    input: Omit<AutomationRule, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
-  ) => Promise<string>;
-  toggleAutomation: (id: string) => Promise<void>;
-  runAutomationTest: (id: string) => Promise<void>;
-  deleteAutomation: (id: string) => Promise<void>;
-  saveOutboundWebhook: (input: {
-    id?: string;
-    name: string;
-    url: string;
-    enabled: boolean;
-    events: WebhookEventType[];
-    signingSecret?: string;
-  }) => Promise<string>;
-  deleteOutboundWebhook: (id: string) => Promise<void>;
-  testOutboundWebhook: (id: string) => Promise<WebhookDeliveryLog>;
-  runStaleDealSweep: () => Promise<number>;
   createBookingLink: (
     input: Omit<BookingLink, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>
   ) => Promise<string>;
@@ -795,7 +804,6 @@ function createEmptyWorkspaceState(): {
   activities: Activity[];
   campaigns: Campaign[];
   quotes: Quote[];
-  automations: AutomationRule[];
   bookingLinks: BookingLink[];
   teamMembers: TeamMember[];
 } {
@@ -841,7 +849,6 @@ function createEmptyWorkspaceState(): {
     activities: [],
     campaigns: [],
     quotes: [],
-    automations: [],
     bookingLinks: [],
     teamMembers: [],
   };
@@ -921,12 +928,6 @@ function createDefaultLocalState(): ReturnType<typeof createEmptyWorkspaceState>
       ...q,
       ownerId: 'local',
       ownerName: 'Workspace Owner',
-      createdAt: now,
-      updatedAt: now,
-    })),
-    automations: seed.automations.map((au) => ({
-      ...au,
-      ownerId: 'local',
       createdAt: now,
       updatedAt: now,
     })),
@@ -1016,7 +1017,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [activities, setActivities] = useState<Activity[]>(initialLocal.activities);
   const [campaigns, setCampaigns] = useState<Campaign[]>(initialLocal.campaigns);
   const [quotes, setQuotes] = useState<Quote[]>(initialLocal.quotes);
-  const [automations, setAutomations] = useState<AutomationRule[]>(initialLocal.automations);
   const [bookingLinks, setBookingLinks] = useState<BookingLink[]>(initialLocal.bookingLinks);
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>(initialLocal.teamMembers);
   const [workspaceMembers, setWorkspaceMembers] = useState<WorkspaceMember[]>([]);
@@ -1024,8 +1024,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [activeStaffCount, setActiveStaffCount] = useState(0);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
-  const [webhooks, setWebhooks] = useState<OutboundWebhookConfig[]>([]);
-  const [webhookLogs, setWebhookLogs] = useState<WebhookDeliveryLog[]>([]);
   const [pendingQueueItems, setPendingQueueItems] = useState<InboundLeadQueueItem[]>([]);
   const [activeStorageProvider, setActiveStorageProvider] = useState<StorageProviderId>(
     () => initialLocal.workspace.storageProvider || 'google-drive'
@@ -1044,6 +1042,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     auditLogs: 100,
   });
 
+  const [oauthRedirectCompleted, setOauthRedirectCompleted] = useState(false);
+
   const pendingLocalStateRef = useRef<ReturnType<typeof createDefaultLocalState> | null>(null);
   const storageProviderRef = useRef<StorageProvider | null>(null);
   const autoSyncRef = useRef<AutoSyncController | null>(null);
@@ -1051,6 +1051,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const baselineSnapshotRef = useRef<{ workspaceKey: string; fingerprint: string } | null>(null);
   const autoPurgedKeyRef = useRef<string | null>(null);
   const processingQueueIdsRef = useRef<Set<string>>(new Set());
+  const bootstrapInFlightRef = useRef<{ uid: string; promise: Promise<string | null> } | null>(null);
+  const bootstrappedUidRef = useRef<string | null>(null);
 
   const hasUnsyncedChanges = hasByosUnsyncedChanges || hasFirestoreUnsyncedChanges;
 
@@ -1140,7 +1142,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       activities,
       campaigns,
       quotes,
-      automations,
       bookingLinks,
       teamMembers,
     };
@@ -1163,7 +1164,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     activities,
     campaigns,
     quotes,
-    automations,
     bookingLinks,
     teamMembers,
   ]);
@@ -1196,6 +1196,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setReadyWorkspaceId(null);
       setMembershipRole(null);
       setPlatformOperatorRole(null);
+      bootstrappedUidRef.current = null;
       const local = isDemoMode ? createDefaultDemoState() : createEmptyWorkspaceState();
       setWorkspace(local.workspace);
       setCompanies(local.companies);
@@ -1204,7 +1205,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setActivities(local.activities);
       setCampaigns(local.campaigns);
       setQuotes(local.quotes);
-      setAutomations(local.automations);
       setBookingLinks(local.bookingLinks);
       setTeamMembers(local.teamMembers);
       setWorkspaceMembers([]);
@@ -1216,23 +1216,61 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setHydrating(false);
       return;
     }
+
+    let cancelled = false;
+    const redirectPendingOnMount = hasPendingOAuthRedirect();
+
+    if (redirectPendingOnMount) {
+      void getRedirectResult(auth)
+        .then((res) => {
+          setPendingOAuthRedirect(false);
+          if (cancelled) return;
+          if (res?.user) {
+            setOauthRedirectCompleted(true);
+            setAuthUser(res.user);
+            setAuthReady(true);
+          }
+        })
+        .catch((err) => {
+          setPendingOAuthRedirect(false);
+          if (cancelled) return;
+          setAuthError(formatAuthError(err));
+        });
+    } else {
+      void getRedirectResult(auth)
+        .then((res) => {
+          if (!cancelled && res?.user) {
+            setOauthRedirectCompleted(true);
+          }
+        })
+        .catch(() => undefined);
+    }
+
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (cancelled) return;
       setAuthUser(firebaseUser);
       setAuthReady(true);
       if (!firebaseUser) {
         clearByokApiKey();
+        bootstrappedUidRef.current = null;
       }
-      if (!isDemoMode && firebaseUser && firebaseUser.emailVerified) {
+      if ((!isDemoMode || hasPendingOAuthRedirect()) && firebaseUser && firebaseUser.emailVerified) {
         setHydrating(true);
         setLoadingData(true);
-        setActiveWorkspaceId(null);
-        setReadyWorkspaceId(null);
-        setMembershipRole(null);
+        if (bootstrappedUidRef.current !== firebaseUser.uid) {
+          setActiveWorkspaceId(null);
+          setReadyWorkspaceId(null);
+          setMembershipRole(null);
+        }
         try {
           const tokenResult = await firebaseUser.getIdTokenResult();
-          setTokenClaims((tokenResult?.claims as Record<string, unknown>) || null);
+          if (!cancelled) {
+            setTokenClaims((tokenResult?.claims as Record<string, unknown>) || null);
+          }
         } catch {
-          setTokenClaims(null);
+          if (!cancelled) {
+            setTokenClaims(null);
+          }
         }
       } else {
         setTokenClaims(null);
@@ -1248,7 +1286,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         setActivities(local.activities);
         setCampaigns(local.campaigns);
         setQuotes(local.quotes);
-        setAutomations(local.automations);
         setBookingLinks(local.bookingLinks);
         setTeamMembers(local.teamMembers);
         setWorkspaceMembers([]);
@@ -1260,7 +1297,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         setHydrating(false);
       }
     });
-    return () => unsub();
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [isDemoMode]);
 
   useEffect(() => {
@@ -1273,7 +1313,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     setActivities(fresh.activities);
     setCampaigns(fresh.campaigns);
     setQuotes(fresh.quotes);
-    setAutomations(fresh.automations);
     setBookingLinks(fresh.bookingLinks);
     setTeamMembers(fresh.teamMembers);
   }, [isDemoMode, user]);
@@ -1672,300 +1711,482 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     redeemPlatformAdminInviteWithUser,
   ]);
 
-  // Resolve target multi-tenant workspace ID before seeding or attaching Firestore listeners
-  useEffect(() => {
-    if (!authReady || !user) return;
-    let cancelled = false;
-
-    async function resolveWorkspaceBinding() {
-      if (!user) return;
-      setHydrating(true);
-      setReadyWorkspaceId(null);
-
-      const urlOrSessionCode =
-        pendingInviteCode || readInitialPendingInviteCode();
-
-      if (urlOrSessionCode) {
-        const redeemed = await redeemInviteCodeWithUser(user, urlOrSessionCode);
-        if (cancelled) return;
-        if (redeemed.ok && redeemed.workspaceId) {
-          return;
-        }
-        clearStoredPendingInviteCode();
-        setPendingInviteCodeState('');
-        if (redeemed.error) {
-          setInviteError(redeemed.error);
-        }
-      }
-
-      // Check existing joined team membership before falling back to personal workspace
-      try {
-        const membershipSnap = await getDoc(doc(db, 'user_memberships', user.uid));
-        if (cancelled) return;
-        if (membershipSnap.exists()) {
-          const mData = membershipSnap.data();
-          const wsId = String(mData.workspaceId || '').trim();
-          if (wsId && mData.status === 'active') {
-            const isMemberAdmin =
-              mData.role === 'company_admin' || mData.systemRole === 'company_admin';
-            setMembershipRole(isMemberAdmin ? 'company_admin' : 'company_staff');
-            setActiveWorkspaceId(wsId);
-            return;
-          }
-        }
-      } catch {
-        // Fall through to claims/personal workspace if no membership doc is readable
-      }
-
-      if (cancelled) return;
-      const claimWs =
-        typeof tokenClaims?.companyId === 'string' && tokenClaims.companyId.trim()
-          ? tokenClaims.companyId.trim()
-          : '';
-      if (claimWs && tokenClaims?.role === 'company_staff') {
-        setMembershipRole('company_staff');
-        setActiveWorkspaceId(claimWs);
-        return;
-      }
-
-      setMembershipRole('company_admin');
-      setActiveWorkspaceId(user.uid);
-    }
-
-    void resolveWorkspaceBinding();
-    return () => {
-      cancelled = true;
-    };
-  }, [authReady, user, tokenClaims, pendingInviteCode, redeemInviteCodeWithUser]);
-
-  // Bootstrap personal workspace (only when bound to own uid) and record session login audit log
-  useEffect(() => {
-    if (!authReady || !user || !activeWorkspaceId) return;
-    let cancelled = false;
-    let removeOnlineListener: (() => void) | null = null;
-    const targetWsId = activeWorkspaceId;
-
-    async function ensureWorkspaceAndSeed() {
-      if (!user) return;
-      const wsPath = `workspaces/${targetWsId}`;
-      const wsRef = doc(db, 'workspaces', targetWsId);
-      const ownerName = clampString(
-        user.displayName || user.email?.split('@')[0] || 'Workspace Owner',
-        FIELD_LIMITS.ownerName
+  const upsertUserProfileDoc = useCallback(
+    async (currentUser: User, defaultWorkspaceId?: string): Promise<void> => {
+      if (!isFirebaseConfigured || !db) return;
+      const userPath = `users/${currentUser.uid}`;
+      const userRef = doc(db, 'users', currentUser.uid);
+      const cleanEmail = clampString(
+        (currentUser.email || 'owner@example.com').trim().toLowerCase(),
+        FIELD_LIMITS.email
       );
-      const ownerEmail = clampString(user.email || 'owner@example.com', FIELD_LIMITS.email);
+      const cleanName =
+        clampString(
+          currentUser.displayName || cleanEmail.split('@')[0] || 'Workspace User',
+          FIELD_LIMITS.ownerName
+        ) || 'Workspace User';
+      const providerId =
+        clampString(currentUser.providerData?.[0]?.providerId || 'password', 64) || 'password';
+      const photoUrl =
+        typeof currentUser.photoURL === 'string' && currentUser.photoURL.trim()
+          ? clampString(currentUser.photoURL.trim(), 500)
+          : undefined;
 
-      let existingSnap;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      let existingUserSnap;
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          existingSnap = await getDoc(wsRef);
+          existingUserSnap = await getDoc(userRef);
           break;
         } catch (err) {
-          if (isTransientOfflineError(err)) {
-            if (attempt < 2) {
-              await new Promise((resolve) => window.setTimeout(resolve, 1500));
-              if (cancelled) return;
-              continue;
+          if (isTransientOfflineError(err) && attempt === 0) {
+            await new Promise((resolve) => window.setTimeout(resolve, 600));
+            continue;
+          }
+          if (isTransientOfflineError(err)) return;
+          handleFirestoreError(err, OperationType.GET, userPath);
+          return;
+        }
+      }
+
+      if (!existingUserSnap) return;
+
+      const resolvedDefaultWs =
+        defaultWorkspaceId ||
+        (existingUserSnap.exists() && typeof existingUserSnap.data()?.defaultWorkspaceId === 'string'
+          ? String(existingUserSnap.data()?.defaultWorkspaceId)
+          : currentUser.uid);
+
+      try {
+        if (!existingUserSnap.exists()) {
+          await setDoc(userRef, {
+            uid: currentUser.uid,
+            email: cleanEmail,
+            displayName: cleanName,
+            ...(photoUrl ? { photoURL: photoUrl } : {}),
+            providerId,
+            emailVerified: Boolean(currentUser.emailVerified),
+            defaultWorkspaceId: resolvedDefaultWs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+            lastLoginAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(userRef, {
+            email: cleanEmail,
+            displayName: cleanName,
+            ...(photoUrl ? { photoURL: photoUrl } : {}),
+            providerId,
+            emailVerified: Boolean(currentUser.emailVerified),
+            defaultWorkspaceId: resolvedDefaultWs,
+            updatedAt: serverTimestamp(),
+            lastLoginAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        if (isTransientOfflineError(err)) return;
+        handleFirestoreError(
+          err,
+          existingUserSnap.exists() ? OperationType.UPDATE : OperationType.CREATE,
+          userPath
+        );
+      }
+    },
+    []
+  );
+
+  const bootstrapAuthenticatedWorkspace = useCallback(
+    async (
+      currentUser: User,
+      overrideClaims?: Record<string, unknown> | null
+    ): Promise<string | null> => {
+      if (!isFirebaseConfigured || !db) return null;
+
+      if (bootstrapInFlightRef.current?.uid === currentUser.uid) {
+        return bootstrapInFlightRef.current.promise;
+      }
+
+      const run = async (): Promise<string | null> => {
+        if (!currentUser.emailVerified) {
+          await upsertUserProfileDoc(currentUser);
+          return null;
+        }
+
+        setHydrating(true);
+        setLoadingData(true);
+
+        let claims = overrideClaims ?? tokenClaims;
+        if (!claims) {
+          try {
+            const tokenResult = await currentUser.getIdTokenResult();
+            claims = (tokenResult?.claims as Record<string, unknown>) || null;
+            setTokenClaims(claims);
+          } catch {
+            claims = null;
+          }
+        }
+
+        let targetWsId: string = currentUser.uid;
+        let resolvedRole: 'company_admin' | 'company_staff' = 'company_admin';
+        let boundFromInviteOrMembership = false;
+
+        const urlOrSessionCode =
+          pendingInviteCode || readInitialPendingInviteCode();
+
+        if (urlOrSessionCode) {
+          const redeemed = await redeemInviteCodeWithUser(currentUser, urlOrSessionCode);
+          if (redeemed.ok && redeemed.workspaceId) {
+            targetWsId = redeemed.workspaceId;
+            resolvedRole = 'company_staff';
+            boundFromInviteOrMembership = true;
+          } else {
+            clearStoredPendingInviteCode();
+            setPendingInviteCodeState('');
+            if (redeemed.error) {
+              setInviteError(redeemed.error);
             }
-            if (!cancelled) {
+          }
+        }
+
+        if (!boundFromInviteOrMembership) {
+          try {
+            const membershipSnap = await getDoc(doc(db, 'user_memberships', currentUser.uid));
+            if (membershipSnap.exists()) {
+              const mData = membershipSnap.data();
+              const wsId = String(mData.workspaceId || '').trim();
+              if (wsId && mData.status === 'active') {
+                const isMemberAdmin =
+                  mData.role === 'company_admin' || mData.systemRole === 'company_admin';
+                targetWsId = wsId;
+                resolvedRole = isMemberAdmin ? 'company_admin' : 'company_staff';
+                boundFromInviteOrMembership = true;
+              }
+            }
+          } catch {
+            // Fall through to claims/personal workspace if no membership doc is readable
+          }
+        }
+
+        if (!boundFromInviteOrMembership) {
+          const claimWs =
+            typeof claims?.companyId === 'string' && claims.companyId.trim()
+              ? claims.companyId.trim()
+              : '';
+          if (claimWs && claims?.role === 'company_staff') {
+            targetWsId = claimWs;
+            resolvedRole = 'company_staff';
+          }
+        }
+
+        setMembershipRole(resolvedRole);
+        setActiveWorkspaceId(targetWsId);
+
+        await upsertUserProfileDoc(currentUser, targetWsId);
+
+        const wsPath = `workspaces/${targetWsId}`;
+        const wsRef = doc(db, 'workspaces', targetWsId);
+        const ownerName =
+          clampString(
+            currentUser.displayName || currentUser.email?.split('@')[0] || 'Workspace Owner',
+            FIELD_LIMITS.ownerName
+          ) || 'Workspace Owner';
+        const ownerEmail = clampString(
+          (currentUser.email || 'owner@example.com').trim().toLowerCase(),
+          FIELD_LIMITS.email
+        );
+
+        let existingSnap;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            existingSnap = await getDoc(wsRef);
+            break;
+          } catch (err) {
+            if (isTransientOfflineError(err)) {
+              if (attempt < 2) {
+                await new Promise((resolve) => window.setTimeout(resolve, 1500));
+                continue;
+              }
               setLoadingData(false);
               setHydrating(false);
               setSyncStatus('offline-queued');
-              const onOnline = () => {
-                window.removeEventListener('online', onOnline);
-                if (!cancelled) setWsRetryNonce((n) => n + 1);
-              };
-              window.addEventListener('online', onOnline);
-              removeOnlineListener = () => window.removeEventListener('online', onOnline);
+              return null;
             }
-            return;
-          }
-          if (!cancelled) {
             setLoadingData(false);
             setHydrating(false);
+            handleFirestoreError(err, OperationType.GET, wsPath);
+            return null;
           }
-          handleFirestoreError(err, OperationType.GET, wsPath);
-          return;
         }
-      }
-      if (!existingSnap) return;
 
-      if (!existingSnap.exists()) {
-        // Staff members must NEVER auto-create a workspace under another owner's ID
-        if (targetWsId !== user.uid) {
-          if (!cancelled) {
+        if (!existingSnap) return null;
+
+        if (!existingSnap.exists()) {
+          // Staff members must NEVER auto-create a workspace under another owner's ID
+          if (targetWsId !== currentUser.uid) {
             setLoadingData(false);
             setHydrating(false);
+            return null;
           }
-          return;
-        }
-        if (!cancelled) setSeeding(true);
-        const wsPayload = {
-          ownerId: user.uid,
-          ownerEmail,
-          ownerName,
-          name: clampString(
-            `${ownerName.split(' ')[0]}'s Workspace`,
-            FIELD_LIMITS.workspaceName
-          ),
-          industry: 'B2B & Local Services',
-          currency: 'USD' as CurrencyCode,
-          baseCurrency: 'USD' as CurrencyCode,
-          monthlyGoal: 35000,
-          interfaceMode: 'complete' as InterfaceMode,
-          customStages: DEFAULT_PIPELINE_STAGES,
-          pipelines: DEFAULT_PIPELINES,
-          customFields: DEFAULT_CUSTOM_FIELDS,
-          serviceCatalog: DEFAULT_SERVICE_CATALOG,
-          savedViews: [],
-          fileLinks: [],
-          dashboardLayout: DEFAULT_DASHBOARD_LAYOUT,
-          seeded: false,
-          companyId: user.uid,
-          defaultCountryCode: '+1',
-          onboardingCompleted: false,
-          onboardingSetupCompleted: false,
-          storageProvider: 'google-drive',
-          staffVisibilityMode: 'all',
-          plan: 'unactivated',
-          licenseStatus: 'unactivated',
-          baseSeats: 0,
-          extraSeats: 0,
-          licenseExpiresAt: null,
-          activatedAt: null,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
 
-        try {
-          await setDoc(wsRef, wsPayload);
-        } catch (err) {
-          if (!cancelled) {
+          setSeeding(true);
+          const wsPayload = {
+            ownerId: currentUser.uid,
+            ownerEmail,
+            ownerName,
+            name: clampString(
+              `${ownerName.split(' ')[0]}'s Workspace`,
+              FIELD_LIMITS.workspaceName
+            ),
+            industry: 'B2B & Local Services',
+            currency: 'USD' as CurrencyCode,
+            baseCurrency: 'USD' as CurrencyCode,
+            monthlyGoal: 35000,
+            interfaceMode: 'complete' as InterfaceMode,
+            customStages: DEFAULT_PIPELINE_STAGES,
+            pipelines: DEFAULT_PIPELINES,
+            customFields: DEFAULT_CUSTOM_FIELDS,
+            serviceCatalog: DEFAULT_SERVICE_CATALOG,
+            savedViews: [],
+            fileLinks: [],
+            dashboardLayout: DEFAULT_DASHBOARD_LAYOUT,
+            seeded: false,
+            companyId: currentUser.uid,
+            defaultCountryCode: '+1',
+            onboardingCompleted: false,
+            onboardingSetupCompleted: false,
+            storageProvider: 'google-drive',
+            staffVisibilityMode: 'all',
+            plan: 'unactivated',
+            licenseStatus: 'unactivated',
+            baseSeats: 0,
+            extraSeats: 0,
+            licenseExpiresAt: null,
+            activatedAt: null,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+
+          try {
+            await setDoc(wsRef, wsPayload);
+          } catch (err) {
             setSeeding(false);
             setLoadingData(false);
             setHydrating(false);
+            handleFirestoreError(err, OperationType.CREATE, wsPath);
+            return null;
           }
-          handleFirestoreError(err, OperationType.CREATE, wsPath);
-          return;
-        }
 
-        // Real authenticated dashboards start 100% empty (zero sample CRM records & zero mock staff members)
-        type SeedOp = { ref: ReturnType<typeof doc>; data: Record<string, unknown> };
-        const seedOps: SeedOp[] = [];
+          // Real authenticated dashboards start 100% empty (zero sample CRM records & zero mock staff members)
+          type SeedOp = { ref: ReturnType<typeof doc>; data: Record<string, unknown> };
+          const seedOps: SeedOp[] = [];
 
-        const authProviderId = user.providerData?.[0]?.providerId || 'password';
-        seedOps.push({
-          ref: doc(db, 'workspaces', targetWsId, 'auditLogs', generateRecordId('log')),
-          data: {
-            ownerId: user.uid,
-            actorEmail: ownerEmail,
-            actorName: ownerName,
-            action: 'USER_SIGNED_UP',
-            entityType: 'account',
-            entityId: user.uid,
-            entityName: clampString(`${ownerName} (${ownerEmail})`, 200),
-            metadata: {
-              provider: authProviderId,
-              verified: true,
+          seedOps.push({
+            ref: doc(db, 'workspaces', targetWsId, 'members', currentUser.uid),
+            data: {
+              uid: currentUser.uid,
+              email: ownerEmail,
+              displayName: ownerName,
+              workspaceId: targetWsId,
+              companyId: targetWsId,
+              role: 'company_admin',
+              status: 'active',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
             },
-            createdAt: serverTimestamp(),
-          },
-        });
-        seedOps.push({
-          ref: doc(db, 'workspaces', targetWsId, 'auditLogs', generateRecordId('log')),
-          data: {
-            ownerId: user.uid,
-            actorEmail: ownerEmail,
-            actorName: ownerName,
-            action: 'WORKSPACE_CREATED',
-            entityType: 'workspace',
-            entityId: targetWsId,
-            entityName: wsPayload.name,
-            metadata: {
-              industry: wsPayload.industry,
-              currency: wsPayload.currency,
-            },
-            createdAt: serverTimestamp(),
-          },
-        });
+          });
 
-        try {
-          for (let i = 0; i < seedOps.length; i += 400) {
-            const batch = writeBatch(db);
-            for (const op of seedOps.slice(i, i + 400)) {
-              batch.set(op.ref, op.data);
-            }
-            await batch.commit();
-          }
-          try {
-            window.sessionStorage.setItem(`kestrel_login_logged_${user.uid}`, '1');
-            window.sessionStorage.removeItem(`kestrel_pending_signup_${user.uid}`);
-          } catch {
-            // ignore storage errors
-          }
-          if (!cancelled) setReadyWorkspaceId(targetWsId);
-        } catch (err) {
-          if (!cancelled) {
-            setLoadingData(false);
-            setHydrating(false);
-          }
-          handleFirestoreError(err, OperationType.WRITE, `${wsPath}/seedBatch`);
-        } finally {
-          if (!cancelled) setSeeding(false);
-        }
-      } else {
-        if (!cancelled) setReadyWorkspaceId(targetWsId);
-        let alreadyLoggedThisSession = false;
-        let pendingSignup = false;
-        try {
-          alreadyLoggedThisSession =
-            window.sessionStorage.getItem(`kestrel_login_logged_${user.uid}`) === '1';
-          pendingSignup =
-            window.sessionStorage.getItem(`kestrel_pending_signup_${user.uid}`) === '1';
-        } catch {
-          alreadyLoggedThisSession = false;
-        }
-        if (!alreadyLoggedThisSession) {
-          try {
-            window.sessionStorage.setItem(`kestrel_login_logged_${user.uid}`, '1');
-            window.sessionStorage.removeItem(`kestrel_pending_signup_${user.uid}`);
-          } catch {
-            // ignore storage errors
-          }
-          const logId = generateRecordId('log');
-          const authProviderId = user.providerData?.[0]?.providerId || 'password';
-          const logPath = `workspaces/${targetWsId}/auditLogs/${logId}`;
-          try {
-            await setDoc(doc(db, 'workspaces', targetWsId, 'auditLogs', logId), {
-              ownerId: user.uid,
+          const authProviderId = currentUser.providerData?.[0]?.providerId || 'password';
+          seedOps.push({
+            ref: doc(db, 'workspaces', targetWsId, 'auditLogs', generateRecordId('log')),
+            data: {
+              ownerId: currentUser.uid,
               actorEmail: ownerEmail,
               actorName: ownerName,
-              action: pendingSignup ? 'USER_SIGNED_UP' : 'USER_LOGGED_IN',
+              action: 'USER_SIGNED_UP',
               entityType: 'account',
-              entityId: user.uid,
+              entityId: currentUser.uid,
               entityName: clampString(`${ownerName} (${ownerEmail})`, 200),
               metadata: {
                 provider: authProviderId,
-                workspaceName: clampString(
-                  String(existingSnap.data()?.name || 'Veylo CRM'),
-                  120
-                ),
+                verified: true,
               },
               createdAt: serverTimestamp(),
-            });
+            },
+          });
+          seedOps.push({
+            ref: doc(db, 'workspaces', targetWsId, 'auditLogs', generateRecordId('log')),
+            data: {
+              ownerId: currentUser.uid,
+              actorEmail: ownerEmail,
+              actorName: ownerName,
+              action: 'WORKSPACE_CREATED',
+              entityType: 'workspace',
+              entityId: targetWsId,
+              entityName: wsPayload.name,
+              metadata: {
+                industry: wsPayload.industry,
+                currency: wsPayload.currency,
+              },
+              createdAt: serverTimestamp(),
+            },
+          });
+
+          try {
+            for (let i = 0; i < seedOps.length; i += 400) {
+              const batch = writeBatch(db);
+              for (const op of seedOps.slice(i, i + 400)) {
+                batch.set(op.ref, op.data);
+              }
+              await batch.commit();
+            }
+            try {
+              window.sessionStorage.setItem(`kestrel_login_logged_${currentUser.uid}`, '1');
+              window.sessionStorage.removeItem(`kestrel_pending_signup_${currentUser.uid}`);
+            } catch {
+              // ignore storage errors
+            }
+            bootstrappedUidRef.current = currentUser.uid;
+            setReadyWorkspaceId(targetWsId);
           } catch (err) {
-            handleFirestoreError(err, OperationType.CREATE, logPath);
+            setLoadingData(false);
+            setHydrating(false);
+            handleFirestoreError(err, OperationType.WRITE, `${wsPath}/seedBatch`);
+            return null;
+          } finally {
+            setSeeding(false);
+          }
+        } else {
+          if (targetWsId === currentUser.uid) {
+            try {
+              const ownerMemberRef = doc(db, 'workspaces', targetWsId, 'members', currentUser.uid);
+              const ownerMemberSnap = await getDoc(ownerMemberRef);
+              if (!ownerMemberSnap.exists()) {
+                await setDoc(ownerMemberRef, {
+                  uid: currentUser.uid,
+                  email: ownerEmail,
+                  displayName: ownerName,
+                  workspaceId: targetWsId,
+                  companyId: targetWsId,
+                  role: 'company_admin',
+                  status: 'active',
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            } catch {
+              // Non-fatal if member record already exists under strict admin checks
+            }
+          }
+
+          bootstrappedUidRef.current = currentUser.uid;
+          setReadyWorkspaceId(targetWsId);
+
+          let alreadyLoggedThisSession = false;
+          let pendingSignup = false;
+          try {
+            alreadyLoggedThisSession =
+              window.sessionStorage.getItem(`kestrel_login_logged_${currentUser.uid}`) === '1';
+            pendingSignup =
+              window.sessionStorage.getItem(`kestrel_pending_signup_${currentUser.uid}`) === '1';
+          } catch {
+            alreadyLoggedThisSession = false;
+          }
+          if (!alreadyLoggedThisSession) {
+            try {
+              window.sessionStorage.setItem(`kestrel_login_logged_${currentUser.uid}`, '1');
+              window.sessionStorage.removeItem(`kestrel_pending_signup_${currentUser.uid}`);
+            } catch {
+              // ignore storage errors
+            }
+            const logId = generateRecordId('log');
+            const authProviderId = currentUser.providerData?.[0]?.providerId || 'password';
+            const logPath = `workspaces/${targetWsId}/auditLogs/${logId}`;
+            try {
+              await setDoc(doc(db, 'workspaces', targetWsId, 'auditLogs', logId), {
+                ownerId: currentUser.uid,
+                actorEmail: ownerEmail,
+                actorName: ownerName,
+                action: pendingSignup ? 'USER_SIGNED_UP' : 'USER_LOGGED_IN',
+                entityType: 'account',
+                entityId: currentUser.uid,
+                entityName: clampString(`${ownerName} (${ownerEmail})`, 200),
+                metadata: {
+                  provider: authProviderId,
+                  workspaceName: clampString(
+                    String(existingSnap.data()?.name || 'Veylo CRM'),
+                    120
+                  ),
+                },
+                createdAt: serverTimestamp(),
+              });
+            } catch (err) {
+              handleFirestoreError(err, OperationType.CREATE, logPath);
+            }
           }
         }
-      }
+
+        return targetWsId;
+      };
+
+      const promise = run().finally(() => {
+        if (bootstrapInFlightRef.current?.promise === promise) {
+          bootstrapInFlightRef.current = null;
+        }
+      });
+      bootstrapInFlightRef.current = { uid: currentUser.uid, promise };
+      return promise;
+    },
+    [pendingInviteCode, redeemInviteCodeWithUser, tokenClaims, upsertUserProfileDoc]
+  );
+
+  // Trigger single-flight workspace bootstrap whenever a verified user signs in or restores session
+  useEffect(() => {
+    if (!authReady || !user) return;
+    if (isDemoMode && !oauthRedirectCompleted && !hasPendingOAuthRedirect()) return;
+    if (
+      bootstrappedUidRef.current === user.uid &&
+      readyWorkspaceId &&
+      activeWorkspaceId === readyWorkspaceId &&
+      !pendingInviteCode
+    ) {
+      return;
     }
 
-    ensureWorkspaceAndSeed();
+    let cancelled = false;
+    let removeOnlineListener: (() => void) | null = null;
+
+    void bootstrapAuthenticatedWorkspace(user, tokenClaims)
+      .then((wsId) => {
+        if (cancelled) return;
+        if (wsId === null && syncStatus === 'offline-queued') {
+          const onOnline = () => {
+            window.removeEventListener('online', onOnline);
+            if (!cancelled) setWsRetryNonce((n) => n + 1);
+          };
+          window.addEventListener('online', onOnline);
+          removeOnlineListener = () => window.removeEventListener('online', onOnline);
+        }
+      })
+      .catch(() => {
+        // Error already propagated or surfaced via state/ErrorBoundary
+      });
+
     return () => {
       cancelled = true;
       if (removeOnlineListener) removeOnlineListener();
     };
-  }, [authReady, user, activeWorkspaceId, wsRetryNonce]);
+  }, [
+    authReady,
+    user,
+    isDemoMode,
+    oauthRedirectCompleted,
+    tokenClaims,
+    pendingInviteCode,
+    readyWorkspaceId,
+    activeWorkspaceId,
+    wsRetryNonce,
+    syncStatus,
+    bootstrapAuthenticatedWorkspace,
+  ]);
 
   // Real-time Firestore listeners once authenticated and bound to activeWorkspaceId
   useEffect(() => {
@@ -2128,11 +2349,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setActivities([]);
       setCampaigns([]);
       setQuotes([]);
-      setAutomations([]);
       setBookingLinks([]);
       setTeamMembers([]);
-      setWebhooks([]);
-      setWebhookLogs([]);
       setPendingQueueItems([]);
       void clearCachedWorkspace(activeWorkspaceId);
       return;
@@ -2385,40 +2603,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       (err) => handleFirestoreError(err, OperationType.LIST, quotesPath)
     );
 
-    const automationsPath = `workspaces/${wsId}/automations`;
-    const unsubAutomations = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'automations'), limit(100)),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
-            const data = d.data();
-            const lastRunAt =
-              typeof data.lastRunAt === 'string'
-                ? data.lastRunAt
-                : data.lastRunAt
-                  ? toDate(data.lastRunAt).toISOString()
-                  : undefined;
-            return {
-              id: d.id,
-              ownerId: data.ownerId,
-              name: data.name,
-              enabled: Boolean(data.enabled),
-              trigger: data.trigger,
-              triggerValue: data.triggerValue,
-              actionType: data.actionType,
-              actionParam: data.actionParam,
-              runCount: Number(data.runCount) || 0,
-              ...(lastRunAt ? { lastRunAt } : {}),
-              createdAt: toDate(data.createdAt),
-              updatedAt: toDate(data.updatedAt),
-            } as AutomationRule;
-          })
-          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        setAutomations(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, automationsPath)
-    );
-
     const bookingsPath = `workspaces/${wsId}/bookingLinks`;
     const unsubBookings = onSnapshot(
       query(collection(db, 'workspaces', wsId, 'bookingLinks'), limit(100)),
@@ -2494,7 +2678,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       unsubActivities();
       unsubCampaigns();
       unsubQuotes();
-      unsubAutomations();
       unsubBookings();
       unsubTeam();
     };
@@ -2526,7 +2709,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       activities.some((r) => isSeededRecord('activities', r.id, r)) ||
       campaigns.some((r) => isSeededRecord('campaigns', r.id, r)) ||
       quotes.some((r) => isSeededRecord('quotes', r.id, r)) ||
-      automations.some((r) => isSeededRecord('automations', r.id, r)) ||
       bookingLinks.some((r) => isSeededRecord('bookingLinks', r.id, r)) ||
       teamMembers.some((r) => isSeededRecord('teamMembers', r.id, r));
 
@@ -2598,7 +2780,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     activities,
     campaigns,
     quotes,
-    automations,
     bookingLinks,
     teamMembers,
   ]);
@@ -2780,91 +2961,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     return () => unsubPayments();
   }, [authReady, user, activeWorkspaceId, readyWorkspaceId, workspace, accessContext]);
 
-  // Subscribe to Outbound Webhooks & Delivery Logs strictly for Company Admins (with active pass)
-  useEffect(() => {
-    if (
-      isDemoMode ||
-      !authReady ||
-      !user ||
-      !activeWorkspaceId ||
-      readyWorkspaceId !== activeWorkspaceId ||
-      !workspace ||
-      workspace.id !== activeWorkspaceId ||
-      !workspaceHasPaidAccess ||
-      !canManageTeam(accessContext)
-    ) {
-      if (user && accessContext.isCompanyStaff) {
-        setWebhooks([]);
-        setWebhookLogs([]);
-      }
-      return;
-    }
-    const wsId = activeWorkspaceId;
-    const unsubWebhooks = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'webhooks'), limit(25)),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
-            const data = d.data();
-            const rawEvents = Array.isArray(data.events) ? data.events : [];
-            const validEvents = rawEvents.filter((ev): ev is WebhookEventType =>
-              (WEBHOOK_EVENT_TYPES as readonly string[]).includes(String(ev))
-            );
-            return {
-              id: d.id,
-              ownerId: String(data.ownerId || ''),
-              name: String(data.name || 'Webhook'),
-              url: String(data.url || ''),
-              enabled: Boolean(data.enabled),
-              events: validEvents,
-              signingSecret: typeof data.signingSecret === 'string' ? data.signingSecret : undefined,
-              lastStatus: typeof data.lastStatus === 'number' ? data.lastStatus : null,
-              lastTriggeredAt: data.lastTriggeredAt ? coerceDateOrNull(data.lastTriggeredAt) : null,
-              createdAt: toDate(data.createdAt),
-              updatedAt: toDate(data.updatedAt),
-            } satisfies OutboundWebhookConfig;
-          })
-          .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
-        setWebhooks(list);
-      },
-      () => {
-        // Non-fatal if webhooks collection is empty
-      }
-    );
-
-    const unsubWebhookLogs = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'webhookLogs'), limit(30)),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              webhookId: String(data.webhookId || ''),
-              webhookName: String(data.webhookName || 'Webhook'),
-              event: String(data.event || 'webhook.test') as WebhookDeliveryLog['event'],
-              url: String(data.url || ''),
-              statusCode: Number(data.statusCode) || 0,
-              ok: Boolean(data.ok),
-              latencyMs: Number(data.latencyMs) || 0,
-              responsePreview: String(data.responsePreview || ''),
-              createdAt: toDate(data.createdAt),
-            } satisfies WebhookDeliveryLog;
-          })
-          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        setWebhookLogs(list);
-      },
-      () => {
-        // Non-fatal if delivery logs collection is empty
-      }
-    );
-
-    return () => {
-      unsubWebhooks();
-      unsubWebhookLogs();
-    };
-  }, [isDemoMode, authReady, user, activeWorkspaceId, readyWorkspaceId, workspace, workspaceHasPaidAccess, accessContext]);
-
   // Subscribe to pending inbound public form queue submissions
   useEffect(() => {
     if (
@@ -3023,40 +3119,85 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     setAuthError(null);
     try {
       assertFirebaseConfigured();
-      await signInWithPopup(auth, googleProvider);
-      return true;
+      const cred = await signInWithPopup(auth, googleProvider);
+      const tokenResult = await cred.user.getIdTokenResult();
+      const claims = (tokenResult?.claims as Record<string, unknown>) || null;
+      setTokenClaims(claims);
+      setAuthUser(cred.user);
+      setAuthReady(true);
+      await bootstrapAuthenticatedWorkspace(cred.user, claims);
+      return { ok: true };
     } catch (err) {
+      if (isPopupFallbackError(err)) {
+        try {
+          setPendingOAuthRedirect(true);
+          await signInWithRedirect(auth, googleProvider);
+          return { ok: false, redirected: true };
+        } catch (redirectErr) {
+          setPendingOAuthRedirect(false);
+          const msg = formatAuthError(redirectErr, 'Google');
+          setAuthError(msg);
+          throw new Error(msg);
+        }
+      }
       const msg = formatAuthError(err, 'Google');
       setAuthError(msg);
       throw new Error(msg);
     }
-  }, []);
+  }, [bootstrapAuthenticatedWorkspace]);
 
   const signInWithMicrosoft = useCallback(async () => {
     setAuthError(null);
     try {
       assertFirebaseConfigured();
-      await signInWithPopup(auth, microsoftProvider);
-      return true;
+      const cred = await signInWithPopup(auth, microsoftProvider);
+      const tokenResult = await cred.user.getIdTokenResult();
+      const claims = (tokenResult?.claims as Record<string, unknown>) || null;
+      setTokenClaims(claims);
+      setAuthUser(cred.user);
+      setAuthReady(true);
+      await bootstrapAuthenticatedWorkspace(cred.user, claims);
+      return { ok: true };
     } catch (err) {
+      if (isPopupFallbackError(err)) {
+        try {
+          setPendingOAuthRedirect(true);
+          await signInWithRedirect(auth, microsoftProvider);
+          return { ok: false, redirected: true };
+        } catch (redirectErr) {
+          setPendingOAuthRedirect(false);
+          const msg = formatAuthError(redirectErr, 'Microsoft');
+          setAuthError(msg);
+          throw new Error(msg);
+        }
+      }
       const msg = formatAuthError(err, 'Microsoft');
       setAuthError(msg);
       throw new Error(msg);
     }
-  }, []);
+  }, [bootstrapAuthenticatedWorkspace]);
 
-  const signInWithEmail = useCallback<CrmActions['signInWithEmail']>(async (email, password) => {
-    setAuthError(null);
-    try {
-      assertFirebaseConfigured();
-      const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-      return { needsVerification: !cred.user.emailVerified };
-    } catch (err) {
-      const msg = formatAuthError(err);
-      setAuthError(msg);
-      throw new Error(msg);
-    }
-  }, []);
+  const signInWithEmail = useCallback<CrmActions['signInWithEmail']>(
+    async (email, password) => {
+      setAuthError(null);
+      try {
+        assertFirebaseConfigured();
+        const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+        const tokenResult = await cred.user.getIdTokenResult();
+        const claims = (tokenResult?.claims as Record<string, unknown>) || null;
+        setTokenClaims(claims);
+        setAuthUser(cred.user);
+        setAuthReady(true);
+        await bootstrapAuthenticatedWorkspace(cred.user, claims);
+        return { needsVerification: !cred.user.emailVerified };
+      } catch (err) {
+        const msg = formatAuthError(err);
+        setAuthError(msg);
+        throw new Error(msg);
+      }
+    },
+    [bootstrapAuthenticatedWorkspace]
+  );
 
   const signUpWithEmail = useCallback<CrmActions['signUpWithEmail']>(
     async (fullName, email, password, inviteCode) => {
@@ -3088,15 +3229,21 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           await sendEmailVerification(cred.user);
         }
         await cred.user.reload();
-        setAuthUser(auth.currentUser);
-        return { needsVerification: !cred.user.emailVerified };
+        const current = auth.currentUser || cred.user;
+        const tokenResult = await current.getIdTokenResult();
+        const claims = (tokenResult?.claims as Record<string, unknown>) || null;
+        setTokenClaims(claims);
+        setAuthUser(current);
+        setAuthReady(true);
+        await bootstrapAuthenticatedWorkspace(current, claims);
+        return { needsVerification: !current.emailVerified };
       } catch (err) {
         const msg = formatAuthError(err);
         setAuthError(msg);
         throw new Error(msg);
       }
     },
-    [setPendingInviteCode, setPendingPlatformInviteCode]
+    [bootstrapAuthenticatedWorkspace, setPendingInviteCode, setPendingPlatformInviteCode]
   );
 
   const sendPasswordReset = useCallback<CrmActions['sendPasswordReset']>(async (email) => {
@@ -3123,17 +3270,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const refreshAuthUser = useCallback<CrmActions['refreshAuthUser']>(async () => {
     if (!isFirebaseConfigured || !auth?.currentUser) return false;
     await auth.currentUser.reload();
-    await auth.currentUser.getIdToken(true);
+    const tokenResult = await auth.currentUser.getIdTokenResult(true);
+    const claims = (tokenResult?.claims as Record<string, unknown>) || null;
     const refreshed = auth.currentUser;
+    setTokenClaims(claims);
     setAuthUser(refreshed);
+    setAuthReady(true);
+    if (refreshed?.emailVerified) {
+      await bootstrapAuthenticatedWorkspace(refreshed, claims);
+    }
     return Boolean(refreshed?.emailVerified);
-  }, []);
+  }, [bootstrapAuthenticatedWorkspace]);
 
   const signOut = useCallback(async () => {
     setAuthError(null);
     setInviteError(null);
     setInviteNotice(null);
+    setPendingOAuthRedirect(false);
+    setOauthRedirectCompleted(false);
+    bootstrappedUidRef.current = null;
+    bootstrapInFlightRef.current = null;
     setActiveWorkspaceId(null);
+    setReadyWorkspaceId(null);
     setMembershipRole(null);
     setPlatformOperatorRole(null);
     autoSyncRef.current?.destroy();
@@ -3690,139 +3848,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [user, activeWorkspaceId, contacts]
   );
 
-  const incrementAutomationRun = useCallback(
-    async (rule: AutomationRule) => {
-      const nextCount = rule.runCount + 1;
-      const lastRunAt = new Date().toISOString();
-      if (!user) {
-        setAutomations((prev) =>
-          prev.map((r) =>
-            r.id === rule.id
-              ? { ...r, runCount: nextCount, lastRunAt, updatedAt: new Date() }
-              : r
-          )
-        );
-        return;
-      }
-      const wsId = activeWorkspaceId || user.uid;
-      const path = `workspaces/${wsId}/automations/${rule.id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'automations', rule.id), {
-          enabled: rule.enabled,
-          runCount: nextCount,
-          lastRunAt,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
-    },
-    [user, activeWorkspaceId]
-  );
-
-  const dispatchOutboundWebhooks = useCallback(
-    async (event: WebhookEventType, payload: Record<string, unknown>) => {
-      const matching = webhooks.filter((w) => w.enabled && w.events.includes(event));
-      if (matching.length === 0) return;
-
-      if (!user) {
-        const now = new Date();
-        const previewLogs: WebhookDeliveryLog[] = matching.map((wh) => ({
-          id: generateRecordId('whlog'),
-          webhookId: wh.id,
-          webhookName: wh.name,
-          event,
-          url: wh.url,
-          statusCode: 200,
-          ok: true,
-          latencyMs: 38,
-          responsePreview: 'Demo Mode preview — sign in with a verified account for live HTTPS delivery.',
-          createdAt: now,
-        }));
-        setWebhookLogs((prev) => [...previewLogs, ...prev].slice(0, 30));
-        setWebhooks((prev) =>
-          prev.map((wh) =>
-            wh.enabled && wh.events.includes(event)
-              ? { ...wh, lastStatus: 200, lastTriggeredAt: now }
-              : wh
-          )
-        );
-        return;
-      }
-
-      if (!canManageTeam(accessContext) || !workspaceHasPaidAccess) {
-        return;
-      }
-      const wsId = activeWorkspaceId || user.uid;
-      let idToken = '';
-      try {
-        idToken = await user.getIdToken();
-      } catch {
-        return;
-      }
-
-      for (const wh of matching) {
-        try {
-          const resp = await fetch('/api/webhooks/outbound/dispatch', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${idToken}`,
-            },
-            body: JSON.stringify({
-              workspaceId: wsId,
-              webhookId: wh.id,
-              webhookName: wh.name,
-              url: wh.url,
-              event,
-              ...(wh.signingSecret ? { signingSecret: wh.signingSecret } : {}),
-              payload,
-            }),
-          });
-          const data = (await resp.json().catch(() => ({}))) as {
-            ok?: boolean;
-            error?: string;
-            delivery?: {
-              ok: boolean;
-              statusCode: number;
-              latencyMs: number;
-              responsePreview: string;
-            };
-          };
-          const statusCode = data.delivery?.statusCode ?? (resp.ok ? 200 : resp.status);
-          const ok = Boolean(data.delivery?.ok ?? resp.ok);
-          const latencyMs = Math.max(0, Math.round(data.delivery?.latencyMs ?? 0));
-          const responsePreview = clampString(
-            data.delivery?.responsePreview || data.error || `HTTP ${statusCode}`,
-            400
-          );
-
-          const logId = generateRecordId('whlog');
-          await setDoc(doc(db, 'workspaces', wsId, 'webhookLogs', logId), {
-            webhookId: wh.id,
-            webhookName: clampString(wh.name, 120) || 'Webhook',
-            event,
-            url: clampString(wh.url, 500),
-            statusCode: Math.max(0, Math.min(999, statusCode)),
-            ok,
-            latencyMs: Math.max(0, Math.min(120000, latencyMs)),
-            responsePreview,
-            createdAt: serverTimestamp(),
-          }).catch(() => undefined);
-
-          await updateDoc(doc(db, 'workspaces', wsId, 'webhooks', wh.id), {
-            lastStatus: Math.max(0, Math.min(999, statusCode)),
-            lastTriggeredAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }).catch(() => undefined);
-        } catch {
-          // Outbound webhook failures never block primary CRM saves
-        }
-      }
-    },
-    [webhooks, user, activeWorkspaceId, accessContext, workspaceHasPaidAccess]
-  );
-
   const createQuote = useCallback<CrmActions['createQuote']>(
     async (input) => {
       assertActivePaidPlan('create quotes or invoices');
@@ -3889,204 +3914,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           handleFirestoreError(err, OperationType.CREATE, path);
         }
       }
-      void dispatchOutboundWebhooks('quote.created', {
-        quoteId: id,
-        number: payload.number,
-        kind: payload.kind,
-        title: payload.title,
-        total: payload.total,
-        currencyCode: payload.currencyCode,
-        dealId: payload.dealId,
-        contactName: payload.contactName,
-        companyName: payload.companyName,
-      });
       return id;
     },
-    [user, activeWorkspaceId, ownerName, workspace?.baseCurrency, workspace?.currency, assertActivePaidPlan, dispatchOutboundWebhooks]
-  );
-
-  const runMatchingAutomations = useCallback(
-    async (
-      trigger: AutomationRule['trigger'],
-      triggerMatchValue: string,
-      ctx: {
-        contactId?: string;
-        contactName?: string;
-        companyId?: string;
-        companyName?: string;
-        dealId?: string;
-        dealTitle?: string;
-        dealValue?: number;
-        currencyCode?: CurrencyCode;
-        exchangeRateSnapshot?: Deal['exchangeRateSnapshot'];
-      }
-    ) => {
-      const matching = automations.filter(
-        (rule) =>
-          rule.enabled &&
-          rule.trigger === trigger &&
-          (rule.triggerValue === 'Any' ||
-            !rule.triggerValue ||
-            rule.triggerValue.toLowerCase() === triggerMatchValue.toLowerCase())
-      );
-
-      for (const rule of matching) {
-        if (rule.actionType === 'create_task') {
-          await createActivity({
-            type: 'Task',
-            subject: rule.actionParam || `Automated follow-up (${rule.name})`,
-            body: `Triggered automatically by workflow "${rule.name}".`,
-            status: 'Open',
-            priority: 'High',
-            dueDate: offsetDaysISO(1),
-            outcome: '',
-            contactId: ctx.contactId || '',
-            contactName: ctx.contactName || '',
-            companyId: ctx.companyId || '',
-            companyName: ctx.companyName || '',
-            dealId: ctx.dealId || '',
-            dealTitle: ctx.dealTitle || '',
-          });
-        } else if (rule.actionType === 'bump_lead_score' && ctx.contactId) {
-          const targetContact = contacts.find((c) => c.id === ctx.contactId);
-          const delta = Math.max(1, Math.min(50, Number(rule.actionParam) || 15));
-          if (targetContact) {
-            await updateContact(targetContact.id, {
-              leadScore: Math.min(100, targetContact.leadScore + delta),
-            });
-          }
-        } else if (rule.actionType === 'create_invoice' && ctx.dealId) {
-          const dealCurr = ctx.currencyCode;
-          const unitPrice = roundCurrencyAmount(ctx.dealValue || 1000, dealCurr || 'USD');
-          await createQuote({
-            number: `INV-${Math.floor(2000 + Math.random() * 7999)}`,
-            kind: 'Invoice',
-            title: `${ctx.dealTitle || 'Deal'} Invoice`,
-            dealId: ctx.dealId,
-            dealTitle: ctx.dealTitle || '',
-            companyId: ctx.companyId || '',
-            companyName: ctx.companyName || '',
-            contactId: ctx.contactId || '',
-            contactName: ctx.contactName || '',
-            status: 'Draft',
-            issueDate: todayISO(),
-            dueDate: offsetDaysISO(14),
-            taxRate: 0,
-            discount: 0,
-            items: [
-              {
-                id: 'qi_auto',
-                description: ctx.dealTitle || 'Contracted services',
-                quantity: 1,
-                unitPrice,
-              },
-            ],
-            total: unitPrice,
-            ...(dealCurr ? { currencyCode: dealCurr } : {}),
-            ...(ctx.exchangeRateSnapshot ? { exchangeRateSnapshot: ctx.exchangeRateSnapshot } : {}),
-            notes: `Auto-generated by workflow "${rule.name}".`,
-          });
-        } else if (rule.actionType === 'send_template' && ctx.contactId) {
-          await createActivity({
-            type: 'Email',
-            subject: rule.actionParam || 'Automated workflow message',
-            body: `Workflow "${rule.name}" logged automated outreach touchpoint.`,
-            status: 'Completed',
-            priority: 'Medium',
-            dueDate: todayISO(),
-            outcome: 'Workflow Sent',
-            contactId: ctx.contactId,
-            contactName: ctx.contactName || '',
-            companyId: ctx.companyId || '',
-            companyName: ctx.companyName || '',
-            dealId: ctx.dealId || '',
-            dealTitle: ctx.dealTitle || '',
-          });
-        } else if (rule.actionType === 'mark_deal_won' && ctx.dealId) {
-          const targetDeal = deals.find((d) => d.id === ctx.dealId && !d.deletedAt);
-          if (targetDeal && targetDeal.status === 'Open') {
-            const targetStages = getPipelineStages(targetDeal.pipelineId);
-            const wonStage =
-              targetStages.find((s) => s.kind === 'won') ||
-              { stage: 'Closed Won', defaultProbability: 100 };
-            if (!user) {
-              setDeals((prev) =>
-                prev.map((d) =>
-                  d.id === targetDeal.id
-                    ? {
-                        ...d,
-                        stage: wonStage.stage,
-                        probability: 100,
-                        status: 'Won',
-                        updatedAt: new Date(),
-                      }
-                    : d
-                )
-              );
-            } else {
-              const wsId = activeWorkspaceId || user.uid;
-              await updateDoc(doc(db, 'workspaces', wsId, 'deals', targetDeal.id), {
-                stage: wonStage.stage,
-                probability: 100,
-                status: 'Won',
-                lostReason: targetDeal.lostReason || '',
-                updatedAt: serverTimestamp(),
-              }).catch(() => undefined);
-            }
-            void dispatchOutboundWebhooks('deal.won', {
-              dealId: targetDeal.id,
-              title: targetDeal.title,
-              value: targetDeal.value,
-              currencyCode: targetDeal.currencyCode || 'USD',
-              stage: wonStage.stage,
-              contactId: targetDeal.contactId,
-              contactName: targetDeal.contactName,
-              companyId: targetDeal.companyId,
-              companyName: targetDeal.companyName,
-            });
-            // Fire matching deal_won rules (without risking quote_accepted loops)
-            const wonRules = automations.filter(
-              (r) => r.enabled && r.trigger === 'deal_won' && r.actionType !== 'mark_deal_won'
-            );
-            for (const wr of wonRules) {
-              if (wr.actionType === 'create_task') {
-                await createActivity({
-                  type: 'Task',
-                  subject: wr.actionParam || `Onboarding kickoff for ${targetDeal.title}`,
-                  body: `Triggered automatically by workflow "${wr.name}".`,
-                  status: 'Open',
-                  priority: 'High',
-                  dueDate: offsetDaysISO(1),
-                  outcome: '',
-                  contactId: targetDeal.contactId,
-                  contactName: targetDeal.contactName,
-                  companyId: targetDeal.companyId,
-                  companyName: targetDeal.companyName,
-                  dealId: targetDeal.id,
-                  dealTitle: targetDeal.title,
-                });
-              }
-              await incrementAutomationRun(wr);
-            }
-          }
-        }
-
-        await incrementAutomationRun(rule);
-      }
-    },
-    [
-      automations,
-      contacts,
-      deals,
-      user,
-      activeWorkspaceId,
-      getPipelineStages,
-      createActivity,
-      updateContact,
-      createQuote,
-      incrementAutomationRun,
-      dispatchOutboundWebhooks,
-    ]
+    [user, activeWorkspaceId, ownerName, workspace?.baseCurrency, workspace?.currency, assertActivePaidPlan]
   );
 
   const createContact = useCallback<CrmActions['createContact']>(
@@ -4135,23 +3965,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           handleFirestoreError(err, OperationType.CREATE, path);
         }
       }
-      await runMatchingAutomations('contact_created', 'Any', {
-        contactId: id,
-        contactName: `${payload.firstName} ${payload.lastName}`,
-        companyId: payload.companyId,
-        companyName: payload.companyName,
-      });
-      void dispatchOutboundWebhooks('contact.created', {
-        contactId: id,
-        fullName: `${payload.firstName} ${payload.lastName}`,
-        email: payload.email,
-        phone: payload.phone,
-        companyName: payload.companyName,
-        source: payload.source,
-      });
       return id;
     },
-    [user, activeWorkspaceId, ownerName, runMatchingAutomations, dispatchOutboundWebhooks, assertActivePaidPlan]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan]
   );
 
   const deleteContact = useCallback<CrmActions['deleteContact']>(
@@ -4568,51 +4384,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           handleFirestoreError(err, OperationType.UPDATE, path);
         }
       }
-
-      if (patch.stage !== undefined && nextStage !== existing.stage) {
-        await runMatchingAutomations('deal_stage_changed', nextStage, {
-          dealId: existing.id,
-          dealTitle: String(updatedFields.title || existing.title),
-          dealValue: Number(updatedFields.value ?? existing.value),
-          currencyCode: nextCurrency,
-          exchangeRateSnapshot: nextFx || undefined,
-          contactId: String(updatedFields.contactId ?? existing.contactId),
-          contactName: String(updatedFields.contactName ?? existing.contactName),
-          companyId: String(updatedFields.companyId ?? existing.companyId),
-          companyName: String(updatedFields.companyName ?? existing.companyName),
-        });
-        void dispatchOutboundWebhooks('deal.stage_changed', {
-          dealId: existing.id,
-          title: String(updatedFields.title || existing.title),
-          fromStage: existing.stage,
-          toStage: nextStage,
-          status: nextStatus,
-          value: Number(updatedFields.value ?? existing.value),
-          currencyCode: nextCurrency,
-        });
-        if (nextStatus === 'Won') {
-          await runMatchingAutomations('deal_won', 'Any', {
-            dealId: existing.id,
-            dealTitle: String(updatedFields.title || existing.title),
-            dealValue: Number(updatedFields.value ?? existing.value),
-            currencyCode: nextCurrency,
-            exchangeRateSnapshot: nextFx || undefined,
-            contactId: String(updatedFields.contactId ?? existing.contactId),
-            contactName: String(updatedFields.contactName ?? existing.contactName),
-            companyId: String(updatedFields.companyId ?? existing.companyId),
-            companyName: String(updatedFields.companyName ?? existing.companyName),
-          });
-          void dispatchOutboundWebhooks('deal.won', {
-            dealId: existing.id,
-            title: String(updatedFields.title || existing.title),
-            stage: nextStage,
-            value: Number(updatedFields.value ?? existing.value),
-            currencyCode: nextCurrency,
-            contactName: String(updatedFields.contactName ?? existing.contactName),
-            companyName: String(updatedFields.companyName ?? existing.companyName),
-          });
-        }
-      }
     },
     [
       user,
@@ -4624,8 +4395,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       workspace?.baseCurrency,
       workspace?.currency,
       assertActivePaidPlan,
-      runMatchingAutomations,
-      dispatchOutboundWebhooks,
     ]
   );
 
@@ -4675,48 +4444,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           handleFirestoreError(err, OperationType.UPDATE, path);
         }
       }
-
-      const ctxPayload = {
-        dealId: existing.id,
-        dealTitle: existing.title,
-        dealValue: existing.value,
-        currencyCode: existing.currencyCode,
-        exchangeRateSnapshot: existing.exchangeRateSnapshot,
-        contactId: existing.contactId,
-        contactName: existing.contactName,
-        companyId: existing.companyId,
-        companyName: existing.companyName,
-      };
-      await runMatchingAutomations('deal_stage_changed', safeStage, ctxPayload);
-      void dispatchOutboundWebhooks('deal.stage_changed', {
-        dealId: existing.id,
-        title: existing.title,
-        fromStage: existing.stage,
-        toStage: safeStage,
-        status,
-        value: existing.value,
-        currencyCode: existing.currencyCode || 'USD',
-      });
-      if (status === 'Won') {
-        await runMatchingAutomations('deal_won', 'Any', ctxPayload);
-        void dispatchOutboundWebhooks('deal.won', {
-          dealId: existing.id,
-          title: existing.title,
-          stage: safeStage,
-          value: existing.value,
-          currencyCode: existing.currencyCode || 'USD',
-          contactName: existing.contactName,
-          companyName: existing.companyName,
-        });
-      }
     },
     [
       user,
       activeWorkspaceId,
       deals,
       getPipelineStages,
-      runMatchingAutomations,
-      dispatchOutboundWebhooks,
       accessContext,
       workspace?.staffVisibilityMode,
       assertActivePaidPlan,
@@ -5239,15 +4972,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         conversionCount: campaign.conversionCount + 1,
       });
 
-      await runMatchingAutomations('lead_form_submitted', 'Any', {
-        contactId,
-        contactName: `${cleanFirstName} ${cleanLastName}`,
-        companyId,
-        companyName: cleanCompanyName,
-        dealId,
-        dealTitle: clampString(dealTitle, FIELD_LIMITS.title),
-      });
-
       return { contactId, dealId };
     },
     [
@@ -5258,7 +4982,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       createDeal,
       createActivity,
       updateCampaign,
-      runMatchingAutomations,
     ]
   );
 
@@ -5385,15 +5108,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             });
           }
 
-          await runMatchingAutomations('lead_form_submitted', 'Any', {
-            contactId,
-            contactName: `${firstName} ${lastName}`.trim(),
-            companyId,
-            companyName: item.companyName || '',
-            dealId,
-            dealTitle,
-          });
-
           await updateDoc(doc(db, 'workspaces', wsId, 'inbound_lead_queue', item.id), {
             status: 'processed',
             updatedAt: serverTimestamp(),
@@ -5421,7 +5135,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     createDeal,
     createActivity,
     updateCampaign,
-    runMatchingAutomations,
   ]);
 
   const updateQuote = useCallback<CrmActions['updateQuote']>(
@@ -5555,26 +5268,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           handleFirestoreError(err, OperationType.UPDATE, path);
         }
       }
-
-      const quoteCtx = {
-        dealId: existing.dealId,
-        dealTitle: existing.dealTitle,
-        dealValue: existing.total,
-        currencyCode: existing.currencyCode,
-        exchangeRateSnapshot: existing.exchangeRateSnapshot,
-        contactId: existing.contactId,
-        contactName: existing.contactName,
-        companyId: existing.companyId,
-        companyName: existing.companyName,
-      };
-      if (status === 'Accepted' && existing.status !== 'Accepted') {
-        await runMatchingAutomations('quote_accepted', 'Any', quoteCtx);
-      }
-      if (status === 'Paid') {
-        await runMatchingAutomations('quote_paid', 'Any', quoteCtx);
-      }
     },
-    [user, activeWorkspaceId, quotes, runMatchingAutomations, assertActivePaidPlan]
+    [user, activeWorkspaceId, quotes, assertActivePaidPlan]
   );
 
   const convertQuoteToInvoice = useCallback<CrmActions['convertQuoteToInvoice']>(
@@ -6214,350 +5909,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     quotes,
     accessContext,
   ]);
-
-  const createAutomation = useCallback<CrmActions['createAutomation']>(
-    async (input) => {
-      assertActivePaidPlan('create workflows');
-      const id = generateRecordId('auto');
-      const payload = {
-        ownerId: user?.uid || 'local',
-        name: clampString(input.name, 160) || 'Workflow Rule',
-        enabled: Boolean(input.enabled),
-        trigger: input.trigger,
-        triggerValue: clampString(input.triggerValue || 'Any', 120) || 'Any',
-        actionType: input.actionType,
-        actionParam: clampString(input.actionParam, 240),
-        runCount: 0,
-      };
-      if (!user) {
-        const now = new Date();
-        setAutomations((prev) => [{ id, ...payload, createdAt: now, updatedAt: now }, ...prev]);
-        return id;
-      }
-      const wsId = activeWorkspaceId || user.uid;
-      const path = `workspaces/${wsId}/automations/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'automations', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return id;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
-    },
-    [user, activeWorkspaceId]
-  );
-
-  const toggleAutomation = useCallback<CrmActions['toggleAutomation']>(
-    async (id) => {
-      assertActivePaidPlan('toggle workflows');
-      const existing = automations.find((a) => a.id === id);
-      if (!existing) return;
-      const nextEnabled = !existing.enabled;
-      if (!user) {
-        setAutomations((prev) =>
-          prev.map((a) => (a.id === id ? { ...a, enabled: nextEnabled, updatedAt: new Date() } : a))
-        );
-        return;
-      }
-      const wsId = activeWorkspaceId || user.uid;
-      const path = `workspaces/${wsId}/automations/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'automations', id), {
-          enabled: nextEnabled,
-          runCount: existing.runCount,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
-    },
-    [user, activeWorkspaceId, automations]
-  );
-
-  const runAutomationTest = useCallback<CrmActions['runAutomationTest']>(
-    async (id) => {
-      assertActivePaidPlan('test workflows');
-      const rule = automations.find((a) => a.id === id);
-      if (!rule) return;
-      const sampleContact = contacts[0];
-      const sampleDeal = deals.find((d) => d.status === 'Open') || deals[0];
-      if (rule.actionType === 'create_task') {
-        await createActivity({
-          type: 'Task',
-          subject: rule.actionParam || `Test run: ${rule.name}`,
-          body: `Manually triggered test run of "${rule.name}".`,
-          status: 'Open',
-          priority: 'Medium',
-          dueDate: offsetDaysISO(2),
-          outcome: '',
-          contactId: sampleContact?.id || '',
-          contactName: sampleContact ? `${sampleContact.firstName} ${sampleContact.lastName}` : '',
-          companyId: sampleContact?.companyId || '',
-          companyName: sampleContact?.companyName || '',
-          dealId: sampleDeal?.id || '',
-          dealTitle: sampleDeal?.title || '',
-        });
-      } else if (rule.actionType === 'bump_lead_score' && sampleContact) {
-        const delta = Math.max(1, Math.min(50, Number(rule.actionParam) || 15));
-        await updateContact(sampleContact.id, {
-          leadScore: Math.min(100, sampleContact.leadScore + delta),
-        });
-      }
-      await incrementAutomationRun(rule);
-    },
-    [automations, contacts, deals, createActivity, updateContact, incrementAutomationRun]
-  );
-
-  const deleteAutomation = useCallback<CrmActions['deleteAutomation']>(
-    async (id) => {
-      assertActivePaidPlan('delete workflows');
-      if (!user) {
-        setAutomations((prev) => prev.filter((a) => a.id !== id));
-        return;
-      }
-      const wsId = activeWorkspaceId || user.uid;
-      const path = `workspaces/${wsId}/automations/${id}`;
-      try {
-        await deleteDoc(doc(db, 'workspaces', wsId, 'automations', id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
-    },
-    [user, activeWorkspaceId, assertActivePaidPlan]
-  );
-
-  const saveOutboundWebhook = useCallback<CrmActions['saveOutboundWebhook']>(
-    async (input) => {
-      assertActivePaidPlan('configure outbound webhooks');
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins can configure outbound webhooks.');
-      }
-      const safeUrl = validateClientWebhookUrl(input.url);
-      const cleanName = clampString(input.name, 120) || 'Outbound Webhook';
-      const cleanEvents = Array.from(new Set(input.events)).filter((e): e is WebhookEventType =>
-        (WEBHOOK_EVENT_TYPES as readonly string[]).includes(e)
-      );
-      const cleanSecret =
-        typeof input.signingSecret === 'string'
-          ? clampString(input.signingSecret.trim(), 160)
-          : '';
-      const id = input.id || generateRecordId('whk');
-      const existing = webhooks.find((w) => w.id === id);
-
-      if (!user) {
-        const now = new Date();
-        const nextRow: OutboundWebhookConfig = {
-          id,
-          ownerId: 'local',
-          name: cleanName,
-          url: safeUrl,
-          enabled: Boolean(input.enabled),
-          events: cleanEvents,
-          ...(cleanSecret ? { signingSecret: cleanSecret } : {}),
-          lastStatus: existing?.lastStatus ?? null,
-          lastTriggeredAt: existing?.lastTriggeredAt ?? null,
-          createdAt: existing?.createdAt || now,
-          updatedAt: now,
-        };
-        setWebhooks((prev) =>
-          existing
-            ? prev.map((w) => (w.id === id ? nextRow : w))
-            : [nextRow, ...prev]
-        );
-        return id;
-      }
-
-      const wsId = activeWorkspaceId || user.uid;
-      const path = `workspaces/${wsId}/webhooks/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'webhooks', id), {
-          ownerId: existing?.ownerId || user.uid,
-          name: cleanName,
-          url: safeUrl,
-          enabled: Boolean(input.enabled),
-          events: cleanEvents,
-          ...(cleanSecret ? { signingSecret: cleanSecret } : {}),
-          lastStatus: existing?.lastStatus ?? null,
-          lastTriggeredAt: existing?.lastTriggeredAt
-            ? Timestamp.fromDate(existing.lastTriggeredAt)
-            : null,
-          createdAt: existing?.createdAt ? Timestamp.fromDate(existing.createdAt) : serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return id;
-      } catch (err) {
-        handleFirestoreError(err, existing ? OperationType.UPDATE : OperationType.CREATE, path);
-        return id;
-      }
-    },
-    [assertActivePaidPlan, accessContext, webhooks, user, activeWorkspaceId]
-  );
-
-  const deleteOutboundWebhook = useCallback<CrmActions['deleteOutboundWebhook']>(
-    async (id) => {
-      assertActivePaidPlan('delete outbound webhooks');
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins can remove outbound webhooks.');
-      }
-      if (!user) {
-        setWebhooks((prev) => prev.filter((w) => w.id !== id));
-        return;
-      }
-      const wsId = activeWorkspaceId || user.uid;
-      const path = `workspaces/${wsId}/webhooks/${id}`;
-      try {
-        await deleteDoc(doc(db, 'workspaces', wsId, 'webhooks', id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
-    },
-    [assertActivePaidPlan, accessContext, user, activeWorkspaceId]
-  );
-
-  const testOutboundWebhook = useCallback<CrmActions['testOutboundWebhook']>(
-    async (id) => {
-      assertActivePaidPlan('test outbound webhooks');
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins can trigger outbound webhook tests.');
-      }
-      const wh = webhooks.find((w) => w.id === id);
-      if (!wh) {
-        throw new Error('Webhook endpoint not found.');
-      }
-      validateClientWebhookUrl(wh.url);
-
-      if (!user) {
-        const now = new Date();
-        const logEntry: WebhookDeliveryLog = {
-          id: generateRecordId('whlog'),
-          webhookId: wh.id,
-          webhookName: wh.name,
-          event: 'webhook.test',
-          url: wh.url,
-          statusCode: 200,
-          ok: true,
-          latencyMs: 42,
-          responsePreview:
-            'Demo Mode preview — sign in with a verified account for live server-to-server HTTP delivery.',
-          createdAt: now,
-        };
-        setWebhookLogs((prev) => [logEntry, ...prev].slice(0, 30));
-        setWebhooks((prev) =>
-          prev.map((w) => (w.id === id ? { ...w, lastStatus: 200, lastTriggeredAt: now } : w))
-        );
-        return logEntry;
-      }
-
-      const wsId = activeWorkspaceId || user.uid;
-      const idToken = await user.getIdToken();
-      const resp = await fetch('/api/webhooks/outbound/test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          workspaceId: wsId,
-          webhookId: wh.id,
-          webhookName: wh.name,
-          url: wh.url,
-          event: 'webhook.test',
-          ...(wh.signingSecret ? { signingSecret: wh.signingSecret } : {}),
-          payload: {
-            test: true,
-            workspaceId: wsId,
-            workspaceName: workspace?.name || 'Veylo CRM',
-          },
-        }),
-      });
-      const body = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        error?: string;
-        delivery?: {
-          ok: boolean;
-          statusCode: number;
-          latencyMs: number;
-          responsePreview: string;
-        };
-      };
-      if (!resp.ok && !body.delivery) {
-        throw new Error(body.error || 'Unable to send test webhook.');
-      }
-      const statusCode = Math.max(0, Math.min(999, body.delivery?.statusCode ?? resp.status));
-      const ok = Boolean(body.delivery?.ok ?? resp.ok);
-      const latencyMs = Math.max(0, Math.min(120000, Math.round(body.delivery?.latencyMs ?? 0)));
-      const responsePreview = clampString(
-        body.delivery?.responsePreview || body.error || `HTTP ${statusCode}`,
-        400
-      );
-      const logId = generateRecordId('whlog');
-      await setDoc(doc(db, 'workspaces', wsId, 'webhookLogs', logId), {
-        webhookId: wh.id,
-        webhookName: clampString(wh.name, 120) || 'Webhook',
-        event: 'webhook.test',
-        url: clampString(wh.url, 500),
-        statusCode,
-        ok,
-        latencyMs,
-        responsePreview,
-        createdAt: serverTimestamp(),
-      });
-      await updateDoc(doc(db, 'workspaces', wsId, 'webhooks', wh.id), {
-        lastStatus: statusCode,
-        lastTriggeredAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }).catch(() => undefined);
-
-      return {
-        id: logId,
-        webhookId: wh.id,
-        webhookName: wh.name,
-        event: 'webhook.test',
-        url: wh.url,
-        statusCode,
-        ok,
-        latencyMs,
-        responsePreview,
-        createdAt: new Date(),
-      };
-    },
-    [assertActivePaidPlan, accessContext, webhooks, user, activeWorkspaceId, workspace?.name]
-  );
-
-  const staleDeals = useMemo<StaleDealItem[]>(
-    () => detectStaleDeals(deals, activities, 5),
-    [deals, activities]
-  );
-
-  const runStaleDealSweep = useCallback<CrmActions['runStaleDealSweep']>(async () => {
-    assertActivePaidPlan('run stale-deal follow-up sweep');
-    const targets = detectStaleDeals(deals, activities, 5);
-    if (targets.length === 0) return 0;
-
-    let created = 0;
-    for (const item of targets) {
-      await createActivity({
-        type: 'Task',
-        subject: `Follow up on stale deal: ${item.deal.title}`,
-        body: `Inactive for ${item.daysInactive} days in stage "${item.deal.stage}". Created via Smart Stale-Deal Sweep.`,
-        status: 'Open',
-        priority: 'High',
-        dueDate: todayISO(),
-        outcome: '',
-        contactId: item.deal.contactId,
-        contactName: item.deal.contactName,
-        companyId: item.deal.companyId,
-        companyName: item.deal.companyName,
-        dealId: item.deal.id,
-        dealTitle: item.deal.title,
-      });
-      created += 1;
-    }
-    return created;
-  }, [assertActivePaidPlan, deals, activities, createActivity]);
 
   const createBookingLink = useCallback<CrmActions['createBookingLink']>(
     async (input) => {
@@ -7349,7 +6700,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       activities: activities.map((a) => stripMeta(a)) as WorkspaceBackupSnapshot['activities'],
       campaigns: campaigns.map((c) => stripMeta(c)) as WorkspaceBackupSnapshot['campaigns'],
       quotes: quotes.map((q) => stripMeta(q)) as WorkspaceBackupSnapshot['quotes'],
-      automations: automations.map((a) => stripMeta(a)) as WorkspaceBackupSnapshot['automations'],
+      automations: [],
       bookingLinks: bookingLinks.map((b) => stripMeta(b)) as WorkspaceBackupSnapshot['bookingLinks'],
       teamMembers: teamMembers.map((m) => stripMeta(m)) as WorkspaceBackupSnapshot['teamMembers'],
     };
@@ -7361,7 +6712,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     activities,
     campaigns,
     quotes,
-    automations,
     bookingLinks,
     teamMembers,
   ]);
@@ -7618,32 +6968,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           };
         });
 
-      const nextAutomations: AutomationRule[] = (Array.isArray(snap.automations) ? snap.automations : [])
-        .slice(0, 200)
-        .map((a) => ({
-          id: safeId(a.id, 'auto'),
-          ownerId: uid,
-          name: clampString(a.name || 'Automation', FIELD_LIMITS.companyName) || 'Automation',
-          enabled: Boolean(a.enabled),
-          trigger:
-            a.trigger === 'lead_form_submitted' ||
-            a.trigger === 'quote_paid' ||
-            a.trigger === 'contact_created'
-              ? a.trigger
-              : 'deal_stage_changed',
-          triggerValue: clampString(a.triggerValue || 'Any', 120),
-          actionType:
-            a.actionType === 'send_template' ||
-            a.actionType === 'bump_lead_score' ||
-            a.actionType === 'create_invoice'
-              ? a.actionType
-              : 'create_task',
-          actionParam: clampString(a.actionParam || '', FIELD_LIMITS.lostReason),
-          runCount: Math.max(0, Math.min(10000000, Math.round(Number(a.runCount) || 0))),
-          createdAt: now,
-          updatedAt: now,
-        }));
-
       const nextBookings: BookingLink[] = (Array.isArray(snap.bookingLinks) ? snap.bookingLinks : [])
         .slice(0, 100)
         .map((b) => ({
@@ -7691,7 +7015,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         setActivities(nextActivities);
         setCampaigns(nextCampaigns);
         setQuotes(nextQuotes);
-        setAutomations(nextAutomations);
         setBookingLinks(nextBookings);
         setTeamMembers(nextTeamMembers);
       } else {
@@ -7706,7 +7029,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           ...activities.map((a) => doc(db, 'workspaces', wsId, 'activities', a.id)),
           ...campaigns.map((c) => doc(db, 'workspaces', wsId, 'campaigns', c.id)),
           ...quotes.map((q) => doc(db, 'workspaces', wsId, 'quotes', q.id)),
-          ...automations.map((a) => doc(db, 'workspaces', wsId, 'automations', a.id)),
           ...bookingLinks.map((b) => doc(db, 'workspaces', wsId, 'bookingLinks', b.id)),
           ...teamMembers.map((m) => doc(db, 'workspaces', wsId, 'teamMembers', m.id)),
         ];
@@ -7748,7 +7070,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         enqueue('activities', nextActivities);
         enqueue('campaigns', nextCampaigns);
         enqueue('quotes', nextQuotes);
-        enqueue('automations', nextAutomations);
         enqueue('bookingLinks', nextBookings);
         enqueue('teamMembers', nextTeamMembers);
 
@@ -7799,7 +7120,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       activities,
       campaigns,
       quotes,
-      automations,
       bookingLinks,
       teamMembers,
       updateWorkspace,
@@ -8094,13 +7414,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setActivities(fresh.activities);
       setCampaigns(fresh.campaigns);
       setQuotes(fresh.quotes);
-      setAutomations(fresh.automations);
       setBookingLinks(fresh.bookingLinks);
       setTeamMembers(fresh.teamMembers);
       setAuditLogs([]);
       setPayments([]);
-      setWebhooks([]);
-      setWebhookLogs([]);
       return;
     }
 
@@ -8343,14 +7660,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       updateQuoteStatus,
       convertQuoteToInvoice,
       deleteQuote,
-      createAutomation,
-      toggleAutomation,
-      runAutomationTest,
-      deleteAutomation,
-      saveOutboundWebhook,
-      deleteOutboundWebhook,
-      testOutboundWebhook,
-      runStaleDealSweep,
       createBookingLink,
       updateBookingLink,
       deleteBookingLink,
@@ -8433,14 +7742,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       updateQuoteStatus,
       convertQuoteToInvoice,
       deleteQuote,
-      createAutomation,
-      toggleAutomation,
-      runAutomationTest,
-      deleteAutomation,
-      saveOutboundWebhook,
-      deleteOutboundWebhook,
-      testOutboundWebhook,
-      runStaleDealSweep,
       createBookingLink,
       updateBookingLink,
       deleteBookingLink,
@@ -8525,6 +7826,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     needsEmailVerification: Boolean(authUser && !authUser.emailVerified),
     authReady,
     authError,
+    oauthRedirectCompleted,
     loadingData: loadingData || seeding || hydrating,
     workspace,
     activeWorkspaceId,
@@ -8540,10 +7842,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     campaigns,
     quotes: activeQuotes,
     trashedRecords,
-    automations,
-    webhooks,
-    webhookLogs,
-    staleDeals,
     bookingLinks,
     teamMembers,
     workspaceMembers,

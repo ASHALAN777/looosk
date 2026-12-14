@@ -11,29 +11,70 @@ export interface FirebaseClientConfig {
 
 export const DEFAULT_FIRESTORE_DATABASE_ID = 'ai-studio-77d91966-e609-47d7-b3c0-d7cc09e0e0cc';
 
-function readEnvString(env: Record<string, unknown>, key: string): string {
-  const val = env[key];
-  return typeof val === 'string' ? val.trim() : '';
+function cleanEnvValue(val: unknown): string {
+  if (typeof val !== 'string') return '';
+  let trimmed = val.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || trimmed === 'undefined' || trimmed === 'null') return '';
+  return trimmed;
+}
+
+function readDomRuntimeFirebaseConfig(): Record<string, unknown> {
+  if (typeof document === 'undefined') return {};
+  try {
+    const el = document.getElementById('__veylo_runtime_config__');
+    if (!el || !el.textContent) return {};
+    const parsed = JSON.parse(el.textContent) as { firebase?: Record<string, unknown> } | null;
+    if (parsed && parsed.firebase && typeof parsed.firebase === 'object') {
+      return parsed.firebase;
+    }
+    return {};
+  } catch {
+    return {};
+  }
 }
 
 export function getFirebaseClientConfig(
   envOverride?: Record<string, unknown>
 ): FirebaseClientConfig {
-  const env = envOverride ?? ((import.meta.env ?? {}) as Record<string, unknown>);
+  const staticMetaEnv: Record<string, unknown> | null = envOverride
+    ? null
+    : {
+        VITE_FIREBASE_PROJECT_ID: import.meta.env?.VITE_FIREBASE_PROJECT_ID,
+        VITE_FIREBASE_API_KEY: import.meta.env?.VITE_FIREBASE_API_KEY,
+        VITE_FIREBASE_AUTH_DOMAIN: import.meta.env?.VITE_FIREBASE_AUTH_DOMAIN,
+        VITE_FIREBASE_STORAGE_BUCKET: import.meta.env?.VITE_FIREBASE_STORAGE_BUCKET,
+        VITE_FIREBASE_MESSAGING_SENDER_ID: import.meta.env?.VITE_FIREBASE_MESSAGING_SENDER_ID,
+        VITE_FIREBASE_APP_ID: import.meta.env?.VITE_FIREBASE_APP_ID,
+        VITE_FIREBASE_MEASUREMENT_ID: import.meta.env?.VITE_FIREBASE_MEASUREMENT_ID,
+        VITE_FIREBASE_DATABASE_ID: import.meta.env?.VITE_FIREBASE_DATABASE_ID,
+      };
+  const runtimeDom = envOverride ? {} : readDomRuntimeFirebaseConfig();
+  const env = envOverride ?? staticMetaEnv ?? {};
 
-  const projectId = readEnvString(env, 'VITE_FIREBASE_PROJECT_ID');
-  const apiKey = readEnvString(env, 'VITE_FIREBASE_API_KEY');
+  const readField = (viteKey: string, runtimeKey: string): string =>
+    cleanEnvValue(env[viteKey]) || cleanEnvValue(runtimeDom[runtimeKey]);
+
+  const projectId = readField('VITE_FIREBASE_PROJECT_ID', 'projectId');
+  const apiKey = readField('VITE_FIREBASE_API_KEY', 'apiKey');
   const authDomain =
-    readEnvString(env, 'VITE_FIREBASE_AUTH_DOMAIN') ||
+    readField('VITE_FIREBASE_AUTH_DOMAIN', 'authDomain') ||
     (projectId ? `${projectId}.firebaseapp.com` : '');
   const storageBucket =
-    readEnvString(env, 'VITE_FIREBASE_STORAGE_BUCKET') ||
+    readField('VITE_FIREBASE_STORAGE_BUCKET', 'storageBucket') ||
     (projectId ? `${projectId}.firebasestorage.app` : '');
-  const messagingSenderId = readEnvString(env, 'VITE_FIREBASE_MESSAGING_SENDER_ID');
-  const appId = readEnvString(env, 'VITE_FIREBASE_APP_ID');
-  const measurementId = readEnvString(env, 'VITE_FIREBASE_MEASUREMENT_ID');
+  const messagingSenderId = readField('VITE_FIREBASE_MESSAGING_SENDER_ID', 'messagingSenderId');
+  const appId = readField('VITE_FIREBASE_APP_ID', 'appId');
+  const measurementId = readField('VITE_FIREBASE_MEASUREMENT_ID', 'measurementId');
   const firestoreDatabaseId =
-    readEnvString(env, 'VITE_FIREBASE_DATABASE_ID') || DEFAULT_FIRESTORE_DATABASE_ID;
+    readField('VITE_FIREBASE_DATABASE_ID', 'firestoreDatabaseId') ||
+    DEFAULT_FIRESTORE_DATABASE_ID;
 
   return {
     apiKey,
@@ -48,5 +89,9 @@ export function getFirebaseClientConfig(
 }
 
 export function hasRequiredFirebaseClientConfig(config: FirebaseClientConfig): boolean {
-  return Boolean(config.apiKey && config.projectId && config.appId);
+  return Boolean(
+    cleanEnvValue(config.apiKey) &&
+      cleanEnvValue(config.projectId) &&
+      cleanEnvValue(config.appId)
+  );
 }

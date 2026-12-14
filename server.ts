@@ -4117,10 +4117,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.status(404).type('text/plain').send('Not Found');
   });
 
+  const injectClientRuntimeConfig = (html: string): string => {
+    const serverFb = getFirebaseServerConfig();
+    if (!serverFb.apiKey || !serverFb.projectId || !serverFb.appId) {
+      return html;
+    }
+    const safeJson = JSON.stringify({ firebase: serverFb }).replace(/</g, '\\u003c');
+    const tag = `<script id="__veylo_runtime_config__" type="application/json">${safeJson}</script>`;
+    return html.includes('</head>') ? html.replace('</head>', `${tag}\n  </head>`) : `${tag}\n${html}`;
+  };
+
   const serveAdminConsoleHtml = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     try {
+      res.setHeader('Cache-Control', 'no-store');
       if (process.env.NODE_ENV === 'production') {
-        res.sendFile(path.join(__dirname, 'dist', 'admin.html'));
+        const rawDistAdmin = await fs.readFile(path.join(__dirname, 'dist', 'admin.html'), 'utf8');
+        res.status(200).type('text/html').send(injectClientRuntimeConfig(rawDistAdmin));
         return;
       }
       const adminHtmlPath = path.join(__dirname, 'admin.html');
@@ -4128,10 +4140,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       if (vitePromise) {
         const vite = await vitePromise;
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
-        res.status(200).type('text/html').send(transformed);
+        res.status(200).type('text/html').send(injectClientRuntimeConfig(transformed));
         return;
       }
-      res.status(200).type('text/html').send(rawHtml);
+      res.status(200).type('text/html').send(injectClientRuntimeConfig(rawHtml));
     } catch (err) {
       next(err);
     }
@@ -4190,14 +4202,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir, { maxAge: '1y', immutable: true }));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use(express.static(distDir, { maxAge: '1y', immutable: true, index: false }));
+    app.get('*', async (_req, res, next) => {
+      try {
+        res.setHeader('Cache-Control', 'no-store');
+        const rawDistIndex = await fs.readFile(path.join(distDir, 'index.html'), 'utf8');
+        res.status(200).type('text/html').send(injectClientRuntimeConfig(rawDistIndex));
+      } catch (err) {
+        next(err);
+      }
     });
   } else if (vitePromise) {
     app.use(async (req, res, next) => {
       try {
         const vite = await vitePromise;
+        const reqPath = req.path || '/';
+        const acceptsHtml = req.method === 'GET' && !STATIC_OR_VITE_PREFIXES.some((p) => reqPath.startsWith(p)) && !STATIC_EXT_RE.test(reqPath) && req.headers.accept?.includes('text/html');
+        if (acceptsHtml) {
+          const rawIndex = await fs.readFile(path.join(__dirname, 'index.html'), 'utf8');
+          const transformed = await vite.transformIndexHtml(req.originalUrl, rawIndex);
+          res.status(200).setHeader('Cache-Control', 'no-store').type('text/html').send(injectClientRuntimeConfig(transformed));
+          return;
+        }
         vite.middlewares(req, res, next);
       } catch (err) {
         next(err);

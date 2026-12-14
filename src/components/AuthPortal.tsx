@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
   Lock,
   Mail,
   RefreshCw,
@@ -124,9 +125,14 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       applyInviteCodeChange(inviteCodeInput);
     }
     setGoogleLoading(true);
+    let redirecting = false;
     try {
-      const ok = await actions.signInWithGoogle();
-      if (ok) {
+      const res = await actions.signInWithGoogle();
+      if (res.redirected) {
+        redirecting = true;
+        return;
+      }
+      if (res.ok) {
         onClose();
       }
     } catch (err) {
@@ -136,7 +142,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           : 'Google sign-in was cancelled or blocked by browser popup settings.'
       );
     } finally {
-      setGoogleLoading(false);
+      if (!redirecting) {
+        setGoogleLoading(false);
+      }
     }
   };
 
@@ -147,9 +155,14 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       applyInviteCodeChange(inviteCodeInput);
     }
     setMicrosoftLoading(true);
+    let redirecting = false;
     try {
-      const ok = await actions.signInWithMicrosoft();
-      if (ok) {
+      const res = await actions.signInWithMicrosoft();
+      if (res.redirected) {
+        redirecting = true;
+        return;
+      }
+      if (res.ok) {
         onClose();
       }
     } catch (err) {
@@ -159,7 +172,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           : 'Microsoft sign-in failed or is not yet enabled in Firebase Console.'
       );
     } finally {
-      setMicrosoftLoading(false);
+      if (!redirecting) {
+        setMicrosoftLoading(false);
+      }
     }
   };
 
@@ -403,8 +418,12 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   onClick={handleRefreshVerification}
                   className="w-full h-10 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <RefreshCw className="w-4 h-4" />
-                  <span>{submitting ? 'Checking...' : "I've Verified — Unlock Cloud Sync"}</span>
+                  {submitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-4 h-4" />
+                  )}
+                  <span>{submitting ? 'Setting up workspace...' : "I've Verified — Unlock Cloud Sync"}</span>
                 </button>
 
                 <button
@@ -524,25 +543,29 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       onClick={handleGoogleSignIn}
                       className="w-full h-9 px-4 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-60 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
-                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                        <path
-                          fill="#4285F4"
-                          d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                        />
-                        <path
-                          fill="#34A853"
-                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-                        />
-                        <path
-                          fill="#FBBC05"
-                          d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-                        />
-                        <path
-                          fill="#EA4335"
-                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-                        />
-                      </svg>
-                      <span>{googleLoading ? 'Connecting Google...' : 'Continue with Google'}</span>
+                      {googleLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0 text-blue-600" />
+                      ) : (
+                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                          <path
+                            fill="#4285F4"
+                            d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                          />
+                          <path
+                            fill="#34A853"
+                            d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                          />
+                          <path
+                            fill="#FBBC05"
+                            d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                          />
+                          <path
+                            fill="#EA4335"
+                            d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                          />
+                        </svg>
+                      )}
+                      <span>{googleLoading ? 'Signing in with Google...' : 'Continue with Google'}</span>
                     </button>
 
                     <button
@@ -552,13 +575,19 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       onClick={handleMicrosoftSignIn}
                       className="w-full h-9 px-4 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-60 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
-                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 21 21" aria-hidden="true">
-                        <rect x="1" y="1" width="9" height="9" fill="#F25022" />
-                        <rect x="11" y="1" width="9" height="9" fill="#7FBA00" />
-                        <rect x="1" y="11" width="9" height="9" fill="#00A4EF" />
-                        <rect x="11" y="11" width="9" height="9" fill="#FFB900" />
-                      </svg>
-                      <span>{microsoftLoading ? 'Connecting Microsoft...' : 'Continue with Microsoft'}</span>
+                      {microsoftLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0 text-blue-600" />
+                      ) : (
+                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 21 21" aria-hidden="true">
+                          <rect x="1" y="1" width="9" height="9" fill="#F25022" />
+                          <rect x="11" y="1" width="9" height="9" fill="#7FBA00" />
+                          <rect x="1" y="11" width="9" height="9" fill="#00A4EF" />
+                          <rect x="11" y="11" width="9" height="9" fill="#FFB900" />
+                        </svg>
+                      )}
+                      <span>
+                        {microsoftLoading ? 'Signing in with Microsoft...' : 'Continue with Microsoft'}
+                      </span>
                     </button>
                   </div>
 
@@ -801,22 +830,34 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
                 <button
                   type="submit"
-                  disabled={submitting || googleLoading}
+                  disabled={submitting || googleLoading || microsoftLoading}
                   className="w-full h-10 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {mode === 'login' ? (
                     <>
-                      <Lock className="w-4 h-4" />
+                      {submitting ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Lock className="w-4 h-4" />
+                      )}
                       <span>{submitting ? 'Signing in...' : 'Sign In'}</span>
                     </>
                   ) : mode === 'signup' ? (
                     <>
-                      <UserPlus className="w-4 h-4" />
+                      {submitting ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <UserPlus className="w-4 h-4" />
+                      )}
                       <span>{submitting ? 'Creating account...' : 'Create Account'}</span>
                     </>
                   ) : (
                     <>
-                      <KeyRound className="w-4 h-4" />
+                      {submitting ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <KeyRound className="w-4 h-4" />
+                      )}
                       <span>{submitting ? 'Sending reset link...' : 'Send Reset Link'}</span>
                     </>
                   )}

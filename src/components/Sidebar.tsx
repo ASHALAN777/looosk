@@ -247,6 +247,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     isAuthenticated &&
                     !isDemoMode &&
                     !isPlanActive &&
+                    item.id !== 'dashboard' &&
                     item.id !== 'billing' &&
                     item.id !== 'settings';
 

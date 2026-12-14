@@ -106,6 +106,35 @@ describe('Environment-based Firebase configuration', () => {
     expect(withAdc.projectId).toBe('kestrel-gcp');
   });
 
+  it('strips wrapping quotes and rejects literal undefined/null strings in client Firebase env vars', () => {
+    const quotedCfg = getFirebaseClientConfig({
+      VITE_FIREBASE_API_KEY: '  "AIzaSyQuotedKey"  ',
+      VITE_FIREBASE_PROJECT_ID: "'quoted-project'",
+      VITE_FIREBASE_APP_ID: '1:555:web:xyz',
+      VITE_FIREBASE_DATABASE_ID: 'undefined',
+    });
+
+    expect(hasRequiredFirebaseClientConfig(quotedCfg)).toBe(true);
+    expect(quotedCfg.apiKey).toBe('AIzaSyQuotedKey');
+    expect(quotedCfg.projectId).toBe('quoted-project');
+    expect(quotedCfg.firestoreDatabaseId).toBe(DEFAULT_FIRESTORE_DATABASE_ID);
+
+    const invalidCfg = getFirebaseClientConfig({
+      VITE_FIREBASE_API_KEY: 'undefined',
+      VITE_FIREBASE_PROJECT_ID: 'null',
+      VITE_FIREBASE_APP_ID: '',
+    });
+    expect(hasRequiredFirebaseClientConfig(invalidCfg)).toBe(false);
+  });
+
+  it('permits authenticated users/{userId} profile access and Master Admin workspace & auditLogs access in firestore.rules', () => {
+    const rulesSrc = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    expect(rulesSrc).toContain('match /users/{userId}');
+    expect(rulesSrc).toContain('userId == request.auth.uid');
+    expect(rulesSrc).toContain('isMasterAdmin()');
+    expect(rulesSrc).toContain('match /{path=**}/auditLogs/{logId}');
+  });
+
   it('blocks direct HTTP access to config and environment files including ?import queries', async () => {
     const app = await createApp({ enableVite: false });
     await request(app).get('/firebase-applet-config.json').expect(404);
