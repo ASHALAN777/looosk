@@ -1,0 +1,844 @@
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import { GripVertical, Lock, Plus, Search, Sliders, Trash2, X } from 'lucide-react';
+import { CrmActions } from '../hooks/useCrmData';
+import {
+  CurrencyCode,
+  DEFAULT_PIPELINES,
+  DEFAULT_PIPELINE_STAGES,
+  Deal,
+  DealStage,
+  FIELD_LIMITS,
+  InterfaceMode,
+  PRIORITIES,
+  PipelineDefinition,
+  PipelineStageConfig,
+  SavedCustomView,
+  TeamMember,
+} from '../types/crm';
+import { convertToBaseCurrency, roundCurrencyAmount } from '../utils/currency';
+import {
+  formatCompactCurrency,
+  formatCurrency,
+  formatShortDate,
+  generateRecordId,
+  isOverdue,
+} from '../utils/formatters';
+import { SelectedRecord } from './RecordDetailDrawer';
+import { SavedViewsBar } from './SavedViewsBar';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
+
+const DealsTableView = lazyWithRetry(() =>
+  import('./DealsTableView').then((m) => ({ default: m.DealsTableView }))
+);
+
+interface PipelineViewProps {
+  deals: Deal[];
+  pipelines?: PipelineDefinition[];
+  savedViews?: SavedCustomView[];
+  teamMembers?: TeamMember[];
+  interfaceMode?: InterfaceMode;
+  currency: CurrencyCode;
+  actions: CrmActions;
+  onSelectRecord: (record: SelectedRecord) => void;
+  onNewDeal: (pipelineId: string) => void;
+}
+
+export const PipelineView: React.FC<PipelineViewProps> = ({
+  deals,
+  pipelines = DEFAULT_PIPELINES,
+  savedViews = [],
+  teamMembers = [],
+  interfaceMode = 'complete',
+  currency,
+  actions,
+  onSelectRecord,
+  onNewDeal,
+}) => {
+  const [activePipelineId, setActivePipelineId] = useState<string>(
+    pipelines[0]?.id || 'pipe_sales'
+  );
+  const [addingPipeline, setAddingPipeline] = useState(false);
+  const [newPipelineName, setNewPipelineName] = useState('');
+
+  useEffect(() => {
+    if (!pipelines.some((p) => p.id === activePipelineId) && pipelines[0]) {
+      setActivePipelineId(pipelines[0].id);
+    }
+  }, [pipelines, activePipelineId]);
+
+  const activePipeline = useMemo(
+    () => pipelines.find((p) => p.id === activePipelineId) || pipelines[0],
+    [pipelines, activePipelineId]
+  );
+  const stages = activePipeline?.stages || DEFAULT_PIPELINE_STAGES;
+
+  const [viewMode, setViewMode] = useState<'board' | 'table'>('board');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState<string>('All');
+  const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const [draggedDealId, setDraggedDealId] = useState<string | null>(null);
+  const [dragOverStage, setDragOverStage] = useState<DealStage | null>(null);
+  const [pendingLostDeal, setPendingLostDeal] = useState<{
+    id: string;
+    title: string;
+    targetStage: string;
+  } | null>(null);
+  const [lostReason, setLostReason] = useState('');
+
+  // Stage Architect (drag-and-drop stage editor)
+  const [editingStages, setEditingStages] = useState(false);
+  const [draftStages, setDraftStages] = useState<PipelineStageConfig[]>(stages);
+  const [draggedStageIdx, setDraggedStageIdx] = useState<number | null>(null);
+  const [newStageName, setNewStageName] = useState('');
+  const [newStageProb, setNewStageProb] = useState('50');
+  const [savingStages, setSavingStages] = useState(false);
+  const [laneLimits, setLaneLimits] = useState<Record<string, number>>({});
+
+  const handleInlineStageChange = async (deal: Deal, nextStageName: string) => {
+    if (deal.status !== 'Open' || deal.stage === nextStageName) return;
+    const targetCfg = stages.find((s) => s.stage === nextStageName);
+    if (targetCfg?.kind === 'lost') {
+      setPendingLostDeal({
+        id: deal.id,
+        title: deal.title,
+        targetStage: nextStageName,
+      });
+      setLostReason('');
+      return;
+    }
+    await actions.moveDealStage(deal.id, nextStageName);
+  };
+
+  const openStageEditor = () => {
+    setDraftStages(stages.map((s) => ({ ...s })));
+    setEditingStages(true);
+  };
+
+  const pipelineDeals = useMemo(() => {
+    const primaryId = pipelines[0]?.id || 'pipe_sales';
+    return deals.filter((d) => (d.pipelineId || primaryId) === activePipeline?.id);
+  }, [deals, pipelines, activePipeline]);
+
+  const filteredDeals = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return pipelineDeals.filter((d) => {
+      if (priorityFilter !== 'All' && d.priority !== priorityFilter) return false;
+      if (q && !`${d.title} ${d.companyName} ${d.contactName}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [pipelineDeals, searchQuery, priorityFilter]);
+
+  const summary = useMemo(() => {
+    const toBase = (d: Deal) =>
+      convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount;
+    const open = filteredDeals.filter((d) => d.status === 'Open');
+    const total = roundCurrencyAmount(
+      open.reduce((s, d) => s + toBase(d), 0),
+      currency
+    );
+    const weighted = roundCurrencyAmount(
+      open.reduce((s, d) => s + (toBase(d) * d.probability) / 100, 0),
+      currency
+    );
+    const won = roundCurrencyAmount(
+      filteredDeals.filter((d) => d.status === 'Won').reduce((s, d) => s + toBase(d), 0),
+      currency
+    );
+    return { openCount: open.length, total, weighted, won };
+  }, [filteredDeals, currency]);
+
+  const handleDropOnStage = async (targetStageConfig: PipelineStageConfig) => {
+    setDragOverStage(null);
+    if (!draggedDealId) return;
+    const deal = deals.find((d) => d.id === draggedDealId);
+    setDraggedDealId(null);
+    if (!deal || deal.status !== 'Open' || deal.stage === targetStageConfig.stage) return;
+
+    if (targetStageConfig.kind === 'lost') {
+      setPendingLostDeal({
+        id: deal.id,
+        title: deal.title,
+        targetStage: targetStageConfig.stage,
+      });
+      setLostReason('');
+      return;
+    }
+    await actions.moveDealStage(deal.id, targetStageConfig.stage);
+  };
+
+  const confirmLostMove = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingLostDeal) return;
+    await actions.moveDealStage(
+      pendingLostDeal.id,
+      pendingLostDeal.targetStage,
+      lostReason.trim() || 'Closed lost'
+    );
+    setPendingLostDeal(null);
+    setLostReason('');
+  };
+
+  const handleStageReorder = (targetIdx: number) => {
+    if (draggedStageIdx === null || draggedStageIdx === targetIdx) {
+      setDraggedStageIdx(null);
+      return;
+    }
+    const next = [...draftStages];
+    const [moved] = next.splice(draggedStageIdx, 1);
+    next.splice(targetIdx, 0, moved);
+    setDraftStages(next);
+    setDraggedStageIdx(null);
+  };
+
+  const handleAddDraftStage = () => {
+    const cleanName = newStageName.trim();
+    if (!cleanName || draftStages.length >= 15) return;
+    if (draftStages.some((s) => s.stage.toLowerCase() === cleanName.toLowerCase())) return;
+    const insertAt = Math.max(
+      0,
+      draftStages.findIndex((s) => s.kind !== 'open')
+    );
+    const nextStage: PipelineStageConfig = {
+      id: generateRecordId('stg'),
+      stage: cleanName,
+      defaultProbability: Math.max(0, Math.min(100, Number(newStageProb) || 50)),
+      kind: 'open',
+    };
+    const next = [...draftStages];
+    if (insertAt === -1) next.push(nextStage);
+    else next.splice(insertAt, 0, nextStage);
+    setDraftStages(next);
+    setNewStageName('');
+  };
+
+  const handleSaveStages = async () => {
+    setSavingStages(true);
+    try {
+      await actions.updateCustomStages(draftStages, activePipeline?.id);
+      setEditingStages(false);
+    } finally {
+      setSavingStages(false);
+    }
+  };
+
+  const handleCreatePipeline = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPipelineName.trim() || pipelines.length >= 8) return;
+    const newId = generateRecordId('pipe');
+    const created: PipelineDefinition = {
+      id: newId,
+      name: newPipelineName.trim(),
+      stages: [
+        { id: generateRecordId('stg'), stage: 'Intake', defaultProbability: 20, kind: 'open' },
+        { id: generateRecordId('stg'), stage: 'In Progress', defaultProbability: 55, kind: 'open' },
+        { id: generateRecordId('stg'), stage: 'Review', defaultProbability: 85, kind: 'open' },
+        { id: generateRecordId('stg'), stage: 'Completed', defaultProbability: 100, kind: 'won' },
+        { id: generateRecordId('stg'), stage: 'Cancelled', defaultProbability: 0, kind: 'lost' },
+      ],
+    };
+    await actions.updatePipelines([...pipelines, created]);
+    setActivePipelineId(newId);
+    setNewPipelineName('');
+    setAddingPipeline(false);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Multi-Pipeline Switcher */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {pipelines.map((pipe) => {
+            const count = deals.filter(
+              (d) => (d.pipelineId || pipelines[0]?.id) === pipe.id && d.status === 'Open'
+            ).length;
+            const active = pipe.id === activePipeline?.id;
+            return (
+              <button
+                key={pipe.id}
+                type="button"
+                onClick={() => {
+                  setActivePipelineId(pipe.id);
+                  setEditingStages(false);
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <span>{pipe.name}</span>
+                <span
+                  className={`font-mono tabular-nums ${
+                    active ? 'text-slate-300' : 'text-slate-400'
+                  }`}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+
+          {interfaceMode === 'complete' && !addingPipeline && pipelines.length < 8 && (
+            <button
+              type="button"
+              onClick={() => setAddingPipeline(true)}
+              className="px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-white border border-slate-200 hover:bg-blue-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New Pipeline</span>
+            </button>
+          )}
+        </div>
+
+        {addingPipeline && (
+          <form onSubmit={handleCreatePipeline} className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <input
+              type="text"
+              autoFocus
+              required
+              placeholder="Pipeline name (e.g. Renewals)..."
+              value={newPipelineName}
+              onChange={(e) => setNewPipelineName(e.target.value)}
+              className="h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-lg w-full sm:w-48 focus:outline-none focus:border-blue-600"
+            />
+            <button
+              type="submit"
+              className="h-8 px-3 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+            >
+              Create
+            </button>
+            <button
+              type="button"
+              onClick={() => setAddingPipeline(false)}
+              className="h-8 px-2 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+            >
+              Cancel
+            </button>
+          </form>
+        )}
+      </div>
+
+      {/* Toolbar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-6 text-sm">
+          <div>
+            <span className="text-xs text-slate-500 block">Open Pipeline</span>
+            <span className="font-bold text-slate-900 font-mono tabular-nums">
+              {formatCurrency(summary.total, currency)}
+            </span>
+          </div>
+          {interfaceMode === 'complete' && (
+            <>
+              <div className="h-7 w-px bg-slate-200 hidden sm:block" />
+              <div>
+                <span className="text-xs text-slate-500 block">Weighted Forecast</span>
+                <span className="font-semibold text-blue-700 font-mono tabular-nums">
+                  {formatCurrency(summary.weighted, currency)}
+                </span>
+              </div>
+            </>
+          )}
+          <div className="h-7 w-px bg-slate-200 hidden sm:block" />
+          <div>
+            <span className="text-xs text-slate-500 block">Closed Won</span>
+            <span className="font-semibold text-emerald-700 font-mono tabular-nums">
+              {formatCurrency(summary.won, currency)}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 sm:flex-initial min-w-[160px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter deals..."
+              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-52"
+            />
+          </div>
+
+          {interfaceMode === 'complete' && (
+            <select
+              value={priorityFilter}
+              onChange={(e) => {
+                setPriorityFilter(e.target.value);
+                setActiveViewId(null);
+              }}
+              aria-label="Filter by priority"
+              className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            >
+              <option value="All">All Priorities</option>
+              {PRIORITIES.map((p) => (
+                <option key={p} value={p}>
+                  {p} Priority
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setViewMode('board')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                viewMode === 'board'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Board
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                viewMode === 'table'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Table
+            </button>
+          </div>
+
+          {interfaceMode === 'complete' && (
+            <button
+              type="button"
+              onClick={openStageEditor}
+              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              <span>Customize Stages</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onNewDeal(activePipeline?.id || 'pipe_sales')}
+            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Deal</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Inline Drag-and-Drop Stage Architect */}
+      {editingStages && interfaceMode === 'complete' && (
+        <div className="bg-white border border-slate-300 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 font-display">
+                Customize Pipeline Stages (Drag &amp; Drop to Reorder)
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Rename stages, set default forecast probabilities, or add custom steps to match your sales process.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEditingStages(false)}
+              className="p-1 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            {draftStages.map((s, idx) => {
+              const inUse = deals.some((d) => d.stage === s.stage);
+              return (
+                <div
+                  key={s.id}
+                  draggable
+                  onDragStart={() => setDraggedStageIdx(idx)}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={() => handleStageReorder(idx)}
+                  className="flex flex-wrap items-center gap-2.5 p-2.5 bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <GripVertical className="w-4 h-4 text-slate-400 cursor-grab shrink-0" />
+                  <input
+                    type="text"
+                    value={s.stage}
+                    maxLength={80}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDraftStages((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, stage: val } : item))
+                      );
+                    }}
+                    className="flex-1 min-w-[160px] h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs text-slate-500">Prob %</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={s.defaultProbability}
+                      onChange={(e) => {
+                        const prob = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+                        setDraftStages((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, defaultProbability: prob } : item
+                          )
+                        );
+                      }}
+                      className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                    />
+                  </div>
+                  <select
+                    value={s.kind}
+                    onChange={(e) => {
+                      const kind = e.target.value as PipelineStageConfig['kind'];
+                      setDraftStages((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, kind } : item))
+                      );
+                    }}
+                    className="h-8 px-2 text-xs bg-white border border-slate-200 rounded-md"
+                  >
+                    <option value="open">Open Stage</option>
+                    <option value="won">Closed Won</option>
+                    <option value="lost">Closed Lost</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={inUse || draftStages.length <= 2}
+                    onClick={() => setDraftStages((prev) => prev.filter((_, i) => i !== idx))}
+                    title={inUse ? 'Cannot delete stage with active deals' : 'Remove stage'}
+                    className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <input
+                type="text"
+                value={newStageName}
+                onChange={(e) => setNewStageName(e.target.value)}
+                placeholder="New stage name..."
+                maxLength={80}
+                className="h-8 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-md w-full sm:w-44 focus:outline-none focus:bg-white focus:border-blue-600"
+              />
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={newStageProb}
+                onChange={(e) => setNewStageProb(e.target.value)}
+                className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md"
+              />
+              <button
+                type="button"
+                onClick={handleAddDraftStage}
+                className="h-8 px-3 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-md inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Stage</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingStages(false)}
+                className="h-8 px-3 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingStages}
+                onClick={handleSaveStages}
+                className="h-8 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-md cursor-pointer"
+              >
+                {savingStages ? 'Saving...' : 'Save Stages'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <SavedViewsBar
+        entity="deals"
+        savedViews={savedViews}
+        activeViewId={activeViewId}
+        hasActiveFilters={priorityFilter !== 'All' || Boolean(searchQuery.trim())}
+        onSelectView={(view) => {
+          if (!view) {
+            setActiveViewId(null);
+            setPriorityFilter('All');
+            setSearchQuery('');
+            return;
+          }
+          setActiveViewId(view.id);
+          setPriorityFilter(view.stageFilter || 'All');
+          setSearchQuery(view.searchQuery || '');
+        }}
+        onSaveView={async (name) => {
+          const newView: SavedCustomView = {
+            id: generateRecordId('view'),
+            entity: 'deals',
+            name,
+            searchQuery,
+            stageFilter: priorityFilter,
+            pinned: true,
+          };
+          const nextViews = [
+            ...savedViews.filter(
+              (v) => !(v.entity === 'deals' && v.name.toLowerCase() === name.toLowerCase())
+            ),
+            newView,
+          ];
+          await actions.updateSavedViews(nextViews);
+          setActiveViewId(newView.id);
+        }}
+        onDeleteView={async (id) => {
+          await actions.updateSavedViews(savedViews.filter((v) => v.id !== id));
+          if (activeViewId === id) setActiveViewId(null);
+        }}
+      />
+
+      {/* Kanban Board */}
+      {viewMode === 'board' ? (
+        <div className="w-full max-w-full overflow-x-auto pb-2">
+          <div className="flex gap-3 min-w-max">
+            {stages.map((stageMeta) => {
+              const stageDeals = filteredDeals.filter((d) => d.stage === stageMeta.stage);
+              const stageSum = roundCurrencyAmount(
+                stageDeals.reduce(
+                  (acc, d) =>
+                    acc +
+                    convertToBaseCurrency(
+                      d.value,
+                      d.currencyCode,
+                      d.exchangeRateSnapshot,
+                      currency
+                    ).baseAmount,
+                  0
+                ),
+                currency
+              );
+              const isDropTarget = dragOverStage === stageMeta.stage;
+
+              return (
+                <div
+                  key={stageMeta.id}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverStage !== stageMeta.stage) setDragOverStage(stageMeta.stage);
+                  }}
+                  onDragLeave={() => setDragOverStage(null)}
+                  onDrop={() => handleDropOnStage(stageMeta)}
+                  className={`w-[235px] shrink-0 bg-slate-100/80 border rounded-xl p-3 flex flex-col min-h-[540px] transition-colors ${
+                    isDropTarget ? 'border-blue-500 bg-blue-50/40' : 'border-slate-200'
+                  }`}
+                >
+                  <div className="pb-3 mb-3 border-b border-slate-200">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-slate-900 truncate">
+                        {stageMeta.stage}
+                      </h3>
+                      <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
+                        {stageDeals.length}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between text-xs text-slate-500 font-mono tabular-nums">
+                      <span>{formatCompactCurrency(stageSum, currency)}</span>
+                      {interfaceMode === 'complete' && (
+                        <span>{stageMeta.defaultProbability}%</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5 flex-1">
+                    {stageDeals.length === 0 ? (
+                      <div className="py-8 text-center text-xs text-slate-400">
+                        Drop deal here
+                      </div>
+                    ) : (
+                      <>
+                        {stageDeals.slice(0, laneLimits[stageMeta.id] || 40).map((deal) => {
+                          const isLocked = deal.status !== 'Open';
+                          const closeOverdue =
+                            deal.status === 'Open' && isOverdue(deal.expectedCloseDate);
+                          const dealCurr = deal.currencyCode || currency;
+                          const conv = convertToBaseCurrency(
+                            deal.value,
+                            dealCurr,
+                            deal.exchangeRateSnapshot,
+                            currency
+                          );
+                          return (
+                            <div
+                              key={deal.id}
+                              draggable={!isLocked}
+                              onDragStart={() => setDraggedDealId(deal.id)}
+                              onDragEnd={() => {
+                                setDraggedDealId(null);
+                                setDragOverStage(null);
+                              }}
+                              onClick={() => onSelectRecord({ kind: 'deal', id: deal.id })}
+                              className={`bg-white border border-slate-200 hover:border-blue-400 rounded-lg p-3.5 transition-colors cursor-pointer ${
+                                draggedDealId === deal.id ? 'opacity-50' : ''
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <p className="text-sm font-semibold text-slate-900 leading-snug line-clamp-2">
+                                  {deal.title}
+                                </p>
+                                {isLocked && (
+                                  <Lock
+                                    className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5"
+                                    aria-label={`Locked ${deal.status}`}
+                                  />
+                                )}
+                              </div>
+
+                              <p className="mt-1 text-xs text-slate-500 truncate">
+                                {deal.companyName || deal.contactName || 'Unassigned account'}
+                              </p>
+
+                              <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <span className="text-sm font-bold text-slate-900 font-mono tabular-nums block">
+                                    {formatCurrency(deal.value, dealCurr)}
+                                  </span>
+                                  {(conv.convertedFromForeign || conv.isLegacyBase) && (
+                                    <span className="text-[10px] text-slate-500 font-mono tabular-nums block">
+                                      ≈ {formatCompactCurrency(conv.baseAmount, conv.snapshotBaseCurrency || currency)}
+                                      {conv.isLegacyBase ? ' · Legacy' : ''}
+                                    </span>
+                                  )}
+                                </div>
+                                <span
+                                  className={`text-xs font-mono tabular-nums shrink-0 ${
+                                    closeOverdue ? 'text-red-700 font-medium' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {formatShortDate(deal.expectedCloseDate)}
+                                </span>
+                              </div>
+
+                              {interfaceMode === 'complete' && (
+                                <div className="mt-1.5 flex items-center justify-between text-xs text-slate-500">
+                                  <span
+                                    className={
+                                      deal.priority === 'High'
+                                        ? 'text-amber-700 font-medium'
+                                        : 'text-slate-500'
+                                    }
+                                  >
+                                    {deal.priority} priority
+                                  </span>
+                                  <span>{deal.source}</span>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                        {stageDeals.length > (laneLimits[stageMeta.id] || 40) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLaneLimits((prev) => ({
+                                ...prev,
+                                [stageMeta.id]: (prev[stageMeta.id] || 40) + 40,
+                              }))
+                            }
+                            className="w-full py-2 text-xs font-medium text-blue-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                          >
+                            Show {Math.min(40, stageDeals.length - (laneLimits[stageMeta.id] || 40))} more deals
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <Suspense
+          fallback={
+            <div className="bg-white border border-slate-200 rounded-xl h-72 p-4" />
+          }
+        >
+          <DealsTableView
+            deals={filteredDeals}
+            stages={stages}
+            teamMembers={teamMembers}
+            interfaceMode={interfaceMode}
+            currency={currency}
+            actions={actions}
+            resetScrollKey={`${activePipeline?.id || ''}:${searchQuery}:${priorityFilter}`}
+            onSelectRecord={onSelectRecord}
+            onInlineStageChange={handleInlineStageChange}
+          />
+        </Suspense>
+      )}
+
+      {/* Closed Lost Reason Prompt */}
+      {pendingLostDeal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/45"
+            onClick={() => setPendingLostDeal(null)}
+            aria-hidden="true"
+          />
+          <form
+            onSubmit={confirmLostMove}
+            className="relative z-10 w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+          >
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white">
+              <h3 className="text-base font-semibold text-slate-900 font-display">
+                Mark Deal {pendingLostDeal.targetStage}
+              </h3>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
+              <p className="text-xs text-slate-600">
+                Recording a loss reason for{' '}
+                <span className="font-medium text-slate-900">{pendingLostDeal.title}</span> improves
+                win/loss reporting and locks the outcome.
+              </p>
+              <input
+                type="text"
+                autoFocus
+                maxLength={FIELD_LIMITS.lostReason}
+                value={lostReason}
+                onChange={(e) => setLostReason(e.target.value)}
+                placeholder="e.g. Budget deferred to Q1, selected incumbent..."
+                className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+            </div>
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setPendingLostDeal(null)}
+                className="h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="h-9 px-4 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer"
+              >
+                Confirm {pendingLostDeal.targetStage}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,450 @@
+import request from 'supertest';
+import { describe, expect, it, vi } from 'vitest';
+import type { GoogleGenAI } from '@google/genai';
+import { createApp } from '../../server';
+import type { FirestoreTokenVerifier, FirestoreTransport, VerifiedCaller } from '../../src/lib/firestoreApi';
+import { createEmptyPurgeSummary } from '../../src/lib/seededCleanup';
+
+const TOKENS: Record<string, VerifiedCaller> = {
+  'token-unpaid-admin': {
+    uid: 'ws_unpaid',
+    email: 'unpaid@example.com',
+    emailVerified: true,
+    role: 'company_admin',
+    companyId: 'ws_unpaid',
+  },
+  'token-paid-admin': {
+    uid: 'ws_paid',
+    email: 'paid@example.com',
+    emailVerified: true,
+    role: 'company_admin',
+    companyId: 'ws_paid',
+  },
+  'token-paid-staff': {
+    uid: 'staff_paid_uid',
+    email: 'rep@example.com',
+    emailVerified: true,
+    role: 'company_staff',
+    companyId: 'ws_paid',
+  },
+  'token-unpaid-staff': {
+    uid: 'staff_unpaid_uid',
+    email: 'staffunpaid@example.com',
+    emailVerified: true,
+    role: 'company_staff',
+    companyId: 'ws_unpaid',
+  },
+  'token-master-admin': {
+    uid: 'master_uid',
+    email: 'alanricky111@gmail.com',
+    emailVerified: true,
+    admin: true,
+    role: 'master_admin',
+  },
+  'token-admin-staff': {
+    uid: 'admin_staff_uid',
+    email: 'ops@kestrel-crm.local',
+    emailVerified: true,
+    admin: false,
+    role: 'admin_staff',
+  },
+};
+
+const verifyToken: FirestoreTokenVerifier = async (token) => TOKENS[token] || null;
+
+const noopTransport: FirestoreTransport = async (req) => ({
+  ok: true,
+  status: 200,
+  data:
+    req.method === 'GET'
+      ? { documents: [] }
+      : { name: req.url, fields: (req.body as { fields?: unknown })?.fields || {} },
+});
+
+const validContactPayload = {
+  ownerId: 'ws_unpaid',
+  ownerName: 'Owner',
+  firstName: 'Maya',
+  lastName: 'Lin',
+  email: 'maya@example.com',
+  phone: '555-0100',
+  jobTitle: 'VP Ops',
+  companyId: 'cmp_1',
+  companyName: 'Harbor Co',
+  lifecycleStage: 'Lead',
+  leadStatus: 'New',
+  leadScore: 70,
+  source: 'Referral',
+  tags: ['vip'],
+  notes: 'Hello',
+  lastContactedAt: '2026-12-01',
+  customValues: {},
+};
+
+describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge Endpoints', () => {
+  it('blocks unpaid/expired workspaces from BOTH reading and writing paid CRM collections & fileLinks', async () => {
+    const activeWorkspaces = new Set(['ws_paid']);
+    const app = await createApp({
+      enableVite: false,
+      requireAuthForPaidRoutes: true,
+      firestoreApi: {
+        verifyToken,
+        transport: noopTransport,
+        isWorkspacePassActive: async (wsId) => activeWorkspaces.has(wsId),
+      },
+    });
+
+    // Unpaid reads on every paid CRM collection must be rejected with 403 SUBSCRIPTION_REQUIRED
+    for (const col of [
+      'contacts',
+      'companies',
+      'deals',
+      'activities',
+      'quotes',
+      'campaigns',
+      'automations',
+      'bookingLinks',
+    ]) {
+      const listRes = await request(app)
+        .get(`/api/firestore/workspaces/ws_unpaid/${col}`)
+        .set('Authorization', 'Bearer token-unpaid-admin')
+        .expect(403);
+      expect(listRes.body.code).toBe('SUBSCRIPTION_REQUIRED');
+
+      const docRes = await request(app)
+        .get(`/api/firestore/workspaces/ws_unpaid/${col}/rec_1`)
+        .set('Authorization', 'Bearer token-unpaid-admin')
+        .expect(403);
+      expect(docRes.body.code).toBe('SUBSCRIPTION_REQUIRED');
+    }
+
+    // Unpaid writes on CRM records must also be rejected
+    await request(app)
+      .post('/api/firestore/workspaces/ws_unpaid/contacts/cnt_new')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send(validContactPayload)
+      .expect(403);
+
+    await request(app)
+      .patch('/api/firestore/workspaces/ws_unpaid/deals/deal_1')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({ stage: 'Won' })
+      .expect(403);
+
+    await request(app)
+      .delete('/api/firestore/workspaces/ws_unpaid/quotes/qt_1')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .expect(403);
+
+    // Unpaid staff cannot update workspace fileLinks or savedViews
+    await request(app)
+      .patch('/api/firestore/workspaces/ws_unpaid')
+      .set('Authorization', 'Bearer token-unpaid-staff')
+      .send({ fileLinks: [{ id: 'f1', name: 'x.pdf', provider: 'google-drive', externalId: '1', mimeType: 'application/pdf', sizeBytes: 10, uploadedAt: '2026-12-01' }] })
+      .expect(403);
+
+    // Unpaid admin CANNOT add fileLinks or customFields post-onboarding
+    await request(app)
+      .patch('/api/firestore/workspaces/ws_unpaid')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({
+        customFields: [{ id: 'cf_1', label: 'Tier', type: 'text', entity: 'contact' }],
+      })
+      .expect(403);
+
+    // Unpaid admin CAN update General Settings (name / currency) and complete initial onboarding
+    await request(app)
+      .patch('/api/firestore/workspaces/ws_unpaid')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({ name: 'Renamed Co', currency: 'EUR' })
+      .expect(200);
+
+    await request(app)
+      .patch('/api/firestore/workspaces/ws_unpaid')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({
+        name: 'Onboarded Co',
+        storageProvider: 'google-drive',
+        onboardingSetupCompleted: true,
+        seeded: false,
+      })
+      .expect(200);
+
+    // Active pass workspace can read and write CRM records freely
+    await request(app)
+      .get('/api/firestore/workspaces/ws_paid/contacts')
+      .set('Authorization', 'Bearer token-paid-admin')
+      .expect(200);
+
+    await request(app)
+      .post('/api/firestore/workspaces/ws_paid/contacts/cnt_ok')
+      .set('Authorization', 'Bearer token-paid-admin')
+      .send({ ...validContactPayload, ownerId: 'ws_paid' })
+      .expect(201);
+
+    // Master Admin retains oversight read access even on unpaid workspaces
+    await request(app)
+      .get('/api/firestore/workspaces/ws_unpaid/contacts')
+      .set('Authorization', 'Bearer token-master-admin')
+      .expect(200);
+  });
+
+  it('locks AI, SMTP, OAuth URL, and Background Jobs routes when unauthenticated or unpaid/expired', async () => {
+    const activeWorkspaces = new Set(['ws_paid']);
+    const generateContent = vi.fn().mockResolvedValue({
+      text: 'Focus on Proposal stage deals.',
+      usageMetadata: { totalTokenCount: 24 },
+    });
+
+    const app = await createApp({
+      enableVite: false,
+      requireAuthForPaidRoutes: true,
+      verifyMasterToken: verifyToken,
+      firestoreApi: {
+        verifyToken,
+        isWorkspacePassActive: async (wsId) => activeWorkspaces.has(wsId),
+      },
+      aiChat: {
+        geminiApiKey: 'test-gemini-key',
+        geminiClientFactory: () =>
+          ({ models: { generateContent } }) as unknown as GoogleGenAI,
+      },
+      oauthCredentials: {
+        microsoftClientId: '',
+        microsoftClientSecret: '',
+      },
+      dnsLookup: async () => [{ address: '136.143.188.10', family: 4 }],
+      smtpTransportFactory: () => ({
+        sendMail: async () => ({ messageId: 'msg_ok' }),
+      }),
+    });
+
+    // Unauthenticated requests -> 401
+    await request(app)
+      .post('/api/ai/chat')
+      .send({ messages: [{ role: 'user', content: 'Hi' }] })
+      .expect(401);
+
+    await request(app)
+      .post('/api/email/smtp-send')
+      .send({
+        host: 'smtp.zoho.in',
+        port: 465,
+        username: 'a@b.co',
+        appPassword: 'pw',
+        to: 'c@d.co',
+        subject: 'Hi',
+        body: 'Test',
+      })
+      .expect(401);
+
+    await request(app).get('/api/oauth/onedrive/url').expect(401);
+
+    // Unpaid/expired authenticated user -> 403 SUBSCRIPTION_REQUIRED across all paid routes
+    const unpaidChat = await request(app)
+      .post('/api/ai/chat')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .set('X-Workspace-Id', 'ws_unpaid')
+      .send({ messages: [{ role: 'user', content: 'Hi' }] })
+      .expect(403);
+    expect(unpaidChat.body.code).toBe('SUBSCRIPTION_REQUIRED');
+
+    await request(app)
+      .post('/api/ai/extract-crm')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({ text: 'Call note' })
+      .expect(403);
+
+    await request(app)
+      .post('/api/ai/deal-coach')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({ deal: { title: 'Test' } })
+      .expect(403);
+
+    await request(app)
+      .post('/api/ai/draft-outreach')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({ channel: 'Email', contact: { firstName: 'Maya' } })
+      .expect(403);
+
+    await request(app)
+      .post('/api/ai/generate-quote')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({ prompt: 'Setup $500' })
+      .expect(403);
+
+    await request(app)
+      .post('/api/ai/batch-wrapup')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({ note: 'Called Maya' })
+      .expect(403);
+
+    const unpaidSmtp = await request(app)
+      .post('/api/email/smtp-send')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({
+        host: 'smtp.zoho.in',
+        port: 465,
+        username: 'rep@company.in',
+        appPassword: 'pw',
+        to: 'lead@example.com',
+        subject: 'Hi',
+        body: 'Body',
+      })
+      .expect(403);
+    expect(unpaidSmtp.body.code).toBe('SUBSCRIPTION_REQUIRED');
+
+    const unpaidOauth = await request(app)
+      .get('/api/oauth/onedrive/url')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .expect(403);
+    expect(unpaidOauth.body.code).toBe('SUBSCRIPTION_REQUIRED');
+
+    const unpaidJob = await request(app)
+      .post('/api/jobs/enqueue')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({
+        type: 'bulk_csv_contacts_import',
+        payload: {
+          headers: ['First Name', 'Email'],
+          rows: [['Maya', 'maya@example.com']],
+          mappings: ['firstName', 'email'],
+        },
+      })
+      .expect(403);
+    expect(unpaidJob.body.code).toBe('SUBSCRIPTION_REQUIRED');
+
+    // Cross-tenant spoof attempt via X-Workspace-Id even by a paid user is blocked with 403
+    await request(app)
+      .post('/api/ai/chat')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .set('X-Workspace-Id', 'ws_paid')
+      .send({ messages: [{ role: 'user', content: 'Hi' }] })
+      .expect(403);
+
+    // Public capability / OAuth config checks remain accessible without auth
+    await request(app).get('/api/ai/models').expect(200);
+    await request(app).get('/api/oauth/config').expect(200);
+
+    // Paid Company Admin & Company Staff can use paid AI, SMTP, OAuth URL, and Background Jobs
+    const okChat = await request(app)
+      .post('/api/ai/chat')
+      .set('Authorization', 'Bearer token-paid-staff')
+      .set('X-Workspace-Id', 'ws_paid')
+      .send({
+        provider: 'gemini',
+        modelId: 'gemini-4-hydrogen',
+        messages: [{ role: 'user', content: 'What next?' }],
+      })
+      .expect(200);
+    expect(okChat.body.reply).toContain('Proposal');
+
+    await request(app)
+      .post('/api/jobs/enqueue')
+      .set('Authorization', 'Bearer token-paid-staff')
+      .set('X-Workspace-Id', 'ws_paid')
+      .send({
+        workspaceId: 'ws_paid',
+        type: 'bulk_csv_contacts_import',
+        payload: {
+          headers: ['First Name', 'Email'],
+          rows: [['Maya', 'maya@example.com']],
+          mappings: ['firstName', 'email'],
+        },
+      })
+      .expect(202);
+  });
+
+  it('enforces authorization on workspace auto-purge and Master Admin seeded purge endpoints', async () => {
+    const { generateTotpCode } = await import('../../src/lib/totp');
+    const totpSecret = 'JBSWY3DPEHPK3PXP';
+    const purgedCalls: string[] = [];
+    const app = await createApp({
+      enableVite: false,
+      masterTotpSecret: totpSecret,
+      verifyMasterToken: verifyToken,
+      purgeWorkspaceSeeded: async ({ workspaceId }) => {
+        purgedCalls.push(workspaceId);
+        return {
+          ...createEmptyPurgeSummary(workspaceId),
+          totalDeleted: 14,
+          removedFileLinksCount: 4,
+          workspaceSeededCleared: true,
+        };
+      },
+    });
+
+    // Unauthenticated & staff/cross-tenant rejected on workspace purge
+    await request(app)
+      .post('/api/workspaces/pu9SBY2iAmejgbqiYC63GGRnWcJ3/purge-seeded')
+      .send({})
+      .expect(401);
+
+    await request(app)
+      .post('/api/workspaces/pu9SBY2iAmejgbqiYC63GGRnWcJ3/purge-seeded')
+      .set('Authorization', 'Bearer token-paid-staff')
+      .send({})
+      .expect(403);
+
+    await request(app)
+      .post('/api/workspaces/pu9SBY2iAmejgbqiYC63GGRnWcJ3/purge-seeded')
+      .set('Authorization', 'Bearer token-paid-admin')
+      .send({})
+      .expect(403);
+
+    // Workspace admin can trigger own auto-purge
+    const ownPurge = await request(app)
+      .post('/api/workspaces/ws_unpaid/purge-seeded')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .send({})
+      .expect(200);
+    expect(ownPurge.body).toMatchObject({
+      ok: true,
+      workspaceId: 'ws_unpaid',
+      totalDeleted: 14,
+      removedFileLinksCount: 4,
+      workspaceSeededCleared: true,
+    });
+
+    // Non-master callers (including admin_staff) get strict 404 on /api/master/workspaces/:id/purge-seeded
+    await request(app)
+      .post('/api/master/workspaces/pu9SBY2iAmejgbqiYC63GGRnWcJ3/purge-seeded')
+      .set('Authorization', 'Bearer token-paid-admin')
+      .send({})
+      .expect(404);
+
+    await request(app)
+      .post('/api/master/workspaces/pu9SBY2iAmejgbqiYC63GGRnWcJ3/purge-seeded')
+      .set('Authorization', 'Bearer token-admin-staff')
+      .send({})
+      .expect(404);
+
+    // Master Admin without 2FA cookie receives 401 TOTP_REQUIRED
+    await request(app)
+      .post('/api/master/workspaces/pu9SBY2iAmejgbqiYC63GGRnWcJ3/purge-seeded')
+      .set('Authorization', 'Bearer token-master-admin')
+      .send({})
+      .expect(401);
+
+    const auth2fa = await request(app)
+      .post('/api/master/verify-2fa')
+      .set('Authorization', 'Bearer token-master-admin')
+      .send({ totpCode: generateTotpCode(totpSecret) })
+      .expect(200);
+    const cookie = auth2fa.headers['set-cookie']?.[0] || '';
+
+    // Master Admin with 2FA cookie can purge any target workspace including pu9SBY2iAmejgbqiYC63GGRnWcJ3
+    const masterPurge = await request(app)
+      .post('/api/master/workspaces/pu9SBY2iAmejgbqiYC63GGRnWcJ3/purge-seeded')
+      .set('Cookie', cookie)
+      .set('Authorization', 'Bearer token-master-admin')
+      .send({})
+      .expect(200);
+    expect(masterPurge.body).toMatchObject({
+      ok: true,
+      workspaceId: 'pu9SBY2iAmejgbqiYC63GGRnWcJ3',
+      totalDeleted: 14,
+    });
+    expect(purgedCalls).toEqual(['ws_unpaid', 'pu9SBY2iAmejgbqiYC63GGRnWcJ3']);
+  });
+});

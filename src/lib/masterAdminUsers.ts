@@ -1,0 +1,742 @@
+import { getAuth } from 'firebase-admin/auth';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { getFirebaseAdminApp } from './firebaseAdmin.ts';
+import {
+  BillingTierId,
+  WorkspaceLicenseStatus,
+  WorkspacePlanId,
+  coerceDateOrNull,
+  computeWorkspaceBillingSummary,
+  getServerPlanConfig,
+  normalizeLegacyOrTierPlan,
+} from './billingPlans.ts';
+import {
+  BillingHttpError,
+  getAdminFirestore,
+} from './dodoBilling.ts';
+import { sanitizeAuditMetadata } from './sanitization.ts';
+
+export type MasterPlanActionType =
+  | 'add_days'
+  | 'grant_plan'
+  | 'revoke_plan'
+  | 'reactivate_plan'
+  | 'suspend_auth'
+  | 'reactivate_auth';
+
+export interface MasterUserDirectoryRow {
+  uid: string;
+  email: string;
+  displayName: string;
+  authDisabled: boolean;
+  emailVerified: boolean;
+  createdAt: string | null;
+  lastSignInAt: string | null;
+  lastActiveAt: string | null;
+  hasWorkspace: boolean;
+  workspaceId: string | null;
+  workspaceName: string | null;
+  membershipRole: 'company_admin' | 'company_staff' | 'none';
+  planId: WorkspacePlanId;
+  planName: string;
+  effectiveStatus: WorkspaceLicenseStatus;
+  rawStatus: WorkspaceLicenseStatus;
+  suspended: boolean;
+  isPlanActive: boolean;
+  licenseExpiresAt: string | null;
+  daysRemaining: number | null;
+  activatedAt: string | null;
+  baseSeats: number;
+  extraSeats: number;
+  totalAllowedStaff: number;
+  activeStaffCount: number;
+  pendingInvitesCount: number;
+  remainingInviteSlots: number;
+}
+
+export interface MasterDirectorySummary {
+  totalUsers: number;
+  activePaidWorkspaces: number;
+  expiringSoonWorkspaces: number;
+  totalSeatsAllocated: number;
+}
+
+export interface MasterPlanActionPayload {
+  action: MasterPlanActionType;
+  tier?: BillingTierId;
+  baseSeats?: number;
+  extraSeats?: number;
+  durationDays?: number;
+  reason?: string;
+}
+
+export interface MasterPlanActionResult {
+  workspaceId: string;
+  ownerUid: string;
+  action: MasterPlanActionType;
+  planId: WorkspacePlanId;
+  licenseStatus: WorkspaceLicenseStatus;
+  suspended: boolean;
+  authDisabled: boolean;
+  baseSeats: number;
+  extraSeats: number;
+  licenseExpiresAt: string | null;
+}
+
+export interface MasterAdminDirectoryService {
+  listUsers: () => Promise<{
+    users: MasterUserDirectoryRow[];
+    summary: MasterDirectorySummary;
+  }>;
+  executePlanAction: (params: {
+    workspaceId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorName: string;
+    payload: MasterPlanActionPayload;
+    now?: Date;
+  }) => Promise<MasterPlanActionResult>;
+}
+
+function toIsoOrNull(val: unknown): string | null {
+  const d = coerceDateOrNull(val);
+  return d ? d.toISOString() : null;
+}
+
+function normalizeLicenseStatus(raw: unknown): WorkspaceLicenseStatus {
+  if (
+    raw === 'unactivated' ||
+    raw === 'active' ||
+    raw === 'expired' ||
+    raw === 'suspended' ||
+    raw === 'refunded'
+  ) {
+    return raw;
+  }
+  return 'unactivated';
+}
+
+function getAdminApp() {
+  return getFirebaseAdminApp();
+}
+
+function mapMasterDirectoryError(err: unknown): never {
+  if (err instanceof BillingHttpError) {
+    throw err;
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (
+    /Could not load the default credentials|Permission denied|PERMISSION_DENIED|insufficient authentication/i.test(
+      msg
+    )
+  ) {
+    throw new BillingHttpError(
+      503,
+      'Firebase Admin SDK credentials are not configured in this environment. Set a service account or IAM role.'
+    );
+  }
+  throw err;
+}
+
+export function computeMasterDirectorySummary(
+  rows: MasterUserDirectoryRow[]
+): MasterDirectorySummary {
+  const seenWorkspaces = new Set<string>();
+  let activePaidWorkspaces = 0;
+  let expiringSoonWorkspaces = 0;
+  let totalSeatsAllocated = 0;
+
+  for (const row of rows) {
+    if (!row.hasWorkspace || !row.workspaceId || row.membershipRole === 'company_staff') {
+      continue;
+    }
+    if (seenWorkspaces.has(row.workspaceId)) continue;
+    seenWorkspaces.add(row.workspaceId);
+    if (row.isPlanActive) {
+      activePaidWorkspaces += 1;
+      totalSeatsAllocated += Math.max(0, row.totalAllowedStaff);
+      if (row.daysRemaining !== null && row.daysRemaining <= 7) {
+        expiringSoonWorkspaces += 1;
+      }
+    }
+  }
+
+  return {
+    totalUsers: rows.length,
+    activePaidWorkspaces,
+    expiringSoonWorkspaces,
+    totalSeatsAllocated,
+  };
+}
+
+export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryService {
+  return {
+    async listUsers() {
+      try {
+        const app = getAdminApp();
+        const adminAuth = getAuth(app);
+        const db = getAdminFirestore();
+
+        const allAuthUsers = [];
+        let pageToken: string | undefined;
+        do {
+          const page = await adminAuth.listUsers(1000, pageToken);
+          allAuthUsers.push(...page.users);
+          pageToken = page.pageToken;
+        } while (pageToken && allAuthUsers.length < 10_000);
+
+        const [workspacesSnap, membershipsSnap, membersGroupSnap, invitesGroupSnap] =
+          await Promise.all([
+            db.collection('workspaces').get(),
+            db.collection('user_memberships').get(),
+            db.collectionGroup('members').get(),
+            db.collectionGroup('inviteCodes').get(),
+          ]);
+
+        const workspacesById = new Map<string, FirebaseFirestore.DocumentData>();
+        const workspaceIdByOwnerUid = new Map<string, string>();
+        for (const wsDoc of workspacesSnap.docs) {
+          const data = wsDoc.data() || {};
+          workspacesById.set(wsDoc.id, data);
+          const ownerId = typeof data.ownerId === 'string' && data.ownerId ? data.ownerId : wsDoc.id;
+          const ownerUid = typeof data.ownerUid === 'string' && data.ownerUid ? data.ownerUid : ownerId;
+          workspaceIdByOwnerUid.set(ownerId, wsDoc.id);
+          workspaceIdByOwnerUid.set(ownerUid, wsDoc.id);
+        }
+
+        const membershipByUid = new Map<
+          string,
+          { companyId: string; systemRole: 'company_admin' | 'company_staff'; status: string }
+        >();
+        for (const memDoc of membershipsSnap.docs) {
+          const m = memDoc.data() || {};
+          const companyId = typeof m.companyId === 'string' ? m.companyId : '';
+          if (!companyId) continue;
+          membershipByUid.set(memDoc.id, {
+            companyId,
+            systemRole: m.systemRole === 'company_staff' ? 'company_staff' : 'company_admin',
+            status: typeof m.status === 'string' ? m.status : 'active',
+          });
+        }
+
+        const activeStaffCountByWs = new Map<string, number>();
+        for (const memberDoc of membersGroupSnap.docs) {
+          const wsId = memberDoc.ref.parent.parent?.id;
+          if (!wsId) continue;
+          const wsData = workspacesById.get(wsId);
+          const ownerId =
+            typeof wsData?.ownerId === 'string' && wsData.ownerId ? wsData.ownerId : wsId;
+          const m = memberDoc.data() || {};
+          if (
+            m.role === 'company_staff' &&
+            m.status === 'active' &&
+            memberDoc.id !== ownerId &&
+            m.uid !== ownerId
+          ) {
+            activeStaffCountByWs.set(wsId, (activeStaffCountByWs.get(wsId) || 0) + 1);
+          }
+        }
+
+        const nowMs = Date.now();
+        const pendingInvitesByWs = new Map<string, number>();
+        for (const invDoc of invitesGroupSnap.docs) {
+          const wsId = invDoc.ref.parent.parent?.id;
+          if (!wsId) continue;
+          const inv = invDoc.data() || {};
+          const exp = coerceDateOrNull(inv.expiresAt);
+          if (inv.status === 'pending' && exp && exp.getTime() > nowMs) {
+            pendingInvitesByWs.set(wsId, (pendingInvitesByWs.get(wsId) || 0) + 1);
+          }
+        }
+
+        const authUserByUid = new Map(allAuthUsers.map((u) => [u.uid, u]));
+        const seenUids = new Set<string>();
+        const rows: MasterUserDirectoryRow[] = [];
+
+        const buildRow = (params: {
+          uid: string;
+          email: string;
+          displayName: string;
+          authDisabled: boolean;
+          emailVerified: boolean;
+          createdAt: string | null;
+          lastSignInAt: string | null;
+        }) => {
+          const membership = membershipByUid.get(params.uid);
+          const ownedWsId = workspaceIdByOwnerUid.get(params.uid) || (workspacesById.has(params.uid) ? params.uid : null);
+          const targetWsId =
+            ownedWsId || (membership && membership.status === 'active' ? membership.companyId : null);
+          const wsData = targetWsId ? workspacesById.get(targetWsId) || null : null;
+
+          const activeStaffCount = targetWsId ? activeStaffCountByWs.get(targetWsId) || 0 : 0;
+          const pendingInvitesCount = targetWsId ? pendingInvitesByWs.get(targetWsId) || 0 : 0;
+
+          const membershipRole: MasterUserDirectoryRow['membershipRole'] = !wsData
+            ? 'none'
+            : ownedWsId
+              ? 'company_admin'
+              : membership?.systemRole === 'company_staff'
+                ? 'company_staff'
+                : String(wsData.ownerId || '') === params.uid
+                  ? 'company_admin'
+                  : 'company_staff';
+
+          const normalizedPlan = wsData ? normalizeLegacyOrTierPlan(wsData.plan) : 'unactivated';
+          const rawStatus = wsData ? normalizeLicenseStatus(wsData.licenseStatus) : 'unactivated';
+          const suspended = Boolean(wsData?.suspended);
+          const summary = computeWorkspaceBillingSummary(
+            wsData
+              ? {
+                  plan: normalizedPlan,
+                  licenseStatus: rawStatus,
+                  baseSeats: Number(wsData.baseSeats) || 0,
+                  extraSeats: Number(wsData.extraSeats) || 0,
+                  licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+                  activatedAt: coerceDateOrNull(wsData.activatedAt),
+                  lastPaymentId: typeof wsData.lastPaymentId === 'string' ? wsData.lastPaymentId : undefined,
+                  suspended,
+                }
+              : null,
+            activeStaffCount,
+            pendingInvitesCount
+          );
+
+          const wsUpdatedAt = wsData ? toIsoOrNull(wsData.updatedAt) : null;
+          const lastActiveAt =
+            wsUpdatedAt && params.lastSignInAt
+              ? new Date(wsUpdatedAt).getTime() >= new Date(params.lastSignInAt).getTime()
+                ? wsUpdatedAt
+                : params.lastSignInAt
+              : wsUpdatedAt || params.lastSignInAt || params.createdAt;
+
+          rows.push({
+            uid: params.uid,
+            email: params.email,
+            displayName: params.displayName,
+            authDisabled: params.authDisabled,
+            emailVerified: params.emailVerified,
+            createdAt: params.createdAt,
+            lastSignInAt: params.lastSignInAt,
+            lastActiveAt,
+            hasWorkspace: Boolean(wsData && targetWsId),
+            workspaceId: targetWsId,
+            workspaceName: wsData ? String(wsData.name || 'Unnamed Workspace') : null,
+            membershipRole,
+            planId: summary.planId,
+            planName: wsData ? summary.planName : 'Unactivated',
+            effectiveStatus: summary.effectiveStatus,
+            rawStatus: summary.rawStatus,
+            suspended,
+            isPlanActive: summary.isPlanActive,
+            licenseExpiresAt: summary.expiresAt ? summary.expiresAt.toISOString() : null,
+            daysRemaining: summary.daysRemaining,
+            activatedAt: summary.activatedAt ? summary.activatedAt.toISOString() : null,
+            baseSeats: summary.baseSeats,
+            extraSeats: summary.extraSeats,
+            totalAllowedStaff: summary.totalAllowedStaff,
+            activeStaffCount: summary.activeStaffCount,
+            pendingInvitesCount: summary.pendingInvitesCount,
+            remainingInviteSlots: summary.remainingInviteSlots,
+          });
+        };
+
+        for (const u of allAuthUsers) {
+          seenUids.add(u.uid);
+          const created = u.metadata.creationTime ? new Date(u.metadata.creationTime).toISOString() : null;
+          const lastSign = u.metadata.lastSignInTime
+            ? new Date(u.metadata.lastSignInTime).toISOString()
+            : null;
+          buildRow({
+            uid: u.uid,
+            email: u.email || '',
+            displayName: u.displayName || (u.email ? u.email.split('@')[0] : 'User'),
+            authDisabled: Boolean(u.disabled),
+            emailVerified: Boolean(u.emailVerified),
+            createdAt: created,
+            lastSignInAt: lastSign,
+          });
+        }
+
+        // Also include any workspace owners missing from Auth pagination edge cases
+        for (const [wsId, wsData] of workspacesById.entries()) {
+          const ownerUid =
+            typeof wsData.ownerUid === 'string' && wsData.ownerUid
+              ? wsData.ownerUid
+              : typeof wsData.ownerId === 'string' && wsData.ownerId
+                ? wsData.ownerId
+                : wsId;
+          if (seenUids.has(ownerUid) || authUserByUid.has(ownerUid)) continue;
+          seenUids.add(ownerUid);
+          buildRow({
+            uid: ownerUid,
+            email: String(wsData.ownerEmail || ''),
+            displayName: String(wsData.ownerName || 'Workspace Owner'),
+            authDisabled: false,
+            emailVerified: true,
+            createdAt: toIsoOrNull(wsData.createdAt),
+            lastSignInAt: toIsoOrNull(wsData.updatedAt),
+          });
+        }
+
+        rows.sort((a, b) => {
+          const aTime = a.lastActiveAt ? new Date(a.lastActiveAt).getTime() : 0;
+          const bTime = b.lastActiveAt ? new Date(b.lastActiveAt).getTime() : 0;
+          return bTime - aTime;
+        });
+
+        return {
+          users: rows,
+          summary: computeMasterDirectorySummary(rows),
+        };
+      } catch (err) {
+        mapMasterDirectoryError(err);
+      }
+    },
+
+    async executePlanAction({
+      workspaceId,
+      actorUid,
+      actorEmail,
+      actorName,
+      payload,
+      now = new Date(),
+    }) {
+      try {
+        const app = getAdminApp();
+        const adminAuth = getAuth(app);
+        const db = getAdminFirestore();
+        const wsRef = db.collection('workspaces').doc(workspaceId);
+
+        const initialWsSnap = await wsRef.get();
+        let resolvedOwnerUid = workspaceId;
+        let authUserRecord = null;
+        if (initialWsSnap.exists) {
+          const d = initialWsSnap.data() || {};
+          resolvedOwnerUid = String(d.ownerUid || d.ownerId || workspaceId);
+          authUserRecord = await adminAuth.getUser(resolvedOwnerUid).catch(() => null);
+        } else {
+          authUserRecord = await adminAuth.getUser(workspaceId).catch(() => null);
+          if (!authUserRecord) {
+            throw new BillingHttpError(404, 'Workspace or Firebase user not found.');
+          }
+          resolvedOwnerUid = authUserRecord.uid;
+        }
+
+        if (
+          (payload.action === 'suspend_auth' || payload.action === 'reactivate_auth') &&
+          resolvedOwnerUid === actorUid
+        ) {
+          throw new BillingHttpError(400, 'Cannot suspend or modify your own Master Admin Auth status.');
+        }
+
+        let updatedAuthDisabled = Boolean(authUserRecord?.disabled);
+        if (payload.action === 'suspend_auth') {
+          await adminAuth.updateUser(resolvedOwnerUid, { disabled: true });
+          await adminAuth.revokeRefreshTokens(resolvedOwnerUid).catch(() => undefined);
+          updatedAuthDisabled = true;
+        } else if (payload.action === 'reactivate_auth') {
+          await adminAuth.updateUser(resolvedOwnerUid, { disabled: false });
+          updatedAuthDisabled = false;
+        }
+
+        if (
+          !initialWsSnap.exists &&
+          (payload.action === 'suspend_auth' || payload.action === 'reactivate_auth')
+        ) {
+          await db.collection('master_audit_logs').add({
+            actorUid,
+            actorEmail: actorEmail.slice(0, 200),
+            actorName: actorName.slice(0, 120),
+            targetUid: resolvedOwnerUid,
+            targetWorkspaceId: null,
+            action:
+              payload.action === 'suspend_auth'
+                ? 'MASTER_ACCOUNT_SUSPENDED'
+                : 'MASTER_ACCOUNT_REACTIVATED',
+            reason: (payload.reason || '').slice(0, 300),
+            before: { authDisabled: Boolean(authUserRecord?.disabled) },
+            after: { authDisabled: updatedAuthDisabled },
+            createdAt: FieldValue.serverTimestamp(),
+          });
+          return {
+            workspaceId,
+            ownerUid: resolvedOwnerUid,
+            action: payload.action,
+            planId: 'unactivated',
+            licenseStatus: 'unactivated',
+            suspended: updatedAuthDisabled,
+            authDisabled: updatedAuthDisabled,
+            baseSeats: 0,
+            extraSeats: 0,
+            licenseExpiresAt: null,
+          };
+        }
+
+        return await db.runTransaction(async (tx) => {
+          const wsSnap = await tx.get(wsRef);
+          let wsData = wsSnap.exists ? wsSnap.data() || {} : null;
+
+          if (!wsData) {
+            if (!authUserRecord) {
+              throw new BillingHttpError(404, 'Workspace owner user not found.');
+            }
+            const cleanEmail = (authUserRecord.email || '').slice(0, 200);
+            const cleanName = (
+              authUserRecord.displayName ||
+              (cleanEmail ? cleanEmail.split('@')[0] : 'Workspace Owner')
+            ).slice(0, 120);
+            wsData = {
+              ownerId: authUserRecord.uid,
+              ownerUid: authUserRecord.uid,
+              ownerEmail: cleanEmail,
+              ownerName: cleanName,
+              name: `${cleanName}'s Workspace`.slice(0, 140),
+              industry: 'B2B & Local Services',
+              currency: 'USD',
+              monthlyGoal: 35000,
+              interfaceMode: 'complete',
+              customStages: [],
+              pipelines: [],
+              customFields: [],
+              serviceCatalog: [],
+              savedViews: [],
+              fileLinks: [],
+              dashboardLayout: [],
+              seeded: false,
+              companyId: workspaceId,
+              defaultCountryCode: '+1',
+              onboardingCompleted: false,
+              onboardingSetupCompleted: false,
+              storageProvider: 'google-drive',
+              staffVisibilityMode: 'all',
+              plan: 'unactivated',
+              licenseStatus: 'unactivated',
+              baseSeats: 0,
+              extraSeats: 0,
+              licenseExpiresAt: null,
+              activatedAt: null,
+              suspended: false,
+            };
+            tx.set(wsRef, {
+              ...wsData,
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }
+
+          const ownerId = String(wsData.ownerId || workspaceId);
+          const prevPlan = normalizeLegacyOrTierPlan(wsData.plan);
+          const prevStatus = normalizeLicenseStatus(wsData.licenseStatus);
+          const prevBaseSeats = Math.max(0, Number(wsData.baseSeats) || 0);
+          const prevExtraSeats = Math.max(0, Number(wsData.extraSeats) || 0);
+          const prevExpiresAt = coerceDateOrNull(wsData.licenseExpiresAt);
+          const prevSuspended = Boolean(wsData.suspended);
+
+          const beforeSnapshot = {
+            plan: prevPlan,
+            licenseStatus: prevStatus,
+            baseSeats: prevBaseSeats,
+            extraSeats: prevExtraSeats,
+            licenseExpiresAt: prevExpiresAt ? prevExpiresAt.toISOString() : null,
+            suspended: prevSuspended,
+          };
+
+          const existingSummary = computeWorkspaceBillingSummary(
+            {
+              plan: prevPlan,
+              licenseStatus: prevStatus,
+              baseSeats: prevBaseSeats,
+              extraSeats: prevExtraSeats,
+              licenseExpiresAt: prevExpiresAt,
+              activatedAt: coerceDateOrNull(wsData.activatedAt),
+              suspended: prevSuspended,
+            },
+            0,
+            0,
+            now
+          );
+
+          let nextPlan: WorkspacePlanId = prevPlan;
+          let nextStatus: WorkspaceLicenseStatus = prevStatus;
+          let nextBaseSeats = prevBaseSeats;
+          let nextExtraSeats = prevExtraSeats;
+          let nextExpiresAt: Date | null = prevExpiresAt;
+          let nextActivatedAt: Date | null = coerceDateOrNull(wsData.activatedAt);
+          let nextSuspended = prevSuspended;
+          let auditAction = 'MASTER_PLAN_GRANTED';
+
+          const membersSnap = await tx.get(wsRef.collection('members'));
+
+          if (payload.action === 'add_days') {
+            const days = Math.max(1, Math.min(3650, Math.floor(payload.durationDays ?? 30)));
+            const baseStart =
+              existingSummary.isPlanActive && prevExpiresAt && prevExpiresAt.getTime() > now.getTime()
+                ? prevExpiresAt.getTime()
+                : now.getTime();
+            nextExpiresAt = new Date(baseStart + days * 86_400_000);
+            nextPlan = existingSummary.isPlanActive && prevPlan !== 'unactivated' ? prevPlan : 'custom';
+            nextBaseSeats = prevBaseSeats > 0 ? prevBaseSeats : 5;
+            nextStatus = 'active';
+            nextSuspended = false;
+            if (!nextActivatedAt) nextActivatedAt = now;
+            auditAction = 'MASTER_PLAN_EXTENDED';
+          } else if (payload.action === 'grant_plan') {
+            const tier: BillingTierId = payload.tier || 'team';
+            const tierCfg = getServerPlanConfig(tier);
+            const days =
+              payload.durationDays !== undefined
+                ? Math.max(0, Math.min(3650, Math.floor(payload.durationDays)))
+                : tierCfg?.durationDays ?? 365;
+            nextPlan = tier;
+            nextBaseSeats = Math.max(1, Math.min(10000, Math.floor(payload.baseSeats ?? tierCfg?.seats ?? 5)));
+            nextExtraSeats = Math.max(
+              0,
+              Math.min(10000, Math.floor(payload.extraSeats ?? prevExtraSeats))
+            );
+            nextExpiresAt = days === 0 ? null : new Date(now.getTime() + days * 86_400_000);
+            nextStatus = 'active';
+            nextSuspended = false;
+            nextActivatedAt = now;
+            auditAction = 'MASTER_PLAN_GRANTED';
+          } else if (payload.action === 'revoke_plan') {
+            nextStatus = 'suspended';
+            auditAction = 'MASTER_PLAN_SUSPENDED';
+          } else if (payload.action === 'reactivate_plan') {
+            nextStatus = 'active';
+            nextSuspended = false;
+            if (nextPlan === 'unactivated') nextPlan = 'custom';
+            if (nextBaseSeats <= 0) nextBaseSeats = 5;
+            if (!nextActivatedAt) nextActivatedAt = now;
+            auditAction = 'MASTER_PLAN_GRANTED';
+          } else if (payload.action === 'suspend_auth') {
+            nextSuspended = true;
+            auditAction = 'MASTER_ACCOUNT_SUSPENDED';
+          } else if (payload.action === 'reactivate_auth') {
+            nextSuspended = false;
+            auditAction = 'MASTER_ACCOUNT_REACTIVATED';
+          }
+
+          const expiresTs = nextExpiresAt ? Timestamp.fromDate(nextExpiresAt) : null;
+          const activatedTs = nextActivatedAt ? Timestamp.fromDate(nextActivatedAt) : null;
+
+          tx.update(wsRef, {
+            plan: nextPlan,
+            licenseStatus: nextStatus,
+            baseSeats: nextBaseSeats,
+            extraSeats: nextExtraSeats,
+            licenseExpiresAt: expiresTs,
+            activatedAt: activatedTs,
+            suspended: nextSuspended,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          // Align non-revoked member seats cleanly on grant/extend/reactivate
+          if (
+            payload.action === 'add_days' ||
+            payload.action === 'grant_plan' ||
+            payload.action === 'reactivate_plan'
+          ) {
+            const totalAllowed = nextBaseSeats + nextExtraSeats;
+            const nonRevokedStaff = membersSnap.docs
+              .filter((d) => {
+                const m = d.data() || {};
+                return (
+                  m.role === 'company_staff' &&
+                  d.id !== ownerId &&
+                  m.uid !== ownerId &&
+                  m.status !== 'revoked'
+                );
+              })
+              .sort(
+                (a, b) =>
+                  (a.data().status === 'active' ? -1 : 1) - (b.data().status === 'active' ? -1 : 1)
+              );
+            let unlocked = 0;
+            for (const mDoc of nonRevokedStaff) {
+              if (unlocked < totalAllowed) {
+                unlocked += 1;
+                tx.update(mDoc.ref, {
+                  status: 'active',
+                  seatAccessState: 'active',
+                  expiresAt: expiresTs,
+                  updatedAt: FieldValue.serverTimestamp(),
+                });
+                tx.set(
+                  db.collection('user_memberships').doc(mDoc.id),
+                  { status: 'active', updatedAt: FieldValue.serverTimestamp() },
+                  { merge: true }
+                );
+              } else {
+                tx.update(mDoc.ref, {
+                  seatAccessState: 'seat_locked',
+                  expiresAt: expiresTs,
+                  updatedAt: FieldValue.serverTimestamp(),
+                });
+              }
+            }
+          }
+
+          const afterSnapshot = {
+            plan: nextPlan,
+            licenseStatus: nextStatus,
+            baseSeats: nextBaseSeats,
+            extraSeats: nextExtraSeats,
+            licenseExpiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : null,
+            suspended: nextSuspended,
+            authDisabled: updatedAuthDisabled,
+          };
+
+          const reasonStr = (payload.reason || '').trim().slice(0, 300);
+
+          tx.set(wsRef.collection('auditLogs').doc(), {
+            ownerId: actorUid,
+            actorEmail: actorEmail.slice(0, 200),
+            actorName: actorName.slice(0, 120),
+            action: auditAction,
+            entityType: 'billing',
+            entityId: workspaceId,
+            entityName: `Master Admin: ${payload.action} (${nextPlan})`,
+            metadata: sanitizeAuditMetadata({
+              action: payload.action,
+              plan: nextPlan,
+              licenseStatus: nextStatus,
+              baseSeats: nextBaseSeats,
+              extraSeats: nextExtraSeats,
+              licenseExpiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : 'none',
+              reason: reasonStr || 'master_admin_action',
+            }),
+            createdAt: FieldValue.serverTimestamp(),
+          });
+
+          tx.set(db.collection('master_audit_logs').doc(), {
+            actorUid,
+            actorEmail: actorEmail.slice(0, 200),
+            actorName: actorName.slice(0, 120),
+            targetUid: resolvedOwnerUid,
+            targetWorkspaceId: workspaceId,
+            action: auditAction,
+            reason: reasonStr,
+            before: beforeSnapshot,
+            after: afterSnapshot,
+            createdAt: FieldValue.serverTimestamp(),
+          });
+
+          return {
+            workspaceId,
+            ownerUid: resolvedOwnerUid,
+            action: payload.action,
+            planId: nextPlan,
+            licenseStatus: nextStatus,
+            suspended: nextSuspended,
+            authDisabled: updatedAuthDisabled,
+            baseSeats: nextBaseSeats,
+            extraSeats: nextExtraSeats,
+            licenseExpiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : null,
+          };
+        });
+      } catch (err) {
+        mapMasterDirectoryError(err);
+      }
+    },
+  };
+}

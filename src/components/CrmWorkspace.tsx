@@ -1,0 +1,1582 @@
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Lock } from 'lucide-react';
+import {
+  AuthViewMode,
+  buildAuthUrl,
+  buildLiveDemoUrl,
+  buildWorkspaceExitAuthUrl,
+  isDirectDemoLocation,
+  parseAuthRouteFromLocation,
+} from '../lib/authRouting';
+import { BackgroundJobsTray } from './BackgroundJobsTray';
+import { DashboardView } from './DashboardView';
+import { LiveCallDock } from './LiveCallDock';
+import { OnboardingSetupModal, OnboardingSetupResult } from './OnboardingSetupModal';
+import { OnboardingWalkthroughModal } from './OnboardingWalkthroughModal';
+import type { SelectedRecord } from './RecordDetailDrawer';
+import {
+  ActivityModal,
+  CompanyModal,
+  ContactModal,
+  DealModal,
+} from './RecordModals';
+import { Sidebar } from './Sidebar';
+import { TopBar } from './TopBar';
+import type { SettingsTabId } from './SettingsView';
+import { WorkspaceSkeleton } from './WorkspaceSkeleton';
+import { useBackgroundJobs } from '../hooks/useBackgroundJobs';
+import { useCrmData } from '../hooks/useCrmData';
+import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
+import { canOperateMasterConsole } from '../lib/adminConfig';
+import { useByokApiKey } from '../lib/byokKeyMemory';
+import { canManageTeam } from '../lib/rbac';
+import { DRIVE_FOLDER_NAME, DRIVE_WORKSPACE_FILE_NAME } from '../lib/storageProviders';
+import { downloadWorkspaceBackup } from '../utils/backup';
+import { convertToBaseCurrency, roundCurrencyAmount } from '../utils/currency';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
+import {
+  Company,
+  Contact,
+  DEFAULT_CUSTOM_FIELDS,
+  DEFAULT_PIPELINES,
+  DEFAULT_PIPELINE_STAGES,
+  Deal,
+  InterfaceMode,
+  NavSection,
+  StorageProviderId,
+} from '../types/crm';
+
+const SimpleWorkspaceView = lazyWithRetry(() =>
+  import('./SimpleWorkspaceView').then((m) => ({ default: m.SimpleWorkspaceView }))
+);
+const PipelineView = lazyWithRetry(() =>
+  import('./PipelineView').then((m) => ({ default: m.PipelineView }))
+);
+const ContactsView = lazyWithRetry(() =>
+  import('./ContactsView').then((m) => ({ default: m.ContactsView }))
+);
+const CompaniesView = lazyWithRetry(() =>
+  import('./CompaniesView').then((m) => ({ default: m.CompaniesView }))
+);
+const QuotesView = lazyWithRetry(() =>
+  import('./QuotesView').then((m) => ({ default: m.QuotesView }))
+);
+const ActivitiesView = lazyWithRetry(() =>
+  import('./ActivitiesView').then((m) => ({ default: m.ActivitiesView }))
+);
+const CampaignsView = lazyWithRetry(() =>
+  import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
+);
+const SchedulerView = lazyWithRetry(() =>
+  import('./SchedulerView').then((m) => ({ default: m.SchedulerView }))
+);
+const AutomationsView = lazyWithRetry(() =>
+  import('./AutomationsView').then((m) => ({ default: m.AutomationsView }))
+);
+const FilesView = lazyWithRetry(() =>
+  import('./FilesView').then((m) => ({ default: m.FilesView }))
+);
+const ReportsView = lazyWithRetry(() =>
+  import('./ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const PricingBillingView = lazyWithRetry(() =>
+  import('./PricingBillingView').then((m) => ({ default: m.PricingBillingView }))
+);
+const SettingsView = lazyWithRetry(() =>
+  import('./SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const RecordDetailDrawer = lazyWithRetry(() =>
+  import('./RecordDetailDrawer').then((m) => ({ default: m.RecordDetailDrawer }))
+);
+const AiCopilotModal = lazyWithRetry(() =>
+  import('./AiCopilotModal').then((m) => ({ default: m.AiCopilotModal }))
+);
+const CommandPaletteModal = lazyWithRetry(() =>
+  import('./CommandPaletteModal').then((m) => ({ default: m.CommandPaletteModal }))
+);
+const AuthPortal = lazyWithRetry(() =>
+  import('./AuthPortal').then((m) => ({ default: m.AuthPortal }))
+);
+const UpgradeModal = lazyWithRetry(() =>
+  import('./UpgradeModal').then((m) => ({ default: m.UpgradeModal }))
+);
+
+function checkDirectDemoUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  return isDirectDemoLocation(window.location.pathname, window.location.search);
+}
+
+function parseCurrentAuthRoute(): AuthViewMode | null {
+  if (typeof window === 'undefined') return null;
+  return parseAuthRouteFromLocation(
+    window.location.pathname,
+    window.location.search,
+    window.location.hash
+  );
+}
+
+function ViewSkeleton() {
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        {[1, 2, 3, 4].map((n) => (
+          <div key={n} className="h-24 bg-white border border-slate-200 rounded-xl p-5" />
+        ))}
+      </div>
+      <div className="h-64 bg-white border border-slate-200 rounded-xl p-5" />
+    </div>
+  );
+}
+
+type ActiveModal =
+  | { kind: 'contact'; editing?: Contact | null }
+  | { kind: 'company'; editing?: Company | null }
+  | {
+      kind: 'deal';
+      editing?: Deal | null;
+      defaultContactId?: string;
+      defaultCompanyId?: string;
+      defaultPipelineId?: string;
+    }
+  | { kind: 'activity'; defaultContactId?: string; defaultCompanyId?: string; defaultDealId?: string }
+  | null;
+
+const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
+  'dashboard',
+  'pipeline',
+  'contacts',
+  'quotes',
+  'activities',
+  'billing',
+  'settings',
+];
+
+const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
+  'dashboard',
+  'pipeline',
+  'contacts',
+  'companies',
+  'quotes',
+  'activities',
+  'campaigns',
+  'scheduler',
+  'automations',
+  'files',
+  'reports',
+  'billing',
+  'settings',
+]);
+
+function parseSectionFromLocation(): NavSection | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const querySec = params.get('section') as NavSection | null;
+  if (querySec && VALID_NAV_SECTIONS.has(querySec)) return querySec;
+  const hashClean = window.location.hash.replace(/^#\/?/, '') as NavSection;
+  if (hashClean && VALID_NAV_SECTIONS.has(hashClean)) return hashClean;
+  return null;
+}
+
+export function CrmWorkspace() {
+  usePerformanceMonitor('CrmWorkspace');
+  const [demoEntryActive, setDemoEntryActive] = useState<boolean>(() => checkDirectDemoUrl());
+  const demoSignOutTriggeredRef = useRef(false);
+  const autoRoutedToBillingRef = useRef(false);
+  const [authPortalMode, setAuthPortalMode] = useState<AuthViewMode | null>(() =>
+    parseCurrentAuthRoute()
+  );
+  const [demoLockFeature, setDemoLockFeature] = useState<string | null>(null);
+
+  const {
+    user,
+    needsEmailVerification,
+    authReady,
+    authError,
+    loadingData,
+    workspace,
+    pendingInviteCode,
+    pendingPlatformInviteCode,
+    platformOperatorRole,
+    inviteError,
+    inviteNotice,
+    companies,
+    contacts,
+    deals,
+    activities,
+    campaigns,
+    quotes,
+    automations,
+    bookingLinks,
+    webhooks,
+    webhookLogs,
+    staleDeals,
+    teamMembers,
+    workspaceMembers,
+    inviteCodes,
+    payments,
+    activeStaffCount,
+    pendingInvitesCount,
+    billingSummary,
+    auditLogs,
+    trashedRecords,
+    pageLimits,
+    accessContext,
+    activeStorageProvider,
+    activeEmailProvider,
+    syncStatus,
+    syncTarget,
+    hasUnsyncedChanges,
+    actions,
+  } = useCrmData({ isDemoMode: demoEntryActive });
+
+  const backgroundJobs = useBackgroundJobs({
+    actions,
+    companies,
+    contacts,
+    campaigns,
+    isDemoMode: demoEntryActive,
+  });
+
+  const isPassLocked = Boolean(
+    !demoEntryActive &&
+      user &&
+      !needsEmailVerification &&
+      workspace &&
+      workspace.suspended !== true &&
+      !canOperateMasterConsole(platformOperatorRole) &&
+      !billingSummary.isPlanActive
+  );
+
+  const [activeSection, setActiveSection] = useState<NavSection>(
+    () => parseSectionFromLocation() || 'dashboard'
+  );
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('general');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [selectedRecord, setSelectedRecord] = useState<SelectedRecord>(null);
+  const [activeModal, setActiveModal] = useState<ActiveModal>(null);
+  const [aiCopilotOpen, setAiCopilotOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [callDockOpen, setCallDockOpen] = useState(false);
+  const [quoteDealIdToCreate, setQuoteDealIdToCreate] = useState<string | null>(null);
+  const [pendingBookingSnippet, setPendingBookingSnippet] = useState<string | null>(null);
+  const [backupToast, setBackupToast] = useState<string | null>(null);
+  const [aiLocked, setAiLocked] = useState(false);
+  const [walkthroughOpen, setWalkthroughOpen] = useState(false);
+  const [driveConfirmOpen, setDriveConfirmOpen] = useState(false);
+  const driveConfirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
+  const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
+  const [billingSuccessBanner, setBillingSuccessBanner] = useState(false);
+  const [systemAnnouncements, setSystemAnnouncements] = useState<
+    Array<{
+      id: string;
+      title: string;
+      message: string;
+      severity: 'info' | 'warning';
+      dismissed?: boolean;
+    }>
+  >([]);
+
+  useEffect(() => {
+    if (!demoEntryActive || !authReady) return;
+    setAuthPortalMode(null);
+    if (user && !demoSignOutTriggeredRef.current) {
+      demoSignOutTriggeredRef.current = true;
+      void actions.signOut();
+    }
+  }, [demoEntryActive, authReady, user, actions]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/system/announcements')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { announcements?: Array<{ id: string; title: string; message: string; severity: 'info' | 'warning' }> } | null) => {
+        if (!active || !data || !Array.isArray(data.announcements)) return;
+        setSystemAnnouncements(
+          data.announcements.map((a) => ({
+            id: String(a.id),
+            title: String(a.title || ''),
+            message: String(a.message || ''),
+            severity: a.severity === 'warning' ? 'warning' : 'info',
+            dismissed: false,
+          }))
+        );
+      })
+      .catch(() => {
+        // Non-fatal: system announcement banner is optional
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const openAuthPortal = useCallback((mode: AuthViewMode = 'login') => {
+    setDemoEntryActive(false);
+    setAuthPortalMode(mode);
+    if (typeof window !== 'undefined') {
+      const targetUrl = buildAuthUrl(mode, window.location.search);
+      const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+      if (currentUrl !== targetUrl) {
+        window.history.pushState(null, '', targetUrl);
+      }
+    }
+  }, []);
+
+  const switchAuthPortalMode = useCallback((mode: AuthViewMode) => {
+    setAuthPortalMode(mode);
+    if (typeof window !== 'undefined') {
+      const targetUrl = buildAuthUrl(mode, window.location.search);
+      const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+      if (currentUrl !== targetUrl) {
+        window.history.pushState(null, '', targetUrl);
+      }
+    }
+  }, []);
+
+  const closeAuthPortal = useCallback(() => {
+    setAuthPortalMode(null);
+    if (typeof window !== 'undefined') {
+      const exitUrl = buildWorkspaceExitAuthUrl(window.location.pathname, window.location.search);
+      const currentUrl = window.location.pathname + window.location.search + window.location.hash;
+      if (currentUrl !== exitUrl) {
+        window.history.pushState(null, '', exitUrl);
+      }
+    }
+  }, []);
+
+  const enterLiveDemo = useCallback(() => {
+    setAuthPortalMode(null);
+    setDemoEntryActive(true);
+    if (typeof window !== 'undefined') {
+      const demoUrl = buildLiveDemoUrl();
+      if (window.location.pathname + window.location.search !== demoUrl) {
+        window.history.pushState(null, '', demoUrl);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (
+      authReady &&
+      user &&
+      !needsEmailVerification &&
+      authPortalMode &&
+      authPortalMode !== 'reset'
+    ) {
+      setAuthPortalMode(null);
+      if (typeof window !== 'undefined') {
+        const exitUrl = buildWorkspaceExitAuthUrl(window.location.pathname, window.location.search);
+        window.history.replaceState(null, '', exitUrl);
+      }
+    }
+  }, [authReady, user, needsEmailVerification, authPortalMode]);
+
+  useEffect(() => {
+    const syncSectionFromLocation = () => {
+      const requested = parseSectionFromLocation();
+      if (!requested) return;
+      if (isPassLocked && requested !== 'billing' && requested !== 'settings') {
+        setActiveSection('billing');
+        const params = new URLSearchParams(window.location.search);
+        params.set('section', 'billing');
+        const nextUrl = `${window.location.pathname}?${params.toString()}`;
+        window.history.replaceState(null, '', nextUrl);
+        return;
+      }
+      setActiveSection(requested);
+    };
+
+    syncSectionFromLocation();
+
+    const handleLocationChange = () => {
+      const demo = checkDirectDemoUrl();
+      setDemoEntryActive(demo);
+      if (demo) {
+        setAuthPortalMode(null);
+        return;
+      }
+      setAuthPortalMode(parseCurrentAuthRoute());
+      syncSectionFromLocation();
+    };
+    const handleGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (isPassLocked) {
+          setCommandPaletteOpen(false);
+          return;
+        }
+        setCommandPaletteOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        if (commandPaletteOpen) setCommandPaletteOpen(false);
+      }
+    };
+    window.addEventListener('hashchange', handleLocationChange);
+    window.addEventListener('popstate', handleLocationChange);
+    window.addEventListener('keydown', handleGlobalKey);
+    return () => {
+      window.removeEventListener('hashchange', handleLocationChange);
+      window.removeEventListener('popstate', handleLocationChange);
+      window.removeEventListener('keydown', handleGlobalKey);
+    };
+  }, [commandPaletteOpen, isPassLocked]);
+
+  useEffect(() => {
+    if (!isPassLocked) return;
+    setSelectedRecord(null);
+    setActiveModal(null);
+    setAiCopilotOpen(false);
+    setCommandPaletteOpen(false);
+    setCallDockOpen(false);
+    setWalkthroughOpen(false);
+    setQuoteDealIdToCreate(null);
+    setUpgradeModalOpen(false);
+
+    if (activeSection !== 'billing' && activeSection !== 'settings') {
+      setActiveSection('billing');
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        if (params.has('section') || window.location.hash) {
+          params.set('section', 'billing');
+          window.history.replaceState(null, '', `${window.location.pathname}?${params.toString()}`);
+        }
+      }
+    }
+
+    if (settingsTab !== 'general' && settingsTab !== 'byos' && settingsTab !== 'security') {
+      setSettingsTab('general');
+    }
+  }, [isPassLocked, activeSection, settingsTab]);
+
+  const { hasKey: hasByokKey } = useByokApiKey();
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/ai/models')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && typeof data === 'object') {
+          setAiLocked(Boolean(data.byokRequired));
+        }
+      })
+      .catch(() => {
+        // Ignore capability probe errors
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const effectiveWorkspaceAiLocked = !hasByokKey && aiLocked;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('billing') !== 'success') return;
+    setBillingSuccessBanner(true);
+    params.delete('billing');
+    const remaining = params.toString();
+    const nextUrl =
+      window.location.pathname +
+      (remaining ? `?${remaining}` : '') +
+      window.location.hash;
+    window.history.replaceState(null, '', nextUrl);
+  }, []);
+
+  useEffect(() => {
+    if (!billingSuccessBanner || !authReady || !user || needsEmailVerification) return;
+    void actions.refreshWorkspaceBilling();
+    const timer = window.setTimeout(() => {
+      void actions.refreshWorkspaceBilling();
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [billingSuccessBanner, authReady, user, needsEmailVerification, actions]);
+
+  useEffect(() => {
+    if (
+      authReady &&
+      Boolean(user) &&
+      !needsEmailVerification &&
+      !loadingData &&
+      workspace &&
+      workspace.onboardingCompleted === false
+    ) {
+      setWalkthroughOpen(true);
+    }
+  }, [authReady, user, needsEmailVerification, loadingData, workspace]);
+
+  const handleCloseWalkthrough = useCallback(
+    (markCompleted: boolean) => {
+      setWalkthroughOpen(false);
+      if (markCompleted && workspace && workspace.onboardingCompleted === false) {
+        void actions.updateWorkspace({ onboardingCompleted: true });
+      }
+    },
+    [workspace, actions]
+  );
+
+  const requestDriveSetupConfirmation = useCallback(() => {
+    return new Promise<boolean>((resolve) => {
+      driveConfirmResolverRef.current = resolve;
+      setDriveConfirmOpen(true);
+    });
+  }, []);
+
+  const resolveDriveSetupConfirmation = useCallback((confirmed: boolean) => {
+    setDriveConfirmOpen(false);
+    const resolver = driveConfirmResolverRef.current;
+    driveConfirmResolverRef.current = null;
+    resolver?.(confirmed);
+  }, []);
+
+  const requireAuthForDemo = useCallback((featureName: string) => {
+    setDemoLockFeature(featureName);
+  }, []);
+
+  const handleConnectStorage = useCallback(
+    async (id: StorageProviderId, token?: string) => {
+      if (demoEntryActive) {
+        setDemoLockFeature('Cloud & Local Storage Sync (BYOS)');
+        return;
+      }
+      await actions.connectStorageProvider(id, {
+        accessToken: token,
+        confirmDriveSetup: id === 'google-drive' ? requestDriveSetupConfirmation : undefined,
+      });
+    },
+    [actions, demoEntryActive, requestDriveSetupConfirmation]
+  );
+
+  const handleReconnectFromTopBar = useCallback(() => {
+    if (demoEntryActive) {
+      setDemoLockFeature('Cloud & Local Storage Sync (BYOS)');
+      return;
+    }
+    if (!billingSummary.isPlanActive && !canOperateMasterConsole(platformOperatorRole)) {
+      setActiveSection('billing');
+      return;
+    }
+    if (
+      activeStorageProvider === 'google-drive' ||
+      activeStorageProvider === 'onedrive' ||
+      activeStorageProvider === 'dropbox'
+    ) {
+      void handleConnectStorage(activeStorageProvider).catch(() => {
+        setSettingsTab('byos');
+        setActiveSection('settings');
+      });
+    } else {
+      setSettingsTab('byos');
+      setActiveSection('settings');
+    }
+  }, [
+    activeStorageProvider,
+    billingSummary.isPlanActive,
+    demoEntryActive,
+    handleConnectStorage,
+    platformOperatorRole,
+  ]);
+
+  const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
+  const interfaceMode: InterfaceMode = workspace?.interfaceMode || 'complete';
+  const defaultCountryCode = workspace?.defaultCountryCode || '+1';
+  const customStages = workspace?.customStages || DEFAULT_PIPELINE_STAGES;
+  const pipelines = workspace?.pipelines || DEFAULT_PIPELINES;
+  const customFields = workspace?.customFields || DEFAULT_CUSTOM_FIELDS;
+  const userName = user?.displayName || user?.email?.split('@')[0] || 'Workspace Owner';
+
+  useEffect(() => {
+    if (!authReady || demoEntryActive || !user || needsEmailVerification || loadingData || !workspace) {
+      if (!user) autoRoutedToBillingRef.current = false;
+      return;
+    }
+    const operator = canOperateMasterConsole(platformOperatorRole);
+    if (!operator && !billingSummary.isPlanActive && workspace.onboardingSetupCompleted !== false) {
+      if (!autoRoutedToBillingRef.current) {
+        autoRoutedToBillingRef.current = true;
+        setActiveSection('billing');
+      }
+    } else if (billingSummary.isPlanActive) {
+      autoRoutedToBillingRef.current = false;
+    }
+  }, [
+    authReady,
+    demoEntryActive,
+    user,
+    needsEmailVerification,
+    loadingData,
+    workspace,
+    platformOperatorRole,
+    billingSummary.isPlanActive,
+  ]);
+
+  const handleSelectSection = useCallback(
+    (next: NavSection) => {
+      if (isPassLocked && next !== 'billing' && next !== 'settings') {
+        setActiveSection('billing');
+        return;
+      }
+      setActiveSection(next);
+    },
+    [isPassLocked]
+  );
+
+  const effectiveSection: NavSection = isPassLocked
+    ? activeSection === 'settings'
+      ? 'settings'
+      : 'billing'
+    : interfaceMode === 'simple' && !SIMPLE_ALLOWED_SECTIONS.includes(activeSection)
+      ? 'dashboard'
+      : activeSection;
+
+  const handleChangeInterfaceMode = async (mode: InterfaceMode) => {
+    if (!isPassLocked && mode === 'simple' && !SIMPLE_ALLOWED_SECTIONS.includes(activeSection)) {
+      setActiveSection('dashboard');
+    }
+    await actions.setInterfaceMode(mode);
+  };
+
+  const handleExportBackup = () => {
+    if (isPassLocked) {
+      setActiveSection('billing');
+      return;
+    }
+    const snapshot = actions.exportWorkspaceBackup();
+    const filename = downloadWorkspaceBackup(snapshot);
+    setBackupToast(
+      `Exported ${filename} (${snapshot.deals.length} deals · ${snapshot.contacts.length} contacts · ${snapshot.companies.length} companies · ${snapshot.activities.length} activities).`
+    );
+    window.setTimeout(() => setBackupToast(null), 5000);
+  };
+
+  const handleOpenSettingsTab = useCallback(
+    (tab: SettingsTabId) => {
+      const allowedLocked = tab === 'general' || tab === 'byos' || tab === 'security';
+      setSettingsTab(isPassLocked && !allowedLocked ? 'general' : tab);
+      setActiveSection('settings');
+    },
+    [isPassLocked]
+  );
+
+  const handleCompleteOnboardingSetup = useCallback(
+    async (result: OnboardingSetupResult) => {
+      const cleanName = result.workspaceName.trim();
+      await actions.updateWorkspace({
+        ...(cleanName ? { name: cleanName } : {}),
+        ...(result.storageProvider ? { storageProvider: result.storageProvider } : {}),
+        onboardingSetupCompleted: true,
+      });
+      autoRoutedToBillingRef.current = true;
+      setActiveSection(result.goToBilling ? 'billing' : 'dashboard');
+    },
+    [actions]
+  );
+
+  const handleSkipOnboardingSetup = useCallback(
+    async (partial?: { workspaceName?: string; storageProvider?: StorageProviderId }) => {
+      await actions.updateWorkspace({
+        ...(partial?.workspaceName ? { name: partial.workspaceName } : {}),
+        ...(partial?.storageProvider ? { storageProvider: partial.storageProvider } : {}),
+        onboardingSetupCompleted: true,
+      });
+      autoRoutedToBillingRef.current = true;
+      setActiveSection('dashboard');
+    },
+    [actions]
+  );
+
+  const isAuthenticatedCloudHydrating = Boolean(
+    !demoEntryActive && user && !needsEmailVerification && loadingData
+  );
+  if ((!authReady && !demoEntryActive) || isAuthenticatedCloudHydrating) {
+    return <WorkspaceSkeleton />;
+  }
+
+  const requiresAuthPortal =
+    !demoEntryActive && (Boolean(authPortalMode) || (authReady && !user));
+
+  if (requiresAuthPortal) {
+    return (
+      <Suspense fallback={<WorkspaceSkeleton />}>
+        <AuthPortal
+          initialMode={authPortalMode ?? 'login'}
+          needsEmailVerification={needsEmailVerification}
+          pendingEmail={user?.email || ''}
+          pendingInviteCode={pendingInviteCode}
+          pendingPlatformInviteCode={pendingPlatformInviteCode}
+          inviteError={inviteError}
+          inviteNotice={inviteNotice}
+          onInviteCodeChange={actions.setPendingInviteCode}
+          onPlatformInviteCodeChange={actions.setPendingPlatformInviteCode}
+          onModeChange={switchAuthPortalMode}
+          onTryLiveDemo={enterLiveDemo}
+          onClose={user ? closeAuthPortal : enterLiveDemo}
+          actions={actions}
+        />
+      </Suspense>
+    );
+  }
+
+  if (!demoEntryActive && user && workspace?.suspended === true) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+        <div
+          data-testid="workspace-suspended-screen"
+          className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+        >
+          <div className="space-y-1">
+            <h1 className="text-lg font-semibold text-slate-900 font-display">
+              Workspace Suspended
+            </h1>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Access to <strong>{workspace.name}</strong> has been temporarily suspended by the
+              platform administrator. Your BYOS files remain in your own storage; contact platform
+              support to restore workspace access.
+            </p>
+          </div>
+          <div className="pt-2 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void actions.signOut()}
+              className="px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const isCompanyAdmin = canManageTeam(accessContext);
+  const shouldShowOnboardingSetup = Boolean(
+    !demoEntryActive &&
+      user &&
+      !needsEmailVerification &&
+      workspace &&
+      workspace.suspended !== true &&
+      isCompanyAdmin &&
+      !canOperateMasterConsole(platformOperatorRole) &&
+      !billingSummary.isPlanActive &&
+      workspace.onboardingSetupCompleted === false
+  );
+
+  if (shouldShowOnboardingSetup) {
+    return (
+      <OnboardingSetupModal
+        open={true}
+        initialWorkspaceName={workspace?.name || ''}
+        onComplete={handleCompleteOnboardingSetup}
+        onSkip={handleSkipOnboardingSetup}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen w-full overflow-x-clip bg-[#F8FAFC] flex">
+      <Sidebar
+        activeSection={effectiveSection}
+        interfaceMode={interfaceMode}
+        onSelectSection={handleSelectSection}
+        workspace={workspace}
+        counts={{
+          openDeals: deals.filter((d) => d.status === 'Open').length,
+          contacts: contacts.length,
+          companies: companies.length,
+          openTasks: activities.filter((a) => a.status === 'Open').length,
+          openQuotes: quotes.filter((q) => q.status !== 'Paid').length,
+          filesCount: workspace?.fileLinks?.length ?? 0,
+        }}
+        isAuthenticated={Boolean(user)}
+        isDemoMode={demoEntryActive}
+        isPlanActive={!isPassLocked}
+        needsEmailVerification={needsEmailVerification}
+        userEmail={user?.email || ''}
+        userName={userName}
+        onOpenAuth={(mode = 'login') => openAuthPortal(mode)}
+        onSignOut={actions.signOut}
+        onExportBackup={handleExportBackup}
+        onReplayWalkthrough={() => {
+          if (!isPassLocked) setWalkthroughOpen(true);
+        }}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex-1 min-w-0 w-full flex flex-col">
+        {demoEntryActive && (
+          <div
+            data-testid="live-demo-banner"
+            className="w-full px-4 lg:px-6 py-2 bg-slate-900 text-white text-xs flex flex-wrap items-center justify-between gap-2 border-b border-slate-800"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-medium">
+                Interactive Live Demo — Changes reset on refresh.
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="demo-banner-signup-cta"
+              onClick={() => openAuthPortal('signup')}
+              className="px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Sign Up to Save Your Data
+            </button>
+          </div>
+        )}
+
+        <TopBar
+          activeSection={effectiveSection}
+          interfaceMode={interfaceMode}
+          onChangeInterfaceMode={handleChangeInterfaceMode}
+          workspaceName={workspace?.name || 'Veylo CRM'}
+          currency={currency}
+          contacts={isPassLocked ? [] : contacts}
+          companies={isPassLocked ? [] : companies}
+          deals={isPassLocked ? [] : deals}
+          isAuthenticated={Boolean(user)}
+          needsEmailVerification={needsEmailVerification}
+          isPlanLocked={isPassLocked}
+          onOpenAuth={(mode = 'login') => openAuthPortal(mode)}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          onQuickCreate={(type) => {
+            if (isPassLocked) {
+              setActiveSection('billing');
+              return;
+            }
+            setActiveModal({ kind: type });
+          }}
+          onOpenAiCopilot={() => {
+            if (isPassLocked) {
+              setActiveSection('billing');
+              return;
+            }
+            setAiCopilotOpen(true);
+          }}
+          onOpenCommandPalette={() => {
+            if (!isPassLocked) setCommandPaletteOpen(true);
+          }}
+          onJumpToContact={(id) => {
+            if (isPassLocked) return;
+            setActiveSection('contacts');
+            setSelectedRecord({ kind: 'contact', id });
+          }}
+          onJumpToCompany={(id) => {
+            if (interfaceMode === 'complete') setActiveSection('companies');
+            setSelectedRecord({ kind: 'company', id });
+          }}
+          onJumpToDeal={(id) => {
+            setActiveSection('pipeline');
+            setSelectedRecord({ kind: 'deal', id });
+          }}
+          syncStatus={syncStatus}
+          syncTarget={syncTarget}
+          hasUnsyncedChanges={hasUnsyncedChanges}
+          storageProvider={activeStorageProvider}
+          onReconnectStorage={handleReconnectFromTopBar}
+          billingSummary={billingSummary}
+          isCompanyAdmin={isCompanyAdmin}
+          onNavigateBilling={() => setActiveSection('billing')}
+          onOpenUpgradeModal={() => {
+            setActiveSection('billing');
+          }}
+        />
+
+        {billingSuccessBanner && (
+          <div
+            data-testid="billing-success-banner"
+            className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-900 flex items-center justify-between gap-3"
+          >
+            <span>
+              Payment received — your workspace plan &amp; seats have been updated.
+            </span>
+            <button
+              type="button"
+              onClick={() => setBillingSuccessBanner(false)}
+              className="font-semibold underline shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {needsEmailVerification && (
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+            <span>
+              Email verification required for cloud sync. We sent a link to{' '}
+              <strong>{user?.email}</strong> — changes currently save locally until verified.
+            </span>
+            <button
+              type="button"
+              onClick={() => openAuthPortal('login')}
+              className="px-3 py-1.5 bg-amber-900 hover:bg-amber-950 text-white font-semibold rounded-md cursor-pointer"
+            >
+              Verify Email
+            </button>
+          </div>
+        )}
+
+        {authError && (
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+            {authError}
+          </div>
+        )}
+
+        {inviteError && (
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center justify-between gap-2">
+            <span>{inviteError}</span>
+            <button
+              type="button"
+              onClick={actions.clearInviteFeedback}
+              className="font-semibold underline shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {inviteNotice && (
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800 flex items-center justify-between gap-2">
+            <span>{inviteNotice}</span>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={actions.clearInviteFeedback}
+                className="font-semibold underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {systemAnnouncements
+          .filter((ann) => !ann.dismissed)
+          .map((ann) => (
+            <div
+              key={ann.id}
+              data-testid={`system-announcement-${ann.id}`}
+              className={`mx-4 lg:mx-6 mt-4 p-3 border rounded-lg text-xs flex items-center justify-between gap-3 ${
+                ann.severity === 'warning'
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-blue-50 border-blue-200 text-blue-900'
+              }`}
+            >
+              <div className="min-w-0">
+                <strong className="font-semibold">{ann.title}:</strong>{' '}
+                <span>{ann.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setSystemAnnouncements((prev) =>
+                    prev.map((item) => (item.id === ann.id ? { ...item, dismissed: true } : item))
+                  )
+                }
+                className="font-semibold underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          ))}
+
+        {backupToast && (
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800 flex items-center justify-between gap-2">
+            <span>{backupToast}</span>
+            <button
+              type="button"
+              onClick={() => setBackupToast(null)}
+              className="text-emerald-700 hover:text-emerald-950 font-semibold cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <main className="flex-1 min-w-0 p-4 sm:p-5 lg:p-6 pb-24 sm:pb-28 lg:pb-32 max-w-[1600px] w-full mx-auto">
+          {loadingData && !workspace ? (
+            <ViewSkeleton />
+          ) : (
+            <Suspense fallback={<ViewSkeleton />}>
+              {effectiveSection === 'billing' && (
+                <PricingBillingView
+                  workspace={workspace}
+                  billingSummary={billingSummary}
+                  payments={payments}
+                  activeStaffCount={activeStaffCount}
+                  pendingInvitesCount={pendingInvitesCount}
+                  isAuthenticated={Boolean(user)}
+                  isDemoMode={demoEntryActive}
+                  isCompanyAdmin={isCompanyAdmin}
+                  onOpenAuth={(mode) => openAuthPortal(mode)}
+                  onOpenSettingsTab={handleOpenSettingsTab}
+                  onStartCheckout={actions.startDodoCheckout}
+                  onRequestRefund={actions.requestSelfServeRefund}
+                />
+              )}
+
+              {effectiveSection === 'settings' && (
+                <SettingsView
+                  workspace={workspace}
+                  teamMembers={teamMembers}
+                  workspaceMembers={workspaceMembers}
+                  inviteCodes={inviteCodes}
+                  deals={deals}
+                  trashedRecords={trashedRecords}
+                  auditLogs={auditLogs}
+                  actions={actions}
+                  accessContext={accessContext}
+                  syncStatus={syncStatus}
+                  activeStorageProvider={activeStorageProvider}
+                  activeEmailProvider={activeEmailProvider}
+                  onChangeStorageProvider={actions.setStorageProvider}
+                  onConnectStorage={handleConnectStorage}
+                  onDisconnectStorage={actions.disconnectStorageProvider}
+                  onChangeEmailProvider={actions.setEmailProvider}
+                  onReplayWalkthrough={() => setWalkthroughOpen(true)}
+                  onDeleteWorkspace={actions.deleteWorkspace}
+                  billingSummary={billingSummary}
+                  activeStaffCount={activeStaffCount}
+                  isPlanActive={!isPassLocked}
+                  activeTab={settingsTab}
+                  onTabChange={setSettingsTab}
+                  onNavigateBilling={() => setActiveSection('billing')}
+                  onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                  onLoadMoreAuditLogs={() => actions.loadMoreCollection('auditLogs')}
+                  isDemoMode={demoEntryActive}
+                  onRequireAuth={requireAuthForDemo}
+                />
+              )}
+
+              {effectiveSection !== 'billing' &&
+                effectiveSection !== 'settings' &&
+                !isPassLocked && (
+                  <>
+                    {effectiveSection === 'dashboard' &&
+                      (interfaceMode === 'simple' ? (
+                        <SimpleWorkspaceView
+                          workspace={workspace}
+                          contacts={contacts}
+                          deals={deals}
+                          activities={activities}
+                          quotes={quotes}
+                          actions={actions}
+                          onNavigate={setActiveSection}
+                          onSelectRecord={setSelectedRecord}
+                          onQuickCreate={(type) => setActiveModal({ kind: type })}
+                          onOpenAiCopilot={() => setAiCopilotOpen(true)}
+                          aiLocked={effectiveWorkspaceAiLocked}
+                          isDemoMode={demoEntryActive}
+                          onRequireAuth={requireAuthForDemo}
+                          billingSummary={billingSummary}
+                          isCompanyAdmin={isCompanyAdmin}
+                          isAuthenticated={Boolean(user)}
+                          onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                        />
+                      ) : (
+                        <DashboardView
+                          workspace={workspace}
+                          contacts={contacts}
+                          companies={companies}
+                          deals={deals}
+                          activities={activities}
+                          actions={actions}
+                          onNavigate={setActiveSection}
+                          onSelectRecord={setSelectedRecord}
+                          onQuickCreate={(type) => setActiveModal({ kind: type })}
+                          billingSummary={billingSummary}
+                          isCompanyAdmin={isCompanyAdmin}
+                          isDemoMode={demoEntryActive}
+                          isAuthenticated={Boolean(user)}
+                          onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                          staleDeals={staleDeals}
+                        />
+                      ))}
+
+                    {effectiveSection === 'pipeline' && (
+                      <PipelineView
+                        deals={deals}
+                        pipelines={pipelines}
+                        savedViews={workspace?.savedViews || []}
+                        teamMembers={teamMembers}
+                        interfaceMode={interfaceMode}
+                        currency={currency}
+                        actions={actions}
+                        onSelectRecord={setSelectedRecord}
+                        onNewDeal={(pipelineId) =>
+                          setActiveModal({ kind: 'deal', defaultPipelineId: pipelineId })
+                        }
+                      />
+                    )}
+
+                    {effectiveSection === 'contacts' && (
+                      <ContactsView
+                        contacts={contacts}
+                        companies={companies}
+                        customFields={customFields}
+                        savedViews={workspace?.savedViews || []}
+                        teamMembers={teamMembers}
+                        pageLimit={pageLimits.contacts}
+                        interfaceMode={interfaceMode}
+                        actions={actions}
+                        onEnqueueCsvImport={
+                          demoEntryActive
+                            ? undefined
+                            : async (payload, label) => {
+                                await backgroundJobs.enqueueContactsCsvJob(payload, label);
+                              }
+                        }
+                        onSelectRecord={setSelectedRecord}
+                        onNewContact={() => setActiveModal({ kind: 'contact' })}
+                      />
+                    )}
+
+                    {effectiveSection === 'companies' && (
+                      <CompaniesView
+                        companies={companies}
+                        contacts={contacts}
+                        deals={deals}
+                        customFields={customFields}
+                        savedViews={workspace?.savedViews || []}
+                        teamMembers={teamMembers}
+                        pageLimit={pageLimits.companies}
+                        currency={currency}
+                        actions={actions}
+                        onEnqueueCsvImport={
+                          demoEntryActive
+                            ? undefined
+                            : async (payload, label) => {
+                                await backgroundJobs.enqueueCompaniesCsvJob(payload, label);
+                              }
+                        }
+                        onSelectRecord={setSelectedRecord}
+                        onNewCompany={() => setActiveModal({ kind: 'company' })}
+                      />
+                    )}
+
+                    {effectiveSection === 'quotes' && (
+                      <QuotesView
+                        quotes={quotes}
+                        deals={deals}
+                        contacts={contacts}
+                        companies={companies}
+                        serviceCatalog={workspace?.serviceCatalog}
+                        currency={currency}
+                        workspaceName={workspace?.name || 'Veylo CRM'}
+                        actions={actions}
+                        onSelectRecord={setSelectedRecord}
+                        defaultDealIdToCreate={quoteDealIdToCreate}
+                        onClearDefaultDeal={() => setQuoteDealIdToCreate(null)}
+                        defaultCountryCode={defaultCountryCode}
+                        activeEmailProvider={activeEmailProvider}
+                        aiLocked={effectiveWorkspaceAiLocked}
+                        isDemoMode={demoEntryActive}
+                        onRequireAuth={requireAuthForDemo}
+                      />
+                    )}
+
+                    {effectiveSection === 'activities' && (
+                      <ActivitiesView
+                        activities={activities}
+                        actions={actions}
+                        onSelectRecord={setSelectedRecord}
+                        onNewActivity={() => setActiveModal({ kind: 'activity' })}
+                      />
+                    )}
+
+                    {effectiveSection === 'campaigns' && (
+                      <CampaignsView
+                        campaigns={campaigns}
+                        contacts={contacts}
+                        customFields={customFields}
+                        actions={actions}
+                        workspaceId={workspace?.id || (demoEntryActive ? 'demo-workspace' : undefined)}
+                        pendingBookingSnippet={pendingBookingSnippet}
+                        onConsumeBookingSnippet={() => setPendingBookingSnippet(null)}
+                        onEnqueueOutreachBatch={async (payload, label) => {
+                          await backgroundJobs.enqueueOutreachBatchJob(payload, label);
+                        }}
+                        onJumpToContact={(id) => setSelectedRecord({ kind: 'contact', id })}
+                        onJumpToDeal={(id) => setSelectedRecord({ kind: 'deal', id })}
+                        defaultCountryCode={defaultCountryCode}
+                        isDemoMode={demoEntryActive}
+                        onRequireAuth={requireAuthForDemo}
+                      />
+                    )}
+
+                    {effectiveSection === 'scheduler' && (
+                      <SchedulerView
+                        bookingLinks={bookingLinks}
+                        customFields={customFields}
+                        actions={actions}
+                        onSelectRecord={setSelectedRecord}
+                        onInsertIntoOutreach={(bookingUrl) => {
+                          setPendingBookingSnippet(bookingUrl);
+                          setActiveSection('campaigns');
+                        }}
+                      />
+                    )}
+
+                    {effectiveSection === 'automations' && (
+                      <AutomationsView
+                        automations={automations}
+                        pipelines={pipelines}
+                        campaigns={campaigns}
+                        actions={actions}
+                        isCompanyAdmin={isCompanyAdmin}
+                        webhooks={webhooks}
+                        webhookLogs={webhookLogs}
+                        staleDeals={staleDeals}
+                      />
+                    )}
+
+                    {effectiveSection === 'files' && (
+                      <FilesView
+                        fileLinks={workspace?.fileLinks || []}
+                        activeStorageProvider={activeStorageProvider}
+                        contacts={contacts}
+                        companies={companies}
+                        deals={deals}
+                        actions={actions}
+                        onSelectRecord={setSelectedRecord}
+                        onNavigateSettings={() => handleOpenSettingsTab('byos')}
+                        isDemoMode={demoEntryActive}
+                        onRequireAuth={requireAuthForDemo}
+                      />
+                    )}
+
+                    {effectiveSection === 'reports' && (
+                      <ReportsView
+                        deals={deals}
+                        stages={customStages}
+                        contacts={contacts}
+                        companies={companies}
+                        activities={activities}
+                        teamMembers={teamMembers}
+                        currency={currency}
+                      />
+                    )}
+                  </>
+                )}
+            </Suspense>
+          )}
+        </main>
+      </div>
+
+      {/* Non-Blocking Background Task Queue Tray */}
+      <BackgroundJobsTray
+        jobs={backgroundJobs.jobs}
+        onCancelJob={backgroundJobs.cancelJob}
+        onDismissJob={backgroundJobs.dismissJob}
+        onClearFinished={backgroundJobs.clearFinishedJobs}
+      />
+
+      {/* Persistent Floating Live-Call Scratchpad & Timer */}
+      {!isPassLocked && (
+        <LiveCallDock
+          open={callDockOpen}
+          onToggleOpen={setCallDockOpen}
+          contacts={contacts}
+          deals={deals}
+          actions={actions}
+        />
+      )}
+
+      {/* Lazy Overlays */}
+      <Suspense fallback={null}>
+        {!isPassLocked && selectedRecord && (
+          <RecordDetailDrawer
+            selected={selectedRecord}
+            onSelectRecord={setSelectedRecord}
+            onClose={() => setSelectedRecord(null)}
+            currency={currency}
+            pipelines={pipelines}
+            customFields={customFields}
+            contacts={contacts}
+            companies={companies}
+            deals={deals}
+            activities={activities}
+            quotes={quotes}
+            actions={actions}
+            onEditContact={(contact) => setActiveModal({ kind: 'contact', editing: contact })}
+            onEditCompany={(company) => setActiveModal({ kind: 'company', editing: company })}
+            onEditDeal={(deal) => setActiveModal({ kind: 'deal', editing: deal })}
+            onNewDealForContext={(ctx) =>
+              setActiveModal({
+                kind: 'deal',
+                defaultContactId: ctx.contactId,
+                defaultCompanyId: ctx.companyId,
+              })
+            }
+            onCreateQuoteForDeal={(dealId) => {
+              setQuoteDealIdToCreate(dealId);
+              setActiveSection('quotes');
+            }}
+            defaultCountryCode={defaultCountryCode}
+            activeEmailProvider={activeEmailProvider}
+            activeStorageProvider={activeStorageProvider}
+            fileLinks={workspace?.fileLinks || []}
+            aiLocked={effectiveWorkspaceAiLocked}
+            isDemoMode={demoEntryActive}
+            onRequireAuth={requireAuthForDemo}
+          />
+        )}
+
+        {!isPassLocked && aiCopilotOpen && (
+          <AiCopilotModal
+            pipelines={pipelines}
+            companies={companies}
+            actions={actions}
+            crmContextSummary={`Workspace: ${workspace?.name || 'Veylo CRM'} (${currency}). Contacts: ${contacts.length}, Companies: ${companies.length}, Open Deals: ${deals.filter((d) => d.status === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => d.status === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => a.status === 'Open').length}.`}
+            aiLocked={effectiveWorkspaceAiLocked}
+            isDemoMode={demoEntryActive}
+            onRequireAuth={requireAuthForDemo}
+            onClose={() => setAiCopilotOpen(false)}
+            onCreated={(rec) => {
+              if (rec) setSelectedRecord(rec);
+            }}
+          />
+        )}
+
+        {!isPassLocked && commandPaletteOpen && (
+          <CommandPaletteModal
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            interfaceMode={interfaceMode}
+            currency={currency}
+            contacts={contacts}
+            companies={companies}
+            deals={deals}
+            quotes={quotes}
+            onNavigate={handleSelectSection}
+            onChangeInterfaceMode={handleChangeInterfaceMode}
+            onSelectRecord={setSelectedRecord}
+            onQuickCreate={(type) => {
+              if (isPassLocked) {
+                setActiveSection('billing');
+                return;
+              }
+              setActiveModal({ kind: type });
+            }}
+            onOpenAiCopilot={() => {
+              if (isPassLocked) {
+                setActiveSection('billing');
+                return;
+              }
+              setAiCopilotOpen(true);
+            }}
+            onOpenCallDock={() => setCallDockOpen(true)}
+            onExportBackup={handleExportBackup}
+            onOpenAuth={(mode) => openAuthPortal(mode)}
+          />
+        )}
+
+        {upgradeModalOpen && (
+          <UpgradeModal
+            open={upgradeModalOpen}
+            onClose={() => setUpgradeModalOpen(false)}
+            billingSummary={billingSummary}
+            workspaceName={workspace?.name || 'Veylo CRM'}
+            isAuthenticated={Boolean(user)}
+            isDemoMode={demoEntryActive}
+            isCompanyAdmin={isCompanyAdmin}
+            activeStaffCount={activeStaffCount}
+            pendingInvitesCount={pendingInvitesCount}
+            onOpenSettingsTab={(tab) => handleOpenSettingsTab(tab)}
+            onOpenAuth={(mode) => openAuthPortal(mode)}
+            onStartCheckout={actions.startDodoCheckout}
+          />
+        )}
+      </Suspense>
+
+      {/* Create / Edit Modals */}
+      {!isPassLocked && activeModal?.kind === 'contact' && (
+        <ContactModal
+          initial={activeModal.editing}
+          companies={companies}
+          customFields={customFields}
+          onClose={() => setActiveModal(null)}
+          onSave={async (payload) => {
+            if (activeModal.editing) {
+              await actions.updateContact(activeModal.editing.id, payload);
+            } else {
+              const id = await actions.createContact(payload);
+              setSelectedRecord({ kind: 'contact', id });
+            }
+          }}
+        />
+      )}
+
+      {!isPassLocked && activeModal?.kind === 'company' && (
+        <CompanyModal
+          initial={activeModal.editing}
+          currency={currency}
+          customFields={customFields}
+          onClose={() => setActiveModal(null)}
+          onSave={async (payload) => {
+            if (activeModal.editing) {
+              await actions.updateCompany(activeModal.editing.id, payload);
+            } else {
+              const id = await actions.createCompany(payload);
+              setSelectedRecord({ kind: 'company', id });
+            }
+          }}
+        />
+      )}
+
+      {!isPassLocked && activeModal?.kind === 'deal' && (
+        <DealModal
+          initial={activeModal.editing}
+          currency={currency}
+          defaultContactId={activeModal.defaultContactId}
+          defaultCompanyId={activeModal.defaultCompanyId}
+          defaultPipelineId={activeModal.defaultPipelineId}
+          companies={companies}
+          contacts={contacts}
+          pipelines={pipelines}
+          customFields={customFields}
+          onClose={() => setActiveModal(null)}
+          onSave={async (payload) => {
+            if (activeModal.editing) {
+              await actions.updateDeal(activeModal.editing.id, payload);
+            } else {
+              const id = await actions.createDeal(payload);
+              setSelectedRecord({ kind: 'deal', id });
+            }
+          }}
+        />
+      )}
+
+      {!isPassLocked && activeModal?.kind === 'activity' && (
+        <ActivityModal
+          defaultContactId={activeModal.defaultContactId}
+          defaultCompanyId={activeModal.defaultCompanyId}
+          defaultDealId={activeModal.defaultDealId}
+          contacts={contacts}
+          companies={companies}
+          deals={deals}
+          onClose={() => setActiveModal(null)}
+          onSave={async (payload) => {
+            await actions.createActivity(payload);
+          }}
+        />
+      )}
+
+      {!isPassLocked && (
+        <OnboardingWalkthroughModal
+          open={walkthroughOpen}
+          onClose={handleCloseWalkthrough}
+          onJumpToSection={(section) => handleSelectSection(section)}
+          onOpenAiCopilot={() => setAiCopilotOpen(true)}
+        />
+      )}
+
+      {driveConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/50"
+            onClick={() => resolveDriveSetupConfirmation(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm Google Drive Workspace Setup"
+            className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+          >
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white">
+              <h3 className="text-base font-semibold text-slate-900 font-display">
+                Create Dedicated Google Drive Folder?
+              </h3>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Veylo CRM requests strictly the <span className="font-mono">drive.file</span> scope
+                and will create folder <strong className="text-slate-900">{DRIVE_FOLDER_NAME}</strong>{' '}
+                containing <strong className="text-slate-900">{DRIVE_WORKSPACE_FILE_NAME}</strong> in
+                your Google Drive, then auto-sync edits every 5 seconds.
+              </p>
+            </div>
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => resolveDriveSetupConfirmation(false)}
+                className="h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => resolveDriveSetupConfirmation(true)}
+                className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                Confirm &amp; Connect Google Drive
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {demoLockFeature && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/50"
+            onClick={() => setDemoLockFeature(null)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Sign up to unlock"
+            data-testid="demo-lock-modal"
+            className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+          >
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center gap-2.5">
+              <span className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center shrink-0">
+                <Lock className="w-4 h-4 text-blue-600" />
+              </span>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 font-display">
+                  Sign up to unlock
+                </h3>
+                <p className="text-[11px] text-slate-500">{demoLockFeature}</p>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-2.5">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                <strong>{demoLockFeature}</strong> is disabled inside the ephemeral Interactive Live Demo. Create a free cloud account to connect your own OAuth storage, SMTP/email providers, BYOK AI keys, billing, and team invites.
+              </p>
+            </div>
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDemoLockFeature(null)}
+                className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Keep Exploring Demo
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDemoLockFeature(null);
+                  openAuthPortal('login');
+                }}
+                className="h-9 px-3 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                data-testid="demo-lock-signup-btn"
+                onClick={() => {
+                  setDemoLockFeature(null);
+                  openAuthPortal('signup');
+                }}
+                className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                Create Free Account
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

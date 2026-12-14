@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Veylo CRM — Sales, Pipeline &amp; Contact Workspace</title>
+    <meta name="description" content="Revenue CRM for small and micro businesses combining pipeline management, contact intelligence, deal forecasting, activity timelines, and outreach automation." />
+    <meta property="og:title" content="Veylo CRM — Sales, Pipeline &amp; Contact Workspace" />
+    <meta property="og:description" content="Revenue CRM for small and micro businesses combining pipeline management, contact intelligence, deal forecasting, activity timelines, and outreach automation." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      window.addEventListener(
+        'error',
+        function (event) {
+          var src = event && event.filename ? String(event.filename) : '';
+          var msg = event && event.message ? String(event.message) : '';
+          var stack = event && event.error && event.error.stack ? String(event.error.stack) : '';
+          var isExtensionError =
+            src.indexOf('chrome-extension://') === 0 ||
+            src.indexOf('moz-extension://') === 0 ||
+            src.indexOf('safari-extension://') === 0 ||
+            (msg.indexOf('Cannot redefine property: ethereum') !== -1 &&
+              stack.indexOf('chrome-extension://') !== -1);
+          if (isExtensionError) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+    </script>
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased selection:bg-blue-100 selection:text-blue-900">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

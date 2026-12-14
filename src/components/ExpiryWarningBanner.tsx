@@ -1,0 +1,129 @@
+import React, { useState } from 'react';
+import { AlertTriangle, X } from 'lucide-react';
+import { WorkspaceBillingSummary } from '../lib/billingPlans';
+
+interface ExpiryWarningBannerProps {
+  workspaceId?: string;
+  billingSummary?: WorkspaceBillingSummary;
+  isCompanyAdmin: boolean;
+  isDemoMode?: boolean;
+  isAuthenticated?: boolean;
+  onOpenUpgradeModal?: () => void;
+}
+
+const DISMISS_STORAGE_PREFIX = 'kestrel_expiry_banner_dismissed_';
+
+export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
+  workspaceId = 'default',
+  billingSummary,
+  isCompanyAdmin,
+  isDemoMode = false,
+  isAuthenticated = false,
+  onOpenUpgradeModal,
+}) => {
+  const storageKey = `${DISMISS_STORAGE_PREFIX}${workspaceId}`;
+  const [dismissed, setDismissed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.sessionStorage.getItem(storageKey) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  if (
+    isDemoMode ||
+    !isAuthenticated ||
+    !billingSummary ||
+    !billingSummary.isPlanActive ||
+    billingSummary.effectiveStatus === 'expired' ||
+    !billingSummary.expiresAt ||
+    billingSummary.daysRemaining === null ||
+    billingSummary.daysRemaining > 7 ||
+    dismissed
+  ) {
+    return null;
+  }
+
+  const days = Math.max(0, billingSummary.daysRemaining);
+  const isUrgent24h = days <= 1;
+  const formattedDate = billingSummary.expiresAt.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+  const countdownText =
+    days === 0
+      ? 'today (within 24 hours)'
+      : `${days} ${days === 1 ? 'day' : 'days'}`;
+
+  const handleDismiss = () => {
+    setDismissed(true);
+    try {
+      window.sessionStorage.setItem(storageKey, '1');
+    } catch {
+      // ignore sessionStorage failure
+    }
+  };
+
+  return (
+    <div
+      data-testid="seven-day-renewal-banner"
+      role="alert"
+      className={`p-3.5 sm:px-4 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+        isUrgent24h
+          ? 'bg-red-50 border-red-200 text-red-950'
+          : 'bg-amber-50 border-amber-200 text-amber-950'
+      }`}
+    >
+      <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+        <AlertTriangle
+          className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
+            isUrgent24h ? 'text-red-600' : 'text-amber-600'
+          }`}
+        />
+        <p className="min-w-0 leading-relaxed">
+          <strong className="font-semibold">
+            Reminder: Your {billingSummary.planName} expires in {countdownText} on{' '}
+            <span className="font-mono tabular-nums">{formattedDate}</span>.
+          </strong>{' '}
+          <span>
+            {isCompanyAdmin
+              ? 'Extend or upgrade your pass now to avoid workspace interruption.'
+              : 'Ask your Company Admin to extend or upgrade your workspace pass to avoid interruption.'}
+          </span>
+        </p>
+      </div>
+      <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+        {isCompanyAdmin && onOpenUpgradeModal && (
+          <button
+            type="button"
+            data-testid="extend-upgrade-pass-btn"
+            onClick={onOpenUpgradeModal}
+            className={`h-8 px-3 font-semibold rounded-md text-white whitespace-nowrap shrink-0 cursor-pointer ${
+              isUrgent24h
+                ? 'bg-red-700 hover:bg-red-800'
+                : 'bg-slate-900 hover:bg-slate-800'
+            }`}
+          >
+            Extend / Upgrade Pass
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid="dismiss-seven-day-banner"
+          onClick={handleDismiss}
+          aria-label="Dismiss expiry reminder"
+          className={`h-8 px-2.5 font-medium rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+            isUrgent24h
+              ? 'text-red-900 hover:bg-red-100/80'
+              : 'text-amber-900 hover:bg-amber-100/80'
+          }`}
+        >
+          <X className="w-3.5 h-3.5" />
+          <span>Dismiss</span>
+        </button>
+      </div>
+    </div>
+  );
+};

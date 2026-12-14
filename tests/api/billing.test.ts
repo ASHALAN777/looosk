@@ -1,0 +1,1249 @@
+import crypto from 'node:crypto';
+import request from 'supertest';
+import { describe, expect, it } from 'vitest';
+import { createApp } from '../../server';
+import { computeWorkspaceBillingSummary } from '../../src/lib/billingPlans';
+import {
+  BillingHttpError,
+  BillingPersistenceStore,
+  BillingWorkspaceRecord,
+} from '../../src/lib/dodoBilling';
+import { SELF_SERVE_REFUND_WINDOW_MS } from '../../src/lib/billingPlans';
+
+interface MockAuditLog {
+  workspaceId: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  metadata: Record<string, string | number | boolean>;
+}
+
+interface MockInviteRecord {
+  id: string;
+  code: string;
+  email: string;
+  workspaceId: string;
+  status: 'pending' | 'accepted' | 'revoked';
+  expiresAt: Date;
+}
+
+interface MockLicenseRecord {
+  licenseKey: string;
+  plan: 'starter' | 'team' | 'growth' | 'enterprise' | 'custom';
+  seatsLimit: number;
+  durationDays: number;
+  status: 'active' | 'suspended';
+  redeemedByWorkspaceId?: string;
+}
+
+function createInMemoryBillingStore() {
+  const workspaces = new Map<string, BillingWorkspaceRecord>([
+    [
+      'ws_unactivated',
+      {
+        id: 'ws_unactivated',
+        ownerId: 'admin_1',
+        name: 'Acme Unactivated',
+        plan: 'unactivated',
+        licenseStatus: 'unactivated',
+        baseSeats: 0,
+        extraSeats: 0,
+        licenseExpiresAt: null,
+        activatedAt: null,
+        suspended: false,
+      },
+    ],
+    [
+      'ws_starter',
+      {
+        id: 'ws_starter',
+        ownerId: 'admin_1',
+        name: 'Acme Starter',
+        plan: 'starter',
+        licenseStatus: 'active',
+        baseSeats: 3,
+        extraSeats: 0,
+        licenseExpiresAt: new Date('2026-12-31T00:00:00Z'),
+        activatedAt: new Date('2026-06-01T00:00:00Z'),
+        lastPaymentId: 'pay_timed_starter',
+        suspended: false,
+      },
+    ],
+    [
+      'ws_multiyear_recent',
+      {
+        id: 'ws_multiyear_recent',
+        ownerId: 'admin_1',
+        name: 'Acme Multi-Year Recent',
+        plan: 'team',
+        licenseStatus: 'active',
+        baseSeats: 10,
+        extraSeats: 5,
+        licenseExpiresAt: null,
+        activatedAt: new Date(Date.now() - 3 * 86_400_000),
+        lastPaymentId: 'pay_multi_recent_1',
+        suspended: false,
+      },
+    ],
+    [
+      'ws_multiyear_old',
+      {
+        id: 'ws_multiyear_old',
+        ownerId: 'admin_1',
+        name: 'Acme Multi-Year Old',
+        plan: 'team',
+        licenseStatus: 'active',
+        baseSeats: 10,
+        extraSeats: 0,
+        licenseExpiresAt: null,
+        activatedAt: new Date(Date.now() - 25 * 86_400_000),
+        lastPaymentId: 'pay_multi_old_1',
+        suspended: false,
+      },
+    ],
+    [
+      'ws_monthly_pass',
+      {
+        id: 'ws_monthly_pass',
+        ownerId: 'admin_1',
+        name: 'Acme 30-Day Pass',
+        plan: 'custom',
+        licenseStatus: 'active',
+        baseSeats: 5,
+        extraSeats: 1,
+        licenseExpiresAt: new Date(Date.now() + 25 * 86_400_000),
+        activatedAt: new Date(Date.now() - 5 * 86_400_000),
+        lastPaymentId: 'pay_monthly_1',
+        suspended: false,
+      },
+    ],
+  ]);
+
+  const activeStaffByWorkspace = new Map<string, Set<string>>([
+    ['ws_unactivated', new Set()],
+    ['ws_starter', new Set()],
+    ['ws_multiyear_recent', new Set()],
+    ['ws_multiyear_old', new Set()],
+    ['ws_monthly_pass', new Set()],
+  ]);
+  const invites = new Map<string, MockInviteRecord>();
+  const processedWebhooks = new Set<string>();
+  const auditLogs: MockAuditLog[] = [];
+  const licenses = new Map<string, MockLicenseRecord>([
+    [
+      'KST-TEST-TEAM-1010',
+      {
+        licenseKey: 'KST-TEST-TEAM-1010',
+        plan: 'team',
+        seatsLimit: 10,
+        durationDays: 0,
+        status: 'active',
+      },
+    ],
+  ]);
+
+  let inviteSeq = 0;
+
+  const store: BillingPersistenceStore = {
+    async verifyWorkspaceAdmin(workspaceId, callerUid) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      if (ws.ownerId !== callerUid) {
+        throw new BillingHttpError(403, 'Forbidden: only the Company Admin can perform billing actions.');
+      }
+      return { workspace: ws };
+    },
+
+    async getWorkspaceSeatUsage(workspaceId, callerUid) {
+      const { workspace } = await this.verifyWorkspaceAdmin(workspaceId, callerUid);
+      const activeStaff = activeStaffByWorkspace.get(workspaceId)?.size || 0;
+      const now = Date.now();
+      const pendingInvites = Array.from(invites.values()).filter(
+        (i) => i.workspaceId === workspaceId && i.status === 'pending' && i.expiresAt.getTime() > now
+      ).length;
+      return { workspace, activeStaffCount: activeStaff, pendingInvitesCount: pendingInvites };
+    },
+
+    async processDodoWebhook({ webhookId, eventType, payload, now = new Date() }) {
+      if (processedWebhooks.has(webhookId)) {
+        return { duplicate: true, workspaceId: payload.data?.metadata?.workspaceId };
+      }
+      processedWebhooks.add(webhookId);
+      const md = payload.data?.metadata || {};
+      const workspaceId = String(md.workspaceId || '');
+      const ws = workspaces.get(workspaceId);
+      if (!ws) return { duplicate: false, workspaceId };
+
+      const event = eventType.toLowerCase();
+      if (event === 'payment.succeeded' || event === 'subscription.active') {
+        if (md.addonType === 'extra_seats') {
+          const add = Math.max(1, Number(md.extraSeatsToAdd ?? md.seatsToAdd) || 5);
+          ws.extraSeats = (ws.extraSeats || 0) + add;
+          if (payload.data?.payment_id) ws.lastPaymentId = payload.data.payment_id;
+          // Preserve existing activatedAt & licenseExpiresAt
+        } else {
+          const durationDays = Math.max(0, Number(md.durationDays) || 0);
+          const extraAdd = Math.max(0, Number(md.extraSeatsToAdd ?? md.seatsToAdd) || 0);
+          ws.licenseStatus = 'active';
+          ws.suspended = false;
+          ws.plan = (md.tier as BillingWorkspaceRecord['plan']) || 'starter';
+          ws.baseSeats = Number(md.baseSeats) || 3;
+          if (extraAdd > 0) ws.extraSeats = (ws.extraSeats || 0) + extraAdd;
+          ws.activatedAt = now;
+          if (payload.data?.payment_id) ws.lastPaymentId = payload.data.payment_id;
+          ws.licenseExpiresAt =
+            durationDays === 0 ? null : new Date(now.getTime() + durationDays * 86_400_000);
+        }
+      } else if (event === 'refund.succeeded' || event === 'subscription.cancelled') {
+        ws.licenseStatus = 'suspended';
+        ws.extraSeats = 0;
+      }
+      return { duplicate: false, workspaceId };
+    },
+
+    async refundWorkspacePlan({
+      workspaceId,
+      callerUid,
+      dodoApiKey,
+      dodoBaseUrl,
+      dodoFetch,
+      now = new Date(),
+    }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      if (ws.ownerId !== callerUid) {
+        throw new BillingHttpError(403, 'Forbidden: only Company Admins can request a refund.');
+      }
+      if (ws.suspended || ws.licenseStatus !== 'active') {
+        throw new BillingHttpError(409, 'Only active paid workspaces are eligible for a refund.');
+      }
+      if (ws.licenseExpiresAt !== null || ws.plan === 'custom') {
+        throw new BillingHttpError(
+          403,
+          '14-day self-serve refunds apply strictly to Multi-Year (1–4 Year) passes.'
+        );
+      }
+      if (!ws.lastPaymentId) {
+        throw new BillingHttpError(400, 'No refundable Dodo payment ID is recorded.');
+      }
+      if (!ws.activatedAt || now.getTime() - ws.activatedAt.getTime() > SELF_SERVE_REFUND_WINDOW_MS) {
+        throw new BillingHttpError(
+          403,
+          'The 14-day self-serve refund window has expired for this Multi-Year pass.'
+        );
+      }
+
+      const dodoResp = await dodoFetch(`${dodoBaseUrl}/refunds`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${dodoApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          payment_id: ws.lastPaymentId,
+          reason: '14-day customer self-serve refund',
+        }),
+      });
+      const dodoJson = (await dodoResp.json().catch(() => ({}))) as { refund_id?: string };
+      if (!dodoResp.ok) {
+        throw new BillingHttpError(502, 'Unable to process Dodo Payments refund.');
+      }
+
+      ws.licenseStatus = 'refunded';
+      ws.extraSeats = 0;
+      auditLogs.push({
+        workspaceId,
+        action: 'PLAN_REFUNDED',
+        entityType: 'workspace',
+        entityId: workspaceId,
+        metadata: {
+          plan: ws.plan || 'unactivated',
+          paymentId: ws.lastPaymentId,
+          refundId: dodoJson.refund_id || '',
+        },
+      });
+      return {
+        ok: true,
+        workspaceId,
+        refundId: dodoJson.refund_id || null,
+        paymentId: ws.lastPaymentId,
+        licenseStatus: 'refunded',
+      };
+    },
+
+    async createStaffInvite({ workspaceId, email, invitedByUid, invitedByEmail, now = new Date() }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      if (ws.ownerId !== invitedByUid) {
+        throw new BillingHttpError(403, 'Only Company Admins can generate staff invites.');
+      }
+      const activeStaff = activeStaffByWorkspace.get(workspaceId) || new Set<string>();
+      const pendingInvites = Array.from(invites.values()).filter(
+        (i) => i.workspaceId === workspaceId && i.status === 'pending' && i.expiresAt > now
+      ).length;
+      const summary = computeWorkspaceBillingSummary(ws, activeStaff.size, pendingInvites, now);
+      if (!summary.isPlanActive) {
+        throw new BillingHttpError(403, 'Activate workspace plan before inviting staff.');
+      }
+      if (activeStaff.size + pendingInvites >= summary.totalAllowedStaff) {
+        throw new BillingHttpError(403, 'Seat Limit Reached');
+      }
+      inviteSeq += 1;
+      const code = `KST-INV000${inviteSeq}`;
+      const record: MockInviteRecord = {
+        id: `inv_${inviteSeq}`,
+        code,
+        email: email.toLowerCase(),
+        workspaceId,
+        status: 'pending',
+        expiresAt: new Date(now.getTime() + 86_400_000),
+      };
+      invites.set(code, record);
+      return {
+        id: record.id,
+        code,
+        email: record.email,
+        companyId: workspaceId,
+        systemRole: 'company_staff',
+        status: 'pending',
+        invitedByUid,
+        invitedByEmail,
+        expiresAt: record.expiresAt.toISOString(),
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      };
+    },
+
+    async redeemStaffInvite({ workspaceId, code, callerUid, callerEmail, now = new Date() }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Target workspace not found.');
+      const inv = invites.get(code.toUpperCase());
+      if (!inv || inv.workspaceId !== workspaceId) {
+        throw new BillingHttpError(404, 'Invite code not found.');
+      }
+      if (inv.email !== callerEmail.toLowerCase()) {
+        throw new BillingHttpError(403, 'Invite belongs to another email.');
+      }
+      if (inv.status !== 'pending') {
+        throw new BillingHttpError(409, 'Already redeemed.');
+      }
+      const activeStaff = activeStaffByWorkspace.get(workspaceId) || new Set<string>();
+      const summary = computeWorkspaceBillingSummary(ws, activeStaff.size, 0, now);
+      if (!summary.isPlanActive || activeStaff.size >= summary.totalAllowedStaff) {
+        throw new BillingHttpError(403, 'Seat Limit Reached');
+      }
+      inv.status = 'accepted';
+      activeStaff.add(callerUid);
+      activeStaffByWorkspace.set(workspaceId, activeStaff);
+      return {
+        ok: true,
+        workspaceId,
+        code: inv.code,
+        role: 'company_staff',
+        redeemedByUid: callerUid,
+      };
+    },
+
+    async redeemLicenseKey({ workspaceId, licenseKey, callerUid }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      if (ws.ownerId !== callerUid) {
+        throw new BillingHttpError(403, 'Only Company Admins can redeem license keys.');
+      }
+      const lic = licenses.get(licenseKey.trim().toUpperCase());
+      if (!lic) throw new BillingHttpError(404, 'Invalid license key.');
+      if (lic.redeemedByWorkspaceId && lic.redeemedByWorkspaceId !== workspaceId) {
+        throw new BillingHttpError(409, 'Already redeemed.');
+      }
+      ws.plan = lic.plan;
+      ws.licenseStatus = 'active';
+      ws.baseSeats = lic.seatsLimit;
+      ws.licenseExpiresAt = null;
+      lic.redeemedByWorkspaceId = workspaceId;
+      return {
+        ok: true,
+        workspaceId,
+        plan: lic.plan,
+        licenseStatus: 'active',
+        baseSeats: lic.seatsLimit,
+        licenseExpiresAt: null,
+      };
+    },
+
+    async transferWorkspaceOwnership({
+      workspaceId,
+      callerUid,
+      newOwnerUid,
+    }) {
+      if (!newOwnerUid || newOwnerUid === callerUid) {
+        throw new BillingHttpError(400, 'Select an active Company Staff member other than yourself.');
+      }
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      if (ws.ownerId !== callerUid) {
+        throw new BillingHttpError(403, 'Only the current Company Admin can transfer ownership.');
+      }
+      const staff = activeStaffByWorkspace.get(workspaceId) || new Set<string>();
+      if (!staff.has(newOwnerUid)) {
+        throw new BillingHttpError(
+          400,
+          'Target user must be an active Company Staff member of this workspace.'
+        );
+      }
+      ws.ownerId = newOwnerUid;
+      staff.delete(newOwnerUid);
+      staff.add(callerUid);
+      activeStaffByWorkspace.set(workspaceId, staff);
+      auditLogs.push({
+        workspaceId,
+        action: 'OWNERSHIP_TRANSFERRED',
+        entityType: 'workspace',
+        entityId: workspaceId,
+        metadata: {
+          previousOwnerUid: callerUid,
+          newOwnerUid,
+        },
+      });
+      return {
+        ok: true,
+        workspaceId,
+        previousOwnerUid: callerUid,
+        newOwnerUid,
+        newOwnerEmail: `${newOwnerUid}@acme.com`,
+        newOwnerName: 'New Admin',
+      };
+    },
+  };
+
+  return { store, workspaces, activeStaffByWorkspace, invites, auditLogs };
+}
+
+function signWebhook(secretKey: Buffer, id: string, timestamp: string, rawBody: string) {
+  const sig = crypto
+    .createHmac('sha256', secretKey)
+    .update(`${id}.${timestamp}.${rawBody}`, 'utf8')
+    .digest('base64');
+  return `v1,${sig}`;
+}
+
+describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded Seat Enforcement', () => {
+  const verifyToken = async (token: string) => {
+    if (token === 'admin-verified') {
+      return {
+        uid: 'admin_1',
+        email: 'owner@acme.com',
+        emailVerified: true,
+        role: 'company_admin' as const,
+      };
+    }
+    if (token === 'staff-verified') {
+      return {
+        uid: 'staff_1',
+        email: 'rep@acme.com',
+        emailVerified: true,
+        role: 'company_staff' as const,
+      };
+    }
+    if (token === 'admin-unverified') {
+      return {
+        uid: 'admin_1',
+        email: 'owner@acme.com',
+        emailVerified: false,
+        role: 'company_admin' as const,
+      };
+    }
+    return null;
+  };
+
+  it('enforces auth, admin role, and returns clean 503 when Dodo keys/products are unconfigured', async () => {
+    const { store } = createInMemoryBillingStore();
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: { DODO_PAYMENTS_API_KEY: '', DODO_PRODUCT_STARTER: '' },
+    });
+
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .send({ workspaceId: 'ws_unactivated', tier: 'starter' })
+      .expect(401);
+
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-unverified')
+      .send({ workspaceId: 'ws_unactivated', tier: 'starter' })
+      .expect(403);
+
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer staff-verified')
+      .send({ workspaceId: 'ws_unactivated', tier: 'starter' })
+      .expect(403);
+
+    const res503 = await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_unactivated', tier: 'starter' })
+      .expect(503);
+
+    expect(res503.body.error).toBe(
+      'Online checkout is being activated. Please contact support.'
+    );
+  });
+
+  it('creates Dodo checkout session with workspace metadata and return_url', async () => {
+    const { store } = createInMemoryBillingStore();
+    const capturedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+        DODO_PRODUCT_TEAM: 'pdt_team_live_1',
+        DODO_PRODUCT_EXTRA_SEATS: 'pdt_seats_live_1',
+        APP_BASE_URL: 'https://crm.example.com',
+      },
+      dodoFetch: async (url, init) => {
+        capturedRequests.push({
+          url: String(url),
+          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({
+            checkout_url: 'https://checkout.dodopayments.com/session/sess_99',
+            session_id: 'sess_99',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    const planRes = await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_unactivated', tier: 'team', addonType: 'plan' })
+      .expect(200);
+
+    expect(planRes.body).toEqual({
+      checkoutUrl: 'https://checkout.dodopayments.com/session/sess_99',
+      sessionId: 'sess_99',
+    });
+    expect(capturedRequests[0].url).toBe('https://live.dodopayments.com/checkouts');
+    expect(capturedRequests[0].body).toMatchObject({
+      product_cart: [{ product_id: 'pdt_team_live_1', quantity: 1 }],
+      return_url: 'https://crm.example.com/?billing=success',
+      metadata: {
+        workspaceId: 'ws_unactivated',
+        tier: 'team',
+        addonType: 'plan',
+        baseSeats: '10',
+        seatsToAdd: '0',
+        durationDays: '730',
+        purchaserUid: 'admin_1',
+      },
+    });
+
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_starter', tier: 'starter', addonType: 'extra_seats' })
+      .expect(200);
+
+    expect(capturedRequests[1].body).toMatchObject({
+      product_cart: [{ product_id: 'pdt_seats_live_1', quantity: 1 }],
+      metadata: {
+        workspaceId: 'ws_starter',
+        addonType: 'extra_seats',
+        seatsToAdd: '5',
+      },
+    });
+  });
+
+  it('verifies Dodo webhook HMAC, activates plans, increments extraSeats idempotently, and handles refunds', async () => {
+    const rawKey = crypto.randomBytes(32);
+    const whsecSecret = `whsec_${rawKey.toString('base64')}`;
+    const { store, workspaces } = createInMemoryBillingStore();
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: { DODO_WEBHOOK_SECRET: whsecSecret },
+    });
+
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const activateBody = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_100',
+        metadata: {
+          workspaceId: 'ws_unactivated',
+          tier: 'team',
+          addonType: 'plan',
+          baseSeats: '10',
+          durationDays: '0',
+        },
+      },
+    });
+
+    // Bad signature returns 401
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_bad')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', 'v1,invalid')
+      .send(activateBody)
+      .expect(401);
+
+    // Valid activation activates workspace with 2-year access
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_activate_1')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_activate_1', nowSec, activateBody))
+      .send(activateBody)
+      .expect(200);
+
+    expect(workspaces.get('ws_unactivated')).toMatchObject({
+      plan: 'team',
+      licenseStatus: 'active',
+      baseSeats: 10,
+      extraSeats: 0,
+      licenseExpiresAt: null,
+    });
+
+    // Extra seats webhook increments extraSeats while keeping existing licenseExpiresAt
+    const originalStarterExpiry = workspaces.get('ws_starter')!.licenseExpiresAt;
+    const addonBody = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_200',
+        metadata: {
+          workspaceId: 'ws_starter',
+          addonType: 'extra_seats',
+          seatsToAdd: '5',
+        },
+      },
+    });
+    const addonSig = signWebhook(rawKey, 'evt_addon_1', nowSec, addonBody);
+
+    const addonFirst = await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_addon_1')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', addonSig)
+      .send(addonBody)
+      .expect(200);
+    expect(addonFirst.body.duplicate).toBe(false);
+    expect(workspaces.get('ws_starter')?.extraSeats).toBe(5);
+    expect(workspaces.get('ws_starter')?.licenseExpiresAt).toEqual(originalStarterExpiry);
+
+    // Replay same webhook-id is idempotent and does NOT double-add seats
+    const addonReplay = await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_addon_1')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', addonSig)
+      .send(addonBody)
+      .expect(200);
+    expect(addonReplay.body.duplicate).toBe(true);
+    expect(workspaces.get('ws_starter')?.extraSeats).toBe(5);
+
+    // Refund suspends workspace and clears extraSeats
+    const refundBody = JSON.stringify({
+      type: 'refund.succeeded',
+      data: { metadata: { workspaceId: 'ws_starter' } },
+    });
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_refund_1')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_refund_1', nowSec, refundBody))
+      .send(refundBody)
+      .expect(200);
+
+    expect(workspaces.get('ws_starter')?.licenseStatus).toBe('suspended');
+    expect(workspaces.get('ws_starter')?.extraSeats).toBe(0);
+  });
+
+  it('enforces owner-excluded atomic seats without double-counting reserved invites', async () => {
+    const { store, workspaces } = createInMemoryBillingStore();
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: async (token) => {
+        if (token === 'admin') {
+          return { uid: 'admin_1', email: 'owner@acme.com', emailVerified: true, role: 'company_admin' };
+        }
+        if (token.startsWith('rep')) {
+          return {
+            uid: token,
+            email: `${token}@acme.com`,
+            emailVerified: true,
+            role: 'company_staff',
+          };
+        }
+        return null;
+      },
+      billingStore: store,
+    });
+
+    // Unactivated workspace cannot generate staff invites
+    await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer admin')
+      .send({ workspaceId: 'ws_unactivated', email: 'rep1@acme.com' })
+      .expect(403);
+
+    // ws_starter has 3 staff seats (owner excluded -> 3 reps allowed)
+    const inv1 = await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer admin')
+      .send({ workspaceId: 'ws_starter', email: 'rep1@acme.com' })
+      .expect(201);
+    const inv2 = await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer admin')
+      .send({ workspaceId: 'ws_starter', email: 'rep2@acme.com' })
+      .expect(201);
+    const inv3 = await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer admin')
+      .send({ workspaceId: 'ws_starter', email: 'rep3@acme.com' })
+      .expect(201);
+
+    // 4th pending invite exceeds 3 base seats
+    const inv4 = await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer admin')
+      .send({ workspaceId: 'ws_starter', email: 'rep4@acme.com' })
+      .expect(403);
+    expect(inv4.body.error).toContain('Seat Limit Reached');
+
+    // All 3 reserved pending invites redeem cleanly (no double counting!)
+    await request(app)
+      .post('/api/invites/redeem')
+      .set('Authorization', 'Bearer rep1')
+      .send({ workspaceId: 'ws_starter', code: inv1.body.invite.code })
+      .expect(200);
+    await request(app)
+      .post('/api/invites/redeem')
+      .set('Authorization', 'Bearer rep2')
+      .send({ workspaceId: 'ws_starter', code: inv2.body.invite.code })
+      .expect(200);
+    await request(app)
+      .post('/api/invites/redeem')
+      .set('Authorization', 'Bearer rep3')
+      .send({ workspaceId: 'ws_starter', code: inv3.body.invite.code })
+      .expect(200);
+  });
+
+  it('builds 2-item Dodo product_cart for plan + extraSeatPackCount and handles plan-aware seat packs', async () => {
+    const { store, workspaces } = createInMemoryBillingStore();
+    const capturedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const rawKey = crypto.randomBytes(32);
+    const whsecSecret = `whsec_${rawKey.toString('base64')}`;
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+        DODO_WEBHOOK_SECRET: whsecSecret,
+        DODO_PRODUCT_TEAM: 'pdt_team_live_1',
+        DODO_PRODUCT_CUSTOM: 'pdt_custom_live_1',
+        DODO_PRODUCT_LIFETIME_ADDON_5: 'pdt_life_addon_5',
+        DODO_PRODUCT_MONTHLY_ADDON_10: 'pdt_month_addon_10',
+        APP_BASE_URL: 'https://crm.example.com',
+      },
+      dodoFetch: async (url, init) => {
+        capturedRequests.push({
+          url: String(url),
+          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({
+            checkout_url: 'https://checkout.dodopayments.com/session/sess_combo',
+            session_id: 'sess_combo',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_unactivated',
+        tier: 'team',
+        addonType: 'plan',
+        extraSeatPackCount: 5,
+      })
+      .expect(200);
+
+    expect(capturedRequests[0].body).toMatchObject({
+      product_cart: [
+        { product_id: 'pdt_team_live_1', quantity: 1 },
+        { product_id: 'pdt_life_addon_5', quantity: 1 },
+      ],
+      metadata: {
+        workspaceId: 'ws_unactivated',
+        tier: 'team',
+        addonType: 'plan',
+        baseSeats: '10',
+        extraSeatsToAdd: '5',
+        seatsToAdd: '5',
+        durationDays: '730',
+      },
+    });
+
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_unactivated',
+        tier: 'custom',
+        addonType: 'plan',
+        extraSeatPackCount: 10,
+      })
+      .expect(200);
+
+    expect(capturedRequests[1].body).toMatchObject({
+      product_cart: [
+        { product_id: 'pdt_custom_live_1', quantity: 1 },
+        { product_id: 'pdt_month_addon_10', quantity: 1 },
+      ],
+      metadata: {
+        tier: 'custom',
+        extraSeatsToAdd: '10',
+        durationDays: '30',
+      },
+    });
+
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const comboWebhook = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_combo_55',
+        metadata: {
+          workspaceId: 'ws_unactivated',
+          tier: 'team',
+          addonType: 'plan',
+          baseSeats: '10',
+          extraSeatsToAdd: '5',
+          durationDays: '0',
+        },
+      },
+    });
+
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_combo_1')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_combo_1', nowSec, comboWebhook))
+      .send(comboWebhook)
+      .expect(200);
+
+    expect(workspaces.get('ws_unactivated')).toMatchObject({
+      plan: 'team',
+      licenseStatus: 'active',
+      baseSeats: 10,
+      extraSeats: 5,
+      lastPaymentId: 'pay_combo_55',
+      licenseExpiresAt: null,
+    });
+    expect(workspaces.get('ws_unactivated')?.activatedAt).toBeInstanceOf(Date);
+  });
+
+  it('enforces 14-day self-serve instant refund strictly for eligible Multi-Year plans via POST /api/billing/dodo/refund', async () => {
+    const { store, workspaces, auditLogs } = createInMemoryBillingStore();
+    const refundRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+      },
+      dodoFetch: async (url, init) => {
+        refundRequests.push({
+          url: String(url),
+          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({ refund_id: 'rfnd_123', status: 'succeeded' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    // Unauthenticated & staff rejected
+    await request(app)
+      .post('/api/billing/dodo/refund')
+      .send({ workspaceId: 'ws_multiyear_recent' })
+      .expect(401);
+
+    await request(app)
+      .post('/api/billing/dodo/refund')
+      .set('Authorization', 'Bearer staff-verified')
+      .send({ workspaceId: 'ws_multiyear_recent' })
+      .expect(403);
+
+    // Reject 30-Day Pass even within 14 days
+    await request(app)
+      .post('/api/billing/dodo/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_monthly_pass' })
+      .expect(403);
+
+    // Reject Multi-Year plan past 14-day window
+    await request(app)
+      .post('/api/billing/dodo/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_multiyear_old' })
+      .expect(403);
+
+    expect(refundRequests).toHaveLength(0);
+
+    // Approve recent Multi-Year plan refund
+    const okRes = await request(app)
+      .post('/api/billing/dodo/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_multiyear_recent' })
+      .expect(200);
+
+    expect(okRes.body).toEqual({
+      ok: true,
+      workspaceId: 'ws_multiyear_recent',
+      refundId: 'rfnd_123',
+      paymentId: 'pay_multi_recent_1',
+      licenseStatus: 'refunded',
+    });
+    expect(refundRequests[0]).toEqual({
+      url: 'https://live.dodopayments.com/refunds',
+      body: {
+        payment_id: 'pay_multi_recent_1',
+        reason: '14-day customer self-serve refund',
+      },
+    });
+    expect(workspaces.get('ws_multiyear_recent')).toMatchObject({
+      licenseStatus: 'refunded',
+      extraSeats: 0,
+    });
+    expect(auditLogs).toContainEqual(
+      expect.objectContaining({
+        workspaceId: 'ws_multiyear_recent',
+        action: 'PLAN_REFUNDED',
+      })
+    );
+
+    // Repeating refund request fails cleanly
+    await request(app)
+      .post('/api/billing/dodo/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_multiyear_recent' })
+      .expect(409);
+  });
+
+  it('builds optimal multi-pack Dodo product_cart for arbitrary extraSeats (7, 9->10, 15) and credits exact seats in webhook', async () => {
+    const { store, workspaces } = createInMemoryBillingStore();
+    const capturedRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const rawKey = crypto.randomBytes(32);
+    const whsecSecret = `whsec_${rawKey.toString('base64')}`;
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+        DODO_WEBHOOK_SECRET: whsecSecret,
+        DODO_PRODUCT_TEAM: 'pdt_team_live_1',
+        DODO_PRODUCT_LIFETIME_ADDON_1: 'pdt_life_1',
+        DODO_PRODUCT_LIFETIME_ADDON_5: 'pdt_life_5',
+        DODO_PRODUCT_LIFETIME_ADDON_10: 'pdt_life_10',
+        DODO_PRODUCT_MONTHLY_ADDON_1: 'pdt_month_1',
+        DODO_PRODUCT_MONTHLY_ADDON_5: 'pdt_month_5',
+        DODO_PRODUCT_MONTHLY_ADDON_10: 'pdt_month_10',
+        APP_BASE_URL: 'https://crm.example.com',
+      },
+      dodoFetch: async (url, init) => {
+        capturedRequests.push({
+          url: String(url),
+          body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({
+            checkout_url: 'https://checkout.dodopayments.com/session/sess_stepper',
+            session_id: 'sess_stepper',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    // Reject standalone extra_seats checkout with 0 seats
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_multiyear_recent',
+        addonType: 'extra_seats',
+        extraSeats: 0,
+      })
+      .expect(400);
+
+    // 7 extra seats bundled on Small Team 2-Year Pass -> 1x5 + 2x1
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_unactivated',
+        tier: 'team',
+        addonType: 'plan',
+        extraSeats: 7,
+      })
+      .expect(200);
+
+    expect(capturedRequests[0].body).toMatchObject({
+      product_cart: [
+        { product_id: 'pdt_team_live_1', quantity: 1 },
+        { product_id: 'pdt_life_5', quantity: 1 },
+        { product_id: 'pdt_life_1', quantity: 2 },
+      ],
+      metadata: {
+        extraSeatsToAdd: '7',
+        seatsToAdd: '7',
+      },
+    });
+
+    // 9 extra seats on Small Team 2-Year Pass -> auto-upgrades to 1x10 and passes extraSeatsToAdd: '10'
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_unactivated',
+        tier: 'team',
+        addonType: 'plan',
+        extraSeats: 9,
+      })
+      .expect(200);
+
+    expect(capturedRequests[1].body).toMatchObject({
+      product_cart: [
+        { product_id: 'pdt_team_live_1', quantity: 1 },
+        { product_id: 'pdt_life_10', quantity: 1 },
+      ],
+      metadata: {
+        extraSeatsToAdd: '10',
+        seatsToAdd: '10',
+      },
+    });
+
+    // Standalone 15 extra seats on active 30-Day Monthly pass -> 1x10 + 1x5 monthly packs
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        addonType: 'extra_seats',
+        extraSeats: 15,
+      })
+      .expect(200);
+
+    expect(capturedRequests[2].body).toMatchObject({
+      product_cart: [
+        { product_id: 'pdt_month_10', quantity: 1 },
+        { product_id: 'pdt_month_5', quantity: 1 },
+      ],
+      metadata: {
+        addonType: 'extra_seats',
+        extraSeatsToAdd: '15',
+      },
+    });
+
+    // Webhook increments exact extraSeats while preserving monthly pass expiry
+    const originalMonthlyExpiry = workspaces.get('ws_monthly_pass')!.licenseExpiresAt;
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const webhookBody = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_stepper_15',
+        metadata: {
+          workspaceId: 'ws_monthly_pass',
+          addonType: 'extra_seats',
+          extraSeatsToAdd: '15',
+        },
+      },
+    });
+
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_stepper_15')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_stepper_15', nowSec, webhookBody))
+      .send(webhookBody)
+      .expect(200);
+
+    expect(workspaces.get('ws_monthly_pass')).toMatchObject({
+      extraSeats: 16,
+      lastPaymentId: 'pay_stepper_15',
+    });
+    expect(workspaces.get('ws_monthly_pass')?.licenseExpiresAt).toEqual(originalMonthlyExpiry);
+  });
+
+  it('blocks seat-reducing downgrade via POST /api/checkout with 409 SEAT_DOWNGRADE_BLOCKED unless extraSeats cover shortfall, and forwards Idempotency-Key', async () => {
+    const { store, activeStaffByWorkspace, invites } = createInMemoryBillingStore();
+    activeStaffByWorkspace.set('ws_monthly_pass', new Set(['s1', 's2', 's3', 's4']));
+    invites.set('KST-PEND1', {
+      id: 'inv_pend_1',
+      code: 'KST-PEND1',
+      email: 'pending@acme.com',
+      workspaceId: 'ws_monthly_pass',
+      status: 'pending',
+      expiresAt: new Date(Date.now() + 86_400_000),
+    });
+
+    const forwardedHeaders: Array<Record<string, string>> = [];
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+        DODO_PRODUCT_STARTER: 'pdt_starter_1y',
+        DODO_PRODUCT_LIFETIME_ADDON_5: 'pdt_life_5',
+        APP_BASE_URL: 'https://crm.example.com',
+      },
+      dodoFetch: async (_url, init) => {
+        forwardedHeaders.push((init?.headers || {}) as Record<string, string>);
+        return new Response(
+          JSON.stringify({
+            checkout_url: 'https://checkout.dodopayments.com/session/sess_idem',
+            session_id: 'sess_idem',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    // 4 active + 1 pending = 5 invited members; downgrading to starter (3 seats) without extra seats -> 409
+    const blockedRes = await request(app)
+      .post('/api/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        tier: 'starter',
+        addonType: 'plan',
+      })
+      .expect(409);
+
+    expect(blockedRes.body).toMatchObject({
+      code: 'SEAT_DOWNGRADE_BLOCKED',
+      invitedMembersCount: 5,
+      planSeatsLimit: 3,
+      extraSeatsNeeded: 2,
+      error: 'You currently have 5 invited members, but your selected pass supports only 3 invites',
+    });
+
+    // Bundling +5 extra seats unblocks checkout and forwards Idempotency-Key
+    const unblockedRes = await request(app)
+      .post('/api/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .set('Idempotency-Key', 'chk_ws_monthly_starter_5seats')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        tier: 'starter',
+        addonType: 'plan',
+        extraSeats: 5,
+      })
+      .expect(200);
+
+    expect(unblockedRes.body.sessionId).toBe('sess_idem');
+    expect(forwardedHeaders[0]['Idempotency-Key']).toBe('chk_ws_monthly_starter_5seats');
+  });
+
+  it('transfers workspace Company Admin ownership atomically to an active verified staff member via POST /api/workspaces/:workspaceId/transfer-ownership', async () => {
+    const { store, workspaces, activeStaffByWorkspace, auditLogs } = createInMemoryBillingStore();
+    activeStaffByWorkspace.set('ws_starter', new Set(['staff_1']));
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+    });
+
+    // Unauthenticated and company_staff callers rejected
+    await request(app)
+      .post('/api/workspaces/ws_starter/transfer-ownership')
+      .send({ newOwnerUid: 'staff_1' })
+      .expect(401);
+
+    await request(app)
+      .post('/api/workspaces/ws_starter/transfer-ownership')
+      .set('Authorization', 'Bearer staff-verified')
+      .send({ newOwnerUid: 'staff_1' })
+      .expect(403);
+
+    // Self-transfer and non-member target rejected
+    await request(app)
+      .post('/api/workspaces/ws_starter/transfer-ownership')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ newOwnerUid: 'admin_1' })
+      .expect(400);
+
+    await request(app)
+      .post('/api/workspaces/ws_starter/transfer-ownership')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ newOwnerUid: 'outsider_99' })
+      .expect(400);
+
+    // Valid transfer swaps ownerId & logs OWNERSHIP_TRANSFERRED
+    const transferRes = await request(app)
+      .post('/api/workspaces/ws_starter/transfer-ownership')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ newOwnerUid: 'staff_1' })
+      .expect(200);
+
+    expect(transferRes.body).toMatchObject({
+      ok: true,
+      workspaceId: 'ws_starter',
+      previousOwnerUid: 'admin_1',
+      newOwnerUid: 'staff_1',
+    });
+    expect(workspaces.get('ws_starter')?.ownerId).toBe('staff_1');
+    expect(activeStaffByWorkspace.get('ws_starter')?.has('admin_1')).toBe(true);
+    expect(activeStaffByWorkspace.get('ws_starter')?.has('staff_1')).toBe(false);
+    expect(auditLogs).toContainEqual(
+      expect.objectContaining({
+        workspaceId: 'ws_starter',
+        action: 'OWNERSHIP_TRANSFERRED',
+        metadata: { previousOwnerUid: 'admin_1', newOwnerUid: 'staff_1' },
+      })
+    );
+
+    // Former owner can no longer transfer ownership afterward
+    await request(app)
+      .post('/api/workspaces/ws_starter/transfer-ownership')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ newOwnerUid: 'staff_2' })
+      .expect(403);
+  });
+});
+

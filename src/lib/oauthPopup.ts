@@ -1,0 +1,186 @@
+import { getAuthRequestHeaders } from './authHeaders';
+
+export type PopupOAuthProvider = 'onedrive' | 'outlook' | 'dropbox';
+
+export interface OAuthPopupSuccess {
+  provider: PopupOAuthProvider;
+  accessToken: string;
+  expiresIn: number;
+  accountEmail: string | null;
+}
+
+export interface OAuthAvailabilityConfig {
+  microsoftConfigured: boolean;
+  dropboxConfigured: boolean;
+  redirectUris: {
+    onedrive: string;
+    outlook: string;
+    dropbox: string;
+  };
+}
+
+export class OAuthSetupRequiredError extends Error {
+  readonly provider: 'microsoft' | 'dropbox';
+  readonly redirectUri: string;
+  readonly requiredSecrets: string[];
+
+  constructor(params: {
+    message: string;
+    provider: 'microsoft' | 'dropbox';
+    redirectUri: string;
+    requiredSecrets: string[];
+  }) {
+    super(params.message);
+    this.name = 'OAuthSetupRequiredError';
+    this.provider = params.provider;
+    this.redirectUri = params.redirectUri;
+    this.requiredSecrets = params.requiredSecrets;
+  }
+}
+
+export async function fetchOAuthAvailability(
+  fetchImpl: typeof fetch = fetch
+): Promise<OAuthAvailabilityConfig | null> {
+  try {
+    const resp = await fetchImpl('/api/oauth/config');
+    if (!resp.ok) return null;
+    return (await resp.json()) as OAuthAvailabilityConfig;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedMessageOrigin(origin: string): boolean {
+  if (!origin || typeof window === 'undefined') return false;
+  if (origin === window.location.origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) {
+      return true;
+    }
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export async function launchOAuthPopup(
+  provider: PopupOAuthProvider
+): Promise<OAuthPopupSuccess> {
+  if (typeof window === 'undefined') {
+    throw new Error('OAuth popup requires a browser environment.');
+  }
+
+  // Open synchronously within user-click call stack to avoid browser popup blockers.
+  const popup = window.open(
+    '',
+    `kestrel_oauth_${provider}`,
+    'width=560,height=680,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
+  );
+  if (!popup) {
+    throw new Error(
+      'Popup blocked by your browser. Please allow popups for this site and click Connect again.'
+    );
+  }
+
+  try {
+    const originQuery = encodeURIComponent(window.location.origin);
+    const headers = await getAuthRequestHeaders();
+    const resp = await fetch(`/api/oauth/${provider}/url?origin=${originQuery}`, {
+      headers,
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      url?: string;
+      error?: string;
+      setupRequired?: boolean;
+      provider?: 'microsoft' | 'dropbox';
+      redirectUri?: string;
+      requiredSecrets?: string[];
+    };
+
+    if (!resp.ok || !data.url) {
+      popup.close();
+      if (data.setupRequired && data.provider && data.redirectUri) {
+        throw new OAuthSetupRequiredError({
+          message:
+            data.error ||
+            'OAuth credentials must be configured in Settings -> Secrets first.',
+          provider: data.provider,
+          redirectUri: data.redirectUri,
+          requiredSecrets: data.requiredSecrets || [],
+        });
+      }
+      throw new Error(data.error || `Unable to start ${provider} sign-in.`);
+    }
+
+    popup.location.href = data.url;
+  } catch (err) {
+    if (!popup.closed) popup.close();
+    throw err;
+  }
+
+  return new Promise<OAuthPopupSuccess>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      window.removeEventListener('message', handleMessage);
+      window.clearInterval(closedCheckTimer);
+      window.clearTimeout(timeoutTimer);
+    };
+
+    const handleMessage = (event: MessageEvent) => {
+      if (!isAllowedMessageOrigin(event.origin)) return;
+      const msg = event.data as
+        | {
+            type?: string;
+            provider?: string;
+            accessToken?: string;
+            expiresIn?: number;
+            accountEmail?: string | null;
+            error?: string;
+          }
+        | undefined;
+      if (!msg || msg.provider !== provider) return;
+
+      if (msg.type === 'KESTREL_OAUTH_SUCCESS' && msg.accessToken) {
+        settled = true;
+        cleanup();
+        resolve({
+          provider,
+          accessToken: msg.accessToken,
+          expiresIn: Number(msg.expiresIn) || 3500,
+          accountEmail: typeof msg.accountEmail === 'string' ? msg.accountEmail : null,
+        });
+      } else if (msg.type === 'KESTREL_OAUTH_ERROR') {
+        settled = true;
+        cleanup();
+        reject(new Error(msg.error || `Unable to connect ${provider}.`));
+      }
+    };
+
+    const closedCheckTimer = window.setInterval(() => {
+      if (settled) return;
+      if (popup.closed) {
+        settled = true;
+        cleanup();
+        reject(new Error('Sign-in popup was closed before finishing connection.'));
+      }
+    }, 400);
+
+    const timeoutTimer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!popup.closed) popup.close();
+      reject(new Error('Sign-in timed out. Please try connecting again.'));
+    }, 180_000);
+
+    window.addEventListener('message', handleMessage);
+  });
+}

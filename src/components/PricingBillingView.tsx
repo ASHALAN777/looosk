@@ -1,0 +1,930 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  CreditCard,
+  HardDrive,
+  Receipt,
+  RotateCcw,
+  ShieldAlert,
+  Users,
+} from 'lucide-react';
+import {
+  BillingTierId,
+  ExtraSeatBillingCycle,
+  PlanConfig,
+  SELF_SERVE_REFUND_WINDOW_DAYS,
+  WorkspaceBillingSummary,
+  calculateExtraSeatsBreakdown,
+  evaluateDowngradeSeatRequirement,
+  formatCombinedPlanAndSeatsTotal,
+  getClientPlanCatalog,
+  resolvePlanSeatBillingCycle,
+} from '../lib/billingPlans';
+import { PaymentRecord, Workspace } from '../types/crm';
+import { ExtraSeatStepper } from './ExtraSeatStepper';
+
+export type SettingsTabId = 'general' | 'byos' | 'byok' | 'team' | 'security' | 'trash';
+
+interface PricingBillingViewProps {
+  workspace: Workspace | null;
+  billingSummary: WorkspaceBillingSummary;
+  payments: PaymentRecord[];
+  activeStaffCount: number;
+  pendingInvitesCount: number;
+  isAuthenticated: boolean;
+  isDemoMode?: boolean;
+  isCompanyAdmin: boolean;
+  onOpenAuth?: (mode?: 'login' | 'signup') => void;
+  onOpenSettingsTab: (tab: SettingsTabId) => void;
+  onStartCheckout: (params: {
+    tier?: BillingTierId;
+    addonType?: 'plan' | 'extra_seats';
+    extraSeats?: number;
+    extraSeatPackCount?: 0 | 1 | 5 | 10;
+    billingCycle?: ExtraSeatBillingCycle;
+  }) => Promise<void>;
+  onRequestRefund: () => Promise<{ refundId: string | null; paymentId: string }>;
+}
+
+function formatDateDisplay(value: Date | null | undefined): string {
+  if (!value || Number.isNaN(value.getTime())) return '—';
+  return value.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+function formatPaymentAmount(amount: number | null, currency: string): string {
+  if (amount === null || !Number.isFinite(amount)) return '—';
+  const normalized = currency || 'USD';
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: normalized,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount / 100);
+  } catch {
+    return `$${(amount / 100).toFixed(2)} ${normalized}`;
+  }
+}
+
+export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
+  workspace,
+  billingSummary,
+  payments,
+  activeStaffCount,
+  pendingInvitesCount,
+  isAuthenticated,
+  isDemoMode = false,
+  isCompanyAdmin,
+  onOpenAuth,
+  onOpenSettingsTab,
+  onStartCheckout,
+  onRequestRefund,
+}) => {
+  const { plans } = useMemo(() => getClientPlanCatalog(), []);
+  const [selectedPlan, setSelectedPlan] = useState<PlanConfig | null>(null);
+  const [step2ExtraSeats, setStep2ExtraSeats] = useState<number>(0);
+  const [standaloneExtraSeats, setStandaloneExtraSeats] = useState<number>(1);
+  const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
+  const [billingNotice, setBillingNotice] = useState<{
+    type: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+
+  const [refundConfirmOpen, setRefundConfirmOpen] = useState(false);
+  const [refundProcessing, setRefundProcessing] = useState(false);
+
+  const isDemoPreview = isDemoMode || !isAuthenticated;
+  const activeWorkspaceCycle = resolvePlanSeatBillingCycle({
+    id: billingSummary.planId,
+    expiresAt: billingSummary.expiresAt,
+  });
+  const standaloneBreakdown = calculateExtraSeatsBreakdown(
+    standaloneExtraSeats,
+    activeWorkspaceCycle
+  );
+
+  const step2Cycle = selectedPlan ? resolvePlanSeatBillingCycle(selectedPlan) : 'multi-year';
+  const step2Breakdown = selectedPlan
+    ? calculateExtraSeatsBreakdown(step2ExtraSeats, step2Cycle)
+    : null;
+
+  const downgradeCheck = useMemo(() => {
+    if (!selectedPlan) return null;
+    return evaluateDowngradeSeatRequirement({
+      activeStaffCount,
+      pendingInvitesCount,
+      planSeats: selectedPlan.seats,
+      bundledExtraSeats: step2Breakdown?.grantedSeats || 0,
+    });
+  }, [selectedPlan, activeStaffCount, pendingInvitesCount, step2Breakdown?.grantedSeats]);
+
+  const rawPlanDowngradeCheck = useMemo(() => {
+    if (!selectedPlan) return null;
+    return evaluateDowngradeSeatRequirement({
+      activeStaffCount,
+      pendingInvitesCount,
+      planSeats: selectedPlan.seats,
+      bundledExtraSeats: 0,
+    });
+  }, [selectedPlan, activeStaffCount, pendingInvitesCount]);
+
+  const customPassPlan = plans.find((p) => p.id === 'custom');
+  const multiYearPlans = plans.filter((p) => p.id !== 'custom');
+
+  const invitedTotalCount = Math.max(0, activeStaffCount + pendingInvitesCount);
+  const isUnpaidOrExpired = Boolean(!isDemoPreview && isAuthenticated && !billingSummary.isPlanActive);
+
+  const storageLabel =
+    workspace?.storageProvider === 'onedrive'
+      ? 'Microsoft OneDrive'
+      : workspace?.storageProvider === 'dropbox'
+        ? 'Dropbox'
+        : workspace?.storageProvider === 'local-folder'
+          ? 'Local Folder'
+          : 'Google Drive';
+
+  const handleSelectPlan = (plan: PlanConfig) => {
+    if (isDemoPreview) {
+      onOpenAuth?.('signup');
+      return;
+    }
+    if (!isCompanyAdmin) return;
+    setBillingNotice(null);
+    setSelectedPlan(plan);
+    setStep2ExtraSeats(0);
+  };
+
+  const handleCheckoutPlan = async () => {
+    if (isDemoPreview || !isCompanyAdmin || !selectedPlan) return;
+    if (downgradeCheck?.blocked) return;
+    setBillingNotice(null);
+    setLoadingTarget(selectedPlan.id);
+    try {
+      await onStartCheckout({
+        tier: selectedPlan.id,
+        addonType: 'plan',
+        extraSeats: step2ExtraSeats,
+        billingCycle: step2Cycle,
+      });
+    } catch (err) {
+      setBillingNotice({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to start checkout right now. Please try again.',
+      });
+    } finally {
+      setLoadingTarget(null);
+    }
+  };
+
+  const handleCheckoutExtraSeats = async () => {
+    if (isDemoPreview) {
+      onOpenAuth?.('signup');
+      return;
+    }
+    if (!isCompanyAdmin || !billingSummary.isPlanActive) return;
+    setBillingNotice(null);
+    setLoadingTarget('extra_seats');
+    try {
+      await onStartCheckout({
+        tier: billingSummary.planId === 'unactivated' ? 'starter' : billingSummary.planId,
+        addonType: 'extra_seats',
+        extraSeats: standaloneExtraSeats,
+        billingCycle: activeWorkspaceCycle,
+      });
+    } catch (err) {
+      setBillingNotice({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to start extra seat checkout right now.',
+      });
+    } finally {
+      setLoadingTarget(null);
+    }
+  };
+
+
+  const handleConfirmRefund = async () => {
+    if (refundProcessing || !billingSummary.refundEligible || !isCompanyAdmin) return;
+    setBillingNotice(null);
+    setRefundProcessing(true);
+    try {
+      const res = await onRequestRefund();
+      setRefundConfirmOpen(false);
+      setBillingNotice({
+        type: 'info',
+        text: `Instant refund issued (Ref: ${res.refundId || res.paymentId}). Your workspace pass has been deactivated; BYOS storage files remain in your own connected folder.`,
+      });
+    } catch (err) {
+      setBillingNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to process instant refund right now.',
+      });
+    } finally {
+      setRefundProcessing(false);
+    }
+  };
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-6 pb-8" data-testid="pricing-billing-view">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900 font-display">Pricing &amp; Billing</h2>
+          <p className="text-sm text-slate-600 mt-1">
+            No auto-renew subscriptions. Activate a 30-day or multi-year pass, manage staff invite slots, and review receipts.
+          </p>
+        </div>
+        {(isDemoMode || billingSummary.isPlanActive) && (
+          <button
+            type="button"
+            onClick={() => onOpenSettingsTab('team')}
+            className="h-10 px-4 bg-white border border-slate-200 hover:border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Users className="w-4 h-4 text-slate-600 shrink-0" />
+            <span>Team &amp; Roles</span>
+          </button>
+        )}
+      </div>
+
+      {billingNotice && (
+        <div
+          data-testid="billing-notice-banner"
+          className={`p-4 rounded-xl border text-xs flex items-start justify-between gap-3 ${
+            billingNotice.type === 'error'
+              ? 'bg-red-50 border-red-200 text-red-900'
+              : billingNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-blue-50 border-blue-200 text-blue-900'
+          }`}
+        >
+          <span>{billingNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setBillingNotice(null)}
+            className="font-semibold underline shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Unpaid / Expired / Refunded State Banner — STRICTLY NO EXPORT/DOWNLOAD TOOL */}
+      {isUnpaidOrExpired && (
+        <div
+          data-testid="expired-pass-banner"
+          className="p-5 bg-white border border-amber-300 rounded-xl space-y-3"
+        >
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div className="space-y-1.5 min-w-0">
+              <h3 className="text-sm font-semibold text-slate-900 font-display">
+                {billingSummary.effectiveStatus === 'expired'
+                  ? 'Your workspace pass has expired'
+                  : billingSummary.effectiveStatus === 'refunded'
+                    ? 'Your workspace pass was refunded'
+                    : billingSummary.effectiveStatus === 'suspended'
+                      ? 'Your workspace access is suspended'
+                      : 'Activate a workspace pass to unlock CRM actions'}
+              </h3>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                CRM record creation, edits, BYOS cloud sync, File Manager, and BYOK AI are paused while you can still open <strong>Pricing &amp; Billing</strong> and <strong>Settings</strong>.
+              </p>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 flex items-start gap-2.5">
+                <HardDrive className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p>
+                    <strong>Your files stay yours:</strong> If you connected{' '}
+                    <strong>Google Drive, OneDrive, Dropbox, or a Local Folder</strong> before expiry (currently configured: {storageLabel}), your files are already accessible directly inside your own Drive or Folder.
+                  </p>
+                  <p className="text-slate-600">
+                    If you never connected BYOS storage before expiry, purchase a new pass below to unlock your workspace. Expired accounts are never deleted—returning later and purchasing a pass restores access, reconnects your BYOS storage, and restores previously invited active staff up to your new pass limit.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isDemoPreview && (
+        <div className="p-4 bg-white border border-slate-200 rounded-xl text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <span>
+            You are viewing transparent pass pricing in the <strong>Live Demo Sandbox</strong>. Sign up with a real account to purchase a pass and connect cloud BYOS storage.
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpenAuth?.('signup')}
+            className="h-9 px-4 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Create Account
+          </button>
+        </div>
+      )}
+
+      {/* Summary Row: Active Pass + Seat Allocation */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Card 1: Current Pass & Instant Refund */}
+        <div className="p-5 bg-white border border-slate-200 rounded-xl flex flex-col justify-between gap-4">
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-medium text-slate-500">Current Workspace Pass</p>
+                <h3 className="text-lg font-bold text-slate-900 font-display mt-0.5">
+                  {isDemoPreview ? 'Live Demo Sandbox' : billingSummary.planName}
+                </h3>
+              </div>
+              <span
+                className={`text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                  isDemoPreview
+                    ? 'text-slate-600'
+                    : billingSummary.isPlanActive
+                      ? 'text-emerald-700'
+                      : 'text-amber-700'
+                }`}
+              >
+                {isDemoPreview
+                  ? 'Sandbox Mode'
+                  : billingSummary.effectiveStatus === 'active'
+                    ? 'Active'
+                    : billingSummary.effectiveStatus === 'expired'
+                      ? 'Expired'
+                      : billingSummary.effectiveStatus === 'refunded'
+                        ? 'Refunded'
+                        : billingSummary.effectiveStatus === 'suspended'
+                          ? 'Suspended'
+                          : 'Unactivated'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
+              <div>
+                <p className="text-slate-500">Activated</p>
+                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {formatDateDisplay(billingSummary.activatedAt)}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Valid Until</p>
+                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {formatDateDisplay(billingSummary.expiresAt)}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Days Left</p>
+                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {billingSummary.daysRemaining !== null
+                    ? `${Math.max(0, billingSummary.daysRemaining)}d`
+                    : '—'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {/* 14-Day Self-Serve Instant Refund (Multi-Year passes only) */}
+          {!isDemoPreview && isCompanyAdmin && billingSummary.refundEligible && (
+            <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              {!refundConfirmOpen ? (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <p className="text-xs text-slate-600 font-mono tabular-nums">
+                    {SELF_SERVE_REFUND_WINDOW_DAYS}-Day Instant Refund eligible ·{' '}
+                    {billingSummary.refundDaysRemaining ?? 0}d window remaining
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="billing-open-refund-confirm"
+                    onClick={() => setRefundConfirmOpen(true)}
+                    className="h-9 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                    <span>Instant Refund</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2.5">
+                  <p className="text-xs text-red-900">
+                    Confirm instant full refund for this Multi-Year pass? Access ends immediately upon refund; connected BYOS files remain safe in your own Drive or Folder.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={refundProcessing}
+                      data-testid="billing-confirm-refund"
+                      onClick={() => void handleConfirmRefund()}
+                      className="h-9 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {refundProcessing ? 'Issuing Refund...' : 'Confirm Instant Refund'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={refundProcessing}
+                      onClick={() => setRefundConfirmOpen(false)}
+                      className="h-9 px-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Card 2: Seat & Invite Allocation */}
+        <div className="p-5 bg-white border border-slate-200 rounded-xl flex flex-col justify-between gap-4">
+          <div className="space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-medium text-slate-500">Seat &amp; Invite Allocation</p>
+                <h3 className="text-lg font-bold text-slate-900 font-display font-mono tabular-nums mt-0.5">
+                  {invitedTotalCount} / {billingSummary.totalAllowedStaff} Staff Seats Used
+                </h3>
+              </div>
+              <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">
+                Owner excluded
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
+              <div>
+                <p className="text-slate-500">Active Staff</p>
+                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {activeStaffCount}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Pending Invites</p>
+                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {pendingInvitesCount}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500">Open Slots</p>
+                <p className="font-semibold text-emerald-700 font-mono tabular-nums mt-0.5">
+                  {billingSummary.remainingInviteSlots}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
+            <span className="font-mono tabular-nums">
+              Base: {billingSummary.baseSeats} · Extra Add-On:{' '}
+              {billingSummary.effectiveExtraSeats}
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenSettingsTab('team')}
+              className="text-blue-700 hover:text-blue-800 font-semibold whitespace-nowrap shrink-0 cursor-pointer text-left sm:text-right"
+            >
+              Manage Staff &amp; Invites &rarr;
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Company Staff Read-Only Notice */}
+      {isAuthenticated && !isDemoPreview && !isCompanyAdmin && (
+        <div className="p-4 bg-slate-100 border border-slate-200 rounded-xl text-xs text-slate-700">
+          Billing purchases, pass switches, and payment receipts are restricted to the{' '}
+          <strong>Company Admin</strong>. Contact your workspace admin to upgrade or renew your pass.
+        </div>
+      )}
+
+      {/* Pass Selection & Smart Downgrade/Upgrade Section */}
+      {(!isAuthenticated || isDemoPreview || isCompanyAdmin) && (
+        <section className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 font-display">
+                {selectedPlan ? `Configure ${selectedPlan.name}` : 'Select a Workspace Pass'}
+              </h3>
+              <p className="text-xs text-slate-600 mt-0.5">
+                {selectedPlan
+                  ? 'Review seat compatibility and add optional extra staff seats before checkout.'
+                  : 'Upgrades automatically align existing active staff validity and unlock new invite slots immediately.'}
+              </p>
+            </div>
+            {selectedPlan && (
+              <button
+                type="button"
+                disabled={loadingTarget !== null}
+                onClick={() => {
+                  setSelectedPlan(null);
+                  setStep2ExtraSeats(0);
+                }}
+                className="h-9 px-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                <span>Back to Passes</span>
+              </button>
+            )}
+          </div>
+
+          {selectedPlan === null ? (
+            <>
+              {customPassPlan && (() => {
+                const isCurrent =
+                  billingSummary.isPlanActive && billingSummary.planId === customPassPlan.id;
+                return (
+                  <div
+                    data-testid={`billing-plan-card-${customPassPlan.id}`}
+                    className="rounded-xl p-5 border border-slate-200 bg-white flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-4 min-w-0">
+                      <div className="shrink-0 sm:min-w-[160px]">
+                        <div className="flex items-center gap-2">
+                          <h4 className="text-sm font-semibold text-slate-900 font-display">
+                            {customPassPlan.name}
+                          </h4>
+                          {isCurrent && (
+                            <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap">
+                              · Current
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-baseline gap-1.5 mt-1">
+                          <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
+                            ${customPassPlan.price}
+                          </span>
+                          <span className="text-xs text-slate-500">
+                            {customPassPlan.billingLabel}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0 sm:border-l sm:border-slate-200 sm:pl-4">
+                        <p className="text-xs font-semibold text-slate-800 font-mono tabular-nums">
+                          You + {customPassPlan.seats} Staff Invites · {customPassPlan.description}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            Owner excluded from seat cap
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            Full BYOS cloud sync &amp; BYOK AI
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={loadingTarget !== null}
+                      data-testid={`billing-choose-${customPassPlan.id}`}
+                      onClick={() => handleSelectPlan(customPassPlan)}
+                      className={`h-10 px-4 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        isCurrent
+                          ? 'bg-slate-200 hover:bg-slate-300 text-slate-900'
+                          : 'bg-slate-900 hover:bg-slate-800 text-white'
+                      }`}
+                    >
+                      {isDemoPreview
+                        ? 'Sign up to checkout'
+                        : isCurrent
+                          ? 'Renew / Re-Purchase'
+                          : `Select ${customPassPlan.name}`}
+                    </button>
+                  </div>
+                );
+              })()}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                {multiYearPlans.map((plan) => {
+                  const isCurrent =
+                    billingSummary.isPlanActive && billingSummary.planId === plan.id;
+                  return (
+                    <div
+                      key={plan.id}
+                      data-testid={`billing-plan-card-${plan.id}`}
+                      className={`rounded-xl p-5 flex flex-col justify-between gap-4 border bg-white ${
+                        plan.popular ? 'border-blue-600' : 'border-slate-200'
+                      }`}
+                    >
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-sm font-semibold text-slate-900 font-display truncate">
+                            {plan.name}
+                          </h4>
+                          {plan.popular ? (
+                            <span className="text-xs font-semibold text-blue-700 whitespace-nowrap shrink-0">
+                              Recommended
+                            </span>
+                          ) : isCurrent ? (
+                            <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap shrink-0">
+                              Current
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div>
+                          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900">
+                            ${plan.price}
+                          </div>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            {plan.billingLabel} · One-time pass
+                          </p>
+                          <p className="text-xs font-semibold text-slate-800 mt-2 font-mono tabular-nums">
+                            You + {plan.seats} Staff Invites
+                          </p>
+                        </div>
+
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          {plan.description}
+                        </p>
+
+                        <ul className="space-y-1.5 text-xs text-slate-700 pt-1">
+                          <li className="flex items-center gap-2">
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>{plan.durationDays} days · No auto-renew</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>14-day instant self-serve refund</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            <span>Owner excluded from seats</span>
+                          </li>
+                        </ul>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={loadingTarget !== null}
+                        data-testid={`billing-choose-${plan.id}`}
+                        onClick={() => handleSelectPlan(plan)}
+                        className={`w-full h-10 px-3 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          plan.popular
+                            ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                            : isCurrent
+                              ? 'bg-slate-100 hover:bg-slate-200 text-slate-900'
+                              : 'bg-slate-900 hover:bg-slate-800 text-white'
+                        }`}
+                      >
+                        {isDemoPreview
+                          ? 'Sign up to checkout'
+                          : isCurrent
+                            ? 'Renew / Re-Purchase'
+                            : `Select ${plan.name}`}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Standalone Extra Seats Add-On for Active Plans */}
+              {!isDemoPreview && billingSummary.isPlanActive && isCompanyAdmin && (
+                <div className="p-5 bg-white border border-slate-200 rounded-xl space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h4 className="text-sm font-semibold text-slate-900 font-display">
+                        Extra Seat Add-On Packs (
+                        {activeWorkspaceCycle === '30d' ? '30-Day Rate' : 'Multi-Year Rate'})
+                      </h4>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Unlock extra staff invite slots immediately on top of your active pass without extending or altering your pass expiry.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="billing-standalone-seats-checkout"
+                      disabled={loadingTarget !== null}
+                      onClick={() => void handleCheckoutExtraSeats()}
+                      className="h-10 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {loadingTarget === 'extra_seats'
+                        ? 'Redirecting...'
+                        : `Buy ${standaloneBreakdown.grantedSeats} Extra ${standaloneBreakdown.grantedSeats === 1 ? 'Seat' : 'Seats'} ($${standaloneBreakdown.formattedTotal})`}
+                    </button>
+                  </div>
+
+                  <ExtraSeatStepper
+                    value={standaloneExtraSeats}
+                    min={1}
+                    max={500}
+                    billingCycle={activeWorkspaceCycle}
+                    disabled={loadingTarget !== null}
+                    presetLabels={{ one: '+1', five: '+5', ten: '+10' }}
+                    testIdPrefix="billing-standalone-seat"
+                    onChange={setStandaloneExtraSeats}
+                  />
+                </div>
+              )}
+            </>
+          ) : (
+            <div
+              data-testid="billing-checkout-configurator"
+              className="p-5 bg-white border border-slate-200 rounded-xl space-y-5"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                <div>
+                  <h4 className="text-base font-bold text-slate-900 font-display">
+                    {selectedPlan.name} ·{' '}
+                    <span className="font-mono tabular-nums">${selectedPlan.price}</span>
+                  </h4>
+                  <p className="text-xs text-slate-600 mt-0.5 font-mono tabular-nums">
+                    Includes You (Owner) + {selectedPlan.seats} Base Staff Invites ·{' '}
+                    {selectedPlan.billingLabel}
+                  </p>
+                </div>
+                {billingSummary.isPlanActive &&
+                  selectedPlan.seats + (step2Breakdown?.grantedSeats || 0) >= invitedTotalCount &&
+                  selectedPlan.seats > billingSummary.baseSeats && (
+                    <span className="text-xs font-medium text-emerald-700">
+                      Upgrade aligns active staff expiry dates &amp; unlocks new slots automatically
+                    </span>
+                  )}
+              </div>
+
+              {/* Smart Seat Downgrade Blocker Warning */}
+              {downgradeCheck?.blocked && rawPlanDowngradeCheck && (
+                <div
+                  data-testid="downgrade-seat-blocker"
+                  className="p-4 bg-amber-50 border border-amber-300 rounded-xl space-y-3"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <p className="text-sm font-semibold text-amber-950 font-mono tabular-nums">
+                        {downgradeCheck.warningMessage}
+                      </p>
+                      <p className="text-xs text-amber-900">
+                        Remove{' '}
+                        <strong className="font-mono tabular-nums">
+                          {downgradeCheck.shortfall}
+                        </strong>{' '}
+                        existing {downgradeCheck.shortfall === 1 ? 'member' : 'members'} in{' '}
+                        <strong>Team &amp; Roles</strong>, or add an Extra Seat Add-On Pack (+1, +5, or +10) below to cover the difference before checkout.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      data-testid="downgrade-remove-members-btn"
+                      onClick={() => onOpenSettingsTab('team')}
+                      className="h-9 px-3.5 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Remove {downgradeCheck.shortfall}{' '}
+                      {downgradeCheck.shortfall === 1 ? 'Member' : 'Members'} in Team &amp; Roles
+                    </button>
+                    {([1, 5, 10] as const).map((pack) => (
+                      <button
+                        key={pack}
+                        type="button"
+                        data-testid={`downgrade-add-pack-${pack}`}
+                        onClick={() => setStep2ExtraSeats((prev) => prev + pack)}
+                        className={`h-9 px-3 text-xs font-semibold font-mono tabular-nums rounded-lg border whitespace-nowrap shrink-0 cursor-pointer ${
+                          pack >= downgradeCheck.shortfall
+                            ? 'bg-slate-900 border-slate-900 hover:bg-slate-800 text-white'
+                            : 'bg-white border-slate-300 hover:bg-slate-50 text-slate-900'
+                        }`}
+                      >
+                        Add +{pack} {pack === 1 ? 'Seat' : 'Seats'} Pack
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <ExtraSeatStepper
+                value={step2ExtraSeats}
+                min={0}
+                max={500}
+                billingCycle={step2Cycle}
+                disabled={loadingTarget !== null}
+                showResetZero
+                presetLabels={{ one: '+1 Seat', five: '+5 Seats', ten: '+10 Seats' }}
+                testIdPrefix="billing-plan-seat"
+                onChange={setStep2ExtraSeats}
+              />
+
+              <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-0.5">
+                  <p className="text-xs text-slate-600">
+                    Total Seat Capacity:{' '}
+                    <strong className="font-mono tabular-nums text-slate-900">
+                      You (Owner) + {selectedPlan.seats + (step2Breakdown?.grantedSeats || 0)} Staff Invites
+                    </strong>
+                  </p>
+                  <p className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    Total: $
+                    {formatCombinedPlanAndSeatsTotal(
+                      selectedPlan.price,
+                      step2Breakdown?.totalCents || 0
+                    )}{' '}
+                    USD
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={loadingTarget !== null || Boolean(downgradeCheck?.blocked)}
+                  data-testid="billing-proceed-checkout"
+                  onClick={() => void handleCheckoutPlan()}
+                  className="h-10 px-5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <CreditCard className="w-4 h-4 shrink-0" />
+                  <span>
+                    {loadingTarget === selectedPlan.id
+                      ? 'Redirecting to Checkout...'
+                      : downgradeCheck?.blocked
+                        ? 'Resolve Seat Limit Above First'
+                        : 'Proceed to Dodo Checkout'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Payment History Ledger */}
+      {!isDemoPreview && isAuthenticated && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Receipt className="w-4 h-4 text-slate-600 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 font-display">
+                Payment History
+              </h3>
+            </div>
+            <span className="text-xs text-slate-500 font-mono tabular-nums">
+              {payments.length} {payments.length === 1 ? 'record' : 'records'}
+            </span>
+          </div>
+
+          {!isCompanyAdmin ? (
+            <div className="p-5 text-xs text-slate-600">
+              Payment receipts and billing ledger entries are visible only to the workspace Company Admin.
+            </div>
+          ) : payments.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              No completed pass purchases or add-on transactions recorded yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 font-medium">
+                    <th className="py-2.5 px-4 whitespace-nowrap">Date</th>
+                    <th className="py-2.5 px-4">Description</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap">Status</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap text-right">Amount</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap">Reference</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {payments.map((pay) => (
+                    <tr key={pay.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {formatDateDisplay(pay.createdAt)}
+                      </td>
+                      <td className="py-3 px-4 text-slate-900 font-medium">
+                        {pay.planName || pay.tier}
+                        {pay.extraSeatsGranted ? ` (+${pay.extraSeatsGranted} seats)` : ''}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span
+                          className={`font-semibold capitalize ${
+                            pay.status === 'refunded'
+                              ? 'text-red-700'
+                              : pay.status === 'failed'
+                                ? 'text-amber-700'
+                                : 'text-emerald-700'
+                          }`}
+                        >
+                          {pay.status}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 font-mono tabular-nums font-semibold text-slate-900 text-right whitespace-nowrap">
+                        {formatPaymentAmount(pay.amountCents, pay.currency)}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
+                        {pay.paymentId || pay.id}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,889 @@
+import crypto from 'node:crypto';
+import {
+  Company,
+  Contact,
+  CustomFieldDefinition,
+  LeadSource,
+  LifecycleStage,
+} from '../types/crm';
+import {
+  CsvColumnMapping,
+  validateCompanyCsvImport,
+  validateContactCsvImport,
+} from '../utils/csvImportSchema';
+import { todayISO } from '../utils/formatters';
+import { RedisConnectionPool } from './redisPool';
+
+export type BackgroundJobType =
+  | 'bulk_csv_contacts_import'
+  | 'bulk_csv_companies_import'
+  | 'outreach_campaign_batch';
+
+export type BackgroundJobStatus =
+  | 'queued'
+  | 'processing'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface BackgroundJobProgress {
+  processed: number;
+  total: number;
+  percent: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  message: string;
+}
+
+export interface BulkContactsJobPayload {
+  headers: string[];
+  rows: string[][];
+  mappings: CsvColumnMapping[];
+  customFields?: CustomFieldDefinition[];
+  existingEmails?: string[];
+  existingPhoneKeys?: string[];
+  existingCompanyNames?: string[];
+  skipExistingDuplicates?: boolean;
+  autoCreateCompanies?: boolean;
+}
+
+export interface BulkCompaniesJobPayload {
+  headers: string[];
+  rows: string[][];
+  mappings: CsvColumnMapping[];
+  customFields?: CustomFieldDefinition[];
+  existingCompanyNames?: string[];
+  existingDomains?: string[];
+  skipExistingDuplicates?: boolean;
+}
+
+export interface OutreachBatchRecipient {
+  contactId: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone?: string;
+  companyName?: string;
+}
+
+export interface OutreachBatchJobPayload {
+  campaignId: string;
+  campaignName: string;
+  channel: 'Email' | 'WhatsApp' | 'SMS';
+  subjectTemplate: string;
+  bodyTemplate: string;
+  recipients: OutreachBatchRecipient[];
+}
+
+export interface NormalizedContactImportOutput {
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone: string;
+  jobTitle: string;
+  companyName: string;
+  lifecycleStage: LifecycleStage;
+  leadStatus: Contact['leadStatus'];
+  leadScore: number;
+  source: LeadSource;
+  tags: string[];
+  notes: string;
+  lastContactedAt: string;
+  customValues: Record<string, string>;
+}
+
+export interface NormalizedCompanyImportOutput {
+  name: string;
+  domain: string;
+  industry: string;
+  size: Company['size'];
+  annualRevenue: number;
+  phone: string;
+  city: string;
+  country: string;
+  accountType: Company['accountType'];
+  notes: string;
+  customValues: Record<string, string>;
+}
+
+export interface RenderedOutreachItem {
+  contactId: string;
+  contactName: string;
+  email: string;
+  channel: 'Email' | 'WhatsApp' | 'SMS';
+  subject: string;
+  body: string;
+}
+
+export type BackgroundJobResult =
+  | {
+      kind: 'bulk_csv_contacts_import';
+      importedContacts: NormalizedContactImportOutput[];
+      autoCompanies: string[];
+      skippedDuplicates: number;
+      rowErrors: string[];
+    }
+  | {
+      kind: 'bulk_csv_companies_import';
+      importedCompanies: NormalizedCompanyImportOutput[];
+      skippedDuplicates: number;
+      rowErrors: string[];
+    }
+  | {
+      kind: 'outreach_campaign_batch';
+      campaignId: string;
+      campaignName: string;
+      channel: 'Email' | 'WhatsApp' | 'SMS';
+      deliveries: RenderedOutreachItem[];
+    };
+
+export interface BackgroundJobRecord {
+  id: string;
+  workspaceId: string;
+  type: BackgroundJobType;
+  label: string;
+  status: BackgroundJobStatus;
+  progress: BackgroundJobProgress;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  error: string | null;
+  result: BackgroundJobResult | null;
+}
+
+export interface JobQueueStats {
+  backend: 'redis' | 'memory';
+  activeWorkers: number;
+  maxConcurrentWorkers: number;
+  queuedCount: number;
+  totalProcessedJobs: number;
+}
+
+export interface EnqueueJobInput {
+  workspaceId: string;
+  type: BackgroundJobType;
+  label?: string;
+  payload:
+    | BulkContactsJobPayload
+    | BulkCompaniesJobPayload
+    | OutreachBatchJobPayload;
+}
+
+interface InternalQueuedEntry {
+  job: BackgroundJobRecord;
+  payload: EnqueueJobInput['payload'];
+}
+
+const JOB_TTL_SECONDS = 86_400; // 24 hours
+const MAX_JOBS_PER_WORKSPACE = 50;
+const MAX_ROWS_PER_JOB = 2000;
+const MAX_RECIPIENTS_PER_OUTREACH = 500;
+const CSV_CHUNK_SIZE = 50;
+const OUTREACH_CHUNK_SIZE = 25;
+
+function phoneKey(val: string): string {
+  const digits = val.replace(/\D/g, '');
+  return digits.length >= 8 ? digits.slice(-8) : '';
+}
+
+function isPlaceholderEmail(email: string): boolean {
+  const norm = email.trim().toLowerCase();
+  return (
+    !norm ||
+    norm === 'pending@example.com' ||
+    norm === 'unknown@example.com' ||
+    norm === 'lead@example.com' ||
+    norm === 'contact@example.com'
+  );
+}
+
+function renderTemplateTokens(template: string, r: OutreachBatchRecipient): string {
+  return template
+    .replace(/\{\{first_name\}\}/gi, r.firstName || 'there')
+    .replace(/\{\{last_name\}\}/gi, r.lastName || '')
+    .replace(/\{\{company_name\}\}/gi, r.companyName || 'your team')
+    .replace(/\{\{email\}\}/gi, r.email || '');
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
+export interface BackgroundJobProcessorOptions {
+  redisPool?: RedisConnectionPool;
+  maxConcurrentWorkers?: number;
+  chunkYieldMs?: number;
+}
+
+/**
+ * Redis-backed asynchronous background task queue & worker pool for heavy CRM jobs
+ * (bulk CSV imports and batch outreach), with bounded in-memory fallback when Redis
+ * is unconfigured or transiently unavailable.
+ */
+export class BackgroundJobProcessor {
+  private readonly redisPool: RedisConnectionPool | null;
+  private readonly maxConcurrentWorkers: number;
+  private readonly memoryJobs = new Map<string, BackgroundJobRecord>();
+  private readonly memoryWorkspaceIndex = new Map<string, string[]>();
+  private readonly pendingQueue: InternalQueuedEntry[] = [];
+  private readonly cancelledIds = new Set<string>();
+  private activeWorkers = 0;
+  private totalProcessedJobs = 0;
+  private drained = false;
+
+  constructor(options: BackgroundJobProcessorOptions = {}) {
+    this.redisPool = options.redisPool?.isConfigured() ? options.redisPool : null;
+    this.maxConcurrentWorkers = Math.max(1, Math.min(16, options.maxConcurrentWorkers ?? 4));
+  }
+
+  getQueueBackend(): 'redis' | 'memory' {
+    return this.redisPool?.isConfigured() ? 'redis' : 'memory';
+  }
+
+  getStats(): JobQueueStats {
+    return {
+      backend: this.getQueueBackend(),
+      activeWorkers: this.activeWorkers,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
+      queuedCount: this.pendingQueue.length,
+      totalProcessedJobs: this.totalProcessedJobs,
+    };
+  }
+
+  private jobRedisKey(jobId: string): string {
+    return `kestrel:job:${jobId}`;
+  }
+
+  private workspaceListKey(workspaceId: string): string {
+    return `kestrel:jobs:ws:${workspaceId}`;
+  }
+
+  private pendingRedisQueueKey(): string {
+    return 'kestrel:jobs:pending';
+  }
+
+  private async persistJobState(job: BackgroundJobRecord): Promise<void> {
+    this.memoryJobs.set(job.id, structuredClone(job));
+
+    const existingList = this.memoryWorkspaceIndex.get(job.workspaceId) || [];
+    if (!existingList.includes(job.id)) {
+      const updated = [job.id, ...existingList].slice(0, MAX_JOBS_PER_WORKSPACE);
+      this.memoryWorkspaceIndex.set(job.workspaceId, updated);
+    }
+
+    // Evict stale completed entries and cap workspace index RAM to prevent unbounded growth
+    if (this.memoryJobs.size > 500) {
+      for (const [id, cached] of this.memoryJobs.entries()) {
+        if (
+          cached.status === 'completed' ||
+          cached.status === 'failed' ||
+          cached.status === 'cancelled'
+        ) {
+          this.memoryJobs.delete(id);
+          if (this.memoryJobs.size <= 350) break;
+        }
+      }
+    }
+    if (this.memoryWorkspaceIndex.size > 1000) {
+      const keys = Array.from(this.memoryWorkspaceIndex.keys());
+      for (const key of keys.slice(0, this.memoryWorkspaceIndex.size - 800)) {
+        this.memoryWorkspaceIndex.delete(key);
+      }
+    }
+
+    if (this.redisPool?.isConfigured()) {
+      try {
+        await this.redisPool.executePipeline([
+          ['SET', this.jobRedisKey(job.id), JSON.stringify(job), 'EX', String(JOB_TTL_SECONDS)],
+        ]);
+      } catch {
+        // Keep in-memory state intact on transient Redis errors
+      }
+    }
+  }
+
+  private async registerWorkspaceJobInRedis(workspaceId: string, jobId: string): Promise<void> {
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      const wsKey = this.workspaceListKey(workspaceId);
+      await this.redisPool.executePipeline([
+        ['LPUSH', wsKey, jobId],
+        ['LTRIM', wsKey, '0', String(MAX_JOBS_PER_WORKSPACE - 1)],
+        ['EXPIRE', wsKey, String(JOB_TTL_SECONDS)],
+        ['RPUSH', this.pendingRedisQueueKey(), jobId],
+      ]);
+    } catch {
+      // Fallback safely to in-memory tracking
+    }
+  }
+
+  private async popPendingFromRedis(): Promise<void> {
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand(['LPOP', this.pendingRedisQueueKey()]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  async enqueue(input: EnqueueJobInput): Promise<BackgroundJobRecord> {
+    if (this.drained) {
+      throw new Error('Background job processor is shutting down.');
+    }
+
+    const activeOrQueuedForWorkspace = Array.from(this.memoryJobs.values()).filter(
+      (j) =>
+        j.workspaceId === input.workspaceId &&
+        (j.status === 'queued' || j.status === 'processing')
+    ).length;
+
+    if (activeOrQueuedForWorkspace >= 20) {
+      throw new Error('Workspace background job queue limit reached (max 20 active jobs).');
+    }
+
+    let totalItems = 0;
+    let defaultLabel = 'Background Task';
+
+    if (input.type === 'bulk_csv_contacts_import') {
+      const p = input.payload as BulkContactsJobPayload;
+      if (
+        !Array.isArray(p.headers) ||
+        p.headers.length === 0 ||
+        !p.headers.every((h) => typeof h === 'string') ||
+        !Array.isArray(p.rows) ||
+        !Array.isArray(p.mappings)
+      ) {
+        throw new Error('Invalid bulk contact CSV job payload.');
+      }
+      if (p.rows.length === 0 || p.rows.length > MAX_ROWS_PER_JOB) {
+        throw new Error(`Bulk contact import accepts 1 to ${MAX_ROWS_PER_JOB} rows per job.`);
+      }
+      if (!p.rows.every((r) => Array.isArray(r))) {
+        throw new Error('Each CSV row in bulk contact import must be an array of strings.');
+      }
+      totalItems = p.rows.length;
+      defaultLabel = `Import ${totalItems} contacts`;
+    } else if (input.type === 'bulk_csv_companies_import') {
+      const p = input.payload as BulkCompaniesJobPayload;
+      if (
+        !Array.isArray(p.headers) ||
+        p.headers.length === 0 ||
+        !p.headers.every((h) => typeof h === 'string') ||
+        !Array.isArray(p.rows) ||
+        !Array.isArray(p.mappings)
+      ) {
+        throw new Error('Invalid bulk company CSV job payload.');
+      }
+      if (p.rows.length === 0 || p.rows.length > MAX_ROWS_PER_JOB) {
+        throw new Error(`Bulk company import accepts 1 to ${MAX_ROWS_PER_JOB} rows per job.`);
+      }
+      if (!p.rows.every((r) => Array.isArray(r))) {
+        throw new Error('Each CSV row in bulk company import must be an array of strings.');
+      }
+      totalItems = p.rows.length;
+      defaultLabel = `Import ${totalItems} companies`;
+    } else if (input.type === 'outreach_campaign_batch') {
+      const p = input.payload as OutreachBatchJobPayload;
+      if (
+        !p.campaignId ||
+        typeof p.campaignId !== 'string' ||
+        (p.channel !== 'Email' && p.channel !== 'WhatsApp' && p.channel !== 'SMS') ||
+        typeof p.bodyTemplate !== 'string' ||
+        !p.bodyTemplate.trim() ||
+        !Array.isArray(p.recipients)
+      ) {
+        throw new Error('Invalid outreach batch payload.');
+      }
+      if (p.recipients.length === 0 || p.recipients.length > MAX_RECIPIENTS_PER_OUTREACH) {
+        throw new Error(
+          `Batch outreach accepts 1 to ${MAX_RECIPIENTS_PER_OUTREACH} recipients per job.`
+        );
+      }
+      if (!p.recipients.every((r) => r && typeof r === 'object' && typeof r.contactId === 'string')) {
+        throw new Error('Each outreach recipient must be an object with a contactId.');
+      }
+      totalItems = p.recipients.length;
+      defaultLabel = `Outreach (${p.channel}) to ${totalItems} contacts`;
+    } else {
+      throw new Error(`Unsupported background job type: ${String(input.type)}`);
+    }
+
+    const job: BackgroundJobRecord = {
+      id: `job_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      workspaceId: input.workspaceId,
+      type: input.type,
+      label: input.label?.trim().slice(0, 120) || defaultLabel,
+      status: 'queued',
+      progress: {
+        processed: 0,
+        total: totalItems,
+        percent: 0,
+        succeeded: 0,
+        skipped: 0,
+        failed: 0,
+        message: 'Queued for background worker',
+      },
+      createdAt: new Date().toISOString(),
+      startedAt: null,
+      completedAt: null,
+      error: null,
+      result: null,
+    };
+
+    await this.persistJobState(job);
+    await this.registerWorkspaceJobInRedis(input.workspaceId, job.id);
+
+    this.pendingQueue.push({ job, payload: input.payload });
+    this.scheduleNextWorkers();
+
+    return structuredClone(job);
+  }
+
+  async getJob(workspaceId: string, jobId: string): Promise<BackgroundJobRecord | null> {
+    const cached = this.memoryJobs.get(jobId);
+    if (cached) {
+      if (cached.workspaceId !== workspaceId) return null;
+      return structuredClone(cached);
+    }
+
+    if (this.redisPool?.isConfigured()) {
+      try {
+        const raw = await this.redisPool.executeCommand(['GET', this.jobRedisKey(jobId)]);
+        if (typeof raw === 'string' && raw) {
+          const parsed = JSON.parse(raw) as BackgroundJobRecord;
+          if (parsed.workspaceId !== workspaceId) return null;
+          this.memoryJobs.set(jobId, parsed);
+          return structuredClone(parsed);
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  async listJobs(workspaceId: string, limit = 20): Promise<BackgroundJobRecord[]> {
+    const cap = Math.max(1, Math.min(50, Math.round(Number.isFinite(limit) ? limit : 20)));
+    let ids = this.memoryWorkspaceIndex.get(workspaceId) || [];
+
+    if (ids.length === 0 && this.redisPool?.isConfigured()) {
+      try {
+        const redisIds = await this.redisPool.executeCommand([
+          'LRANGE',
+          this.workspaceListKey(workspaceId),
+          '0',
+          String(cap - 1),
+        ]);
+        if (Array.isArray(redisIds)) {
+          ids = redisIds.map(String);
+        }
+      } catch {
+        ids = [];
+      }
+    }
+
+    const targetIds = ids.slice(0, cap);
+    if (targetIds.length === 0) return [];
+
+    // Resolve cached hits first, then batch-fetch any misses via single MGET call
+    const byId = new Map<string, BackgroundJobRecord>();
+    const missingIds: string[] = [];
+    for (const id of targetIds) {
+      const cached = this.memoryJobs.get(id);
+      if (cached) {
+        if (cached.workspaceId === workspaceId) {
+          byId.set(id, structuredClone(cached));
+        }
+      } else {
+        missingIds.push(id);
+      }
+    }
+
+    if (missingIds.length > 0 && this.redisPool?.isConfigured()) {
+      try {
+        const rawList = await this.redisPool.executeCommand([
+          'MGET',
+          ...missingIds.map((id) => this.jobRedisKey(id)),
+        ]);
+        if (Array.isArray(rawList)) {
+          for (let i = 0; i < missingIds.length; i++) {
+            const raw = rawList[i];
+            if (typeof raw !== 'string' || !raw) continue;
+            try {
+              const parsed = JSON.parse(raw) as BackgroundJobRecord;
+              if (parsed && parsed.workspaceId === workspaceId) {
+                this.memoryJobs.set(missingIds[i], parsed);
+                byId.set(missingIds[i], structuredClone(parsed));
+              }
+            } catch {
+              // Skip corrupted JSON entry safely
+            }
+          }
+        }
+      } catch {
+        // Fallback to whatever was resolved in memory
+      }
+    }
+
+    const jobs: BackgroundJobRecord[] = [];
+    for (const id of targetIds) {
+      const resolved = byId.get(id);
+      if (resolved) jobs.push(resolved);
+    }
+    return jobs;
+  }
+
+  async cancelJob(workspaceId: string, jobId: string): Promise<BackgroundJobRecord | null> {
+    const job = await this.getJob(workspaceId, jobId);
+    if (!job) return null;
+
+    if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+      return job;
+    }
+
+    this.cancelledIds.add(jobId);
+    if (this.cancelledIds.size > 2000) {
+      const oldest = this.cancelledIds.values().next().value;
+      if (oldest) this.cancelledIds.delete(oldest);
+    }
+    const queueIdx = this.pendingQueue.findIndex((entry) => entry.job.id === jobId);
+    if (queueIdx !== -1) {
+      this.pendingQueue.splice(queueIdx, 1);
+      await this.popPendingFromRedis();
+    }
+
+    job.status = 'cancelled';
+    job.completedAt = new Date().toISOString();
+    job.progress.message = 'Cancelled by user';
+    await this.persistJobState(job);
+    return structuredClone(job);
+  }
+
+  private scheduleNextWorkers() {
+    while (
+      !this.drained &&
+      this.activeWorkers < this.maxConcurrentWorkers &&
+      this.pendingQueue.length > 0
+    ) {
+      const next = this.pendingQueue.shift();
+      if (!next) break;
+      this.activeWorkers++;
+      void this.runEntry(next).finally(() => {
+        this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+        this.totalProcessedJobs++;
+        this.scheduleNextWorkers();
+      });
+    }
+  }
+
+  private async runEntry(entry: InternalQueuedEntry): Promise<void> {
+    const { job, payload } = entry;
+    await this.popPendingFromRedis();
+
+    if (this.cancelledIds.has(job.id) || this.drained) {
+      return;
+    }
+
+    job.status = 'processing';
+    job.startedAt = new Date().toISOString();
+    job.progress.message = 'Worker started';
+    await this.persistJobState(job);
+
+    try {
+      if (job.type === 'bulk_csv_contacts_import') {
+        await this.processBulkContactsJob(job, payload as BulkContactsJobPayload);
+      } else if (job.type === 'bulk_csv_companies_import') {
+        await this.processBulkCompaniesJob(job, payload as BulkCompaniesJobPayload);
+      } else if (job.type === 'outreach_campaign_batch') {
+        await this.processOutreachBatchJob(job, payload as OutreachBatchJobPayload);
+      }
+    } catch (err) {
+      if (!this.cancelledIds.has(job.id)) {
+        job.status = 'failed';
+        job.completedAt = new Date().toISOString();
+        job.error = err instanceof Error ? err.message : 'Background job execution failed.';
+        job.progress.message = job.error;
+        await this.persistJobState(job);
+      }
+    }
+  }
+
+  private async processBulkContactsJob(
+    job: BackgroundJobRecord,
+    payload: BulkContactsJobPayload
+  ): Promise<void> {
+    const validation = validateContactCsvImport(
+      payload.headers,
+      payload.rows,
+      payload.mappings,
+      payload.customFields
+    );
+
+    if (!validation.isValid) {
+      throw new Error(
+        validation.issues[0]?.message || 'CSV schema validation failed for bulk contact import.'
+      );
+    }
+
+    const existingEmails = new Set(
+      (payload.existingEmails || []).map((e) => e.trim().toLowerCase()).filter(Boolean)
+    );
+    const existingPhoneKeys = new Set(
+      (payload.existingPhoneKeys || []).map((p) => p.trim()).filter(Boolean)
+    );
+    const existingCompanies = new Set(
+      (payload.existingCompanyNames || []).map((n) => n.trim().toLowerCase()).filter(Boolean)
+    );
+
+    const importedContacts: NormalizedContactImportOutput[] = [];
+    const autoCompanySet = new Set<string>();
+    const rowErrors: string[] = [];
+    const skipDupes = payload.skipExistingDuplicates !== false;
+    const autoCreate = payload.autoCreateCompanies !== false;
+    const rows = validation.parsedRows;
+    const today = todayISO();
+
+    for (let i = 0; i < rows.length; i += CSV_CHUNK_SIZE) {
+      if (this.cancelledIds.has(job.id) || this.drained) {
+        return;
+      }
+
+      const chunk = rows.slice(i, i + CSV_CHUNK_SIZE);
+      for (const r of chunk) {
+        if (r.rowErrors.length > 0) {
+          rowErrors.push(`Row ${r.rowNumber}: ${r.rowErrors[0]}`);
+          job.progress.failed++;
+          continue;
+        }
+
+        const pk = phoneKey(r.phone);
+        const isDuplicate =
+          (!isPlaceholderEmail(r.email) && existingEmails.has(r.email)) ||
+          (Boolean(pk) && existingPhoneKeys.has(pk));
+
+        if (skipDupes && isDuplicate) {
+          job.progress.skipped++;
+          continue;
+        }
+
+        if (!isPlaceholderEmail(r.email)) existingEmails.add(r.email);
+        if (pk) existingPhoneKeys.add(pk);
+
+        const companyName = r.companyName.trim();
+        if (autoCreate && companyName && !existingCompanies.has(companyName.toLowerCase())) {
+          existingCompanies.add(companyName.toLowerCase());
+          autoCompanySet.add(companyName);
+        }
+
+        importedContacts.push({
+          firstName: r.firstName,
+          lastName: r.lastName,
+          email: r.email,
+          phone: r.phone,
+          jobTitle: r.jobTitle,
+          companyName,
+          lifecycleStage: r.lifecycleStage,
+          leadStatus: 'New',
+          leadScore: 45,
+          source: r.source,
+          tags: ['CSV Import'],
+          notes: r.notes,
+          lastContactedAt: today,
+          customValues: r.customValues,
+        });
+        job.progress.succeeded++;
+      }
+
+      job.progress.processed = Math.min(rows.length, i + chunk.length);
+      job.progress.percent = Math.round((job.progress.processed / rows.length) * 100);
+      job.progress.message = `Processed ${job.progress.processed} of ${rows.length} contacts`;
+      await this.persistJobState(job);
+
+      if (i + CSV_CHUNK_SIZE < rows.length) {
+        await yieldToEventLoop();
+      }
+    }
+
+    job.status = 'completed';
+    job.completedAt = new Date().toISOString();
+    job.progress.percent = 100;
+    job.progress.message = `Prepared ${importedContacts.length} contacts (${job.progress.skipped} duplicates skipped)`;
+    job.result = {
+      kind: 'bulk_csv_contacts_import',
+      importedContacts,
+      autoCompanies: Array.from(autoCompanySet),
+      skippedDuplicates: job.progress.skipped,
+      rowErrors,
+    };
+    await this.persistJobState(job);
+  }
+
+  private async processBulkCompaniesJob(
+    job: BackgroundJobRecord,
+    payload: BulkCompaniesJobPayload
+  ): Promise<void> {
+    const validation = validateCompanyCsvImport(
+      payload.headers,
+      payload.rows,
+      payload.mappings,
+      payload.customFields
+    );
+
+    if (!validation.isValid) {
+      throw new Error(
+        validation.issues[0]?.message || 'CSV schema validation failed for bulk company import.'
+      );
+    }
+
+    const existingNames = new Set(
+      (payload.existingCompanyNames || []).map((n) => n.trim().toLowerCase()).filter(Boolean)
+    );
+    const existingDomains = new Set(
+      (payload.existingDomains || [])
+        .map((d) => d.trim().toLowerCase().replace(/^https?:\/\//i, ''))
+        .filter(Boolean)
+    );
+
+    const importedCompanies: NormalizedCompanyImportOutput[] = [];
+    const rowErrors: string[] = [];
+    const skipDupes = payload.skipExistingDuplicates !== false;
+    const rows = validation.parsedRows;
+
+    for (let i = 0; i < rows.length; i += CSV_CHUNK_SIZE) {
+      if (this.cancelledIds.has(job.id) || this.drained) {
+        return;
+      }
+
+      const chunk = rows.slice(i, i + CSV_CHUNK_SIZE);
+      for (const r of chunk) {
+        if (r.rowErrors.length > 0) {
+          rowErrors.push(`Row ${r.rowNumber}: ${r.rowErrors[0]}`);
+          job.progress.failed++;
+          continue;
+        }
+
+        const normName = r.name.trim().toLowerCase();
+        const normDomain = r.domain.trim().toLowerCase();
+        const isDuplicate =
+          existingNames.has(normName) || (Boolean(normDomain) && existingDomains.has(normDomain));
+
+        if (skipDupes && isDuplicate) {
+          job.progress.skipped++;
+          continue;
+        }
+
+        existingNames.add(normName);
+        if (normDomain) existingDomains.add(normDomain);
+
+        importedCompanies.push({
+          name: r.name,
+          domain: r.domain,
+          industry: r.industry,
+          size: r.size,
+          annualRevenue: r.annualRevenue,
+          phone: r.phone,
+          city: r.city,
+          country: r.country,
+          accountType: r.accountType,
+          notes: r.notes,
+          customValues: r.customValues,
+        });
+        job.progress.succeeded++;
+      }
+
+      job.progress.processed = Math.min(rows.length, i + chunk.length);
+      job.progress.percent = Math.round((job.progress.processed / rows.length) * 100);
+      job.progress.message = `Processed ${job.progress.processed} of ${rows.length} companies`;
+      await this.persistJobState(job);
+
+      if (i + CSV_CHUNK_SIZE < rows.length) {
+        await yieldToEventLoop();
+      }
+    }
+
+    job.status = 'completed';
+    job.completedAt = new Date().toISOString();
+    job.progress.percent = 100;
+    job.progress.message = `Prepared ${importedCompanies.length} companies (${job.progress.skipped} duplicates skipped)`;
+    job.result = {
+      kind: 'bulk_csv_companies_import',
+      importedCompanies,
+      skippedDuplicates: job.progress.skipped,
+      rowErrors,
+    };
+    await this.persistJobState(job);
+  }
+
+  private async processOutreachBatchJob(
+    job: BackgroundJobRecord,
+    payload: OutreachBatchJobPayload
+  ): Promise<void> {
+    const deliveries: RenderedOutreachItem[] = [];
+    const recipients = payload.recipients;
+
+    for (let i = 0; i < recipients.length; i += OUTREACH_CHUNK_SIZE) {
+      if (this.cancelledIds.has(job.id) || this.drained) {
+        return;
+      }
+
+      const chunk = recipients.slice(i, i + OUTREACH_CHUNK_SIZE);
+      for (const r of chunk) {
+        const hasAddress =
+          payload.channel === 'Email'
+            ? Boolean(r.email && r.email.includes('@'))
+            : Boolean((r.phone || '').replace(/\D/g, '').length >= 7);
+
+        if (!hasAddress) {
+          job.progress.skipped++;
+          continue;
+        }
+
+        deliveries.push({
+          contactId: r.contactId,
+          contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+          email: r.email,
+          channel: payload.channel,
+          subject: renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180),
+          body: renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000),
+        });
+        job.progress.succeeded++;
+      }
+
+      job.progress.processed = Math.min(recipients.length, i + chunk.length);
+      job.progress.percent = Math.round((job.progress.processed / recipients.length) * 100);
+      job.progress.message = `Rendered ${job.progress.processed} of ${recipients.length} ${payload.channel} messages`;
+      await this.persistJobState(job);
+
+      if (i + OUTREACH_CHUNK_SIZE < recipients.length) {
+        await yieldToEventLoop();
+      }
+    }
+
+    job.status = 'completed';
+    job.completedAt = new Date().toISOString();
+    job.progress.percent = 100;
+    job.progress.message = `Prepared ${deliveries.length} ${payload.channel} outreach messages`;
+    job.result = {
+      kind: 'outreach_campaign_batch',
+      campaignId: payload.campaignId,
+      campaignName: payload.campaignName,
+      channel: payload.channel,
+      deliveries,
+    };
+    await this.persistJobState(job);
+  }
+
+  async drain(): Promise<void> {
+    this.drained = true;
+    this.pendingQueue.length = 0;
+  }
+}
+
+export function createBackgroundJobProcessor(
+  options: BackgroundJobProcessorOptions = {}
+): BackgroundJobProcessor {
+  return new BackgroundJobProcessor(options);
+}

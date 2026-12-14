@@ -1,0 +1,702 @@
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Download, Plus, Search, Trash2, Upload } from 'lucide-react';
+import type { BulkCompaniesJobPayload } from '../hooks/useBackgroundJobs';
+import { CrmActions } from '../hooks/useCrmData';
+import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
+import {
+  ACCOUNT_TYPES,
+  AccountType,
+  Company,
+  Contact,
+  CurrencyCode,
+  CustomFieldDefinition,
+  Deal,
+  SavedCustomView,
+  TeamMember,
+} from '../types/crm';
+import { convertToBaseCurrency } from '../utils/currency';
+import { downloadCSV, formatCurrency, generateRecordId, todayISO } from '../utils/formatters';
+import { SelectedRecord } from './RecordDetailDrawer';
+import { SavedViewsBar } from './SavedViewsBar';
+import { VirtualizedTable } from './VirtualizedTable';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
+
+const CompaniesCsvModal = lazyWithRetry(() =>
+  import('./CompaniesCsvModal').then((m) => ({ default: m.CompaniesCsvModal }))
+);
+
+interface CompaniesViewProps {
+  companies: Company[];
+  contacts: Contact[];
+  deals: Deal[];
+  customFields?: CustomFieldDefinition[];
+  savedViews?: SavedCustomView[];
+  teamMembers?: TeamMember[];
+  pageLimit?: number;
+  currency: CurrencyCode;
+  actions?: CrmActions;
+  onEnqueueCsvImport?: (payload: BulkCompaniesJobPayload, label: string) => Promise<void>;
+  onSelectRecord: (record: SelectedRecord) => void;
+  onNewCompany: () => void;
+}
+
+export const CompaniesView: React.FC<CompaniesViewProps> = ({
+  companies,
+  contacts,
+  deals,
+  customFields,
+  savedViews = [],
+  teamMembers = [],
+  pageLimit = 200,
+  currency,
+  actions,
+  onEnqueueCsvImport,
+  onSelectRecord,
+  onNewCompany,
+}) => {
+  usePerformanceMonitor('CompaniesView');
+  const [typeFilter, setTypeFilter] = useState<'All' | AccountType>('All');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [importOpen, setImportOpen] = useState(false);
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkTypeDraft, setBulkTypeDraft] = useState<AccountType>('Customer');
+  const [bulkOwnerDraft, setBulkOwnerDraft] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmBulkTrashOpen, setConfirmBulkTrashOpen] = useState(false);
+
+  const [editingCell, setEditingCell] = useState<{
+    id: string;
+    field: 'industry' | 'city';
+  } | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(companies.map((c) => c.id));
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [companies]);
+
+  const ownerSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    teamMembers.forEach((m) => {
+      if (m.name?.trim()) set.add(m.name.trim());
+    });
+    companies.forEach((c) => {
+      if (c.ownerName?.trim()) set.add(c.ownerName.trim());
+    });
+    return Array.from(set).sort();
+  }, [teamMembers, companies]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  const commitInlineEdit = async (company: Company) => {
+    if (!editingCell || editingCell.id !== company.id || !actions) {
+      setEditingCell(null);
+      return;
+    }
+    const { field } = editingCell;
+    const trimmed = editDraft.trim();
+    setEditingCell(null);
+    if (field === 'industry' && trimmed && trimmed !== company.industry) {
+      await actions.updateCompany(company.id, { industry: trimmed });
+    } else if (field === 'city' && trimmed !== company.city) {
+      await actions.updateCompany(company.id, { city: trimmed });
+    }
+  };
+
+  const enriched = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    const statsByCompany = new Map<
+      string,
+      { openPipeline: number; wonRevenue: number; contactCount: number }
+    >();
+
+    for (const d of deals) {
+      if (!d.companyId) continue;
+      let entry = statsByCompany.get(d.companyId);
+      if (!entry) {
+        entry = { openPipeline: 0, wonRevenue: 0, contactCount: 0 };
+        statsByCompany.set(d.companyId, entry);
+      }
+      const { baseAmount } = convertToBaseCurrency(
+        d.value,
+        d.currencyCode,
+        d.exchangeRateSnapshot,
+        currency
+      );
+      if (d.status === 'Open') entry.openPipeline += baseAmount;
+      else if (d.status === 'Won') entry.wonRevenue += baseAmount;
+    }
+    for (const ct of contacts) {
+      if (!ct.companyId) continue;
+      let entry = statsByCompany.get(ct.companyId);
+      if (!entry) {
+        entry = { openPipeline: 0, wonRevenue: 0, contactCount: 0 };
+        statsByCompany.set(ct.companyId, entry);
+      }
+      entry.contactCount += 1;
+    }
+
+    return companies
+      .filter((c) => {
+        if (typeFilter !== 'All' && c.accountType !== typeFilter) return false;
+        if (
+          q &&
+          !`${c.name} ${c.domain} ${c.industry} ${c.city}`.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .map((c) => {
+        const stats = statsByCompany.get(c.id);
+        return {
+          ...c,
+          openPipeline: stats?.openPipeline || 0,
+          wonRevenue: stats?.wonRevenue || 0,
+          contactCount: stats?.contactCount || 0,
+        };
+      });
+  }, [companies, contacts, deals, typeFilter, debouncedQuery, currency]);
+
+  const handleExport = () => {
+    downloadCSV(
+      `veylo-companies-${todayISO()}.csv`,
+      [
+        'Company Name',
+        'Domain',
+        'Account Type',
+        'Industry',
+        'Size',
+        'Annual Revenue',
+        'Open Pipeline',
+        'Won Revenue',
+        'Contacts',
+        'City',
+        'Country',
+      ],
+      enriched.map((c) => [
+        c.name,
+        c.domain,
+        c.accountType,
+        c.industry,
+        c.size,
+        c.annualRevenue,
+        c.openPipeline,
+        c.wonRevenue,
+        c.contactCount,
+        c.city,
+        c.country,
+      ])
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+          {(['All', ...ACCOUNT_TYPES] as const).map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => {
+                setTypeFilter(t);
+                setActiveViewId(null);
+              }}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                typeFilter === t
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t === 'All' ? 'All Accounts' : t}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 sm:flex-initial min-w-[180px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search companies..."
+              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-52"
+            />
+          </div>
+
+          {actions && (
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              data-testid="companies-open-csv-import"
+              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Smart Import CSV</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleExport}
+            className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export CSV</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onNewCompany}
+            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Company</span>
+          </button>
+        </div>
+      </div>
+
+      {actions && (
+        <SavedViewsBar
+          entity="companies"
+          savedViews={savedViews}
+          activeViewId={activeViewId}
+          hasActiveFilters={typeFilter !== 'All' || Boolean(searchQuery.trim())}
+          onSelectView={(view) => {
+            if (!view) {
+              setActiveViewId(null);
+              setTypeFilter('All');
+              setSearchQuery('');
+              setSelectedIds(new Set());
+              return;
+            }
+            setActiveViewId(view.id);
+            setTypeFilter((view.stageFilter as 'All' | AccountType) || 'All');
+            setSearchQuery(view.searchQuery || '');
+            setSelectedIds(new Set());
+          }}
+          onSaveView={async (name) => {
+            const newView: SavedCustomView = {
+              id: generateRecordId('view'),
+              entity: 'companies',
+              name,
+              searchQuery,
+              stageFilter: typeFilter,
+              pinned: true,
+            };
+            const nextViews = [
+              ...savedViews.filter(
+                (v) => !(v.entity === 'companies' && v.name.toLowerCase() === name.toLowerCase())
+              ),
+              newView,
+            ];
+            await actions.updateSavedViews(nextViews);
+            setActiveViewId(newView.id);
+          }}
+          onDeleteView={async (id) => {
+            await actions.updateSavedViews(savedViews.filter((v) => v.id !== id));
+            if (activeViewId === id) setActiveViewId(null);
+          }}
+        />
+      )}
+
+      {actions && selectedIds.size > 0 && (
+        <div
+          data-testid="companies-bulk-action-bar"
+          className="bg-blue-50/90 border border-blue-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-semibold text-blue-900 font-mono tabular-nums">
+              {selectedIds.size} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-xs text-blue-700 hover:underline cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1">
+              <select
+                value={bulkTypeDraft}
+                onChange={(e) => setBulkTypeDraft(e.target.value as AccountType)}
+                aria-label="Bulk account type"
+                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md"
+              >
+                {ACCOUNT_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={async () => {
+                  setBulkBusy(true);
+                  try {
+                    await actions.bulkUpdateCompanies(Array.from(selectedIds), {
+                      accountType: bulkTypeDraft,
+                    });
+                    setSelectedIds(new Set());
+                  } finally {
+                    setBulkBusy(false);
+                  }
+                }}
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                Apply Type
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                list="companies-bulk-owners"
+                value={bulkOwnerDraft}
+                onChange={(e) => setBulkOwnerDraft(e.target.value)}
+                placeholder="Assign owner..."
+                aria-label="Bulk assign company owner"
+                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md w-32"
+              />
+              <datalist id="companies-bulk-owners">
+                {ownerSuggestions.map((owner) => (
+                  <option key={owner} value={owner} />
+                ))}
+              </datalist>
+              <button
+                type="button"
+                disabled={bulkBusy || !bulkOwnerDraft.trim()}
+                onClick={async () => {
+                  setBulkBusy(true);
+                  try {
+                    await actions.bulkUpdateCompanies(Array.from(selectedIds), {
+                      ownerName: bulkOwnerDraft.trim(),
+                    });
+                    setBulkOwnerDraft('');
+                    setSelectedIds(new Set());
+                  } finally {
+                    setBulkBusy(false);
+                  }
+                }}
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                Assign
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setConfirmBulkTrashOpen(true)}
+              className="h-8 px-3 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Move to Trash</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <VirtualizedTable
+          items={enriched}
+          getRowKey={(c) => c.id}
+          estimateSize={60}
+          colSpan={actions ? 8 : 7}
+          resetScrollKey={`${typeFilter}:${debouncedQuery}`}
+          dataTestId="companies-virtualized-table"
+          header={
+            <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+              {actions && (
+                <th className="py-2.5 px-3 w-10">
+                  <input
+                    type="checkbox"
+                    checked={enriched.length > 0 && enriched.every((c) => selectedIds.has(c.id))}
+                    onChange={() => {
+                      if (enriched.length > 0 && enriched.every((c) => selectedIds.has(c.id))) {
+                        setSelectedIds(new Set());
+                      } else {
+                        setSelectedIds(new Set(enriched.map((c) => c.id)));
+                      }
+                    }}
+                    aria-label="Select all companies"
+                    className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  />
+                </th>
+              )}
+              <th className="py-2.5 px-4">Company</th>
+              <th className="py-2.5 px-4">Industry &amp; Size</th>
+              <th className="py-2.5 px-4">Account Type</th>
+              <th className="py-2.5 px-4 text-right">Contacts</th>
+              <th className="py-2.5 px-4 text-right">Open Pipeline</th>
+              <th className="py-2.5 px-4 text-right">Won Revenue</th>
+              <th className="py-2.5 px-4">Location</th>
+            </tr>
+          }
+          emptyState={
+            <>
+              <p className="text-sm font-medium text-slate-900">No companies found</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Create an account record or import a CSV to group contacts and deals.
+              </p>
+              <button
+                type="button"
+                onClick={onNewCompany}
+                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                Add Company
+              </button>
+            </>
+          }
+          renderRow={(c) => (
+            <tr
+              onClick={() => onSelectRecord({ kind: 'company', id: c.id })}
+              className={`h-[60px] hover:bg-slate-50 cursor-pointer ${
+                selectedIds.has(c.id) ? 'bg-blue-50/40' : ''
+              }`}
+            >
+              {actions && (
+                <td className="py-2.5 px-3 w-10" onClick={(e) => e.stopPropagation()}>
+                  <input
+                    type="checkbox"
+                    checked={selectedIds.has(c.id)}
+                    onChange={() => {
+                      setSelectedIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(c.id)) next.delete(c.id);
+                        else next.add(c.id);
+                        return next;
+                      });
+                    }}
+                    aria-label={`Select ${c.name}`}
+                    className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  />
+                </td>
+              )}
+              <td className="py-2.5 px-4">
+                <p className="font-medium text-slate-900">{c.name}</p>
+                <p className="text-xs text-slate-500">{c.domain || 'No domain'}</p>
+              </td>
+              <td className="py-2.5 px-4 text-slate-600" onClick={(e) => e.stopPropagation()}>
+                {actions && editingCell?.id === c.id && editingCell.field === 'industry' ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    onBlur={() => commitInlineEdit(c)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void commitInlineEdit(c);
+                      if (e.key === 'Escape') setEditingCell(null);
+                    }}
+                    className="h-7 px-2 text-xs bg-white border border-blue-500 rounded w-32 focus:outline-none"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!actions) return;
+                      setEditingCell({ id: c.id, field: 'industry' });
+                      setEditDraft(c.industry);
+                    }}
+                    title="Click to edit industry inline"
+                    className="hover:text-blue-700 hover:underline cursor-text"
+                  >
+                    {c.industry}
+                  </button>
+                )}
+                <span className="text-slate-300 mx-1.5" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-xs text-slate-500">{c.size}</span>
+              </td>
+              <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
+                {actions ? (
+                  <select
+                    value={c.accountType}
+                    onChange={(e) =>
+                      actions.updateCompany(c.id, {
+                        accountType: e.target.value as AccountType,
+                      })
+                    }
+                    aria-label={`Account type for ${c.name}`}
+                    className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                  >
+                    {ACCOUNT_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span
+                    className={
+                      c.accountType === 'Customer'
+                        ? 'text-emerald-700 font-medium'
+                        : c.accountType === 'Partner'
+                          ? 'text-blue-700 font-medium'
+                          : 'text-slate-700'
+                    }
+                  >
+                    {c.accountType}
+                  </span>
+                )}
+              </td>
+              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                {c.contactCount}
+              </td>
+              <td className="py-2.5 px-4 text-right font-mono tabular-nums font-medium text-slate-900">
+                {formatCurrency(c.openPipeline, currency)}
+              </td>
+              <td className="py-2.5 px-4 text-right font-mono tabular-nums text-emerald-700 font-medium">
+                {formatCurrency(c.wonRevenue, currency)}
+              </td>
+              <td
+                className="py-2.5 px-4 text-xs text-slate-500"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {actions && editingCell?.id === c.id && editingCell.field === 'city' ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    onBlur={() => commitInlineEdit(c)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void commitInlineEdit(c);
+                      if (e.key === 'Escape') setEditingCell(null);
+                    }}
+                    className="h-7 px-2 text-xs bg-white border border-blue-500 rounded w-28 focus:outline-none"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!actions) return;
+                      setEditingCell({ id: c.id, field: 'city' });
+                      setEditDraft(c.city);
+                    }}
+                    title="Click to edit city inline"
+                    className="hover:text-blue-700 hover:underline cursor-text"
+                  >
+                    {[c.city, c.country].filter(Boolean).join(', ') || 'Add city...'}
+                  </button>
+                )}
+              </td>
+            </tr>
+          )}
+        />
+
+        {(enriched.length > 0 || companies.length >= pageLimit) && (
+          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <span className="font-mono tabular-nums">
+              {enriched.length} {enriched.length === 1 ? 'company' : 'companies'} (virtualized viewport)
+            </span>
+            {actions && companies.length >= pageLimit && (
+              <button
+                type="button"
+                onClick={() => actions.loadMoreCollection('companies')}
+                className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium text-blue-700 cursor-pointer"
+              >
+                Load next 200 from cloud
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <Suspense fallback={null}>
+        {importOpen && actions && (
+          <CompaniesCsvModal
+            companies={companies}
+            customFields={customFields}
+            currency={currency}
+            actions={actions}
+            onEnqueueBackgroundImport={onEnqueueCsvImport}
+            onClose={() => setImportOpen(false)}
+          />
+        )}
+      </Suspense>
+
+      {actions && confirmBulkTrashOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/45"
+            onClick={() => setConfirmBulkTrashOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 font-display">
+                Move <span className="font-mono tabular-nums">{selectedIds.size}</span>{' '}
+                {selectedIds.size === 1 ? 'Company' : 'Companies'} to Trash?
+              </h3>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600">
+              Selected companies will be moved to the 30-day Recycle Bin in Settings, where they can
+              be restored at any time before auto-purge.
+            </div>
+            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmBulkTrashOpen(false)}
+                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={async () => {
+                  setBulkBusy(true);
+                  try {
+                    await actions.bulkMoveToTrash('company', Array.from(selectedIds));
+                    setSelectedIds(new Set());
+                    setConfirmBulkTrashOpen(false);
+                  } finally {
+                    setBulkBusy(false);
+                  }
+                }}
+                className="h-8 px-3.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 rounded-lg cursor-pointer"
+              >
+                Move to Trash
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

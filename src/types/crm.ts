@@ -1,0 +1,906 @@
+import type { ExchangeRateSnapshot } from '../utils/currency';
+
+export type CurrencyCode = string;
+export type { ExchangeRateSnapshot };
+export type InterfaceMode = 'simple' | 'complete';
+
+export type CompanySize = '1-10' | '11-50' | '51-200' | '201-500' | '500+';
+export type AccountType = 'Prospect' | 'Customer' | 'Partner' | 'Former';
+
+export type LifecycleStage =
+  | 'Subscriber'
+  | 'Lead'
+  | 'MQL'
+  | 'SQL'
+  | 'Opportunity'
+  | 'Customer';
+
+export type LeadStatus =
+  | 'New'
+  | 'Attempted'
+  | 'Connected'
+  | 'Qualified'
+  | 'Unqualified';
+
+export type LeadSource =
+  | 'Inbound Form'
+  | 'Referral'
+  | 'Outbound'
+  | 'Organic Search'
+  | 'Social'
+  | 'Partner'
+  | 'Event';
+
+export type DealStage = string;
+
+export interface PipelineStageConfig {
+  id: string;
+  stage: string;
+  defaultProbability: number;
+  kind: 'open' | 'won' | 'lost';
+}
+
+export interface PipelineDefinition {
+  id: string;
+  name: string;
+  stages: PipelineStageConfig[];
+}
+
+export type CustomFieldEntity = 'contact' | 'company' | 'deal';
+export type CustomFieldType =
+  | 'text'
+  | 'number'
+  | 'currency'
+  | 'date'
+  | 'select'
+  | 'email'
+  | 'phone';
+
+export interface CustomFieldDefinition {
+  id: string;
+  entity: CustomFieldEntity;
+  label: string;
+  type: CustomFieldType;
+  options: string[];
+}
+
+export interface ServiceCatalogItem {
+  id: string;
+  description: string;
+  unitPrice: number;
+  defaultTaxRate?: number;
+  sku?: string;
+}
+
+export interface SavedCustomView {
+  id: string;
+  entity: 'contacts' | 'companies' | 'deals';
+  name: string;
+  searchQuery: string;
+  stageFilter: string;
+  tagFilter?: string;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  pinned: boolean;
+}
+
+export interface CrmFileLink {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  provider: StorageProviderId | 'demo-vault';
+  externalId: string;
+  uploadedAt: string;
+  linkedEntityType?: 'contact' | 'company' | 'deal' | 'workspace';
+  linkedEntityId?: string;
+  linkedEntityName?: string;
+}
+
+export type DashboardWidgetId =
+  | 'kpis'
+  | 'funnel'
+  | 'actions'
+  | 'lifecycle'
+  | 'sources'
+  | 'recentDeals'
+  | 'recentActivity';
+
+export const DEFAULT_DASHBOARD_LAYOUT: DashboardWidgetId[] = [
+  'kpis',
+  'funnel',
+  'actions',
+  'lifecycle',
+  'sources',
+  'recentDeals',
+  'recentActivity',
+];
+
+export type DealStatus = 'Open' | 'Won' | 'Lost';
+export type PriorityLevel = 'Low' | 'Medium' | 'High';
+
+export type ActivityType =
+  | 'Task'
+  | 'Call'
+  | 'Email'
+  | 'Meeting'
+  | 'Note'
+  | 'SMS'
+  | 'WhatsApp';
+export type ActivityStatus = 'Open' | 'Completed';
+
+export type CampaignKind =
+  | 'Email Template'
+  | 'Sequence'
+  | 'Lead Form'
+  | 'WhatsApp Template'
+  | 'SMS Template';
+export type CampaignStatus = 'Draft' | 'Active' | 'Paused';
+
+export type QuoteKind = 'Quote' | 'Invoice';
+export type QuoteStatus = 'Draft' | 'Sent' | 'Accepted' | 'Paid' | 'Overdue';
+
+export type AutomationTrigger =
+  | 'deal_stage_changed'
+  | 'lead_form_submitted'
+  | 'quote_paid'
+  | 'quote_accepted'
+  | 'deal_won'
+  | 'contact_created';
+
+export type AutomationActionType =
+  | 'create_task'
+  | 'send_template'
+  | 'bump_lead_score'
+  | 'create_invoice'
+  | 'mark_deal_won';
+
+export type FormFieldType =
+  | 'full_name'
+  | 'work_email'
+  | 'phone'
+  | 'company_name'
+  | 'dropdown'
+  | 'textarea'
+  | 'checkbox';
+
+export interface FormFieldConfig {
+  id: string;
+  type: FormFieldType;
+  label: string;
+  placeholder: string;
+  required: boolean;
+  options?: string[];
+  mappedCustomFieldId?: string;
+}
+
+export interface LeadFormBranding {
+  brandColor: string;
+  logoUrl?: string;
+  title: string;
+  subtitle: string;
+  buttonText: string;
+  thankYouMessage: string;
+}
+
+export interface LeadFormConfig {
+  branding: LeadFormBranding;
+  fields: FormFieldConfig[];
+}
+
+export interface PublicFormDoc {
+  workspaceId: string;
+  formId: string;
+  title: string;
+  subtitle: string;
+  brandColor: string;
+  logoUrl?: string;
+  buttonText: string;
+  thankYouMessage: string;
+  fields: FormFieldConfig[];
+  active: boolean;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+export interface InboundLeadQueueItem {
+  id: string;
+  workspaceId: string;
+  formId: string;
+  formName: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  companyName: string;
+  message: string;
+  fields: Record<string, string | boolean>;
+  status: 'pending' | 'processed' | 'failed';
+  createdAt: Date;
+}
+
+export type BookingProvider = 'calcom' | 'google_calendar' | 'calendly' | 'custom';
+
+export type WebhookEventType =
+  | 'contact.created'
+  | 'deal.stage_changed'
+  | 'deal.won'
+  | 'quote.created';
+
+export const WEBHOOK_EVENT_TYPES: WebhookEventType[] = [
+  'contact.created',
+  'deal.stage_changed',
+  'deal.won',
+  'quote.created',
+];
+
+export interface OutboundWebhookConfig {
+  id: string;
+  ownerId: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  events: WebhookEventType[];
+  signingSecret?: string;
+  lastStatus?: number | null;
+  lastTriggeredAt?: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface WebhookDeliveryLog {
+  id: string;
+  webhookId: string;
+  webhookName: string;
+  event: WebhookEventType | 'webhook.test';
+  url: string;
+  statusCode: number;
+  ok: boolean;
+  latencyMs: number;
+  responsePreview: string;
+  createdAt: Date;
+}
+
+export interface StaleDealItem {
+  deal: Deal;
+  daysInactive: number;
+  lastTouchedAt: Date;
+}
+
+export type TeamRole = 'Owner' | 'Manager' | 'Sales Rep';
+export type SystemRole = 'master_admin' | 'admin_staff' | 'company_admin' | 'company_staff';
+export type PlatformOperatorRole = 'master_admin' | 'admin_staff';
+
+export type StorageProviderId =
+  | 'google-drive'
+  | 'onedrive'
+  | 'dropbox'
+  | 'local-folder';
+
+export type EmailProviderId = 'gmail' | 'outlook' | 'smtp';
+
+export type SyncStatus =
+  | 'idle'
+  | 'syncing'
+  | 'saved'
+  | 'offline-queued'
+  | 'needs-reconnect'
+  | 'error';
+
+export type WorkspacePlanId =
+  | 'unactivated'
+  | 'starter'
+  | 'team'
+  | 'growth'
+  | 'enterprise'
+  | 'custom';
+
+export type WorkspaceLicenseStatus =
+  | 'unactivated'
+  | 'active'
+  | 'expired'
+  | 'suspended'
+  | 'refunded';
+
+export type WorkspaceTeamSizeBand = 'just-me' | '2-5' | '6-15' | '15+';
+
+export interface CompanyLicense {
+  id: string;
+  companyId: string;
+  companyName: string;
+  ownerEmail: string;
+  licenseKey?: string;
+  plan: 'free' | 'pro' | 'starter' | 'team' | 'growth' | 'enterprise' | 'custom';
+  status: 'active' | 'suspended';
+  seatsLimit: number;
+  notes: string;
+  redeemedByWorkspaceId?: string;
+  redeemedAt?: Date | null;
+  durationDays?: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface TenantRegistryRecord {
+  id: string;
+  companyId: string;
+  companyName: string;
+  ownerUid: string;
+  ownerEmail: string;
+  ownerName: string;
+  storageProvider: StorageProviderId;
+  status: 'active' | 'suspended';
+  userCount: number;
+  lastActiveAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface SystemAnnouncement {
+  id: string;
+  title: string;
+  message: string;
+  severity: 'info' | 'warning';
+  active: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type NavSection =
+  | 'dashboard'
+  | 'pipeline'
+  | 'contacts'
+  | 'companies'
+  | 'activities'
+  | 'quotes'
+  | 'campaigns'
+  | 'scheduler'
+  | 'files'
+  | 'reports'
+  | 'billing'
+  | 'settings';
+
+export const CURRENCIES: CurrencyCode[] = [
+  'USD',
+  'EUR',
+  'GBP',
+  'INR',
+  'JPY',
+  'KWD',
+  'AED',
+  'SAR',
+  'SGD',
+  'AUD',
+  'CAD',
+  'CHF',
+  'CNY',
+];
+export const COMPANY_SIZES: CompanySize[] = ['1-10', '11-50', '51-200', '201-500', '500+'];
+export const ACCOUNT_TYPES: AccountType[] = ['Prospect', 'Customer', 'Partner', 'Former'];
+export const LIFECYCLE_STAGES: LifecycleStage[] = [
+  'Subscriber',
+  'Lead',
+  'MQL',
+  'SQL',
+  'Opportunity',
+  'Customer',
+];
+export const LEAD_STATUSES: LeadStatus[] = [
+  'New',
+  'Attempted',
+  'Connected',
+  'Qualified',
+  'Unqualified',
+];
+export const LEAD_SOURCES: LeadSource[] = [
+  'Inbound Form',
+  'Referral',
+  'Outbound',
+  'Organic Search',
+  'Social',
+  'Partner',
+  'Event',
+];
+
+export const DEFAULT_PIPELINE_STAGES: PipelineStageConfig[] = [
+  { id: 'stg_discovery', stage: 'Discovery', defaultProbability: 15, kind: 'open' },
+  { id: 'stg_qualified', stage: 'Qualified', defaultProbability: 35, kind: 'open' },
+  { id: 'stg_proposal', stage: 'Proposal', defaultProbability: 60, kind: 'open' },
+  { id: 'stg_negotiation', stage: 'Negotiation', defaultProbability: 80, kind: 'open' },
+  { id: 'stg_won', stage: 'Closed Won', defaultProbability: 100, kind: 'won' },
+  { id: 'stg_lost', stage: 'Closed Lost', defaultProbability: 0, kind: 'lost' },
+];
+
+export const DEFAULT_ONBOARDING_STAGES: PipelineStageConfig[] = [
+  { id: 'onb_kickoff', stage: 'Kickoff Scheduled', defaultProbability: 40, kind: 'open' },
+  { id: 'onb_setup', stage: 'Workspace Setup', defaultProbability: 70, kind: 'open' },
+  { id: 'onb_training', stage: 'Team Training', defaultProbability: 90, kind: 'open' },
+  { id: 'onb_live', stage: 'Live & Active', defaultProbability: 100, kind: 'won' },
+  { id: 'onb_paused', stage: 'On Hold', defaultProbability: 0, kind: 'lost' },
+];
+
+export const DEFAULT_PIPELINES: PipelineDefinition[] = [
+  {
+    id: 'pipe_sales',
+    name: 'New Sales',
+    stages: DEFAULT_PIPELINE_STAGES,
+  },
+  {
+    id: 'pipe_onboarding',
+    name: 'Client Onboarding',
+    stages: DEFAULT_ONBOARDING_STAGES,
+  },
+];
+
+export const DEFAULT_CUSTOM_FIELDS: CustomFieldDefinition[] = [
+  {
+    id: 'cf_contract_term',
+    entity: 'deal',
+    label: 'Billing Cycle',
+    type: 'select',
+    options: ['Monthly', 'Quarterly', 'Annual'],
+  },
+  {
+    id: 'cf_budget_tier',
+    entity: 'contact',
+    label: 'Preferred Contact Channel',
+    type: 'select',
+    options: ['Email', 'Phone', 'WhatsApp', 'SMS'],
+  },
+];
+
+export const DEFAULT_SERVICE_CATALOG: ServiceCatalogItem[] = [
+  { id: 'cat_1', description: 'Discovery & Strategy Workshop', unitPrice: 1200, defaultTaxRate: 0, sku: 'STRAT-01' },
+  { id: 'cat_2', description: 'Custom Website Design & Launch', unitPrice: 3500, defaultTaxRate: 0, sku: 'WEB-01' },
+  { id: 'cat_3', description: 'Monthly SEO & Growth Retainer', unitPrice: 950, defaultTaxRate: 0, sku: 'RET-01' },
+  { id: 'cat_4', description: 'Priority Support & Maintenance', unitPrice: 350, defaultTaxRate: 0, sku: 'SUP-01' },
+];
+
+export const DEAL_STAGES = DEFAULT_PIPELINE_STAGES;
+
+export const PRIORITIES: PriorityLevel[] = ['Low', 'Medium', 'High'];
+export const ACTIVITY_TYPES: ActivityType[] = [
+  'Task',
+  'Call',
+  'Email',
+  'Meeting',
+  'Note',
+  'WhatsApp',
+  'SMS',
+];
+export const CAMPAIGN_KINDS: CampaignKind[] = [
+  'Email Template',
+  'WhatsApp Template',
+  'SMS Template',
+  'Sequence',
+  'Lead Form',
+];
+export const CAMPAIGN_STATUSES: CampaignStatus[] = ['Draft', 'Active', 'Paused'];
+export const QUOTE_STATUSES: QuoteStatus[] = ['Draft', 'Sent', 'Accepted', 'Paid', 'Overdue'];
+export const TEAM_ROLES: TeamRole[] = ['Owner', 'Manager', 'Sales Rep'];
+
+export const FIELD_LIMITS = {
+  workspaceName: 120,
+  industry: 80,
+  ownerName: 120,
+  companyName: 160,
+  domain: 160,
+  phone: 40,
+  cityCountry: 80,
+  firstName: 80,
+  lastName: 80,
+  email: 200,
+  jobTitle: 120,
+  title: 160,
+  subject: 180,
+  campaignSubject: 200,
+  notes: 2000,
+  activityBody: 3000,
+  campaignBody: 4000,
+  outcome: 160,
+  lostReason: 240,
+  tag: 40,
+  maxTags: 10,
+} as const;
+
+export interface Workspace {
+  id: string;
+  ownerId: string;
+  ownerEmail: string;
+  ownerName: string;
+  name: string;
+  industry: string;
+  currency: CurrencyCode;
+  baseCurrency?: CurrencyCode;
+  monthlyGoal: number;
+  interfaceMode: InterfaceMode;
+  customStages: PipelineStageConfig[];
+  pipelines: PipelineDefinition[];
+  customFields: CustomFieldDefinition[];
+  serviceCatalog?: ServiceCatalogItem[];
+  savedViews?: SavedCustomView[];
+  fileLinks?: CrmFileLink[];
+  dashboardLayout: DashboardWidgetId[];
+  seeded: boolean;
+  ownerUid?: string;
+  companyId?: string;
+  defaultCountryCode?: string;
+  onboardingCompleted?: boolean;
+  onboardingSetupCompleted?: boolean;
+  teamSizeBand?: WorkspaceTeamSizeBand;
+  storageProvider?: StorageProviderId;
+  staffVisibilityMode?: 'all' | 'assigned';
+  suspended?: boolean;
+  plan?: WorkspacePlanId;
+  licenseStatus?: WorkspaceLicenseStatus;
+  baseSeats?: number;
+  extraSeats?: number;
+  licenseExpiresAt?: Date | null;
+  activatedAt?: Date | null;
+  lastPaymentId?: string;
+  dodoSubscriptionId?: string;
+  activatedLicenseKey?: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface WorkspaceMember {
+  id: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  workspaceId: string;
+  companyId: string;
+  role: 'company_admin' | 'company_staff';
+  status: 'active' | 'suspended' | 'revoked';
+  seatAccessState?: 'active' | 'seat_locked';
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface StaffInvite {
+  id: string;
+  code: string;
+  email: string;
+  companyId: string;
+  systemRole: 'company_staff';
+  status: 'pending' | 'accepted' | 'revoked';
+  invitedByUid: string;
+  invitedByEmail: string;
+  expiresAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface PlatformAdminInvite {
+  id: string;
+  code: string;
+  email: string;
+  role: 'admin_staff';
+  status: 'pending' | 'accepted' | 'revoked';
+  invitedByUid: string;
+  invitedByEmail: string;
+  acceptedByUid?: string;
+  expiresAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface PlatformAdminMember {
+  id: string;
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'admin_staff';
+  status: 'active' | 'suspended';
+  inviteCode: string;
+  invitedByUid: string;
+  invitedByEmail: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface PaymentRecord {
+  id: string;
+  workspaceId: string;
+  companyId: string;
+  paymentId: string;
+  kind: 'plan' | 'extra_seats' | 'license' | 'refund';
+  tier: string;
+  planName: string;
+  amountCents: number;
+  currency: string;
+  extraSeatsGranted: number;
+  status: 'succeeded' | 'refunded' | 'failed';
+  createdAt: Date;
+}
+
+export interface Company {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  name: string;
+  domain: string;
+  industry: string;
+  size: CompanySize;
+  annualRevenue: number;
+  phone: string;
+  city: string;
+  country: string;
+  accountType: AccountType;
+  notes: string;
+  customValues: Record<string, string>;
+  deletedAt?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface Contact {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  firstName: string;
+  lastName: string;
+  email: string;
+  phone: string;
+  jobTitle: string;
+  companyId: string;
+  companyName: string;
+  lifecycleStage: LifecycleStage;
+  leadStatus: LeadStatus;
+  leadScore: number;
+  source: LeadSource;
+  tags: string[];
+  notes: string;
+  lastContactedAt: string;
+  customValues: Record<string, string>;
+  deletedAt?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface Deal {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  pipelineId: string;
+  title: string;
+  companyId: string;
+  companyName: string;
+  contactId: string;
+  contactName: string;
+  value: number;
+  currencyCode?: CurrencyCode;
+  exchangeRateSnapshot?: ExchangeRateSnapshot;
+  stage: DealStage;
+  probability: number;
+  status: DealStatus;
+  priority: PriorityLevel;
+  expectedCloseDate: string;
+  source: LeadSource;
+  lostReason: string;
+  notes: string;
+  customValues: Record<string, string>;
+  deletedAt?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface Activity {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  type: ActivityType;
+  subject: string;
+  body: string;
+  status: ActivityStatus;
+  priority: PriorityLevel;
+  dueDate: string;
+  outcome: string;
+  contactId: string;
+  contactName: string;
+  companyId: string;
+  companyName: string;
+  dealId: string;
+  dealTitle: string;
+  deletedAt?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface Campaign {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  kind: CampaignKind;
+  name: string;
+  subject: string;
+  body: string;
+  status: CampaignStatus;
+  sentCount: number;
+  replyCount: number;
+  conversionCount: number;
+  mappedCustomFieldIds: string[];
+  formConfig?: LeadFormConfig;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface QuoteLineItem {
+  id: string;
+  description: string;
+  quantity: number;
+  unitPrice: number;
+}
+
+export interface Quote {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  number: string;
+  kind: QuoteKind;
+  title: string;
+  dealId: string;
+  dealTitle: string;
+  companyId: string;
+  companyName: string;
+  contactId: string;
+  contactName: string;
+  status: QuoteStatus;
+  issueDate: string;
+  dueDate: string;
+  taxRate: number;
+  discount: number;
+  items: QuoteLineItem[];
+  total: number;
+  currencyCode?: CurrencyCode;
+  exchangeRateSnapshot?: ExchangeRateSnapshot;
+  notes: string;
+  deletedAt?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface AutomationRule {
+  id: string;
+  ownerId: string;
+  name: string;
+  enabled: boolean;
+  trigger: AutomationTrigger;
+  triggerValue: string;
+  actionType: AutomationActionType;
+  actionParam: string;
+  runCount: number;
+  lastRunAt?: Date | string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface BookingLink {
+  id: string;
+  ownerId: string;
+  slug: string;
+  title: string;
+  durationMinutes: number;
+  locationOrUrl: string;
+  provider?: BookingProvider;
+  externalUrl?: string;
+  ownerName?: string;
+  availableDays: string[];
+  startHour: number;
+  endHour: number;
+  active: boolean;
+  bookingsCount: number;
+  customFieldIds: string[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface TeamMember {
+  id: string;
+  ownerId: string;
+  name: string;
+  email: string;
+  role: TeamRole;
+  systemRole?: 'company_admin' | 'company_staff';
+  companyId?: string;
+  monthlyQuota: number;
+  active: boolean;
+  expiresAt?: Date | null;
+  revokedAt?: Date | null;
+  seatAccessState?: 'active' | 'seat_locked';
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type AuditLogAction =
+  | 'USER_SIGNED_UP'
+  | 'USER_LOGGED_IN'
+  | 'WORKSPACE_CREATED'
+  | 'DEAL_DELETED'
+  | 'CONTACT_DELETED'
+  | 'COMPANY_DELETED'
+  | 'ACTIVITY_DELETED'
+  | 'QUOTE_DELETED'
+  | 'RECORD_RESTORED'
+  | 'RECORD_PURGED'
+  | 'CONTACTS_EXPORTED'
+  | 'BACKUP_EXPORTED'
+  | 'BACKUP_RESTORED'
+  | 'BULK_CONTACTS_IMPORTED'
+  | 'BULK_COMPANIES_IMPORTED'
+  | 'CONTACTS_MERGED'
+  | 'PLAN_REFUNDED'
+  | 'TEAM_MEMBER_INVITED'
+  | 'TEAM_MEMBER_REVOKED'
+  | 'TEAM_MEMBER_REMOVED'
+  | 'PASS_ACTIVATED'
+  | 'PASS_EXPIRED'
+  | 'BYOS_UPDATED'
+  | 'BYOK_UPDATED'
+  | 'SETTINGS_UPDATED'
+  | 'MASTER_PLAN_GRANTED'
+  | 'MASTER_PLAN_EXTENDED'
+  | 'MASTER_PLAN_SUSPENDED'
+  | 'MASTER_ACCOUNT_SUSPENDED'
+  | 'MASTER_ACCOUNT_REACTIVATED'
+  | 'OWNERSHIP_TRANSFERRED';
+
+export type AuditLogEntityType =
+  | 'account'
+  | 'deal'
+  | 'contact'
+  | 'company'
+  | 'activity'
+  | 'quote'
+  | 'workspace'
+  | 'backup'
+  | 'team'
+  | 'billing'
+  | 'settings';
+
+export interface AuditLogEntry {
+  id: string;
+  ownerId: string;
+  actorEmail: string;
+  actorName: string;
+  action: AuditLogAction;
+  entityType: AuditLogEntityType;
+  entityId: string;
+  entityName: string;
+  metadata: Record<string, string | number | boolean>;
+  createdAt: Date;
+}
+
+export interface WorkspaceBackupSnapshot {
+  schemaVersion: 1;
+  exportedAt: string;
+  workspace: {
+    name: string;
+    industry: string;
+    currency: CurrencyCode;
+    baseCurrency?: CurrencyCode;
+    monthlyGoal: number;
+    interfaceMode: InterfaceMode;
+    customStages: PipelineStageConfig[];
+    pipelines: PipelineDefinition[];
+    customFields: CustomFieldDefinition[];
+    serviceCatalog?: ServiceCatalogItem[];
+    savedViews?: SavedCustomView[];
+    fileLinks?: CrmFileLink[];
+    dashboardLayout: DashboardWidgetId[];
+    defaultCountryCode?: string;
+    onboardingCompleted?: boolean;
+    storageProvider?: StorageProviderId;
+    staffVisibilityMode?: 'all' | 'assigned';
+  };
+  companies: Array<Omit<Company, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
+  contacts: Array<Omit<Contact, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
+  deals: Array<Omit<Deal, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
+  activities: Array<Omit<Activity, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
+  campaigns: Array<Omit<Campaign, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
+  quotes: Array<Omit<Quote, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
+  automations: Array<Omit<AutomationRule, 'ownerId' | 'createdAt' | 'updatedAt'>>;
+  bookingLinks: Array<Omit<BookingLink, 'ownerId' | 'createdAt' | 'updatedAt'>>;
+  teamMembers: Array<Omit<TeamMember, 'ownerId' | 'createdAt' | 'updatedAt'>>;
+}
+

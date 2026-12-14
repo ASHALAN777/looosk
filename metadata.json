@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel CRM",
+  "description": "Revenue CRM for small and micro businesses combining pipeline management, contact intelligence, deal forecasting, activity timelines, and outreach automation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

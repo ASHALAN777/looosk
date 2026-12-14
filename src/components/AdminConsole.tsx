@@ -1,0 +1,3544 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  User,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut as firebaseSignOut,
+} from 'firebase/auth';
+import {
+  Timestamp,
+  addDoc,
+  collection,
+  collectionGroup,
+  deleteDoc,
+  doc,
+  getCountFromServer,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  AlertTriangle,
+  Check,
+  ChevronRight,
+  Copy,
+  KeyRound,
+  Lock,
+  LogOut,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  canInviteOrDeletePlatformAdmins,
+  canOperateMasterConsole,
+  isMasterAdminContext,
+  isMasterAdminSession,
+} from '../lib/adminConfig';
+import { BillingTierId, getClientPlanCatalog } from '../lib/billingPlans';
+import {
+  MasterDirectorySummary,
+  MasterPlanActionPayload,
+  MasterPlanActionResult,
+  MasterPlanActionType,
+  MasterUserDirectoryRow,
+} from '../lib/masterAdminUsers';
+import {
+  PurgeSeededSummary,
+  SEEDED_CRM_SUBCOLLECTIONS,
+  createEmptyPurgeSummary,
+  isDemoVaultFileLink,
+  isSeededRecord,
+} from '../lib/seededCleanup';
+import {
+  ChunkSample,
+  MemorySample,
+  PerformanceMetricEntry,
+  clearPerformanceSnapshots,
+  getPerformanceSnapshots,
+  sampleLoadedChunks,
+  sampleMemoryUsage,
+  subscribePerformanceSnapshots,
+  usePerformanceMonitor,
+} from '../hooks/usePerformanceMonitor';
+import {
+  OperationType,
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  isFirebaseConfigured,
+} from '../lib/firebase';
+import {
+  AuditLogEntry,
+  CompanyLicense,
+  CurrencyCode,
+  PlatformAdminInvite,
+  PlatformAdminMember,
+  PlatformOperatorRole,
+  SystemAnnouncement,
+  Workspace,
+} from '../types/crm';
+import { formatCurrency, formatShortDate } from '../utils/formatters';
+import { VirtualizedTable } from './VirtualizedTable';
+
+type AdminTab =
+  | 'users'
+  | 'accounts'
+  | 'licenses'
+  | 'announcements'
+  | 'activity'
+  | 'team'
+  | 'performance';
+type ActivityCategory = 'all' | 'auth' | 'exports' | 'imports' | 'deletions';
+type UserStatusFilter =
+  | 'all'
+  | 'active'
+  | 'expiring_7d'
+  | 'expiring_30d'
+  | 'expired'
+  | 'suspended'
+  | 'refunded'
+  | 'auth_disabled';
+
+interface WorkspaceInspectorStats {
+  companies: number;
+  contacts: number;
+  deals: number;
+  quotes: number;
+  activities: number;
+}
+
+interface TwoFactorSetupInfo {
+  configured: boolean;
+  fallbackAllowed: boolean;
+  hasSessionSecret?: boolean;
+  suggestedSecret?: string;
+  otpauthUri?: string;
+  qrDataUrl?: string;
+}
+
+interface PendingPlanModalState {
+  user: MasterUserDirectoryRow;
+  targetWorkspaceId: string;
+  action: MasterPlanActionType;
+  label: string;
+  payload: MasterPlanActionPayload;
+}
+
+function toDate(val: unknown): Date {
+  if (val instanceof Timestamp) return val.toDate();
+  if (
+    val &&
+    typeof val === 'object' &&
+    'toDate' in val &&
+    typeof (val as { toDate: () => Date }).toDate === 'function'
+  ) {
+    return (val as { toDate: () => Date }).toDate();
+  }
+  return new Date();
+}
+
+function getActionDisplay(action: string): {
+  label: string;
+  category: Exclude<ActivityCategory, 'all'>;
+  toneClass: string;
+} {
+  switch (action) {
+    case 'USER_SIGNED_UP':
+      return { label: 'Account Signup', category: 'auth', toneClass: 'text-emerald-700 font-medium' };
+    case 'WORKSPACE_CREATED':
+      return { label: 'Workspace Created', category: 'auth', toneClass: 'text-blue-700 font-medium' };
+    case 'USER_LOGGED_IN':
+      return { label: 'User Login', category: 'auth', toneClass: 'text-slate-700 font-medium' };
+    case 'DEAL_DELETED':
+      return { label: 'Deal Deleted', category: 'deletions', toneClass: 'text-red-700 font-medium' };
+    case 'CONTACT_DELETED':
+      return { label: 'Contact Deleted', category: 'deletions', toneClass: 'text-red-700 font-medium' };
+    case 'COMPANY_DELETED':
+      return { label: 'Company Deleted', category: 'deletions', toneClass: 'text-red-700 font-medium' };
+    case 'CONTACTS_EXPORTED':
+      return { label: 'Contacts Exported', category: 'exports', toneClass: 'text-blue-700 font-medium' };
+    case 'BACKUP_EXPORTED':
+      return { label: 'Backup Exported', category: 'exports', toneClass: 'text-emerald-700 font-medium' };
+    case 'BACKUP_RESTORED':
+      return { label: 'Backup Restored', category: 'exports', toneClass: 'text-amber-700 font-medium' };
+    case 'BULK_CONTACTS_IMPORTED':
+      return { label: 'Contacts Imported', category: 'imports', toneClass: 'text-indigo-700 font-medium' };
+    case 'BULK_COMPANIES_IMPORTED':
+      return { label: 'Companies Imported', category: 'imports', toneClass: 'text-indigo-700 font-medium' };
+    case 'CONTACTS_MERGED':
+      return { label: 'Contacts Merged', category: 'imports', toneClass: 'text-slate-800 font-medium' };
+    default:
+      return {
+        label: action.replace(/_/g, ' '),
+        category: 'auth',
+        toneClass: 'text-slate-700 font-medium',
+      };
+  }
+}
+
+function getNormalizedPath(): string {
+  if (typeof window === 'undefined') return '/';
+  return window.location.pathname.replace(/\/+$/, '') || '/';
+}
+
+const PlainNotFound: React.FC = () => (
+  <div
+    data-testid="master-strict-404"
+    className="min-h-screen w-full bg-white text-slate-900 flex items-center justify-center p-6"
+  >
+    <div className="text-center space-y-1">
+      <h1 className="text-4xl font-bold font-mono tracking-tight">404</h1>
+      <p className="text-sm text-slate-600">Not Found</p>
+    </div>
+  </div>
+);
+
+export const AdminConsole: React.FC = () => {
+  const inMasterContext = useMemo(
+    () => (typeof window !== 'undefined' ? isMasterAdminContext() : false),
+    []
+  );
+  const [currentPath, setCurrentPath] = useState<string>(() => getNormalizedPath());
+  const isLoginRoute = currentPath === '/login';
+
+  const [authUser, setAuthUser] = useState<User | null>(
+    isFirebaseConfigured && auth ? auth.currentUser : null
+  );
+  const [operatorRole, setOperatorRole] = useState<PlatformOperatorRole | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [unauthorized404, setUnauthorized404] = useState(false);
+  const [emailDraft, setEmailDraft] = useState('');
+  const [passwordDraft, setPasswordDraft] = useState('');
+
+  // TOTP 2FA Gate state
+  const [twoFactorVerified, setTwoFactorVerified] = useState(false);
+  const [twoFactorSetupInfo, setTwoFactorSetupInfo] = useState<TwoFactorSetupInfo | null>(null);
+  const [loadingTwoFactorSetup, setLoadingTwoFactorSetup] = useState(false);
+  const [totpCodeInput, setTotpCodeInput] = useState('');
+  const [fallbackSecretInput, setFallbackSecretInput] = useState('');
+  const [verifying2fa, setVerifying2fa] = useState(false);
+  const [twoFactorError, setTwoFactorError] = useState<string | null>(null);
+  const [copiedTotpSecret, setCopiedTotpSecret] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<AdminTab>('users');
+
+  // All Users & Plans Control Center state
+  const [usersDirectory, setUsersDirectory] = useState<MasterUserDirectoryRow[]>([]);
+  const [usersSummary, setUsersSummary] = useState<MasterDirectorySummary | null>(null);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [usersError, setUsersError] = useState<string | null>(null);
+  const [userPlanFilter, setUserPlanFilter] = useState<string>('all');
+  const [userStatusFilter, setUserStatusFilter] = useState<UserStatusFilter>('all');
+  const [managingUser, setManagingUser] = useState<MasterUserDirectoryRow | null>(null);
+  const [customAddDays, setCustomAddDays] = useState<number>(30);
+  const [grantPlanTier, setGrantPlanTier] = useState<BillingTierId>('team');
+  const [grantBaseSeats, setGrantBaseSeats] = useState<number>(10);
+  const [grantExtraSeats, setGrantExtraSeats] = useState<number>(0);
+  const [grantDurationDays, setGrantDurationDays] = useState<number>(730);
+  const [planActionReason, setPlanActionReason] = useState<string>('');
+  const [actionFeedback, setActionFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Double-confirm 2FA modal state for high-privilege plan actions
+  const [pendingPlanModal, setPendingPlanModal] = useState<PendingPlanModalState | null>(null);
+  const [modalTotpCode, setModalTotpCode] = useState('');
+  const [modalFallbackSecret, setModalFallbackSecret] = useState('');
+  const [executingPlanAction, setExecutingPlanAction] = useState(false);
+  const [modalActionError, setModalActionError] = useState<string | null>(null);
+
+  // Existing oversight collections
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [licenses, setLicenses] = useState<CompanyLicense[]>([]);
+  const [announcements, setAnnouncements] = useState<SystemAnnouncement[]>([]);
+  const [events, setEvents] = useState<AuditLogEntry[]>([]);
+  const [platformAdmins, setPlatformAdmins] = useState<PlatformAdminMember[]>([]);
+  const [platformAdminInvites, setPlatformAdminInvites] = useState<PlatformAdminInvite[]>([]);
+  const [loadingWorkspaces, setLoadingWorkspaces] = useState(true);
+  const [loadingEvents, setLoadingEvents] = useState(true);
+
+  const [newLicenseCompany, setNewLicenseCompany] = useState('');
+  const [newLicenseEmail, setNewLicenseEmail] = useState('');
+  const [newLicensePlan, setNewLicensePlan] = useState<
+    'starter' | 'team' | 'growth' | 'enterprise' | 'custom' | 'free' | 'pro'
+  >('team');
+  const [newLicenseSeats, setNewLicenseSeats] = useState(10);
+  const [newAnnouncementTitle, setNewAnnouncementTitle] = useState('');
+  const [newAnnouncementMessage, setNewAnnouncementMessage] = useState('');
+  const [newAnnouncementSeverity, setNewAnnouncementSeverity] = useState<'info' | 'warning'>('info');
+  const [newAdminInviteEmail, setNewAdminInviteEmail] = useState('');
+  const [adminInviteBusy, setAdminInviteBusy] = useState(false);
+  const [adminInviteNotice, setAdminInviteNotice] = useState<string | null>(null);
+  const [adminInviteError, setAdminInviteError] = useState<string | null>(null);
+  const [copiedInviteCode, setCopiedInviteCode] = useState<string | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<ActivityCategory>('all');
+
+  const [selectedWorkspace, setSelectedWorkspace] = useState<Workspace | null>(null);
+  const [inspectorStats, setInspectorStats] = useState<WorkspaceInspectorStats | null>(null);
+  const [loadingStats, setLoadingStats] = useState(false);
+  const [purgingWorkspaceId, setPurgingWorkspaceId] = useState<string | null>(null);
+  const [purgeFeedback, setPurgeFeedback] = useState<{
+    workspaceId: string;
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  const [perfEntries, setPerfEntries] = useState<PerformanceMetricEntry[]>(() =>
+    getPerformanceSnapshots()
+  );
+  const [perfMemory, setPerfMemory] = useState<MemorySample>(() => sampleMemoryUsage());
+  const [perfChunks, setPerfChunks] = useState<ChunkSample>(() => sampleLoadedChunks());
+  const syncedAnnouncementKeysRef = useRef<Set<string>>(new Set());
+
+  const { plans: billingPlanCatalog } = useMemo(() => getClientPlanCatalog(), []);
+
+  // Strictly Master Admin (admin === true) + verified 2FA session cookie
+  const isMasterAdmin = operatorRole === 'master_admin';
+  const isAuthorizedOwner = Boolean(
+    inMasterContext &&
+      authUser &&
+      authUser.emailVerified &&
+      canOperateMasterConsole(operatorRole) &&
+      twoFactorVerified
+  );
+
+  usePerformanceMonitor('AdminConsole');
+
+  const refreshPerfMetrics = () => {
+    setPerfEntries(getPerformanceSnapshots());
+    setPerfMemory(sampleMemoryUsage());
+    setPerfChunks(sampleLoadedChunks());
+  };
+
+  useEffect(() => {
+    if (!isAuthorizedOwner) return;
+    refreshPerfMetrics();
+    return subscribePerformanceSnapshots(() => {
+      setPerfEntries(getPerformanceSnapshots());
+      setPerfMemory(sampleMemoryUsage());
+      setPerfChunks(sampleLoadedChunks());
+    });
+  }, [isAuthorizedOwner]);
+
+  const fetchTwoFactorSetup = useCallback(async (user: User) => {
+    setLoadingTwoFactorSetup(true);
+    try {
+      const token = await user.getIdToken();
+      const resp = await fetch('/api/master/2fa-setup', {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as TwoFactorSetupInfo;
+        setTwoFactorSetupInfo(data);
+      }
+    } catch {
+      // Non-fatal: user can still enter 6-digit code manually
+    } finally {
+      setLoadingTwoFactorSetup(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!inMasterContext || !isFirebaseConfigured || !auth) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
+      setAuthUser(user);
+      setTwoFactorError(null);
+
+      if (!user) {
+        setOperatorRole(null);
+        setTwoFactorVerified(false);
+        setTwoFactorSetupInfo(null);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!user.emailVerified) {
+        await fetch('/api/master/session', { method: 'DELETE', credentials: 'include' }).catch(
+          () => undefined
+        );
+        await firebaseSignOut(auth).catch(() => undefined);
+        if (!active) return;
+        setOperatorRole(null);
+        setTwoFactorVerified(false);
+        setUnauthorized404(true);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const tokenRes = await user.getIdTokenResult();
+        if (!active) return;
+
+        if (!isMasterAdminSession(user, tokenRes)) {
+          // Strict zero-trust rule: sign out non-master users and show plain 404
+          await fetch('/api/master/session', { method: 'DELETE', credentials: 'include' }).catch(
+            () => undefined
+          );
+          await firebaseSignOut(auth).catch(() => undefined);
+          if (!active) return;
+          setOperatorRole(null);
+          setTwoFactorVerified(false);
+          setUnauthorized404(true);
+          setAuthReady(true);
+          return;
+        }
+
+        setUnauthorized404(false);
+        setOperatorRole('master_admin');
+
+        const token = await user.getIdToken();
+        const statusResp = await fetch('/api/master/status', {
+          method: 'GET',
+          credentials: 'include',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => null);
+
+        if (!active) return;
+
+        if (statusResp && statusResp.ok) {
+          const statusData = (await statusResp.json().catch(() => null)) as {
+            twoFactorVerified?: boolean;
+            role?: string;
+          } | null;
+          if (statusData?.twoFactorVerified && statusData.role === 'master_admin') {
+            setTwoFactorVerified(true);
+            if (getNormalizedPath() === '/login') {
+              const targetUrl = `/${window.location.search}`;
+              window.history.replaceState({}, '', targetUrl);
+              setCurrentPath('/');
+            }
+            void fetchTwoFactorSetup(user);
+            setAuthReady(true);
+            return;
+          }
+        }
+
+        setTwoFactorVerified(false);
+        if (getNormalizedPath() === '/login') {
+          await fetchTwoFactorSetup(user);
+        }
+      } catch {
+        if (active) {
+          setOperatorRole(null);
+          setTwoFactorVerified(false);
+        }
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [inMasterContext, fetchTwoFactorSetup]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  const loadUsersDirectory = useCallback(async () => {
+    if (!authUser || !isAuthorizedOwner) return;
+    setLoadingUsers(true);
+    setUsersError(null);
+    try {
+      const token = await authUser.getIdToken();
+      const resp = await fetch('/api/master/users', {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        users?: MasterUserDirectoryRow[];
+        summary?: MasterDirectorySummary;
+        code?: string;
+        error?: string;
+      } | null;
+
+      if (resp.status === 401 && data?.code === 'TOTP_REQUIRED') {
+        setTwoFactorVerified(false);
+        setUsersError(data.error || '2FA session expired. Sign in again via /login.');
+        return;
+      }
+
+      if (!resp.ok || !data) {
+        setUsersError(data?.error || 'Unable to load All Users directory.');
+        return;
+      }
+
+      const nextUsers = Array.isArray(data.users) ? data.users : [];
+      setUsersDirectory(nextUsers);
+      setUsersSummary(data.summary || null);
+      setManagingUser((prev) =>
+        prev ? nextUsers.find((u) => u.uid === prev.uid) ?? prev : null
+      );
+    } catch (err) {
+      setUsersError(err instanceof Error ? err.message : 'Unable to reach Master directory API.');
+    } finally {
+      setLoadingUsers(false);
+    }
+  }, [authUser, isAuthorizedOwner]);
+
+  useEffect(() => {
+    if (isAuthorizedOwner) {
+      void loadUsersDirectory();
+    } else {
+      setUsersDirectory([]);
+      setUsersSummary(null);
+    }
+  }, [isAuthorizedOwner, loadUsersDirectory]);
+
+  useEffect(() => {
+    if (!authReady || !isAuthorizedOwner) {
+      setWorkspaces([]);
+      setLicenses([]);
+      setAnnouncements([]);
+      setEvents([]);
+      setPlatformAdmins([]);
+      setPlatformAdminInvites([]);
+      setLoadingWorkspaces(false);
+      setLoadingEvents(false);
+      return;
+    }
+
+    setLoadingWorkspaces(true);
+    setLoadingEvents(true);
+
+    const wsQuery = query(
+      collection(db, 'workspaces'),
+      orderBy('updatedAt', 'desc'),
+      limit(500)
+    );
+    const unsubWorkspaces = onSnapshot(
+      wsQuery,
+      (snap) => {
+        const list: Workspace[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            ownerId: String(d.ownerId || docSnap.id),
+            ownerUid: typeof d.ownerUid === 'string' ? d.ownerUid : String(d.ownerId || docSnap.id),
+            ownerEmail: String(d.ownerEmail || ''),
+            ownerName: String(d.ownerName || 'Workspace Owner'),
+            name: String(d.name || 'Unnamed Workspace'),
+            industry: String(d.industry || 'General'),
+            currency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
+            baseCurrency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
+            monthlyGoal: Number(d.monthlyGoal) || 0,
+            interfaceMode: d.interfaceMode === 'simple' ? 'simple' : 'complete',
+            customStages: Array.isArray(d.customStages) ? d.customStages : [],
+            pipelines: Array.isArray(d.pipelines) ? d.pipelines : [],
+            customFields: Array.isArray(d.customFields) ? d.customFields : [],
+            dashboardLayout: Array.isArray(d.dashboardLayout) ? d.dashboardLayout : [],
+            seeded: Boolean(d.seeded),
+            companyId: typeof d.companyId === 'string' ? d.companyId : docSnap.id,
+            storageProvider: d.storageProvider || 'google-drive',
+            suspended: Boolean(d.suspended),
+            createdAt: toDate(d.createdAt),
+            updatedAt: toDate(d.updatedAt),
+          };
+        });
+        setWorkspaces(list);
+        setLoadingWorkspaces(false);
+      },
+      (err) => {
+        setLoadingWorkspaces(false);
+        handleFirestoreError(err, OperationType.LIST, 'workspaces');
+      }
+    );
+
+    const licensesQuery = query(collection(db, 'licenses'), orderBy('updatedAt', 'desc'), limit(200));
+    const unsubLicenses = onSnapshot(
+      licensesQuery,
+      (snap) => {
+        setLicenses(
+          snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              companyId: String(d.companyId || docSnap.id),
+              companyName: String(d.companyName || ''),
+              ownerEmail: String(d.ownerEmail || ''),
+              licenseKey: typeof d.licenseKey === 'string' ? d.licenseKey : undefined,
+              plan: (d.plan as CompanyLicense['plan']) || 'free',
+              status: d.status === 'suspended' ? 'suspended' : 'active',
+              seatsLimit: Number(d.seatsLimit) || 5,
+              notes: String(d.notes || ''),
+              createdAt: toDate(d.createdAt),
+              updatedAt: toDate(d.updatedAt),
+            };
+          })
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'licenses')
+    );
+
+    const annQuery = query(
+      collection(db, 'system_announcements'),
+      orderBy('createdAt', 'desc'),
+      limit(50)
+    );
+    const unsubAnnouncements = onSnapshot(
+      annQuery,
+      (snap) => {
+        const items: SystemAnnouncement[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            title: String(d.title || ''),
+            message: String(d.message || ''),
+            severity: d.severity === 'warning' ? 'warning' : 'info',
+            active: Boolean(d.active),
+            createdAt: toDate(d.createdAt),
+            updatedAt: toDate(d.updatedAt),
+          };
+        });
+        setAnnouncements(items);
+        if (authUser) {
+          for (const ann of items.filter((item) => item.active).slice(0, 5)) {
+            const syncKey = `${ann.id}:${ann.active}:${ann.updatedAt.getTime()}`;
+            if (!syncedAnnouncementKeysRef.current.has(syncKey)) {
+              syncedAnnouncementKeysRef.current.add(syncKey);
+              void authUser
+                .getIdToken()
+                .then((token) =>
+                  fetch('/api/master/announcements', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      id: ann.id,
+                      title: ann.title,
+                      message: ann.message,
+                      severity: ann.severity,
+                      active: ann.active,
+                    }),
+                  })
+                )
+                .catch(() => undefined);
+            }
+          }
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'system_announcements')
+    );
+
+    const auditGroupQuery = query(collectionGroup(db, 'auditLogs'), limit(500));
+    const unsubEvents = onSnapshot(
+      auditGroupQuery,
+      (snap) => {
+        const list: AuditLogEntry[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            ownerId: String(d.ownerId || ''),
+            actorEmail: String(d.actorEmail || ''),
+            actorName: String(d.actorName || 'User'),
+            action: d.action,
+            entityType: d.entityType,
+            entityId: String(d.entityId || ''),
+            entityName: String(d.entityName || ''),
+            metadata:
+              d.metadata && typeof d.metadata === 'object'
+                ? (d.metadata as Record<string, string | number | boolean>)
+                : {},
+            createdAt: toDate(d.createdAt),
+          };
+        });
+        list.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        setEvents(list);
+        setLoadingEvents(false);
+      },
+      (err) => {
+        setLoadingEvents(false);
+        handleFirestoreError(err, OperationType.LIST, 'collectionGroup/auditLogs');
+      }
+    );
+
+    const adminsQuery = query(collection(db, 'platform_admins'), limit(100));
+    const unsubAdmins = onSnapshot(
+      adminsQuery,
+      (snap) => {
+        const list: PlatformAdminMember[] = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              uid: String(d.uid || docSnap.id),
+              email: String(d.email || ''),
+              displayName: String(d.displayName || 'Admin Staff'),
+              role: 'admin_staff' as const,
+              status: d.status === 'suspended' ? ('suspended' as const) : ('active' as const),
+              inviteCode: String(d.inviteCode || ''),
+              invitedByUid: String(d.invitedByUid || ''),
+              invitedByEmail: String(d.invitedByEmail || ''),
+              createdAt: toDate(d.createdAt),
+              updatedAt: toDate(d.updatedAt),
+            };
+          })
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        setPlatformAdmins(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'platform_admins')
+    );
+
+    let unsubInvites: (() => void) | null = null;
+    if (isMasterAdmin) {
+      const invitesQuery = query(collection(db, 'platform_admin_invites'), limit(100));
+      unsubInvites = onSnapshot(
+        invitesQuery,
+        (snap) => {
+          const list: PlatformAdminInvite[] = snap.docs
+            .map((docSnap) => {
+              const d = docSnap.data();
+              return {
+                id: docSnap.id,
+                code: String(d.code || docSnap.id),
+                email: String(d.email || ''),
+                role: 'admin_staff' as const,
+                status:
+                  d.status === 'accepted' || d.status === 'revoked'
+                    ? (d.status as 'accepted' | 'revoked')
+                    : ('pending' as const),
+                invitedByUid: String(d.invitedByUid || ''),
+                invitedByEmail: String(d.invitedByEmail || ''),
+                acceptedByUid: typeof d.acceptedByUid === 'string' ? d.acceptedByUid : undefined,
+                expiresAt: toDate(d.expiresAt),
+                createdAt: toDate(d.createdAt),
+                updatedAt: toDate(d.updatedAt),
+              };
+            })
+            .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+          setPlatformAdminInvites(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'platform_admin_invites')
+      );
+    }
+
+    return () => {
+      unsubWorkspaces();
+      unsubLicenses();
+      unsubAnnouncements();
+      unsubEvents();
+      unsubAdmins();
+      unsubInvites?.();
+    };
+  }, [authReady, isAuthorizedOwner, isMasterAdmin, authUser]);
+
+  useEffect(() => {
+    if (!selectedWorkspace || !isAuthorizedOwner) {
+      setInspectorStats(null);
+      return;
+    }
+
+    let cancelled = false;
+    const workspaceId = selectedWorkspace.id;
+
+    async function loadStats() {
+      setLoadingStats(true);
+      try {
+        const [companiesSnap, contactsSnap, dealsSnap, quotesSnap, activitiesSnap] =
+          await Promise.all([
+            getCountFromServer(collection(db, 'workspaces', workspaceId, 'companies')),
+            getCountFromServer(collection(db, 'workspaces', workspaceId, 'contacts')),
+            getCountFromServer(collection(db, 'workspaces', workspaceId, 'deals')),
+            getCountFromServer(collection(db, 'workspaces', workspaceId, 'quotes')),
+            getCountFromServer(collection(db, 'workspaces', workspaceId, 'activities')),
+          ]);
+        if (!cancelled) {
+          setInspectorStats({
+            companies: companiesSnap.data().count,
+            contacts: contactsSnap.data().count,
+            deals: dealsSnap.data().count,
+            quotes: quotesSnap.data().count,
+            activities: activitiesSnap.data().count,
+          });
+        }
+      } catch (err) {
+        if (!cancelled) {
+          handleFirestoreError(
+            err,
+            OperationType.LIST,
+            `workspaces/${workspaceId}/inspectorCounts`
+          );
+        }
+      } finally {
+        if (!cancelled) setLoadingStats(false);
+      }
+    }
+
+    void loadStats();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedWorkspace, isAuthorizedOwner]);
+
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setUnauthorized404(false);
+    setAuthBusy(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setUnauthorized404(false);
+    setAuthBusy(true);
+    try {
+      await signInWithEmailAndPassword(auth, emailDraft.trim(), passwordDraft);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Email sign-in failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleVerify2faLogin = async (e?: React.FormEvent, usePreviewFallback = false) => {
+    if (e) e.preventDefault();
+    if (!authUser) return;
+    setTwoFactorError(null);
+    setVerifying2fa(true);
+    try {
+      const token = await authUser.getIdToken();
+      const resp = await fetch('/api/master/verify-2fa', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...(totpCodeInput.trim() ? { totpCode: totpCodeInput.trim() } : {}),
+          ...(fallbackSecretInput.trim() ? { fallbackSecret: fallbackSecretInput.trim() } : {}),
+          ...(usePreviewFallback ? { useSessionFallback: true } : {}),
+        }),
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        twoFactorVerified?: boolean;
+        error?: string;
+      } | null;
+
+      if (!resp.ok || !data?.twoFactorVerified) {
+        setTwoFactorError(data?.error || '2FA verification failed. Check your 6-digit code.');
+        return;
+      }
+
+      setTotpCodeInput('');
+      setFallbackSecretInput('');
+      setTwoFactorVerified(true);
+      const targetUrl = `/${window.location.search}`;
+      window.history.replaceState({}, '', targetUrl);
+      setCurrentPath('/');
+    } catch (err) {
+      setTwoFactorError(err instanceof Error ? err.message : 'Unable to verify 2FA session.');
+    } finally {
+      setVerifying2fa(false);
+    }
+  };
+
+  const handleCopyTotpSecret = async () => {
+    if (!twoFactorSetupInfo?.suggestedSecret) return;
+    try {
+      await navigator.clipboard.writeText(twoFactorSetupInfo.suggestedSecret);
+      setCopiedTotpSecret(true);
+      window.setTimeout(() => setCopiedTotpSecret(false), 2000);
+    } catch {
+      // Non-fatal clipboard fallback
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError(null);
+    setTwoFactorError(null);
+    setTwoFactorVerified(false);
+    setOperatorRole(null);
+    await fetch('/api/master/session', { method: 'DELETE', credentials: 'include' }).catch(
+      () => undefined
+    );
+    await firebaseSignOut(auth);
+    const loginUrl = `/login${window.location.search}`;
+    window.history.replaceState({}, '', loginUrl);
+    setCurrentPath('/login');
+  };
+
+  const openManagingUser = (user: MasterUserDirectoryRow) => {
+    setManagingUser(user);
+    setActionFeedback(null);
+    const initialTier: BillingTierId =
+      user.planId !== 'unactivated' ? user.planId : 'team';
+    const matchedCfg = billingPlanCatalog.find((p) => p.id === initialTier);
+    setGrantPlanTier(initialTier);
+    setGrantBaseSeats(user.baseSeats > 0 ? user.baseSeats : matchedCfg?.seats ?? 10);
+    setGrantExtraSeats(user.extraSeats || 0);
+    setGrantDurationDays(matchedCfg?.durationDays ?? 730);
+    setCustomAddDays(30);
+    setPlanActionReason('');
+  };
+
+  const openPlanConfirmation = (params: {
+    user: MasterUserDirectoryRow;
+    action: MasterPlanActionType;
+    label: string;
+    payload: MasterPlanActionPayload;
+  }) => {
+    const targetWorkspaceId = params.user.workspaceId || params.user.uid;
+    setModalTotpCode('');
+    setModalFallbackSecret('');
+    setModalActionError(null);
+    setPendingPlanModal({
+      user: params.user,
+      targetWorkspaceId,
+      action: params.action,
+      label: params.label,
+      payload: {
+        ...params.payload,
+        ...(planActionReason.trim() ? { reason: planActionReason.trim() } : {}),
+      },
+    });
+  };
+
+  const handleConfirmPlanAction = async (e?: React.FormEvent, usePreviewFallback = false) => {
+    if (e) e.preventDefault();
+    if (!pendingPlanModal || !authUser) return;
+    setModalActionError(null);
+    setExecutingPlanAction(true);
+
+    try {
+      const token = await authUser.getIdToken();
+      const resp = await fetch(
+        `/api/master/workspaces/${encodeURIComponent(pendingPlanModal.targetWorkspaceId)}/plan-action`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            ...pendingPlanModal.payload,
+            ...(modalTotpCode.trim() ? { totpCode: modalTotpCode.trim() } : {}),
+            ...(modalFallbackSecret.trim() ? { fallbackSecret: modalFallbackSecret.trim() } : {}),
+            ...(usePreviewFallback ? { useSessionFallback: true } : {}),
+          }),
+        }
+      );
+
+      const data = (await resp.json().catch(() => null)) as
+        | (Partial<MasterPlanActionResult> & { error?: string; code?: string })
+        | null;
+
+      if (resp.status === 401 && data?.code === 'TOTP_REQUIRED') {
+        setTwoFactorVerified(false);
+        setModalActionError(data.error || 'Master session expired. Please verify 2FA login again.');
+        return;
+      }
+
+      if (!resp.ok) {
+        setModalActionError(data?.error || 'Plan action failed. Verify your 6-digit code.');
+        return;
+      }
+
+      setActionFeedback({
+        type: 'success',
+        message: `${pendingPlanModal.label} applied cleanly to ${pendingPlanModal.user.email || pendingPlanModal.user.uid}.`,
+      });
+      setPendingPlanModal(null);
+      setModalTotpCode('');
+      setModalFallbackSecret('');
+      await loadUsersDirectory();
+    } catch (err) {
+      setModalActionError(err instanceof Error ? err.message : 'Unable to execute plan action.');
+    } finally {
+      setExecutingPlanAction(false);
+    }
+  };
+
+  const handleToggleWorkspaceSuspension = async (ws: Workspace) => {
+    if (!isAuthorizedOwner) return;
+    try {
+      await updateDoc(doc(db, 'workspaces', ws.id), {
+        suspended: !ws.suspended,
+        updatedAt: serverTimestamp(),
+      });
+      setSelectedWorkspace((prev) => (prev && prev.id === ws.id ? { ...prev, suspended: !ws.suspended } : prev));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `workspaces/${ws.id}`);
+    }
+  };
+
+  const handlePurgeWorkspaceSeededData = async (workspaceId: string) => {
+    if (!isMasterAdmin || !authUser || purgingWorkspaceId) return;
+    setPurgingWorkspaceId(workspaceId);
+    setPurgeFeedback(null);
+    try {
+      let summary: PurgeSeededSummary | null = null;
+      try {
+        const token = await authUser.getIdToken();
+        const resp = await fetch(`/api/master/workspaces/${encodeURIComponent(workspaceId)}/purge-seeded`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+        });
+        if (resp.ok) {
+          const data = (await resp.json().catch(() => null)) as
+            | (Partial<PurgeSeededSummary> & { summary?: PurgeSeededSummary })
+            | null;
+          if (data?.summary) {
+            summary = data.summary;
+          } else if (data && typeof data.totalDeleted === 'number') {
+            summary = {
+              workspaceId,
+              deletedByCollection:
+                data.deletedByCollection || createEmptyPurgeSummary(workspaceId).deletedByCollection,
+              removedFileLinksCount: Number(data.removedFileLinksCount) || 0,
+              totalDeleted: data.totalDeleted,
+              workspaceSeededCleared: Boolean(data.workspaceSeededCleared),
+            };
+          }
+        }
+      } catch {
+        // Fallback below when Admin SDK credentials are absent in preview
+      }
+
+      if (!summary) {
+        summary = createEmptyPurgeSummary(workspaceId);
+        const wsRef = doc(db, 'workspaces', workspaceId);
+        const wsSnap = await getDoc(wsRef);
+        const wsData = wsSnap.exists() ? wsSnap.data() : {};
+        const existingLinks = Array.isArray(wsData.fileLinks) ? wsData.fileLinks : [];
+        const cleanedLinks = existingLinks.filter((link) => {
+          if (link && typeof link === 'object' && isDemoVaultFileLink(link as Record<string, unknown>)) {
+            summary!.removedFileLinksCount += 1;
+            return false;
+          }
+          return true;
+        });
+
+        if (wsData.seeded === true || summary.removedFileLinksCount > 0) {
+          await updateDoc(wsRef, {
+            seeded: false,
+            ...(summary.removedFileLinksCount > 0 ? { fileLinks: cleanedLinks } : {}),
+            updatedAt: serverTimestamp(),
+          });
+          summary.workspaceSeededCleared = true;
+        }
+
+        for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
+          const snap = await getDocs(collection(db, 'workspaces', workspaceId, subcol));
+          const toDelete = snap.docs.filter((d) => isSeededRecord(subcol, d.id, d.data()));
+          for (let i = 0; i < toDelete.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const d of toDelete.slice(i, i + 400)) {
+              batch.delete(d.ref);
+            }
+            await batch.commit();
+          }
+          summary.deletedByCollection[subcol] = toDelete.length;
+          summary.totalDeleted += toDelete.length;
+        }
+      }
+
+      setSelectedWorkspace((prev) => (prev && prev.id === workspaceId ? { ...prev, seeded: false } : prev));
+      if (selectedWorkspace && selectedWorkspace.id === workspaceId) {
+        const [companiesSnap, contactsSnap, dealsSnap, quotesSnap, activitiesSnap] = await Promise.all([
+          getCountFromServer(collection(db, 'workspaces', workspaceId, 'companies')),
+          getCountFromServer(collection(db, 'workspaces', workspaceId, 'contacts')),
+          getCountFromServer(collection(db, 'workspaces', workspaceId, 'deals')),
+          getCountFromServer(collection(db, 'workspaces', workspaceId, 'quotes')),
+          getCountFromServer(collection(db, 'workspaces', workspaceId, 'activities')),
+        ]);
+        setInspectorStats({
+          companies: companiesSnap.data().count,
+          contacts: contactsSnap.data().count,
+          deals: dealsSnap.data().count,
+          quotes: quotesSnap.data().count,
+          activities: activitiesSnap.data().count,
+        });
+      }
+
+      const msg = `Purged ${summary.totalDeleted} seeded CRM records and ${summary.removedFileLinksCount} sample links cleanly.`;
+      setPurgeFeedback({ workspaceId, type: 'success', message: msg });
+      setActionFeedback({ type: 'success', message: msg });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to purge seeded records.';
+      setPurgeFeedback({ workspaceId, type: 'error', message: msg });
+      setActionFeedback({ type: 'error', message: msg });
+    } finally {
+      setPurgingWorkspaceId(null);
+    }
+  };
+
+  const generateLicenseKey = () => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = new Uint8Array(12);
+    window.crypto.getRandomValues(bytes);
+    const chars = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+    return `KST-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+  };
+
+  const syncAnnouncementToServer = async (payload: {
+    id?: string;
+    title: string;
+    message: string;
+    severity: 'info' | 'warning';
+    active: boolean;
+  }) => {
+    if (!authUser) return;
+    try {
+      const token = await authUser.getIdToken();
+      await fetch('/api/master/announcements', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // Non-fatal fallback
+    }
+  };
+
+  const handleCreateLicense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAuthorizedOwner || !newLicenseCompany.trim() || !newLicenseEmail.trim()) return;
+    try {
+      const companyId = `cmp_${Date.now()}`;
+      const licenseKey = generateLicenseKey();
+      await addDoc(collection(db, 'licenses'), {
+        companyId,
+        companyName: newLicenseCompany.trim().slice(0, 160),
+        ownerEmail: newLicenseEmail.trim().slice(0, 200),
+        licenseKey,
+        plan: newLicensePlan,
+        status: 'active',
+        seatsLimit: Math.max(1, Number(newLicenseSeats) || 5),
+        notes: 'Provisioned via Master Admin',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setNewLicenseCompany('');
+      setNewLicenseEmail('');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'licenses');
+    }
+  };
+
+  const handleToggleLicenseStatus = async (lic: CompanyLicense) => {
+    if (!isAuthorizedOwner) return;
+    try {
+      await updateDoc(doc(db, 'licenses', lic.id), {
+        status: lic.status === 'active' ? 'suspended' : 'active',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `licenses/${lic.id}`);
+    }
+  };
+
+  const handleCreateAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAuthorizedOwner || !newAnnouncementTitle.trim() || !newAnnouncementMessage.trim()) return;
+    try {
+      const cleanTitle = newAnnouncementTitle.trim().slice(0, 160);
+      const cleanMessage = newAnnouncementMessage.trim().slice(0, 2000);
+      const docRef = await addDoc(collection(db, 'system_announcements'), {
+        title: cleanTitle,
+        message: cleanMessage,
+        severity: newAnnouncementSeverity,
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      void syncAnnouncementToServer({
+        id: docRef.id,
+        title: cleanTitle,
+        message: cleanMessage,
+        severity: newAnnouncementSeverity,
+        active: true,
+      });
+      setNewAnnouncementTitle('');
+      setNewAnnouncementMessage('');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'system_announcements');
+    }
+  };
+
+  const handleToggleAnnouncementActive = async (ann: SystemAnnouncement) => {
+    if (!isAuthorizedOwner) return;
+    const nextActive = !ann.active;
+    try {
+      await updateDoc(doc(db, 'system_announcements', ann.id), {
+        active: nextActive,
+        updatedAt: serverTimestamp(),
+      });
+      void syncAnnouncementToServer({
+        id: ann.id,
+        title: ann.title,
+        message: ann.message,
+        severity: ann.severity,
+        active: nextActive,
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `system_announcements/${ann.id}`);
+    }
+  };
+
+  const generatePlatformInviteCode = () => {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = new Uint8Array(8);
+    window.crypto.getRandomValues(bytes);
+    const chars = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+    return `KSTA-${chars}`;
+  };
+
+  const handleCreateAdminInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminInviteError(null);
+    setAdminInviteNotice(null);
+    if (!canInviteOrDeletePlatformAdmins(operatorRole) || !authUser) {
+      setAdminInviteError('Only Master Admin can create Admin Staff invitations.');
+      return;
+    }
+    const cleanEmail = newAdminInviteEmail.trim().toLowerCase().slice(0, 200);
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setAdminInviteError('Enter a valid email address for the Admin Staff invite.');
+      return;
+    }
+    setAdminInviteBusy(true);
+    try {
+      const code = generatePlatformInviteCode();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      await setDoc(doc(db, 'platform_admin_invites', code), {
+        code,
+        email: cleanEmail,
+        role: 'admin_staff',
+        status: 'pending',
+        invitedByUid: authUser.uid,
+        invitedByEmail: (authUser.email || 'master@kestrel-crm.local').toLowerCase().slice(0, 200),
+        expiresAt: Timestamp.fromDate(expiresAt),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setNewAdminInviteEmail('');
+      setAdminInviteNotice(`Created single-use Admin Staff invite ${code} for ${cleanEmail}.`);
+    } catch (err) {
+      setAdminInviteError(err instanceof Error ? err.message : 'Unable to create Admin Staff invite.');
+      handleFirestoreError(err, OperationType.CREATE, 'platform_admin_invites');
+    } finally {
+      setAdminInviteBusy(false);
+    }
+  };
+
+  const handleCopyPlatformInviteLink = async (code: string) => {
+    const inviteUrl = `${window.location.origin}/signup?platformInvite=${encodeURIComponent(code)}`;
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      setCopiedInviteCode(code);
+      window.setTimeout(() => {
+        setCopiedInviteCode((curr) => (curr === code ? null : curr));
+      }, 2500);
+    } catch {
+      setAdminInviteNotice(`Share this invite link: ${inviteUrl}`);
+    }
+  };
+
+  const handleRevokeAdminInvite = async (inv: PlatformAdminInvite) => {
+    if (!canInviteOrDeletePlatformAdmins(operatorRole)) return;
+    try {
+      await updateDoc(doc(db, 'platform_admin_invites', inv.code), {
+        status: 'revoked',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `platform_admin_invites/${inv.code}`);
+    }
+  };
+
+  const handleDeleteAdminInvite = async (inv: PlatformAdminInvite) => {
+    if (!canInviteOrDeletePlatformAdmins(operatorRole)) return;
+    try {
+      await deleteDoc(doc(db, 'platform_admin_invites', inv.code));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `platform_admin_invites/${inv.code}`);
+    }
+  };
+
+  const handleToggleAdminStaffStatus = async (member: PlatformAdminMember) => {
+    if (!canInviteOrDeletePlatformAdmins(operatorRole)) return;
+    try {
+      await updateDoc(doc(db, 'platform_admins', member.uid), {
+        status: member.status === 'active' ? 'suspended' : 'active',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `platform_admins/${member.uid}`);
+    }
+  };
+
+  const handleDeleteAdminStaffMember = async (member: PlatformAdminMember) => {
+    if (!canInviteOrDeletePlatformAdmins(operatorRole)) return;
+    try {
+      await deleteDoc(doc(db, 'platform_admins', member.uid));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `platform_admins/${member.uid}`);
+    }
+  };
+
+  const kpis = useMemo(() => {
+    const now = Date.now();
+    const oneDayMs = 24 * 60 * 60 * 1000;
+    const sevenDaysMs = 7 * oneDayMs;
+
+    const active24h = workspaces.filter((w) => now - w.updatedAt.getTime() <= oneDayMs).length;
+    const signups7d = events.filter(
+      (ev) => ev.action === 'USER_SIGNED_UP' && now - ev.createdAt.getTime() <= sevenDaysMs
+    ).length;
+
+    const storageBreakdown = {
+      googleDrive: workspaces.filter((w) => (w.storageProvider || 'google-drive') === 'google-drive').length,
+      oneDrive: workspaces.filter((w) => w.storageProvider === 'onedrive').length,
+      dropbox: workspaces.filter((w) => w.storageProvider === 'dropbox').length,
+      localFolder: workspaces.filter((w) => w.storageProvider === 'local-folder').length,
+    };
+
+    return {
+      totalWorkspaces: workspaces.length,
+      active24h,
+      signups7d,
+      totalEvents: events.length,
+      storageBreakdown,
+    };
+  }, [workspaces, events]);
+
+  const filteredDirectoryUsers = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    return usersDirectory.filter((u) => {
+      if (userPlanFilter !== 'all' && u.planId !== userPlanFilter) {
+        return false;
+      }
+      if (userStatusFilter === 'active' && !u.isPlanActive) return false;
+      if (
+        userStatusFilter === 'expiring_7d' &&
+        !(u.isPlanActive && u.daysRemaining !== null && u.daysRemaining <= 7)
+      ) {
+        return false;
+      }
+      if (
+        userStatusFilter === 'expiring_30d' &&
+        !(u.isPlanActive && u.daysRemaining !== null && u.daysRemaining <= 30)
+      ) {
+        return false;
+      }
+      if (userStatusFilter === 'expired' && u.effectiveStatus !== 'expired') return false;
+      if (userStatusFilter === 'suspended' && u.effectiveStatus !== 'suspended') return false;
+      if (userStatusFilter === 'refunded' && u.effectiveStatus !== 'refunded') return false;
+      if (userStatusFilter === 'auth_disabled' && !u.authDisabled) return false;
+
+      if (q) {
+        const hay = `${u.email} ${u.displayName} ${u.uid} ${u.workspaceName || ''} ${u.workspaceId || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [usersDirectory, userPlanFilter, userStatusFilter, debouncedQuery]);
+
+  const filteredWorkspaces = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    if (!q) return workspaces;
+    return workspaces.filter((w) =>
+      `${w.ownerName} ${w.ownerEmail} ${w.name} ${w.industry} ${w.id}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [workspaces, debouncedQuery]);
+
+  const filteredEvents = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    return events.filter((ev) => {
+      const display = getActionDisplay(ev.action);
+      if (categoryFilter !== 'all' && display.category !== categoryFilter) {
+        return false;
+      }
+      if (
+        q &&
+        !`${ev.actorName} ${ev.actorEmail} ${ev.action} ${ev.entityName} ${ev.ownerId}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [events, categoryFilter, debouncedQuery]);
+
+  const selectedWorkspaceEvents = useMemo(() => {
+    if (!selectedWorkspace) return [];
+    return events.filter((ev) => ev.ownerId === selectedWorkspace.id).slice(0, 30);
+  }, [events, selectedWorkspace]);
+
+  // STRICT ZERO-TRUST GATE
+  if (!inMasterContext) {
+    return <PlainNotFound />;
+  }
+
+  if (authReady && unauthorized404) {
+    return <PlainNotFound />;
+  }
+
+  if (authReady && !isLoginRoute && !isAuthorizedOwner) {
+    return <PlainNotFound />;
+  }
+
+  // Minimal /login Sign-In & 2FA Gate (only rendered on /login)
+  if (!isAuthorizedOwner) {
+    if (!authReady) {
+      return (
+        <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center p-6">
+          <div className="w-full max-w-md h-64 bg-white border border-slate-200 rounded-xl p-6" />
+        </div>
+      );
+    }
+
+    if (!authUser) {
+      return (
+        <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center p-6">
+          <div
+            data-testid="master-login-card"
+            className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-5 shadow-xs"
+          >
+            <div className="space-y-1.5">
+              <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center">
+                <Lock className="w-4 h-4" />
+              </div>
+              <h1 className="text-lg font-semibold text-slate-900 font-display pt-1">
+                Master Admin Sign In
+              </h1>
+              <p className="text-xs text-slate-500">
+                Sign in with your verified Master Admin account to proceed to Authenticator 2FA verification.
+              </p>
+            </div>
+
+            {authError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="button"
+              data-testid="master-google-signin-btn"
+              disabled={authBusy}
+              onClick={handleGoogleSignIn}
+              className="w-full h-10 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
+            >
+              {authBusy ? 'Signing in...' : 'Sign In with Google'}
+            </button>
+
+            <div className="border-t border-slate-200 pt-4">
+              <form onSubmit={handleEmailSignIn} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Email
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={emailDraft}
+                    onChange={(e) => setEmailDraft(e.target.value)}
+                    className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={passwordDraft}
+                    onChange={(e) => setPasswordDraft(e.target.value)}
+                    className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="w-full h-9 px-4 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                >
+                  Sign In with Email
+                </button>
+              </form>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // Signed in with verified admin === true -> Mandatory Authenticator App TOTP 2FA Gate
+    return (
+      <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center p-6">
+        <div
+          data-testid="master-2fa-gate"
+          className="w-full max-w-lg bg-white border border-slate-200 rounded-xl p-6 space-y-5 shadow-xs"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                <ShieldCheck className="w-4 h-4" />
+                <span>Master Admin Verified · {authUser.email}</span>
+              </div>
+              <h1 className="text-lg font-semibold text-slate-900 font-display">
+                Authenticator 2FA Verification
+              </h1>
+              <p className="text-xs text-slate-500">
+                Enter the 6-digit code from Google Authenticator or Authy before issuing your Master Admin session cookie.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+
+          {twoFactorError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+              {twoFactorError}
+            </div>
+          )}
+
+          {loadingTwoFactorSetup ? (
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-500">
+              Checking 2FA configuration...
+            </div>
+          ) : (
+            twoFactorSetupInfo &&
+            !twoFactorSetupInfo.configured && (
+              <div
+                data-testid="master-2fa-setup-helper"
+                className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3"
+              >
+                <div className="flex items-start gap-2.5">
+                  <KeyRound className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-xs text-amber-950">
+                    <p className="font-semibold">
+                      1-Time Authenticator Setup (MASTER_TOTP_SECRET not set yet)
+                    </p>
+                    <p className="text-amber-900">
+                      Scan this QR code in Google Authenticator / Authy, verify a 6-digit code below, and save this Base32 secret as <code className="font-mono font-semibold">MASTER_TOTP_SECRET</code> in Coolify <code className="font-mono">.env</code>.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-center gap-4">
+                  {twoFactorSetupInfo.qrDataUrl && (
+                    <img
+                      src={twoFactorSetupInfo.qrDataUrl}
+                      alt="Veylo Master Admin 2FA QR Code"
+                      className="w-36 h-36 border border-amber-200 rounded-lg bg-white p-1.5 shrink-0"
+                    />
+                  )}
+                  <div className="flex-1 min-w-0 space-y-2 w-full">
+                    <label className="block text-[11px] font-medium text-amber-900 uppercase tracking-wide">
+                      Base32 Secret Key
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white border border-amber-200 rounded-lg text-slate-900 break-all">
+                        {twoFactorSetupInfo.suggestedSecret}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyTotpSecret()}
+                        className="px-2.5 py-1.5 text-xs font-medium text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      >
+                        {copiedTotpSecret ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedTotpSecret ? 'Copied' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )
+          )}
+
+          <form onSubmit={(e) => void handleVerify2faLogin(e, false)} className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                6-Digit Authenticator Code
+              </label>
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                data-testid="master-2fa-code-input"
+                value={totpCodeInput}
+                onChange={(e) => setTotpCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="123456"
+                className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+              />
+            </div>
+
+            {twoFactorSetupInfo && !twoFactorSetupInfo.configured && (
+              <div className="space-y-2 border-t border-slate-200 pt-3">
+                {twoFactorSetupInfo.hasSessionSecret ? (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Or Master Session Secret Fallback (only while MASTER_TOTP_SECRET is unset)
+                    </label>
+                    <input
+                      type="password"
+                      value={fallbackSecretInput}
+                      onChange={(e) => setFallbackSecretInput(e.target.value)}
+                      placeholder="Enter MASTER_SESSION_SECRET"
+                      className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={verifying2fa}
+                    onClick={() => void handleVerify2faLogin(undefined, true)}
+                    className="w-full h-9 px-4 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
+                  >
+                    Continue with Local Preview Fallback (No TOTP/Session Secret Configured)
+                  </button>
+                )}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              data-testid="master-verify-2fa-btn"
+              disabled={verifying2fa}
+              className="w-full h-10 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
+            >
+              {verifying2fa ? 'Verifying 2FA...' : 'Verify & Enter Master Console'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen w-full overflow-x-clip bg-slate-50 flex flex-col">
+      {/* Clean 3-Zone Top Bar */}
+      <header className="bg-slate-900 text-white border-b border-slate-800 px-4 sm:px-6 h-14 flex items-center justify-between gap-4 lg:gap-8 shrink-0">
+        <span className="text-base font-bold tracking-tight text-white font-display whitespace-nowrap shrink-0">
+          Veylo Master Console
+        </span>
+
+        <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-300">
+          {(
+            [
+              { id: 'users', label: 'Users & Plans' },
+              { id: 'accounts', label: 'Workspaces' },
+              { id: 'licenses', label: 'Licenses' },
+              { id: 'announcements', label: 'Announcements' },
+              { id: 'activity', label: 'Audit Feed' },
+              { id: 'team', label: 'Admin Staff' },
+              { id: 'performance', label: 'Performance' },
+            ] as { id: AdminTab; label: string }[]
+          ).map((navItem) => (
+            <button
+              key={navItem.id}
+              type="button"
+              onClick={() => setActiveTab(navItem.id)}
+              className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                activeTab === navItem.id ? 'text-white underline underline-offset-4' : 'hover:text-white'
+              }`}
+            >
+              {navItem.label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto p-4 sm:p-6 space-y-6">
+        {/* Header & Mobile Tab Bar */}
+        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 text-xs text-slate-500">
+              <ShieldCheck className="w-4 h-4 text-emerald-700" />
+              <span>
+                Verified Master Admin · 2FA Active Session · {authUser?.email}
+              </span>
+            </div>
+            <h1 className="text-xl font-bold text-slate-900 font-display mt-1">
+              All Users, Plan Lifecycle &amp; Platform Oversight
+            </h1>
+          </div>
+
+          <div className="flex md:hidden items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start overflow-x-auto max-w-full">
+            {(
+              [
+                { id: 'users', label: 'Users & Plans' },
+                { id: 'accounts', label: 'Workspaces' },
+                { id: 'licenses', label: 'Licenses' },
+                { id: 'announcements', label: 'Notices' },
+                { id: 'activity', label: 'Activity' },
+                { id: 'team', label: 'Team' },
+                { id: 'performance', label: 'Perf' },
+              ] as { id: AdminTab; label: string }[]
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === t.id ? 'bg-white text-slate-900' : 'text-slate-600'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {actionFeedback && (
+          <div
+            data-testid="master-action-feedback"
+            className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+              actionFeedback.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-red-900'
+            }`}
+          >
+            <span>{actionFeedback.message}</span>
+            <button
+              type="button"
+              onClick={() => setActionFeedback(null)}
+              className="text-xs font-medium underline cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* 4-Column KPI Strip */}
+        {activeTab === 'users' ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Total Users</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                {loadingUsers && !usersSummary ? '—' : usersSummary?.totalUsers ?? usersDirectory.length}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">Merged Firebase Auth &amp; Workspaces</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Active Paid Workspaces</p>
+              <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono tabular-nums">
+                {loadingUsers && !usersSummary ? '—' : usersSummary?.activePaidWorkspaces ?? 0}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">Valid unexpired passes</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Expiring Soon (&le; 7d)</p>
+              <p className="mt-2 text-2xl font-bold text-amber-700 font-mono tabular-nums">
+                {loadingUsers && !usersSummary ? '—' : usersSummary?.expiringSoonWorkspaces ?? 0}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">Passes nearing renewal</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Total Seats Allocated</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                {loadingUsers && !usersSummary ? '—' : usersSummary?.totalSeatsAllocated ?? 0}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">Active staff seat capacity</p>
+            </div>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Customer Workspaces</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                {loadingWorkspaces ? '—' : kpis.totalWorkspaces}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">Total provisioned tenants</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Active (Last 24h)</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                {loadingWorkspaces ? '—' : kpis.active24h}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">Workspaces updated today</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Verified Signups (7d)</p>
+              <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono tabular-nums">
+                {loadingEvents ? '—' : kpis.signups7d}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">New accounts onboarded</p>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <p className="text-xs font-medium text-slate-500">Tracked Events</p>
+              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                {loadingEvents ? '—' : kpis.totalEvents}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">Auth &amp; security audit trail</p>
+            </div>
+          </div>
+        )}
+
+        {/* Filter Toolbar */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+            <button
+              type="button"
+              onClick={() => setActiveTab('users')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'users'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              All Users &amp; Plans ({filteredDirectoryUsers.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('accounts')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'accounts'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Workspaces ({filteredWorkspaces.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('licenses')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'licenses'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Licenses ({licenses.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('announcements')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'announcements'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Announcements ({announcements.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('activity')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'activity'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Live Activity Feed ({filteredEvents.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('team')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'team'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Admin Staff ({platformAdmins.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('performance')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'performance'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Memory &amp; Perf ({perfEntries.length})
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {activeTab === 'users' && (
+              <>
+                <select
+                  aria-label="Filter users by plan"
+                  value={userPlanFilter}
+                  onChange={(e) => setUserPlanFilter(e.target.value)}
+                  className="h-9 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                >
+                  <option value="all">All Plans</option>
+                  <option value="starter">Starter Pass</option>
+                  <option value="team">Small Team Pass</option>
+                  <option value="growth">Growing Company Pass</option>
+                  <option value="enterprise">Enterprise Pass</option>
+                  <option value="custom">30-Day Pass</option>
+                  <option value="unactivated">Unactivated</option>
+                </select>
+                <select
+                  aria-label="Filter users by status or expiry"
+                  value={userStatusFilter}
+                  onChange={(e) => setUserStatusFilter(e.target.value as UserStatusFilter)}
+                  className="h-9 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="active">Active</option>
+                  <option value="expiring_7d">Expiring &le; 7d</option>
+                  <option value="expiring_30d">Expiring &le; 30d</option>
+                  <option value="expired">Expired</option>
+                  <option value="suspended">Suspended / Revoked</option>
+                  <option value="refunded">Refunded</option>
+                  <option value="auth_disabled">Auth Disabled</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void loadUsersDirectory()}
+                  disabled={loadingUsers}
+                  className="h-9 px-3 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </>
+            )}
+
+            {activeTab === 'activity' && (
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: 'All Events' },
+                    { id: 'auth', label: 'Accounts & Auth' },
+                    { id: 'exports', label: 'Exports & Backups' },
+                    { id: 'imports', label: 'Imports & Merges' },
+                    { id: 'deletions', label: 'Deletions' },
+                  ] as { id: ActivityCategory; label: string }[]
+                ).map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setCategoryFilter(cat.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      categoryFilter === cat.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="relative flex-1 sm:flex-initial min-w-[200px]">
+              <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={
+                  activeTab === 'users'
+                    ? 'Search email, name, UID, workspace...'
+                    : activeTab === 'accounts'
+                      ? 'Search owner, email, workspace...'
+                      : 'Search actor, action, entity...'
+                }
+                className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-64"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Active View Content */}
+        {activeTab === 'users' ? (
+          <div className="space-y-4">
+            {usersError && (
+              <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-center justify-between gap-3">
+                <span>{usersError}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadUsersDirectory()}
+                  className="px-3 py-1 font-medium bg-white border border-red-200 rounded-md hover:bg-red-100 cursor-pointer shrink-0"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <VirtualizedTable
+                items={filteredDirectoryUsers}
+                getRowKey={(u) => u.uid}
+                estimateSize={66}
+                colSpan={6}
+                resetScrollKey={`${userPlanFilter}:${userStatusFilter}:${debouncedQuery}`}
+                dataTestId="master-users-table"
+                header={
+                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+                    <th className="py-2.5 px-4">User / Account</th>
+                    <th className="py-2.5 px-4">Created &amp; Last Active</th>
+                    <th className="py-2.5 px-4">Workspace</th>
+                    <th className="py-2.5 px-4">Plan &amp; Status</th>
+                    <th className="py-2.5 px-4">Expiry &amp; Seats</th>
+                    <th className="py-2.5 px-4 text-right">Action</th>
+                  </tr>
+                }
+                emptyState={
+                  <>
+                    <Users className="w-6 h-6 text-slate-400 mx-auto mb-2" />
+                    <p className="text-sm font-medium text-slate-900">
+                      {loadingUsers ? 'Loading All Users & Plans directory...' : 'No matching user accounts'}
+                    </p>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Firebase Auth users and Firestore workspaces are merged here for full lifecycle management.
+                    </p>
+                  </>
+                }
+                renderRow={(u) => {
+                  const statusTone = u.authDisabled
+                    ? 'text-red-700 font-semibold'
+                    : u.effectiveStatus === 'active' && u.isPlanActive
+                      ? 'text-emerald-700 font-semibold'
+                      : u.effectiveStatus === 'suspended' || u.effectiveStatus === 'refunded'
+                        ? 'text-red-700 font-semibold'
+                        : u.effectiveStatus === 'expired'
+                          ? 'text-amber-700 font-semibold'
+                          : 'text-slate-500 font-medium';
+                  return (
+                    <tr className="h-[66px] hover:bg-slate-50">
+                      <td className="py-2.5 px-4">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-medium text-slate-900 truncate max-w-[180px]">
+                            {u.displayName || 'Unnamed User'}
+                          </span>
+                          {u.authDisabled && (
+                            <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-red-100 text-red-800 shrink-0">
+                              Auth Disabled
+                            </span>
+                          )}
+                          {u.membershipRole === 'company_staff' && (
+                            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 shrink-0">
+                              Staff
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 truncate max-w-[240px]">
+                          {u.email || u.uid}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600">
+                        <p>{u.createdAt ? formatShortDate(u.createdAt) : '—'}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {u.lastActiveAt ? `Active ${formatShortDate(u.lastActiveAt)}` : 'No activity'}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <p className="text-xs font-medium text-slate-900 truncate max-w-[180px]">
+                          {u.hasWorkspace ? u.workspaceName : 'No workspace created'}
+                        </p>
+                        <p className="text-[11px] font-mono text-slate-400 truncate max-w-[180px]">
+                          {u.workspaceId || u.uid}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-4 text-xs">
+                        <p className="font-medium text-slate-900">{u.planName}</p>
+                        <p className={statusTone}>
+                          {u.effectiveStatus.toUpperCase()}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600">
+                        <p>
+                          {u.licenseExpiresAt
+                            ? `${formatShortDate(u.licenseExpiresAt)}${
+                                u.daysRemaining !== null
+                                  ? u.daysRemaining >= 0
+                                    ? ` (${u.daysRemaining}d)`
+                                    : ' (expired)'
+                                  : ''
+                              }`
+                            : u.isPlanActive
+                              ? 'Lifetime'
+                              : '—'}
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          {u.activeStaffCount}/{u.totalAllowedStaff} staff
+                          {u.extraSeats > 0 ? ` (+${u.extraSeats} extra)` : ''}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        <button
+                          type="button"
+                          data-testid={`manage-user-${u.uid}`}
+                          onClick={() => openManagingUser(u)}
+                          className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          Manage Plan
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                }}
+              />
+            </div>
+          </div>
+        ) : activeTab === 'accounts' ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-white border border-slate-200 rounded-xl p-3.5">
+              <div className="border-r border-slate-100 pr-3">
+                <p className="text-[11px] font-medium text-slate-500">Google Drive BYOS</p>
+                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                  {kpis.storageBreakdown.googleDrive}
+                </p>
+              </div>
+              <div className="sm:border-r border-slate-100 sm:pr-3">
+                <p className="text-[11px] font-medium text-slate-500">OneDrive AppFolder</p>
+                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                  {kpis.storageBreakdown.oneDrive}
+                </p>
+              </div>
+              <div className="border-r border-slate-100 pr-3">
+                <p className="text-[11px] font-medium text-slate-500">Dropbox AppFolder</p>
+                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                  {kpis.storageBreakdown.dropbox}
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] font-medium text-slate-500">Local Synced Folder</p>
+                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                  {kpis.storageBreakdown.localFolder}
+                </p>
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <VirtualizedTable
+                items={filteredWorkspaces}
+                getRowKey={(w) => w.id}
+                estimateSize={60}
+                colSpan={6}
+                resetScrollKey={debouncedQuery}
+                dataTestId="admin-workspaces-table"
+                header={
+                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+                    <th className="py-2.5 px-4">Owner</th>
+                    <th className="py-2.5 px-4">Workspace &amp; Industry</th>
+                    <th className="py-2.5 px-4">Interface &amp; Goal</th>
+                    <th className="py-2.5 px-4">Created</th>
+                    <th className="py-2.5 px-4">Last Updated</th>
+                    <th className="py-2.5 px-4 text-right">Inspect</th>
+                  </tr>
+                }
+                emptyState={
+                  <>
+                    <p className="text-sm font-medium text-slate-900">
+                      {loadingWorkspaces ? 'Loading customer workspaces...' : 'No workspaces found'}
+                    </p>
+                    <p className="text-xs text-slate-500 mt-1">
+                      {debouncedQuery
+                        ? 'Try clearing your search query.'
+                        : 'Verified customer workspaces will appear here as users sign up.'}
+                    </p>
+                    {debouncedQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        className="mt-3 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                      >
+                        Clear Filter
+                      </button>
+                    )}
+                  </>
+                }
+                renderRow={(w) => (
+                  <tr
+                    onClick={() => setSelectedWorkspace(w)}
+                    className="h-[60px] hover:bg-slate-50 cursor-pointer"
+                  >
+                    <td className="py-2.5 px-4">
+                      <p className="font-medium text-slate-900 truncate max-w-[240px]">
+                        {w.ownerName}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate max-w-[240px]">
+                        {w.ownerEmail}
+                      </p>
+                    </td>
+                    <td className="py-2.5 px-4">
+                      <p className="font-medium text-slate-900 truncate max-w-[240px]">
+                        {w.name}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate max-w-[240px]">
+                        {w.industry} · {w.currency}
+                      </p>
+                    </td>
+                    <td className="py-2.5 px-4 text-xs text-slate-700 font-mono tabular-nums">
+                      <span>{w.interfaceMode === 'simple' ? 'Simple' : 'Complete'}</span>
+                      <span className="text-slate-300 mx-1.5" aria-hidden="true">
+                        ·
+                      </span>
+                      <span>{formatCurrency(w.monthlyGoal, w.currency)}</span>
+                    </td>
+                    <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                      {formatShortDate(w.createdAt.toISOString())}
+                    </td>
+                    <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                      {w.updatedAt.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 px-4 text-right">
+                      <span className="inline-flex items-center gap-2 text-xs font-medium text-blue-700">
+                        {w.suspended && (
+                          <span className="text-red-700 font-semibold">Suspended ·</span>
+                        )}
+                        <span>Inspect</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </span>
+                    </td>
+                  </tr>
+                )}
+              />
+            </div>
+          </div>
+        ) : activeTab === 'licenses' ? (
+          <div className="space-y-4">
+            <form
+              onSubmit={handleCreateLicense}
+              className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-5 gap-3 items-end"
+            >
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Company Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newLicenseCompany}
+                  onChange={(e) => setNewLicenseCompany(e.target.value)}
+                  placeholder="Acme Logistics"
+                  className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Owner Email
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={newLicenseEmail}
+                  onChange={(e) => setNewLicenseEmail(e.target.value)}
+                  placeholder="owner@acme.com"
+                  className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Plan Tier
+                </label>
+                <select
+                  value={newLicensePlan}
+                  onChange={(e) => {
+                    const nextPlan = e.target.value as
+                      | 'starter'
+                      | 'team'
+                      | 'growth'
+                      | 'enterprise'
+                      | 'custom'
+                      | 'free'
+                      | 'pro';
+                    setNewLicensePlan(nextPlan);
+                    const defaultSeatsMap: Record<string, number> = {
+                      starter: 3,
+                      team: 10,
+                      growth: 30,
+                      enterprise: 100,
+                      custom: 5,
+                      pro: 10,
+                      free: 3,
+                    };
+                    if (defaultSeatsMap[nextPlan]) {
+                      setNewLicenseSeats(defaultSeatsMap[nextPlan]);
+                    }
+                  }}
+                  className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                >
+                  <option value="starter">Starter (3 seats)</option>
+                  <option value="team">Small Team (10 seats)</option>
+                  <option value="growth">Growing Company (30 seats)</option>
+                  <option value="enterprise">Enterprise (100 seats)</option>
+                  <option value="custom">30-Day Pass (5 seats)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Seat Limit
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10000}
+                  value={newLicenseSeats}
+                  onChange={(e) => setNewLicenseSeats(Number(e.target.value) || 1)}
+                  className="w-full h-9 px-3 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                />
+              </div>
+              <button
+                type="submit"
+                className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                Issue License
+              </button>
+            </form>
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              {licenses.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  No company licenses issued yet.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[680px] text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                      <tr>
+                        <th className="py-2.5 px-4">Company</th>
+                        <th className="py-2.5 px-4">License Key</th>
+                        <th className="py-2.5 px-4">Owner Email</th>
+                        <th className="py-2.5 px-4">Plan &amp; Seats</th>
+                        <th className="py-2.5 px-4">Status</th>
+                        <th className="py-2.5 px-4 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {licenses.map((lic) => (
+                        <tr key={lic.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-4 font-medium text-slate-900">
+                            {lic.companyName}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-slate-700">
+                            {lic.licenseKey || lic.companyId}
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-600">{lic.ownerEmail}</td>
+                          <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">
+                            {lic.plan} · {lic.seatsLimit} seats
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <span
+                              className={
+                                lic.status === 'active'
+                                  ? 'text-emerald-700 font-medium'
+                                  : 'text-red-700 font-medium'
+                              }
+                            >
+                              {lic.status === 'active' ? 'Active' : 'Suspended'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleLicenseStatus(lic)}
+                              className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                            >
+                              {lic.status === 'active' ? 'Suspend' : 'Reactivate'}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : activeTab === 'announcements' ? (
+          <div className="space-y-4">
+            <form
+              onSubmit={handleCreateAnnouncement}
+              className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+            >
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <input
+                  type="text"
+                  required
+                  value={newAnnouncementTitle}
+                  onChange={(e) => setNewAnnouncementTitle(e.target.value)}
+                  placeholder="Announcement title"
+                  className="h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 md:col-span-2"
+                />
+                <select
+                  value={newAnnouncementSeverity}
+                  onChange={(e) =>
+                    setNewAnnouncementSeverity(e.target.value as 'info' | 'warning')
+                  }
+                  className="h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                >
+                  <option value="info">Operational Info</option>
+                  <option value="warning">Maintenance Warning</option>
+                </select>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-3">
+                <input
+                  type="text"
+                  required
+                  value={newAnnouncementMessage}
+                  onChange={(e) => setNewAnnouncementMessage(e.target.value)}
+                  placeholder="Broadcast message stored in system_announcements..."
+                  className="flex-1 h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                />
+                <button
+                  type="submit"
+                  className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Publish Notice
+                </button>
+              </div>
+            </form>
+
+            <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+              {announcements.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  No platform announcements published.
+                </div>
+              ) : (
+                announcements.map((ann) => (
+                  <div key={ann.id} className="p-4 flex items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900">
+                        {ann.title}{' '}
+                        <span className="text-xs font-normal text-slate-500">
+                          · {ann.severity} ·{' '}
+                          <span className={ann.active ? 'text-emerald-700 font-medium' : 'text-slate-400'}>
+                            {ann.active ? 'Active' : 'Paused'}
+                          </span>
+                        </span>
+                      </p>
+                      <p className="text-xs text-slate-600 mt-1">{ann.message}</p>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="text-xs font-mono tabular-nums text-slate-400">
+                        {ann.createdAt.toLocaleDateString()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleAnnouncementActive(ann)}
+                        className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                      >
+                        {ann.active ? 'Deactivate' : 'Activate'}
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : activeTab === 'activity' ? (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <VirtualizedTable
+              items={filteredEvents}
+              getRowKey={(ev) => `${ev.ownerId}_${ev.id}`}
+              estimateSize={60}
+              colSpan={4}
+              resetScrollKey={`${categoryFilter}:${debouncedQuery}`}
+              dataTestId="admin-activity-table"
+              header={
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+                  <th className="py-2.5 px-4">Event</th>
+                  <th className="py-2.5 px-4">Actor</th>
+                  <th className="py-2.5 px-4">Target &amp; Details</th>
+                  <th className="py-2.5 px-4 text-right">Timestamp</th>
+                </tr>
+              }
+              emptyState={
+                <>
+                  <p className="text-sm font-medium text-slate-900">
+                    {loadingEvents ? 'Loading live activity feed...' : 'No events match filter'}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Signups, logins, workspace creations, exports, and deletions stream here automatically.
+                  </p>
+                </>
+              }
+              renderRow={(ev) => {
+                const display = getActionDisplay(ev.action);
+                const metaSummary = ev.metadata
+                  ? Object.entries(ev.metadata)
+                      .filter(([, v]) => v !== undefined && v !== '')
+                      .slice(0, 3)
+                      .map(([k, v]) => `${k}: ${v}`)
+                      .join(' · ')
+                  : '';
+                return (
+                  <tr className="h-[60px] hover:bg-slate-50">
+                    <td className="py-2.5 px-4 text-xs">
+                      <span className={display.toneClass}>{display.label}</span>
+                      <span className="block text-[11px] font-mono text-slate-400">
+                        {ev.entityType}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-4">
+                      <p className="text-sm font-medium text-slate-900 truncate max-w-[220px]">
+                        {ev.actorName}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate max-w-[220px]">
+                        {ev.actorEmail}
+                      </p>
+                    </td>
+                    <td className="py-2.5 px-4">
+                      <p className="text-sm text-slate-900 truncate max-w-[340px]">
+                        {ev.entityName}
+                      </p>
+                      {metaSummary && (
+                        <p className="text-xs font-mono text-slate-500 truncate max-w-[340px]">
+                          {metaSummary}
+                        </p>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-4 text-right text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                      {ev.createdAt.toLocaleString()}
+                    </td>
+                  </tr>
+                );
+              }}
+            />
+          </div>
+        ) : activeTab === 'team' ? (
+          <div className="space-y-4" data-testid="admin-team-panel">
+            <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950">
+              Master Admin subdomain access and <code className="font-mono">/api/master/*</code> endpoints are strictly locked to verified <code className="font-mono">admin === true</code> claims with 2FA verification. Legacy Admin Staff records remain read-only below.
+            </div>
+
+            {isMasterAdmin && (
+              <>
+                <form
+                  onSubmit={handleCreateAdminInvite}
+                  className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+                >
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Admin Staff Invitations (Inactive on Master Subdomain)
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Manage historical platform admin invites stored in <code className="font-mono">platform_admin_invites</code>.
+                    </p>
+                  </div>
+
+                  {adminInviteError && (
+                    <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                      {adminInviteError}
+                    </div>
+                  )}
+                  {adminInviteNotice && (
+                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+                      {adminInviteNotice}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-3">
+                    <input
+                      type="email"
+                      required
+                      value={newAdminInviteEmail}
+                      onChange={(e) => setNewAdminInviteEmail(e.target.value)}
+                      placeholder="teammate@company.com"
+                      className="flex-1 h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                    <button
+                      type="submit"
+                      disabled={adminInviteBusy}
+                      className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>{adminInviteBusy ? 'Creating...' : 'Create Single-Use Invite'}</span>
+                    </button>
+                  </div>
+                </form>
+
+                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
+                    <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
+                      Admin Staff Invitations ({platformAdminInvites.length})
+                    </h3>
+                  </div>
+                  {platformAdminInvites.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500">
+                      No Admin Staff invitations generated yet.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[640px] text-left border-collapse text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                          <tr>
+                            <th className="py-2.5 px-4">Invite Code</th>
+                            <th className="py-2.5 px-4">Invited Email</th>
+                            <th className="py-2.5 px-4">Status</th>
+                            <th className="py-2.5 px-4">Expires</th>
+                            <th className="py-2.5 px-4 text-right">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {platformAdminInvites.map((inv) => (
+                            <tr key={inv.id} className="hover:bg-slate-50">
+                              <td className="py-2.5 px-4 font-mono font-semibold text-slate-900">
+                                {inv.code}
+                              </td>
+                              <td className="py-2.5 px-4 text-slate-700">{inv.email}</td>
+                              <td className="py-2.5 px-4">
+                                <span
+                                  className={
+                                    inv.status === 'accepted'
+                                      ? 'text-emerald-700 font-medium'
+                                      : inv.status === 'revoked'
+                                        ? 'text-red-700 font-medium'
+                                        : 'text-amber-700 font-medium'
+                                  }
+                                >
+                                  {inv.status}
+                                </span>
+                              </td>
+                              <td className="py-2.5 px-4 font-mono tabular-nums text-slate-500">
+                                {inv.expiresAt.toLocaleDateString()}
+                              </td>
+                              <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                                {inv.status === 'pending' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCopyPlatformInviteLink(inv.code)}
+                                      className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      {copiedInviteCode === inv.code ? (
+                                        <>
+                                          <Check className="w-3 h-3 text-emerald-700" />
+                                          <span>Copied</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="w-3 h-3" />
+                                          <span>Copy Link</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRevokeAdminInvite(inv)}
+                                      className="px-2.5 py-1 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-md cursor-pointer"
+                                    >
+                                      Revoke
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteAdminInvite(inv)}
+                                  className="px-2.5 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Delete</span>
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
+                <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
+                  Active &amp; Suspended Admin Staff ({platformAdmins.length})
+                </h3>
+              </div>
+              {platformAdmins.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  No Admin Staff members have joined yet.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[640px] text-left border-collapse text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                      <tr>
+                        <th className="py-2.5 px-4">Operator</th>
+                        <th className="py-2.5 px-4">Role</th>
+                        <th className="py-2.5 px-4">Status</th>
+                        <th className="py-2.5 px-4">Joined</th>
+                        <th className="py-2.5 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {platformAdmins.map((member) => (
+                        <tr key={member.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-4">
+                            <p className="font-medium text-slate-900">{member.displayName}</p>
+                            <p className="text-slate-500">{member.email}</p>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-slate-700">
+                            {member.role}
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <span
+                              className={
+                                member.status === 'active'
+                                  ? 'text-emerald-700 font-medium'
+                                  : 'text-red-700 font-medium'
+                              }
+                            >
+                              {member.status === 'active' ? 'Active' : 'Suspended'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono tabular-nums text-slate-500">
+                            {member.createdAt.toLocaleDateString()}
+                          </td>
+                          <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleAdminStaffStatus(member)}
+                              className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                            >
+                              {member.status === 'active' ? 'Suspend' : 'Reactivate'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteAdminStaffMember(member)}
+                              className="px-2.5 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Remove</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4" data-testid="admin-performance-panel">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs font-medium text-slate-500">JS Heap Used</p>
+                <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                  {perfMemory.usedHeapMB !== null ? `${perfMemory.usedHeapMB} MB` : 'n/a'}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  {perfMemory.heapLimitMB !== null
+                    ? `Limit: ${perfMemory.heapLimitMB} MB`
+                    : 'Chromium memory API only'}
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs font-medium text-slate-500">Code-Split JS Chunks</p>
+                <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                  {perfChunks.loadedJsChunks}
+                </p>
+                <p className="mt-1 text-xs text-slate-500 font-mono tabular-nums">
+                  {perfChunks.loadedJsKB} KB loaded lazily
+                </p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5">
+                <p className="text-xs font-medium text-slate-500">Peak Virtual DOM Savings</p>
+                <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono tabular-nums">
+                  {(() => {
+                    const pcts = perfEntries
+                      .map((e) => e.domReductionPct)
+                      .filter((v): v is number => typeof v === 'number');
+                    return pcts.length > 0 ? `${Math.max(...pcts)}%` : '—';
+                  })()}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">Rows skipped from DOM tree</p>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Session Snapshots</p>
+                  <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                    {perfEntries.length}
+                  </p>
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={refreshPerfMetrics}
+                    className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearPerformanceSnapshots}
+                    className="px-2.5 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
+                <h2 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
+                  Component Mount &amp; Virtualization Footprint
+                </h2>
+                <span className="text-xs text-slate-500 font-mono">
+                  window.__KESTREL_PERF__
+                </span>
+              </div>
+              {perfEntries.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  Navigate CRM views to record component mount times, heap deltas, and virtualized row counts.
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-[460px]">
+                  <table className="w-full min-w-[680px] text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                      <tr>
+                        <th className="py-2.5 px-4">Component</th>
+                        <th className="py-2.5 px-4">Mount (ms)</th>
+                        <th className="py-2.5 px-4">Renders</th>
+                        <th className="py-2.5 px-4">Heap (MB)</th>
+                        <th className="py-2.5 px-4">Virtual Rows</th>
+                        <th className="py-2.5 px-4">DOM Saved</th>
+                        <th className="py-2.5 px-4 text-right">Chunks</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
+                      {[...perfEntries].reverse().map((entry) => (
+                        <tr key={entry.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-4 font-sans font-medium text-slate-900">
+                            {entry.componentName}
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-700">{entry.mountMs}</td>
+                          <td className="py-2.5 px-4 text-slate-600">{entry.renderCount}</td>
+                          <td className="py-2.5 px-4 text-slate-700">
+                            {entry.usedHeapMB !== null ? entry.usedHeapMB : 'n/a'}
+                            {entry.heapDeltaMB !== null && (
+                              <span className="text-slate-400 ml-1">
+                                ({entry.heapDeltaMB >= 0 ? `+${entry.heapDeltaMB}` : entry.heapDeltaMB})
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-700">
+                            {entry.totalItems !== undefined
+                              ? `${entry.renderedItems ?? 0} / ${entry.totalItems}`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-emerald-700 font-semibold">
+                            {entry.domReductionPct !== undefined
+                              ? `${entry.domReductionPct}%`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-slate-600">
+                            {entry.loadedJsChunks} ({entry.loadedJsKB} KB)
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        <p className="text-xs text-slate-500">
+          Master Admin operations execute strictly on the isolated Master Admin host with TOTP 2FA session validation, atomic Firestore plan updates, and immutable <code className="font-mono">master_audit_logs</code>.
+        </p>
+      </main>
+
+      {/* Manage User & Plan Lifecycle Slide-Over Drawer */}
+      {managingUser && (
+        <div className="fixed inset-0 z-50 flex justify-end overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs"
+            onClick={() => setManagingUser(null)}
+            aria-hidden="true"
+          />
+          <div
+            data-testid="manage-user-drawer"
+            className="relative z-10 w-full max-w-full sm:max-w-xl bg-white h-full border-l border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-slate-900 font-display truncate">
+                  {managingUser.displayName || 'User Account'}
+                </h2>
+                <p className="text-xs text-slate-500 truncate mt-0.5">
+                  {managingUser.email} · UID: <span className="font-mono">{managingUser.uid}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManagingUser(null)}
+                aria-label="Close user plan drawer"
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-6">
+              {/* Current Snapshot */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <span className="text-[11px] text-slate-500 block">Plan &amp; Status</span>
+                  <span className="text-xs font-semibold text-slate-900 block mt-0.5">
+                    {managingUser.planName}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-600 uppercase">
+                    {managingUser.effectiveStatus}
+                  </span>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <span className="text-[11px] text-slate-500 block">Expiry / Remaining</span>
+                  <span className="text-xs font-mono font-semibold text-slate-900 block mt-0.5">
+                    {managingUser.licenseExpiresAt
+                      ? formatShortDate(managingUser.licenseExpiresAt)
+                      : managingUser.isPlanActive
+                        ? 'Lifetime'
+                        : '—'}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-600">
+                    {managingUser.daysRemaining !== null ? `${managingUser.daysRemaining}d left` : ''}
+                  </span>
+                </div>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <span className="text-[11px] text-slate-500 block">Seat Allocation</span>
+                  <span className="text-xs font-mono font-semibold text-slate-900 block mt-0.5">
+                    {managingUser.activeStaffCount} / {managingUser.totalAllowedStaff} staff
+                  </span>
+                  <span className="text-[11px] text-slate-600">
+                    {managingUser.pendingInvitesCount} pending invites
+                  </span>
+                </div>
+              </div>
+
+              {/* Reason Input shared across plan actions */}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Admin Audit Note / Reason (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={planActionReason}
+                  onChange={(e) => setPlanActionReason(e.target.value)}
+                  placeholder="e.g. Manual bank wire renewal, VIP trial extension..."
+                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                />
+              </div>
+
+              {/* Section 1: Quick Extend Days */}
+              <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+                <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
+                  1. Quick Add Days (Extend Expiry)
+                </h3>
+                <div className="flex flex-wrap gap-2">
+                  {[7, 30, 90, 365].map((days) => (
+                    <button
+                      key={days}
+                      type="button"
+                      onClick={() =>
+                        openPlanConfirmation({
+                          user: managingUser,
+                          action: 'add_days',
+                          label: `Add +${days} Days`,
+                          payload: { action: 'add_days', durationDays: days },
+                        })
+                      }
+                      className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                    >
+                      +{days} Days
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    value={customAddDays}
+                    onChange={(e) => setCustomAddDays(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-28 h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPlanConfirmation({
+                        user: managingUser,
+                        action: 'add_days',
+                        label: `Extend by +${customAddDays} Days`,
+                        payload: { action: 'add_days', durationDays: customAddDays },
+                      })
+                    }
+                    className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Add Custom Days
+                  </button>
+                </div>
+              </div>
+
+              {/* Section 2: Grant / Change Plan Tier & Seats */}
+              <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+                <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
+                  2. Grant or Change Plan &amp; Seats
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Target Plan Tier
+                    </label>
+                    <select
+                      value={grantPlanTier}
+                      onChange={(e) => {
+                        const next = e.target.value as BillingTierId;
+                        setGrantPlanTier(next);
+                        const cfg = billingPlanCatalog.find((p) => p.id === next);
+                        if (cfg) {
+                          setGrantBaseSeats(cfg.seats);
+                          setGrantDurationDays(cfg.durationDays);
+                        }
+                      }}
+                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                    >
+                      {billingPlanCatalog.map((plan) => (
+                        <option key={plan.id} value={plan.id}>
+                          {plan.name} ({plan.seats} seats · {plan.durationDays}d)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Duration Days (0 = Lifetime)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={3650}
+                      value={grantDurationDays}
+                      onChange={(e) => setGrantDurationDays(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Base Staff Seats
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={grantBaseSeats}
+                      onChange={(e) => setGrantBaseSeats(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-full h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Extra Staff Seats
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={grantExtraSeats}
+                      onChange={(e) => setGrantExtraSeats(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-full h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openPlanConfirmation({
+                      user: managingUser,
+                      action: 'grant_plan',
+                      label: `Grant ${grantPlanTier} plan (${grantBaseSeats} + ${grantExtraSeats} seats)`,
+                      payload: {
+                        action: 'grant_plan',
+                        tier: grantPlanTier,
+                        baseSeats: grantBaseSeats,
+                        extraSeats: grantExtraSeats,
+                        durationDays: grantDurationDays,
+                      },
+                    })
+                  }
+                  className="h-9 px-4 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+                >
+                  Apply Grant / Plan Override
+                </button>
+              </div>
+
+              {/* Section 3: Lifecycle Controls */}
+              <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+                <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
+                  3. Plan &amp; Auth Lifecycle Controls
+                </h3>
+                <div className="flex flex-wrap gap-2.5">
+                  {managingUser.effectiveStatus !== 'suspended' ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPlanConfirmation({
+                          user: managingUser,
+                          action: 'revoke_plan',
+                          label: 'Suspend / Revoke Plan',
+                          payload: { action: 'revoke_plan' },
+                        })
+                      }
+                      className="h-9 px-3.5 text-xs font-medium text-red-800 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg cursor-pointer"
+                    >
+                      Suspend / Revoke Plan
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openPlanConfirmation({
+                          user: managingUser,
+                          action: 'reactivate_plan',
+                          label: 'Reactivate Plan',
+                          payload: { action: 'reactivate_plan' },
+                        })
+                      }
+                      className="h-9 px-3.5 text-xs font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg cursor-pointer"
+                    >
+                      Reactivate Plan
+                    </button>
+                  )}
+
+                  {managingUser.uid !== authUser?.uid ? (
+                    managingUser.authDisabled ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openPlanConfirmation({
+                            user: managingUser,
+                            action: 'reactivate_auth',
+                            label: 'Enable Firebase Auth Login',
+                            payload: { action: 'reactivate_auth' },
+                          })
+                        }
+                        className="h-9 px-3.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
+                      >
+                        Enable Login (Auth)
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openPlanConfirmation({
+                            user: managingUser,
+                            action: 'suspend_auth',
+                            label: 'Suspend Firebase Auth Login',
+                            payload: { action: 'suspend_auth' },
+                          })
+                        }
+                        className="h-9 px-3.5 text-xs font-medium text-white bg-red-700 hover:bg-red-800 rounded-lg cursor-pointer"
+                      >
+                        Suspend Login (Auth)
+                      </button>
+                    )
+                  ) : (
+                    <span className="h-9 px-3 inline-flex items-center text-xs text-slate-500 bg-slate-100 rounded-lg">
+                      Current Master Admin (Self-Suspend Disabled)
+                    </span>
+                  )}
+
+                  {managingUser.workspaceId && (
+                    <button
+                      type="button"
+                      disabled={purgingWorkspaceId === managingUser.workspaceId}
+                      onClick={() => void handlePurgeWorkspaceSeededData(managingUser.workspaceId!)}
+                      className="h-9 px-3.5 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 disabled:opacity-50 rounded-lg cursor-pointer"
+                    >
+                      {purgingWorkspaceId === managingUser.workspaceId
+                        ? 'Purging...'
+                        : 'Purge Mock / Seeded Data'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-500 font-mono truncate">
+                Workspace: {managingUser.workspaceId || 'Not Created Yet'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setManagingUser(null)}
+                className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Double-Confirm 2FA Modal for Plan Lifecycle Mutations */}
+      {pendingPlanModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs"
+            onClick={() => !executingPlanAction && setPendingPlanModal(null)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm Master Plan Action"
+            data-testid="plan-action-2fa-modal"
+            className="relative z-10 w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
+          >
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700" />
+                <h2 className="text-sm font-semibold text-slate-900 font-display">
+                  Confirm Master Plan Action (2FA Required)
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={executingPlanAction}
+                onClick={() => setPendingPlanModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleConfirmPlanAction(e, false)}
+              className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4"
+            >
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 space-y-1">
+                <p className="font-semibold">
+                  Are you sure you want to execute &ldquo;{pendingPlanModal.label}&rdquo; for{' '}
+                  {pendingPlanModal.user.email || pendingPlanModal.user.uid}?
+                </p>
+                <p className="text-amber-900 font-mono text-[11px]">
+                  Target ID: {pendingPlanModal.targetWorkspaceId}
+                </p>
+              </div>
+
+              {modalActionError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+                  {modalActionError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Fresh 6-Digit Authenticator Code
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  data-testid="plan-action-2fa-code"
+                  value={modalTotpCode}
+                  onChange={(e) => setModalTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="123456"
+                  className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                />
+              </div>
+
+              {twoFactorSetupInfo && !twoFactorSetupInfo.configured && (
+                <div className="space-y-2 border-t border-slate-200 pt-3">
+                  {twoFactorSetupInfo.hasSessionSecret ? (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Or Master Session Secret Fallback
+                      </label>
+                      <input
+                        type="password"
+                        value={modalFallbackSecret}
+                        onChange={(e) => setModalFallbackSecret(e.target.value)}
+                        placeholder="Enter MASTER_SESSION_SECRET"
+                        className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={executingPlanAction}
+                      onClick={() => void handleConfirmPlanAction(undefined, true)}
+                      className="w-full h-9 px-3 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg cursor-pointer"
+                    >
+                      Confirm with Preview Fallback (No TOTP Secret Configured)
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={executingPlanAction}
+                  onClick={() => setPendingPlanModal(null)}
+                  className="h-9 px-4 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  data-testid="confirm-plan-action-btn"
+                  disabled={executingPlanAction}
+                  className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
+                >
+                  {executingPlanAction ? 'Applying...' : 'Confirm & Apply'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Legacy Workspace Drill-Down Drawer */}
+      {selectedWorkspace && isAuthorizedOwner && (
+        <div className="fixed inset-0 z-50 flex justify-end overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs"
+            onClick={() => setSelectedWorkspace(null)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 w-full max-w-full sm:max-w-xl bg-white h-full border-l border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-slate-900 font-display truncate">
+                  {selectedWorkspace.name}
+                </h2>
+                <p className="text-xs text-slate-500 truncate mt-0.5">
+                  {selectedWorkspace.ownerName} · {selectedWorkspace.ownerEmail}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedWorkspace(null)}
+                aria-label="Close workspace inspector"
+                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="text-xs">
+                  <span className="font-medium text-slate-900">Account Status: </span>
+                  <span className={selectedWorkspace.suspended ? 'text-red-700 font-semibold' : 'text-emerald-700 font-semibold'}>
+                    {selectedWorkspace.suspended ? 'Suspended' : 'Active'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isMasterAdmin && (
+                    <button
+                      type="button"
+                      data-testid="admin-purge-seeded-btn"
+                      disabled={purgingWorkspaceId === selectedWorkspace.id}
+                      onClick={() => void handlePurgeWorkspaceSeededData(selectedWorkspace.id)}
+                      className="px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 disabled:opacity-50 rounded-lg cursor-pointer"
+                    >
+                      {purgingWorkspaceId === selectedWorkspace.id
+                        ? 'Purging Mock Data...'
+                        : 'Purge All Mock / Seeded Data'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleWorkspaceSuspension(selectedWorkspace)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg cursor-pointer ${
+                      selectedWorkspace.suspended
+                        ? 'bg-emerald-700 text-white hover:bg-emerald-800'
+                        : 'bg-red-700 text-white hover:bg-red-800'
+                    }`}
+                  >
+                    {selectedWorkspace.suspended ? 'Reactivate Account' : 'Suspend Account'}
+                  </button>
+                </div>
+              </div>
+
+              {purgeFeedback && purgeFeedback.workspaceId === selectedWorkspace.id && (
+                <div
+                  data-testid="admin-purge-feedback"
+                  className={`p-3 border rounded-lg text-xs ${
+                    purgeFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  {purgeFeedback.message}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 border border-slate-200 rounded-lg">
+                  <span className="text-xs text-slate-500 block">Contacts</span>
+                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                    {loadingStats ? '—' : (inspectorStats?.contacts ?? 0)}
+                  </span>
+                </div>
+                <div className="p-3.5 border border-slate-200 rounded-lg">
+                  <span className="text-xs text-slate-500 block">Companies</span>
+                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                    {loadingStats ? '—' : (inspectorStats?.companies ?? 0)}
+                  </span>
+                </div>
+                <div className="p-3.5 border border-slate-200 rounded-lg">
+                  <span className="text-xs text-slate-500 block">Deals</span>
+                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                    {loadingStats ? '—' : (inspectorStats?.deals ?? 0)}
+                  </span>
+                </div>
+                <div className="p-3.5 border border-slate-200 rounded-lg">
+                  <span className="text-xs text-slate-500 block">Quotes</span>
+                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                    {loadingStats ? '—' : (inspectorStats?.quotes ?? 0)}
+                  </span>
+                </div>
+                <div className="p-3.5 border border-slate-200 rounded-lg">
+                  <span className="text-xs text-slate-500 block">Activities</span>
+                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                    {loadingStats ? '—' : (inspectorStats?.activities ?? 0)}
+                  </span>
+                </div>
+                <div className="p-3.5 border border-slate-200 rounded-lg">
+                  <span className="text-xs text-slate-500 block">Monthly Goal</span>
+                  <span className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                    {formatCurrency(selectedWorkspace.monthlyGoal, selectedWorkspace.currency)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-2 text-xs text-slate-600 border-t border-slate-200 pt-4">
+                <p>
+                  <span className="font-medium text-slate-900">Workspace UID:</span>{' '}
+                  <span className="font-mono">{selectedWorkspace.id}</span>
+                </p>
+                <p>
+                  <span className="font-medium text-slate-900">Industry &amp; Storage:</span>{' '}
+                  {selectedWorkspace.industry} · {selectedWorkspace.storageProvider || 'google-drive'}
+                </p>
+                <p>
+                  <span className="font-medium text-slate-900">Created:</span>{' '}
+                  <span className="font-mono tabular-nums">
+                    {selectedWorkspace.createdAt.toLocaleString()}
+                  </span>
+                </p>
+              </div>
+
+              <div className="space-y-3 border-t border-slate-200 pt-4">
+                <h3 className="text-xs font-semibold text-slate-900">
+                  Recent Workspace Events ({selectedWorkspaceEvents.length})
+                </h3>
+                {selectedWorkspaceEvents.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    No activity recorded yet for this workspace.
+                  </p>
+                ) : (
+                  <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                    {selectedWorkspaceEvents.map((ev) => {
+                      const display = getActionDisplay(ev.action);
+                      return (
+                        <div key={ev.id} className="p-3 text-xs space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className={display.toneClass}>{display.label}</span>
+                            <span className="font-mono tabular-nums text-slate-400">
+                              {ev.createdAt.toLocaleString()}
+                            </span>
+                          </div>
+                          <p className="text-slate-700 truncate">{ev.entityName}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-500 font-mono truncate">
+                UID: {selectedWorkspace.id}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedWorkspace(null)}
+                className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg shrink-0 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

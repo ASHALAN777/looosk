@@ -1,0 +1,981 @@
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Download,
+  GitMerge,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { BulkContactsJobPayload } from '../hooks/useBackgroundJobs';
+import { CrmActions } from '../hooks/useCrmData';
+import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
+import {
+  Company,
+  Contact,
+  CustomFieldDefinition,
+  InterfaceMode,
+  LEAD_STATUSES,
+  LIFECYCLE_STAGES,
+  LifecycleStage,
+  SavedCustomView,
+  TeamMember,
+} from '../types/crm';
+import {
+  downloadCSV,
+  formatShortDate,
+  generateRecordId,
+  getInitials,
+  todayISO,
+} from '../utils/formatters';
+import type { DuplicateGroup } from './ContactsDedupeModal';
+import { SelectedRecord } from './RecordDetailDrawer';
+import { SavedViewsBar } from './SavedViewsBar';
+import { VirtualizedTable } from './VirtualizedTable';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
+
+const ContactsCsvModal = lazyWithRetry(() =>
+  import('./ContactsCsvModal').then((m) => ({ default: m.ContactsCsvModal }))
+);
+const ContactsDedupeModal = lazyWithRetry(() =>
+  import('./ContactsDedupeModal').then((m) => ({ default: m.ContactsDedupeModal }))
+);
+
+interface ContactsViewProps {
+  contacts: Contact[];
+  companies?: Company[];
+  customFields?: CustomFieldDefinition[];
+  savedViews?: SavedCustomView[];
+  teamMembers?: TeamMember[];
+  pageLimit?: number;
+  interfaceMode?: InterfaceMode;
+  actions: CrmActions;
+  onEnqueueCsvImport?: (payload: BulkContactsJobPayload, label: string) => Promise<void>;
+  onSelectRecord: (record: SelectedRecord) => void;
+  onNewContact: () => void;
+}
+
+type LifecycleFilter = 'All' | 'Leads' | 'Qualified' | 'Opportunity' | 'Customer';
+
+function normalizeEmail(val: string): string {
+  return val.trim().toLowerCase();
+}
+
+function phoneKey(val: string): string {
+  const digits = val.replace(/\D/g, '');
+  return digits.length >= 8 ? digits.slice(-8) : '';
+}
+
+function isPlaceholderEmail(email: string): boolean {
+  const norm = normalizeEmail(email);
+  return (
+    !norm ||
+    norm === 'pending@example.com' ||
+    norm === 'unknown@example.com' ||
+    norm === 'lead@example.com' ||
+    norm === 'contact@example.com'
+  );
+}
+
+export const ContactsView: React.FC<ContactsViewProps> = ({
+  contacts,
+  companies = [],
+  customFields,
+  savedViews = [],
+  teamMembers = [],
+  pageLimit = 200,
+  interfaceMode = 'complete',
+  actions,
+  onEnqueueCsvImport,
+  onSelectRecord,
+  onNewContact,
+}) => {
+  usePerformanceMonitor('ContactsView');
+  const [segment, setSegment] = useState<LifecycleFilter>('All');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [tagFilter, setTagFilter] = useState('');
+  const [activeViewId, setActiveViewId] = useState<string | null>(null);
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkStageDraft, setBulkStageDraft] = useState<LifecycleStage>('Lead');
+  const [bulkOwnerDraft, setBulkOwnerDraft] = useState('');
+  const [bulkTagDraft, setBulkTagDraft] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmBulkTrashOpen, setConfirmBulkTrashOpen] = useState(false);
+
+  const [importOpen, setImportOpen] = useState(false);
+  const [dedupeOpen, setDedupeOpen] = useState(false);
+
+  const [editingCell, setEditingCell] = useState<{
+    id: string;
+    field: 'email' | 'phone' | 'jobTitle';
+  } | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(contacts.map((c) => c.id));
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [contacts]);
+
+  const ownerSuggestions = useMemo(() => {
+    const set = new Set<string>();
+    teamMembers.forEach((m) => {
+      if (m.name?.trim()) set.add(m.name.trim());
+    });
+    contacts.forEach((c) => {
+      if (c.ownerName?.trim()) set.add(c.ownerName.trim());
+    });
+    return Array.from(set).sort();
+  }, [teamMembers, contacts]);
+
+  const startInlineEdit = (
+    e: React.MouseEvent,
+    id: string,
+    field: 'email' | 'phone' | 'jobTitle',
+    currentValue: string
+  ) => {
+    e.stopPropagation();
+    setEditingCell({ id, field });
+    setEditDraft(currentValue);
+  };
+
+  const commitInlineEdit = async (contact: Contact) => {
+    if (!editingCell || editingCell.id !== contact.id) return;
+    const { field } = editingCell;
+    const trimmed = editDraft.trim();
+    setEditingCell(null);
+    if (field === 'email') {
+      if (trimmed.length < 3 || !trimmed.includes('@') || trimmed === contact.email) return;
+      await actions.updateContact(contact.id, { email: trimmed });
+    } else if (field === 'phone') {
+      if (trimmed === contact.phone) return;
+      await actions.updateContact(contact.id, { phone: trimmed });
+    } else if (field === 'jobTitle') {
+      if (trimmed === contact.jobTitle) return;
+      await actions.updateContact(contact.id, { jobTitle: trimmed });
+    }
+  };
+
+  const duplicateGroups = useMemo<DuplicateGroup[]>(() => {
+    const parent = new Map<string, string>();
+    const reasonByPair = new Map<string, string>();
+    contacts.forEach((c) => parent.set(c.id, c.id));
+
+    const find = (id: string): string => {
+      let cur = id;
+      while (parent.get(cur) !== cur) {
+        cur = parent.get(cur) || cur;
+      }
+      return cur;
+    };
+    const union = (a: string, b: string, reason: string) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) {
+        parent.set(rb, ra);
+        reasonByPair.set(ra, reasonByPair.get(ra) || reason);
+      }
+    };
+
+    const byEmail = new Map<string, string>();
+    const byPhone = new Map<string, string>();
+    const byName = new Map<string, string>();
+
+    for (const c of contacts) {
+      if (!isPlaceholderEmail(c.email)) {
+        const em = normalizeEmail(c.email);
+        const prev = byEmail.get(em);
+        if (prev) union(prev, c.id, `Matching email (${em})`);
+        else byEmail.set(em, c.id);
+      }
+      const pk = phoneKey(c.phone);
+      if (pk) {
+        const prev = byPhone.get(pk);
+        if (prev) union(prev, c.id, 'Matching phone number');
+        else byPhone.set(pk, c.id);
+      }
+      const full = `${c.firstName} ${c.lastName}`.trim().toLowerCase();
+      if (full && full !== 'unknown contact' && full !== 'new lead') {
+        const prev = byName.get(full);
+        if (prev) union(prev, c.id, `Same full name (${c.firstName} ${c.lastName})`);
+        else byName.set(full, c.id);
+      }
+    }
+
+    const groupsMap = new Map<string, Contact[]>();
+    for (const c of contacts) {
+      const root = find(c.id);
+      const arr = groupsMap.get(root) || [];
+      arr.push(c);
+      groupsMap.set(root, arr);
+    }
+
+    const result: DuplicateGroup[] = [];
+    groupsMap.forEach((items, root) => {
+      if (items.length > 1) {
+        result.push({
+          key: root,
+          reason: reasonByPair.get(root) || 'Matching contact details',
+          items,
+        });
+      }
+    });
+    return result;
+  }, [contacts]);
+
+  const filtered = useMemo(() => {
+    const q = debouncedQuery.trim().toLowerCase();
+    const tf = tagFilter.trim().toLowerCase();
+    return contacts.filter((c) => {
+      if (interfaceMode === 'complete') {
+        if (segment === 'Leads' && c.lifecycleStage !== 'Lead' && c.lifecycleStage !== 'Subscriber') {
+          return false;
+        }
+        if (segment === 'Qualified' && c.lifecycleStage !== 'MQL' && c.lifecycleStage !== 'SQL') {
+          return false;
+        }
+        if (segment === 'Opportunity' && c.lifecycleStage !== 'Opportunity') return false;
+        if (segment === 'Customer' && c.lifecycleStage !== 'Customer') return false;
+      }
+      if (tf && !c.tags.some((t) => t.toLowerCase() === tf)) {
+        return false;
+      }
+      if (
+        q &&
+        !`${c.firstName} ${c.lastName} ${c.email} ${c.phone} ${c.companyName} ${c.jobTitle} ${c.tags.join(' ')}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [contacts, segment, debouncedQuery, tagFilter, interfaceMode]);
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((c) => selectedIds.has(c.id));
+
+  const toggleSelectAll = () => {
+    if (allFilteredSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filtered.map((c) => c.id)));
+    }
+  };
+
+  const toggleSelectRow = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectSavedView = (view: SavedCustomView | null) => {
+    if (!view) {
+      setActiveViewId(null);
+      setSegment('All');
+      setSearchQuery('');
+      setTagFilter('');
+      setSelectedIds(new Set());
+      return;
+    }
+    setActiveViewId(view.id);
+    setSegment((view.stageFilter as LifecycleFilter) || 'All');
+    setSearchQuery(view.searchQuery || '');
+    setTagFilter(view.tagFilter || '');
+    setSelectedIds(new Set());
+  };
+
+  const handleSaveView = async (name: string) => {
+    const newView: SavedCustomView = {
+      id: generateRecordId('view'),
+      entity: 'contacts',
+      name,
+      searchQuery,
+      stageFilter: segment,
+      tagFilter: tagFilter.trim() || undefined,
+      pinned: true,
+    };
+    const nextViews = [
+      ...savedViews.filter(
+        (v) => !(v.entity === 'contacts' && v.name.toLowerCase() === name.toLowerCase())
+      ),
+      newView,
+    ];
+    await actions.updateSavedViews(nextViews);
+    setActiveViewId(newView.id);
+  };
+
+  const handleDeleteView = async (id: string) => {
+    const nextViews = savedViews.filter((v) => v.id !== id);
+    await actions.updateSavedViews(nextViews);
+    if (activeViewId === id) {
+      setActiveViewId(null);
+    }
+  };
+
+  const handleExportCSV = () => {
+    downloadCSV(
+      `veylo-contacts-${todayISO()}.csv`,
+      [
+        'First Name',
+        'Last Name',
+        'Email',
+        'Phone',
+        'Job Title',
+        'Company',
+        'Lifecycle Stage',
+        'Lead Status',
+        'Lead Score',
+        'Source',
+        'Last Contacted',
+      ],
+      filtered.map((c) => [
+        c.firstName,
+        c.lastName,
+        c.email,
+        c.phone,
+        c.jobTitle,
+        c.companyName,
+        c.lifecycleStage,
+        c.leadStatus,
+        c.leadScore,
+        c.source,
+        c.lastContactedAt,
+      ])
+    );
+
+    void actions.recordAuditLog({
+      action: 'CONTACTS_EXPORTED',
+      entityType: 'contact',
+      entityId: 'contacts_csv',
+      entityName: `${filtered.length} Contacts CSV Export`,
+      metadata: {
+        count: filtered.length,
+        segment: segment || 'All',
+        hasSearchQuery: Boolean(debouncedQuery.trim()),
+      },
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+        {interfaceMode === 'complete' ? (
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+            {(
+              [
+                { id: 'All', label: 'All Contacts' },
+                { id: 'Leads', label: 'Leads' },
+                { id: 'Qualified', label: 'MQL / SQL' },
+                { id: 'Opportunity', label: 'Opportunities' },
+                { id: 'Customer', label: 'Customers' },
+              ] as { id: LifecycleFilter; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setSegment(tab.id);
+                  setActiveViewId(null);
+                }}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  segment === tab.id
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="text-sm font-medium text-slate-700 font-mono tabular-nums">
+            {filtered.length} {filtered.length === 1 ? 'person' : 'people'}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 sm:flex-initial min-w-[180px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search name, email, company..."
+              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-56"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setImportOpen(true)}
+            data-testid="contacts-open-csv-import"
+            className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Smart Import CSV</span>
+          </button>
+
+          {interfaceMode === 'complete' && (
+            <button
+              type="button"
+              onClick={handleExportCSV}
+              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onNewContact}
+            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Contact</span>
+          </button>
+        </div>
+      </div>
+
+      {duplicateGroups.length > 0 && (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="text-xs text-amber-900">
+              <span className="font-semibold">
+                Duplicate Radar found {duplicateGroups.length}{' '}
+                {duplicateGroups.length === 1 ? 'duplicate cluster' : 'duplicate clusters'}
+              </span>{' '}
+              sharing an email, phone number, or full name. Merge them cleanly without losing linked deals or tasks.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDedupeOpen(true)}
+            className="px-3 py-1.5 text-xs font-medium text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
+          >
+            <GitMerge className="w-3.5 h-3.5" />
+            <span>Review &amp; Merge ({duplicateGroups.length})</span>
+          </button>
+        </div>
+      )}
+
+      <SavedViewsBar
+        entity="contacts"
+        savedViews={savedViews}
+        activeViewId={activeViewId}
+        hasActiveFilters={
+          segment !== 'All' || Boolean(searchQuery.trim()) || Boolean(tagFilter.trim())
+        }
+        onSelectView={handleSelectSavedView}
+        onSaveView={handleSaveView}
+        onDeleteView={handleDeleteView}
+      />
+
+      {tagFilter.trim() && (
+        <div className="flex items-center gap-2 text-xs text-slate-600 px-1">
+          <span>
+            Tag filter: <strong className="text-slate-900">#{tagFilter}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={() => setTagFilter('')}
+            className="text-blue-600 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+            Clear
+          </button>
+        </div>
+      )}
+
+      {selectedIds.size > 0 && (
+        <div
+          data-testid="contacts-bulk-action-bar"
+          className="bg-blue-50/90 border border-blue-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-semibold text-blue-900 font-mono tabular-nums">
+              {selectedIds.size} selected
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-xs text-blue-700 hover:underline cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1">
+              <select
+                value={bulkStageDraft}
+                onChange={(e) => setBulkStageDraft(e.target.value as LifecycleStage)}
+                aria-label="Bulk lifecycle stage"
+                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md"
+              >
+                {LIFECYCLE_STAGES.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={async () => {
+                  setBulkBusy(true);
+                  try {
+                    await actions.bulkUpdateContacts(Array.from(selectedIds), {
+                      lifecycleStage: bulkStageDraft,
+                    });
+                    setSelectedIds(new Set());
+                  } finally {
+                    setBulkBusy(false);
+                  }
+                }}
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                Apply Stage
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                list="contacts-bulk-owners"
+                value={bulkOwnerDraft}
+                onChange={(e) => setBulkOwnerDraft(e.target.value)}
+                placeholder="Assign owner..."
+                aria-label="Bulk assign owner"
+                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md w-32"
+              />
+              <datalist id="contacts-bulk-owners">
+                {ownerSuggestions.map((owner) => (
+                  <option key={owner} value={owner} />
+                ))}
+              </datalist>
+              <button
+                type="button"
+                disabled={bulkBusy || !bulkOwnerDraft.trim()}
+                onClick={async () => {
+                  setBulkBusy(true);
+                  try {
+                    await actions.bulkUpdateContacts(Array.from(selectedIds), {
+                      ownerName: bulkOwnerDraft.trim(),
+                    });
+                    setBulkOwnerDraft('');
+                    setSelectedIds(new Set());
+                  } finally {
+                    setBulkBusy(false);
+                  }
+                }}
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                Assign
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <input
+                type="text"
+                value={bulkTagDraft}
+                onChange={(e) => setBulkTagDraft(e.target.value)}
+                placeholder="Add tag..."
+                aria-label="Bulk add tag"
+                maxLength={40}
+                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md w-28"
+              />
+              <button
+                type="button"
+                disabled={bulkBusy || !bulkTagDraft.trim()}
+                onClick={async () => {
+                  setBulkBusy(true);
+                  try {
+                    await actions.bulkUpdateContacts(Array.from(selectedIds), {
+                      addTag: bulkTagDraft.trim(),
+                    });
+                    setBulkTagDraft('');
+                    setSelectedIds(new Set());
+                  } finally {
+                    setBulkBusy(false);
+                  }
+                }}
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+              >
+                Add Tag
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => setConfirmBulkTrashOpen(true)}
+              className="h-8 px-3 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Move to Trash</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <VirtualizedTable
+          items={filtered}
+          getRowKey={(c) => c.id}
+          estimateSize={60}
+          colSpan={interfaceMode === 'simple' ? 6 : 8}
+          resetScrollKey={`${segment}:${debouncedQuery}:${tagFilter}:${interfaceMode}`}
+          dataTestId="contacts-virtualized-table"
+          header={
+            <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+              <th className="py-2.5 px-3 w-10">
+                <input
+                  type="checkbox"
+                  checked={allFilteredSelected}
+                  onChange={toggleSelectAll}
+                  aria-label="Select all contacts"
+                  className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+              </th>
+              <th className="py-2.5 px-4">Contact</th>
+              <th className="py-2.5 px-4">Company &amp; Role</th>
+              {interfaceMode === 'simple' ? (
+                <>
+                  <th className="py-2.5 px-4">Phone</th>
+                  <th className="py-2.5 px-4">Stage</th>
+                  <th className="py-2.5 px-4">Last Contacted</th>
+                </>
+              ) : (
+                <>
+                  <th className="py-2.5 px-4">Lifecycle</th>
+                  <th className="py-2.5 px-4">Lead Status</th>
+                  <th className="py-2.5 px-4 text-right">Score</th>
+                  <th className="py-2.5 px-4">Source</th>
+                  <th className="py-2.5 px-4">Last Contacted</th>
+                </>
+              )}
+            </tr>
+          }
+          emptyState={
+            <>
+              <p className="text-sm font-medium text-slate-900">No contacts found</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Add your first lead or import an existing CSV list.
+              </p>
+              <button
+                type="button"
+                onClick={onNewContact}
+                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              >
+                Add Contact
+              </button>
+            </>
+          }
+          renderRow={(c) => (
+            <tr
+              onClick={() => onSelectRecord({ kind: 'contact', id: c.id })}
+              className={`h-[60px] hover:bg-slate-50 cursor-pointer ${
+                selectedIds.has(c.id) ? 'bg-blue-50/40' : ''
+              }`}
+            >
+              <td className="py-2.5 px-3 w-10" onClick={(e) => e.stopPropagation()}>
+                <input
+                  type="checkbox"
+                  checked={selectedIds.has(c.id)}
+                  onChange={() => toggleSelectRow(c.id)}
+                  aria-label={`Select ${c.firstName} ${c.lastName}`}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+              </td>
+              <td className="py-2.5 px-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-md bg-slate-100 border border-slate-200 flex items-center justify-center text-xs font-semibold text-slate-700 shrink-0">
+                    {getInitials(`${c.firstName} ${c.lastName}`)}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="font-medium text-slate-900 truncate">
+                      {c.firstName} {c.lastName}
+                    </p>
+                    {editingCell?.id === c.id && editingCell.field === 'email' ? (
+                      <input
+                        type="email"
+                        autoFocus
+                        value={editDraft}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setEditDraft(e.target.value)}
+                        onBlur={() => commitInlineEdit(c)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void commitInlineEdit(c);
+                          if (e.key === 'Escape') setEditingCell(null);
+                        }}
+                        className="mt-0.5 h-6 px-1.5 text-xs bg-white border border-blue-500 rounded w-48 focus:outline-none"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => startInlineEdit(e, c.id, 'email', c.email)}
+                        title="Click to edit email inline"
+                        className="text-xs text-slate-500 hover:text-blue-700 hover:underline truncate block text-left cursor-text"
+                      >
+                        {c.email}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </td>
+              <td className="py-2.5 px-4">
+                <p className="text-slate-900 truncate max-w-[200px]">
+                  {c.companyName || '—'}
+                </p>
+                {editingCell?.id === c.id && editingCell.field === 'jobTitle' ? (
+                  <input
+                    type="text"
+                    autoFocus
+                    value={editDraft}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    onBlur={() => commitInlineEdit(c)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void commitInlineEdit(c);
+                      if (e.key === 'Escape') setEditingCell(null);
+                    }}
+                    className="mt-0.5 h-6 px-1.5 text-xs bg-white border border-blue-500 rounded w-40 focus:outline-none"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => startInlineEdit(e, c.id, 'jobTitle', c.jobTitle)}
+                    title="Click to edit title inline"
+                    className="text-xs text-slate-500 hover:text-blue-700 hover:underline truncate max-w-[200px] block text-left cursor-text"
+                  >
+                    {c.jobTitle || 'Add title...'}
+                  </button>
+                )}
+              </td>
+              {interfaceMode === 'simple' ? (
+                <>
+                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-700">
+                    {editingCell?.id === c.id && editingCell.field === 'phone' ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={editDraft}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setEditDraft(e.target.value)}
+                        onBlur={() => commitInlineEdit(c)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void commitInlineEdit(c);
+                          if (e.key === 'Escape') setEditingCell(null);
+                        }}
+                        className="h-7 px-2 text-xs font-mono bg-white border border-blue-500 rounded w-36 focus:outline-none"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => startInlineEdit(e, c.id, 'phone', c.phone)}
+                        title="Click to edit phone inline"
+                        className="hover:text-blue-700 hover:underline cursor-text"
+                      >
+                        {c.phone || 'Add phone...'}
+                      </button>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
+                    <select
+                      value={c.lifecycleStage}
+                      onChange={(e) =>
+                        actions.updateContact(c.id, {
+                          lifecycleStage: e.target.value as LifecycleStage,
+                        })
+                      }
+                      aria-label={`Stage for ${c.firstName}`}
+                      className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                    >
+                      {LIFECYCLE_STAGES.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                    {formatShortDate(c.lastContactedAt)}
+                  </td>
+                </>
+              ) : (
+                <>
+                  <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
+                    <select
+                      value={c.lifecycleStage}
+                      onChange={(e) =>
+                        actions.updateContact(c.id, {
+                          lifecycleStage: e.target.value as LifecycleStage,
+                        })
+                      }
+                      aria-label={`Lifecycle stage for ${c.firstName}`}
+                      className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                    >
+                      {LIFECYCLE_STAGES.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
+                    <select
+                      value={c.leadStatus}
+                      onChange={(e) =>
+                        actions.updateContact(c.id, {
+                          leadStatus: e.target.value as Contact['leadStatus'],
+                        })
+                      }
+                      aria-label={`Lead status for ${c.firstName}`}
+                      className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-700 focus:outline-none focus:border-blue-600 cursor-pointer"
+                    >
+                      {LEAD_STATUSES.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                    <span
+                      className={
+                        c.leadScore >= 75
+                          ? 'font-semibold text-emerald-700'
+                          : c.leadScore >= 45
+                            ? 'text-slate-900'
+                            : 'text-slate-500'
+                      }
+                    >
+                      {c.leadScore}
+                    </span>
+                  </td>
+                  <td className="py-2.5 px-4 text-xs text-slate-600">{c.source}</td>
+                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                    {formatShortDate(c.lastContactedAt)}
+                  </td>
+                </>
+              )}
+            </tr>
+          )}
+        />
+
+        {(filtered.length > 0 || contacts.length >= pageLimit) && (
+          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+            <span className="font-mono tabular-nums">
+              {filtered.length} {filtered.length === 1 ? 'contact' : 'contacts'} (virtualized viewport)
+            </span>
+            {contacts.length >= pageLimit && (
+              <button
+                type="button"
+                onClick={() => actions.loadMoreCollection('contacts')}
+                className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium text-blue-700 cursor-pointer"
+              >
+                Load next 200 from cloud
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <Suspense fallback={null}>
+        {importOpen && (
+          <ContactsCsvModal
+            contacts={contacts}
+            companies={companies}
+            customFields={customFields}
+            actions={actions}
+            onEnqueueBackgroundImport={onEnqueueCsvImport}
+            onClose={() => setImportOpen(false)}
+          />
+        )}
+
+        {dedupeOpen && (
+          <ContactsDedupeModal
+            duplicateGroups={duplicateGroups}
+            actions={actions}
+            onClose={() => setDedupeOpen(false)}
+          />
+        )}
+      </Suspense>
+
+      {confirmBulkTrashOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+          <div
+            className="fixed inset-0 bg-slate-900/45"
+            onClick={() => setConfirmBulkTrashOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 font-display">
+                Move <span className="font-mono tabular-nums">{selectedIds.size}</span>{' '}
+                {selectedIds.size === 1 ? 'Contact' : 'Contacts'} to Trash?
+              </h3>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600">
+              Selected contacts will be moved to the 30-day Recycle Bin in Settings, where they can
+              be restored at any time before auto-purge.
+            </div>
+            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmBulkTrashOpen(false)}
+                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy}
+                onClick={async () => {
+                  setBulkBusy(true);
+                  try {
+                    await actions.bulkMoveToTrash('contact', Array.from(selectedIds));
+                    setSelectedIds(new Set());
+                    setConfirmBulkTrashOpen(false);
+                  } finally {
+                    setBulkBusy(false);
+                  }
+                }}
+                className="h-8 px-3.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 rounded-lg cursor-pointer"
+              >
+                Move to Trash
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
