@@ -222,6 +222,7 @@ export interface DodoWebhookMetadata {
   seatsToAdd?: string | number;
   durationDays?: string | number;
   purchaserUid?: string;
+  billingCycle?: string;
 }
 
 export interface DodoWebhookPayload {
@@ -500,6 +501,49 @@ function mapAdminSdkError(err: unknown): never {
   throw err;
 }
 
+function resolvePackUsdCents(
+  tier: string,
+  addonType: string,
+  metadata: DodoWebhookMetadata,
+  rawTotalAmount: number
+): number {
+  const cleanTier = String(tier || '').trim().toLowerCase();
+  const cleanAddon = String(addonType || '').trim().toLowerCase();
+
+  if (cleanAddon === 'extra_seats') {
+    const seats = Math.max(1, Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 1));
+    const cycle = String(metadata.billingCycle || 'multi-year').trim().toLowerCase();
+    if (cycle === '30d' || cycle === 'monthly') {
+      if (seats === 1) return 100;
+      if (seats === 5) return 350;
+      if (seats === 10) return 600;
+      return seats * 100;
+    } else {
+      if (seats === 1) return 399;
+      if (seats === 5) return 1499;
+      if (seats === 10) return 2699;
+      return seats * 399;
+    }
+  }
+
+  switch (cleanTier) {
+    case 'custom':
+      return 900;
+    case 'starter':
+      return 3900;
+    case 'team':
+      return 7900;
+    case 'growth':
+      return 14900;
+    case 'enterprise':
+      return 49900;
+    default: {
+      const parsed = Math.round(Number(rawTotalAmount) || 0);
+      return parsed > 0 ? parsed : 100;
+    }
+  }
+}
+
 function generateSecureInviteCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const bytes = crypto.randomBytes(8);
@@ -639,6 +683,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               );
               const existingExtraSeats = Math.max(0, Number(wsData.extraSeats) || 0);
               const nextExtraSeats = existingExtraSeats + seatsToAdd;
+              const paidCents = resolvePackUsdCents('custom', addonType, metadata, Number(payload.data?.total_amount) || 0);
               const updates: Record<string, unknown> = {
                 extraSeats: nextExtraSeats,
                 updatedAt: FieldValue.serverTimestamp(),
@@ -646,10 +691,8 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               if (payload.data?.payment_id) {
                 updates.lastPaymentId = String(payload.data.payment_id).slice(0, 160);
               }
-              // Keep existing activatedAt, licenseExpiresAt, plan, baseSeats, and licenseStatus untouched
               tx.update(wsRef, updates);
 
-              // Unlock any seat_locked non-revoked members up to the new totalAllowedStaff
               if (membersSnap && wsData.licenseStatus === 'active') {
                 const totalAllowedStaff = Math.max(0, Number(wsData.baseSeats) || 0) + nextExtraSeats;
                 let activeStaffRunning = 0;
@@ -677,7 +720,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               }
 
               const paymentDocId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-              const paidCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
               tx.set(wsRef.collection('payments').doc(paymentDocId), {
                 id: paymentDocId,
                 workspaceId,
@@ -687,9 +729,9 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 kind: 'extra_seats',
                 addonType: 'extra_seats',
                 tier: normalizeLegacyOrTierPlan(wsData.plan),
-                planName: 'Extra Staff Seats Add-On',
+                planName: `Extra Staff Seats Add-On (+${seatsToAdd})`,
                 amountCents: paidCents,
-                currency: String(payload.data?.currency || 'USD').slice(0, 10),
+                currency: 'USD',
                 status: 'succeeded',
                 seatsGranted: seatsToAdd,
                 extraSeatsGranted: seatsToAdd,
@@ -717,10 +759,10 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               const tier = normalizeLegacyOrTierPlan(metadata.tier);
               const targetTier: BillingTierId = tier === 'unactivated' ? 'starter' : tier;
               const serverPlan = getServerPlanConfig(targetTier);
-              const baseSeats = Math.max(
-                0,
-                Math.floor(Number(metadata.baseSeats) || serverPlan?.seats || 3)
-              );
+              const existingBaseSeats = Math.max(0, Number(wsData.baseSeats) || 0);
+              const incomingBaseSeats = Math.floor(Number(metadata.baseSeats) || serverPlan?.seats || 3);
+              const baseSeats = Math.max(existingBaseSeats, incomingBaseSeats); // NEVER double seats across passes
+
               const extraSeatsToAdd = Math.max(
                 0,
                 Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 0)
@@ -730,14 +772,22 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 0,
                 Number(metadata.durationDays ?? defaultDays) || defaultDays
               );
+
+              const existingExpiresAt = coerceDateOrNull(wsData.licenseExpiresAt);
+              const baseStart =
+                wsData.licenseStatus === 'active' && existingExpiresAt && existingExpiresAt.getTime() > now.getTime()
+                  ? existingExpiresAt.getTime()
+                  : now.getTime();
               const expiresAt =
                 durationDays === 0
                   ? null
-                  : Timestamp.fromDate(new Date(now.getTime() + durationDays * 86_400_000));
+                  : Timestamp.fromDate(new Date(baseStart + durationDays * 86_400_000)); // Stack days (30 + 30 = 60d)
 
               const existingExtraSeats = Math.max(0, Number(wsData.extraSeats) || 0);
               const nextExtraSeats =
                 extraSeatsToAdd > 0 ? existingExtraSeats + extraSeatsToAdd : existingExtraSeats;
+
+              const paidCents = resolvePackUsdCents(targetTier, addonType, metadata, Number(payload.data?.total_amount) || 0);
 
               const updates: Record<string, unknown> = {
                 licenseStatus: 'active',
@@ -759,8 +809,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               }
               tx.update(wsRef, updates);
 
-              // Automatically align existing non-revoked active staff members' expiry & restore up to seat limit.
-              // Revoked staff MUST NEVER regain access automatically upon renewal unless explicitly re-invited.
               if (membersSnap) {
                 const totalAllowedStaff = baseSeats + nextExtraSeats;
                 const nonRevokedStaff = membersSnap.docs
@@ -795,7 +843,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               }
 
               const paymentDocId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-              const paidCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
               tx.set(wsRef.collection('payments').doc(paymentDocId), {
                 id: paymentDocId,
                 workspaceId,
@@ -807,7 +854,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 tier: targetTier,
                 planName: serverPlan?.name || targetTier,
                 amountCents: paidCents,
-                currency: String(payload.data?.currency || 'USD').slice(0, 10),
+                currency: 'USD',
                 status: 'succeeded',
                 seatsGranted: baseSeats + extraSeatsToAdd,
                 extraSeatsGranted: extraSeatsToAdd,

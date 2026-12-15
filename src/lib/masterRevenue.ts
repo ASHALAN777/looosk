@@ -8,6 +8,8 @@ export interface RawMasterPaymentRecord {
   currency?: unknown;
   createdAt?: unknown;
   refundedAt?: unknown;
+  tier?: unknown;
+  planName?: unknown;
 }
 
 export interface RevenuePeriodMetrics {
@@ -110,11 +112,23 @@ function normalizePaidEvents(payments: RawMasterPaymentRecord[], fallbackNowMs: 
     if (!p || typeof p !== 'object') continue;
     const status = typeof p.status === 'string' ? p.status.trim().toLowerCase() : '';
     const kind = typeof p.kind === 'string' ? p.kind.trim().toLowerCase() : '';
-    const amount = Number(p.amountCents);
-    if (!Number.isFinite(amount) || amount <= 0) continue;
-    // Exclude $0 admin grants and legacy license-key activations
     if (kind === 'admin_grant' || kind === 'license' || status === 'granted') continue;
     if (status !== 'succeeded' && status !== 'refunded') continue;
+
+    let amount = Number(p.amountCents);
+    const tier = typeof p.tier === 'string' ? p.tier.trim().toLowerCase() : '';
+    const planName = typeof p.planName === 'string' ? p.planName.trim().toLowerCase() : '';
+    const currency = typeof p.currency === 'string' ? p.currency.trim().toUpperCase() : '';
+
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 100000 || currency === 'INR') {
+      if (tier === 'custom' || planName.includes('30-day')) amount = 900;
+      else if (tier === 'starter' || planName.includes('starter')) amount = 3900;
+      else if (tier === 'team' || planName.includes('team')) amount = 7900;
+      else if (tier === 'growth' || planName.includes('growing')) amount = 14900;
+      else if (tier === 'enterprise' || planName.includes('enterprise')) amount = 49900;
+      else if (kind === 'extra_seats' || planName.includes('extra')) amount = 399;
+      else amount = 100;
+    }
 
     const createdAt = coerceDateOrNull(p.createdAt);
     if (!createdAt) continue;

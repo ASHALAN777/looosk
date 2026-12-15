@@ -685,6 +685,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             nextExpiresAt = new Date(baseStart + days * 86_400_000);
             nextPlan = existingSummary.isPlanActive && prevPlan !== 'unactivated' ? prevPlan : 'custom';
             nextBaseSeats = prevBaseSeats > 0 ? prevBaseSeats : 5;
+            nextExtraSeats = prevExtraSeats;
             nextStatus = 'active';
             nextSuspended = false;
             if (!nextActivatedAt) nextActivatedAt = now;
