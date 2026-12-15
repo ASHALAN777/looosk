@@ -1900,12 +1900,43 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .send({ workspaceId: 'ws_grace' })
       .expect(200);
     expect(syncAfterGrace.body.licenseStatus).toBe('expired');
+    expect(syncAfterGrace.body.ok).toBe(true);
+    expect(syncAfterGrace.body.workspace).toBeDefined();
+    expect(Array.isArray(syncAfterGrace.body.entitlements)).toBe(true);
 
     await request(app)
       .post('/api/invites/create')
       .set('Authorization', 'Bearer staff-verified')
       .send({ workspaceId: 'ws_grace', email: 'post_grace@acme.com' })
       .expect(403);
+  });
+
+  it('POST /api/billing/refund propagates Dodo 429 errors without mutating workspace state', async () => {
+    const { store, workspaces } = createInMemoryBillingStore();
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+      },
+      dodoFetch: async () =>
+        new Response(JSON.stringify({ message: 'Too many requests to Dodo.' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+
+    const res = await request(app)
+      .post('/api/billing/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_multiyear_recent' });
+
+    expect([429, 502]).toContain(res.status);
+    expect(res.body.ok).toBeUndefined();
+    expect(res.body.error).toBeTruthy();
+    expect(workspaces.get('ws_multiyear_recent')?.licenseStatus).toBe('active');
   });
 });
 

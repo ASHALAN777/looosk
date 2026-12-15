@@ -767,6 +767,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       redisPool,
     });
 
+  const readStatusLimiter = createRateLimiter({
+    namespace: 'api-read-status',
+    windowMs: API_RATE_WINDOW_MS,
+    maxRequests: 600,
+    maxMemoryBuckets: 10_000,
+    redisPool,
+  });
+
   const aiLimiter =
     options.aiRateLimiter ||
     createRateLimiter({
@@ -926,8 +934,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
 
+    const isReadOrSyncEndpoint =
+      !options.apiRateLimiter &&
+      ((req.method === 'GET' &&
+        (req.path === '/health' ||
+          req.path === '/ready' ||
+          req.path === '/system/announcements' ||
+          req.path === '/ai/models' ||
+          req.path === '/fx-rates' ||
+          req.path === '/feedback' ||
+          req.path.startsWith('/master/'))) ||
+        (req.method === 'POST' && req.path === '/billing/sync-entitlements'));
+
+    const activeGlobalLimiter = isReadOrSyncEndpoint ? readStatusLimiter : apiLimiter;
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const apiCheck = await apiLimiter.check(clientIp);
+    const apiCheck = await activeGlobalLimiter.check(clientIp);
     applyRateLimitHeaders(res, apiCheck);
     if (!apiCheck.allowed) {
       res.status(429).json({
@@ -976,6 +997,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { error: 'Too many authentication or invite requests. Please wait a moment.' },
+  });
+  const billingSyncRouteLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many entitlement sync requests. Please wait a moment.' },
+  });
+  const readEndpointLimiter = rateLimit({
+    windowMs: 60_000,
+    max: 300,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many status read requests. Please wait a moment.' },
   });
   const contactRouteLimiter = rateLimit({
     windowMs: 15 * 60_000,
@@ -1154,7 +1189,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     return out;
   };
 
-  app.get('/api/fx-rates', async (req, res) => {
+  app.get('/api/fx-rates', readEndpointLimiter, async (req, res) => {
     const rawBase = typeof req.query.base === 'string' ? req.query.base.trim() : '';
     if (rawBase && !isValidIsoCurrencyCode(rawBase)) {
       res.status(400).json({ error: 'Invalid ISO 4217 base currency code.' });
@@ -2004,7 +2039,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   });
 
   // 6. AI Chat Model Capabilities & Multi-Turn Custom Model Chat Proxy
-  app.get('/api/ai/models', (_req, res) => {
+  app.get('/api/ai/models', readEndpointLimiter, (_req, res) => {
     const geminiConfigured = Boolean(options.aiChat?.geminiApiKey?.trim());
     const customApiConfigured = Boolean(
       (options.aiChat?.customApiKey ?? process.env.CUSTOM_AI_API_KEY ?? '').trim()
@@ -2865,7 +2900,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   };
 
-  app.get('/api/system/announcements', async (_req, res) => {
+  app.get('/api/system/announcements', readEndpointLimiter, async (_req, res) => {
     const mergedById = new Map<string, SystemAnnouncementBanner>();
     const fsItems = await loadFirestoreActiveAnnouncements();
     for (const item of fsItems) {
@@ -3005,7 +3040,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         requestedTier ??
         (verifiedWorkspace?.plan && verifiedWorkspace.plan !== 'unactivated'
           ? verifiedWorkspace.plan
-          : 'starter');
+          : cycle === '30d'
+            ? 'custom'
+            : 'starter');
       durationDays = 0;
 
       const requestedSeats = parsed.data.extraSeats ?? parsed.data.extraSeatPackCount;
@@ -3358,7 +3395,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   });
 
   // Deterministic time-advance & entitlement queue synchronization
-  app.post('/api/billing/sync-entitlements', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/billing/sync-entitlements', billingSyncRouteLimiter, async (req, res) => {
     const authHeader = req.headers.authorization || '';
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     if (!bearerMatch || !bearerMatch[1].trim()) {
@@ -3376,7 +3413,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     if (!billingStore.recalculateWorkspaceEntitlements) {
-      res.status(200).json({ ok: true, workspaceId: parsed.data.workspaceId, skipped: true });
+      res.status(200).json({
+        ok: true,
+        workspaceId: parsed.data.workspaceId,
+        workspace: { id: parsed.data.workspaceId },
+        entitlements: [],
+        skipped: true,
+      });
       return;
     }
     try {
@@ -3384,12 +3427,30 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         workspaceId: parsed.data.workspaceId,
         callerUid: caller.uid,
       });
-      res.status(200).json(result);
+      const workspace = result.workspace ?? {
+        id: result.workspaceId,
+        plan: result.planId,
+        licenseStatus: result.licenseStatus,
+        baseSeats: result.baseSeats,
+        extraSeats: result.extraSeats,
+        activeEntitlementId: result.activeEntitlementId,
+      };
+      const entitlements = Array.isArray(result.entitlements) ? result.entitlements : [];
+      res.status(200).json({
+        ...result,
+        ok: true,
+        workspace,
+        entitlements,
+      });
     } catch (err) {
       if (err instanceof BillingHttpError) {
         res.status(err.status).json({ error: err.message });
         return;
       }
+      console.error(
+        'Entitlement sync failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
       res.status(500).json({ error: 'Unable to synchronize workspace entitlements.' });
     }
   });

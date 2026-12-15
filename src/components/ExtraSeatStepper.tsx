@@ -7,6 +7,7 @@ import {
   ExtraSeatsBreakdown,
   MAX_EXTRA_SEATS,
   calculateExtraSeatsBreakdown,
+  seatCycleToBillingCategory,
 } from '../lib/billingPlans';
 import { requestDodoCheckoutSession } from '../lib/clientCheckout';
 import { auth } from '../lib/firebase';
@@ -123,6 +124,9 @@ export function ExtraSeatStepper({
     if (disabled || effectiveCheckingOut || clampedValue < 1) return;
     setCheckoutError(null);
     setInternalCheckoutLoading(true);
+    const resolvedCategory = seatCycleToBillingCategory(billingCycle);
+    const resolvedTier: BillingTierId =
+      planTier || (billingCycle === '30d' ? 'custom' : 'starter');
     try {
       if (onCheckout) {
         await onCheckout(clampedValue);
@@ -130,10 +134,11 @@ export function ExtraSeatStepper({
       }
       if (onStartCheckout) {
         await onStartCheckout({
-          tier: planTier || 'starter',
+          tier: resolvedTier,
           addonType: 'extra_seats',
           extraSeats: clampedValue,
           billingCycle,
+          billingCategory: resolvedCategory,
           targetEntitlementId,
         });
         return;
@@ -142,10 +147,11 @@ export function ExtraSeatStepper({
       const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : undefined;
       const res = await requestDodoCheckoutSession({
         workspaceId: wsId,
-        tier: planTier || 'starter',
+        tier: resolvedTier,
         addonType: 'extra_seats',
         extraSeats: clampedValue,
         billingCycle,
+        billingCategory: resolvedCategory,
         targetEntitlementId,
         idToken,
       });

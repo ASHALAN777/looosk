@@ -232,7 +232,10 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
     pipelines.find((p) => p.id === selectedPipelineId) || pipelines[0];
   const stageOptions = selectedPipeline?.stages || [];
 
+  const aiCapabilitiesFetchedRef = useRef(false);
   useEffect(() => {
+    if (aiCapabilitiesFetchedRef.current) return;
+    aiCapabilitiesFetchedRef.current = true;
     let active = true;
     fetch('/api/ai/models')
       .then((res) => (res.ok ? res.json() : null))

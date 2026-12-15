@@ -1011,94 +1011,96 @@ export function recalculateEntitlementsPure(
     passById.set(p.entitlementId, p);
   }
 
-  // Reconcile category-scoped extra_seats entitlements against passes
+  const liveQueueOrder = [
+    ...(activePassEnt ? [activePassEnt] : []),
+    ...remainingQueue,
+  ];
+
+  interface CategorySeatPool {
+    anchorPass: NormalizedEntitlement;
+    startsAt: Date;
+    expiresAt: Date | null;
+    graceEndsAt: Date | null;
+    status: 'active' | 'scheduled';
+  }
+
+  const categoryPools = new Map<EntitlementBillingCategory, CategorySeatPool>();
+  for (const category of ['monthly', 'multi_year'] as const) {
+    const categoryPasses = liveQueueOrder.filter((p) => p.billingCategory === category);
+    if (categoryPasses.length === 0) continue;
+    const anchorPass = categoryPasses[0];
+    const tailPass = categoryPasses[categoryPasses.length - 1];
+    const poolExpiresAt = categoryPasses.some((p) => p.expiresAt === null)
+      ? null
+      : tailPass.expiresAt
+        ? new Date(tailPass.expiresAt.getTime())
+        : null;
+    const poolGraceEndsAt = poolExpiresAt
+      ? new Date(poolExpiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+      : null;
+    const poolStatus: 'active' | 'scheduled' =
+      activePassEnt && activePassEnt.billingCategory === category ? 'active' : 'scheduled';
+    categoryPools.set(category, {
+      anchorPass,
+      startsAt: new Date(anchorPass.startsAt.getTime()),
+      expiresAt: poolExpiresAt,
+      graceEndsAt: poolGraceEndsAt,
+      status: poolStatus,
+    });
+  }
+
+  // Reconcile category-pooled extra_seats entitlements against live passes in the SAME billingCategory:
+  // - Extra seats pool across all active + queued passes in that category (expiresAt tracks latest pass)
+  // - Refunding or overriding a pass automatically re-anchors pooled seats to remaining valid passes
+  // - Zero remaining passes in that category immediately expires those extra seats (zero cross-category carryover)
   for (const seat of seatRecords) {
-    if (seat.status === 'refunded' || seat.status === 'overridden') continue;
+    if (seat.status === 'refunded') continue;
 
     const linked = seat.linkedPassEntitlementId
       ? passById.get(seat.linkedPassEntitlementId) ?? null
       : null;
 
-    const bundledWithPass = Boolean(
-      linked && seat.paymentId && linked.paymentId && seat.paymentId === linked.paymentId
+    const bundledRefunded = Boolean(
+      linked &&
+        linked.status === 'refunded' &&
+        seat.paymentId &&
+        linked.paymentId &&
+        seat.paymentId === linked.paymentId
     );
-
-    if (bundledWithPass && linked) {
-      seat.startsAt = new Date(linked.startsAt.getTime());
-      seat.expiresAt = linked.expiresAt ? new Date(linked.expiresAt.getTime()) : null;
-      seat.graceEndsAt = linked.graceEndsAt ? new Date(linked.graceEndsAt.getTime()) : null;
-      seat.status = linked.status;
+    if (bundledRefunded) {
+      seat.status = 'refunded';
+      seat.refundedAt =
+        seat.refundedAt || (linked?.refundedAt ? new Date(linked.refundedAt.getTime()) : new Date(nowMs));
       continue;
     }
 
-    if (linked && (linked.status === 'active' || linked.status === 'scheduled')) {
-      seat.startsAt = new Date(linked.startsAt.getTime());
-      seat.expiresAt = linked.expiresAt ? new Date(linked.expiresAt.getTime()) : null;
-      seat.graceEndsAt = linked.graceEndsAt ? new Date(linked.graceEndsAt.getTime()) : null;
-      seat.status = linked.status;
-      continue;
-    }
-
-    if (linked && linked.status === 'expired') {
-      // Natural expiration of linked pass -> extra seats expire strictly with that pass (no carryover!)
-      seat.startsAt = new Date(linked.startsAt.getTime());
-      seat.expiresAt = linked.expiresAt ? new Date(linked.expiresAt.getTime()) : null;
-      seat.graceEndsAt = linked.graceEndsAt ? new Date(linked.graceEndsAt.getTime()) : null;
-      seat.status = 'expired';
-      continue;
-    }
-
-    // Separately purchased extra seats whose original linked pass was refunded or overridden (or unlinked)
-    // Preserve multi_year extra seats across valid remaining multi_year passes; never leak across categories!
-    const liveCandidates = [
-      ...(activePassEnt ? [activePassEnt] : []),
-      ...remainingQueue,
-    ].filter((p) => p.billingCategory === seat.billingCategory);
-
-    if (seat.billingCategory === 'multi_year' && liveCandidates.length > 0) {
-      const target = liveCandidates[0];
-      seat.linkedPassEntitlementId = target.entitlementId;
-      seat.startsAt = new Date(target.startsAt.getTime());
-      seat.expiresAt = target.expiresAt ? new Date(target.expiresAt.getTime()) : null;
-      seat.graceEndsAt = target.graceEndsAt ? new Date(target.graceEndsAt.getTime()) : null;
-      seat.status = target.status;
-    } else if (
-      seat.billingCategory === 'monthly' &&
-      linked?.status === 'refunded' &&
-      liveCandidates.length > 0
-    ) {
-      const target = liveCandidates[0];
-      seat.linkedPassEntitlementId = target.entitlementId;
-      seat.startsAt = new Date(target.startsAt.getTime());
-      seat.expiresAt = target.expiresAt ? new Date(target.expiresAt.getTime()) : null;
-      seat.graceEndsAt = target.graceEndsAt ? new Date(target.graceEndsAt.getTime()) : null;
-      seat.status = target.status;
-    } else if (linked?.status === 'overridden' && seat.billingCategory === 'monthly') {
-      seat.status = 'overridden';
+    const pool = categoryPools.get(seat.billingCategory) ?? null;
+    if (pool) {
+      seat.linkedPassEntitlementId = pool.anchorPass.entitlementId;
+      seat.startsAt = new Date(pool.startsAt.getTime());
+      seat.expiresAt = pool.expiresAt ? new Date(pool.expiresAt.getTime()) : null;
+      seat.graceEndsAt = pool.graceEndsAt ? new Date(pool.graceEndsAt.getTime()) : null;
+      seat.status = pool.status;
     } else {
-      // Preserved standalone extra_seats waiting for a matching-category pass (strictly locked while mismatched)
-      seat.linkedPassEntitlementId = null;
-      seat.status = 'scheduled';
+      seat.status = 'expired';
+      if (!linked || linked.status !== 'expired') {
+        seat.linkedPassEntitlementId = null;
+      }
     }
   }
 
-  // Build strict per-pass extra seat sums (scoped to passId + matching billingCategory)
-  const extraSeatsForPass = (pass: NormalizedEntitlement): number => {
-    let total = 0;
-    for (const s of seatRecords) {
-      if (s.status !== 'active' && s.status !== 'scheduled') continue;
-      if (s.billingCategory !== pass.billingCategory) continue;
-      if (s.linkedPassEntitlementId === pass.entitlementId) {
-        total += s.seats;
-      }
-    }
-    return total;
-  };
+  // Pooled extra seat totals strictly scoped per billingCategory
+  const extraSeatsByCategory = new Map<EntitlementBillingCategory, number>();
+  for (const s of seatRecords) {
+    if (s.status !== 'active' && s.status !== 'scheduled') continue;
+    extraSeatsByCategory.set(
+      s.billingCategory,
+      (extraSeatsByCategory.get(s.billingCategory) ?? 0) + s.seats
+    );
+  }
+  const extraSeatsForPass = (pass: NormalizedEntitlement): number =>
+    extraSeatsByCategory.get(pass.billingCategory) ?? 0;
 
-  const liveQueueOrder = [
-    ...(activePassEnt ? [activePassEnt] : []),
-    ...remainingQueue,
-  ];
   const topQueuePassId =
     liveQueueOrder.length > 0 ? liveQueueOrder[liveQueueOrder.length - 1].entitlementId : null;
 
