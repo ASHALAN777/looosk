@@ -1,13 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { Minus, Plus, RotateCcw } from 'lucide-react';
+import { CreditCard, Minus, Plus, RotateCcw } from 'lucide-react';
 import {
+  BillingTierId,
+  EntitlementBillingCategory,
   ExtraSeatBillingCycle,
   ExtraSeatsBreakdown,
   MAX_EXTRA_SEATS,
   calculateExtraSeatsBreakdown,
 } from '../lib/billingPlans';
+import { requestDodoCheckoutSession } from '../lib/clientCheckout';
+import { auth } from '../lib/firebase';
 
-interface ExtraSeatStepperProps {
+export interface ExtraSeatStepperProps {
   value: number;
   min?: number;
   max?: number;
@@ -17,6 +21,24 @@ interface ExtraSeatStepperProps {
   presetLabels?: { one: string; five: string; ten: string };
   testIdPrefix: string;
   onChange: (nextSeats: number) => void;
+  // Direct checkout support using Firebase ID token
+  onCheckout?: (seats: number) => Promise<void> | void;
+  onStartCheckout?: (params: {
+    tier?: BillingTierId;
+    addonType?: 'plan' | 'extra_seats';
+    extraSeats?: number;
+    extraSeatPackCount?: 0 | 1 | 5 | 10;
+    billingCycle?: ExtraSeatBillingCycle;
+    billingCategory?: EntitlementBillingCategory;
+    overrideCurrentPass?: boolean;
+    targetEntitlementId?: string;
+  }) => Promise<void>;
+  workspaceId?: string;
+  planTier?: BillingTierId;
+  targetEntitlementId?: string;
+  showCheckoutButton?: boolean;
+  checkoutButtonText?: string;
+  isCheckingOut?: boolean;
 }
 
 export function ExtraSeatStepper({
@@ -29,9 +51,21 @@ export function ExtraSeatStepper({
   presetLabels = { one: '+1 Seat', five: '+5 Seats', ten: '+10 Seats' },
   testIdPrefix,
   onChange,
+  onCheckout,
+  onStartCheckout,
+  workspaceId,
+  planTier,
+  targetEntitlementId,
+  showCheckoutButton = false,
+  checkoutButtonText,
+  isCheckingOut = false,
 }: ExtraSeatStepperProps) {
   const clampedValue = Math.max(min, Math.min(max, Math.floor(Number(value) || 0)));
   const [inputDraft, setInputDraft] = useState(String(clampedValue));
+  const [internalCheckoutLoading, setInternalCheckoutLoading] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+
+  const effectiveCheckingOut = isCheckingOut || internalCheckoutLoading;
 
   useEffect(() => {
     setInputDraft(String(clampedValue));
@@ -83,6 +117,46 @@ export function ExtraSeatStepper({
   const handleAdditivePreset = (delta: number) => {
     if (disabled) return;
     commitSeats(clampedValue + delta);
+  };
+
+  const handleDirectCheckout = async () => {
+    if (disabled || effectiveCheckingOut || clampedValue < 1) return;
+    setCheckoutError(null);
+    setInternalCheckoutLoading(true);
+    try {
+      if (onCheckout) {
+        await onCheckout(clampedValue);
+        return;
+      }
+      if (onStartCheckout) {
+        await onStartCheckout({
+          tier: planTier || 'starter',
+          addonType: 'extra_seats',
+          extraSeats: clampedValue,
+          billingCycle,
+          targetEntitlementId,
+        });
+        return;
+      }
+      const wsId = workspaceId || 'default';
+      const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : undefined;
+      const res = await requestDodoCheckoutSession({
+        workspaceId: wsId,
+        tier: planTier || 'starter',
+        addonType: 'extra_seats',
+        extraSeats: clampedValue,
+        billingCycle,
+        targetEntitlementId,
+        idToken,
+      });
+      window.location.assign(res.checkoutUrl);
+    } catch (err) {
+      setCheckoutError(
+        err instanceof Error ? err.message : 'Unable to start checkout right now.'
+      );
+    } finally {
+      setInternalCheckoutLoading(false);
+    }
   };
 
   const cycleLabel =
@@ -164,7 +238,7 @@ export function ExtraSeatStepper({
           </span>
         </div>
 
-        {/* Additive Quick-Add Preset Buttons */}
+        {/* Additive Quick-Add Preset Buttons & Optional Direct Checkout */}
         <div className="flex flex-wrap items-center gap-2">
           {showResetZero && min === 0 && (
             <button
@@ -205,8 +279,34 @@ export function ExtraSeatStepper({
           >
             {presetLabels.ten}
           </button>
+
+          {(showCheckoutButton || Boolean(onCheckout)) && (
+            <button
+              type="button"
+              disabled={disabled || effectiveCheckingOut || clampedValue < 1}
+              data-testid={`${testIdPrefix}-checkout-btn`}
+              onClick={() => void handleDirectCheckout()}
+              className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              <span>
+                {effectiveCheckingOut
+                  ? 'Redirecting...'
+                  : checkoutButtonText || `Checkout +${breakdown.grantedSeats} Seats`}
+              </span>
+            </button>
+          )}
         </div>
       </div>
+
+      {checkoutError && (
+        <p
+          data-testid={`${testIdPrefix}-checkout-error`}
+          className="text-xs text-red-600 font-medium"
+        >
+          {checkoutError}
+        </p>
+      )}
 
       {/* Optimal Pack Breakdown & Savings Feedback */}
       <div

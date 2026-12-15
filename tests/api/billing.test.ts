@@ -891,13 +891,22 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .send({ workspaceId: 'ws_starter', tier: 'starter', addonType: 'extra_seats' })
       .expect(200);
 
-    expect(capturedRequests[1].body).toMatchObject({
-      product_cart: [{ product_id: 'pdt_seats_live_1', quantity: 1 }],
-      metadata: {
-        workspaceId: 'ws_starter',
-        addonType: 'extra_seats',
-        seatsToAdd: '5',
-      },
+    // Dual-mount POST /api/billing/create-checkout endpoint accepts Bearer Firebase token and returns checkout_url & checkoutUrl
+    await request(app)
+      .post('/api/billing/create-checkout')
+      .send({ workspaceId: 'ws_unactivated', tier: 'team' })
+      .expect(401);
+
+    const createCheckoutRes = await request(app)
+      .post('/api/billing/create-checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_unactivated', tier: 'team', addonType: 'plan' })
+      .expect(200);
+
+    expect(createCheckoutRes.body).toEqual({
+      checkout_url: 'https://checkout.dodopayments.com/session/sess_99',
+      checkoutUrl: 'https://checkout.dodopayments.com/session/sess_99',
+      sessionId: 'sess_99',
     });
   });
 

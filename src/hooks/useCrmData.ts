@@ -42,6 +42,7 @@ import {
   getPlanDisplayName,
   normalizeLegacyOrTierPlan,
 } from '../lib/billingPlans';
+import { requestDodoCheckoutSession } from '../lib/clientCheckout';
 import { IndustryBlueprint } from '../lib/blueprints';
 import { setClientAuthContext } from '../lib/authHeaders';
 import { clearByokApiKey } from '../lib/byokKeyMemory';
@@ -7882,46 +7883,19 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       const wsId = activeWorkspaceId || workspace?.id || user.uid;
       const idToken = await user.getIdToken();
-      const resolvedCycle: ExtraSeatBillingCycle | undefined =
-        billingCycle ??
-        (billingCategory === 'monthly'
-          ? '30d'
-          : billingCategory === 'multi_year'
-            ? 'multi-year'
-            : undefined);
-      const idempotencyKey =
-        typeof window !== 'undefined' && typeof window.crypto?.randomUUID === 'function'
-          ? window.crypto.randomUUID()
-          : `chk_${wsId}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-      const resp = await fetch('/api/billing/dodo/checkout', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-          'Idempotency-Key': idempotencyKey,
-        },
-        body: JSON.stringify({
-          workspaceId: wsId,
-          tier,
-          addonType,
-          ...(extraSeats !== undefined ? { extraSeats } : {}),
-          ...(extraSeatPackCount !== undefined ? { extraSeatPackCount } : {}),
-          ...(resolvedCycle ? { billingCycle: resolvedCycle } : {}),
-          ...(billingCategory ? { billingCategory } : {}),
-          ...(overrideCurrentPass !== undefined ? { overrideCurrentPass } : {}),
-          ...(targetEntitlementId ? { targetEntitlementId } : {}),
-        }),
+      const session = await requestDodoCheckoutSession({
+        workspaceId: wsId,
+        tier,
+        addonType,
+        extraSeats,
+        extraSeatPackCount,
+        billingCycle,
+        billingCategory,
+        overrideCurrentPass,
+        targetEntitlementId,
+        idToken,
       });
-      const body = (await resp.json().catch(() => ({}))) as {
-        checkoutUrl?: string;
-        error?: string;
-      };
-      if (!resp.ok || !body.checkoutUrl) {
-        throw new Error(
-          body.error || 'Online checkout is being activated. Please contact support.'
-        );
-      }
-      window.location.assign(body.checkoutUrl);
+      window.location.assign(session.checkoutUrl);
     },
     [user, accessContext, activeWorkspaceId, workspace?.id]
   );

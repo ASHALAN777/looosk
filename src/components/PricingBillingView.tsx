@@ -28,6 +28,8 @@ import {
 } from '../lib/billingPlans';
 import { PaymentRecord, Workspace } from '../types/crm';
 import { ExtraSeatStepper } from './ExtraSeatStepper';
+import { requestDodoCheckoutSession } from '../lib/clientCheckout';
+import { auth } from '../lib/firebase';
 
 export type SettingsTabId = 'general' | 'byos' | 'byok' | 'team' | 'security' | 'trash';
 
@@ -42,7 +44,7 @@ interface PricingBillingViewProps {
   isCompanyAdmin: boolean;
   onOpenAuth?: (mode?: 'login' | 'signup') => void;
   onOpenSettingsTab: (tab: SettingsTabId) => void;
-  onStartCheckout: (params: {
+  onStartCheckout?: (params: {
     tier?: BillingTierId;
     addonType?: 'plan' | 'extra_seats';
     extraSeats?: number;
@@ -230,13 +232,27 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     setBillingNotice(null);
     setLoadingTarget(selectedPlan.id);
     try {
-      await onStartCheckout({
-        tier: selectedPlan.id,
-        addonType: 'plan',
-        extraSeats: step2ExtraSeats,
-        billingCycle: step2Cycle,
-        overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPassOnCheckout : false,
-      });
+      if (onStartCheckout) {
+        await onStartCheckout({
+          tier: selectedPlan.id,
+          addonType: 'plan',
+          extraSeats: step2ExtraSeats,
+          billingCycle: step2Cycle,
+          overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPassOnCheckout : false,
+        });
+      } else {
+        const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : undefined;
+        const res = await requestDodoCheckoutSession({
+          workspaceId: workspace?.id || 'default',
+          tier: selectedPlan.id,
+          addonType: 'plan',
+          extraSeats: step2ExtraSeats,
+          billingCycle: step2Cycle,
+          overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPassOnCheckout : false,
+          idToken,
+        });
+        window.location.assign(res.checkoutUrl);
+      }
     } catch (err) {
       setBillingNotice({
         type: 'error',
@@ -259,21 +275,37 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     setBillingNotice(null);
     setLoadingTarget('extra_seats');
     try {
-      await onStartCheckout({
-        tier:
-          targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
-            ? targetSeatPass.planKey
-            : billingSummary.planId === 'unactivated'
-              ? 'starter'
-              : billingSummary.planId,
-        addonType: 'extra_seats',
-        extraSeats: standaloneExtraSeats,
-        billingCycle: activeWorkspaceCycle,
-        billingCategory: effectiveSeatCategory,
-        ...(targetSeatPass?.entitlementId
-          ? { targetEntitlementId: targetSeatPass.entitlementId }
-          : {}),
-      });
+      const tier =
+        targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
+          ? targetSeatPass.planKey
+          : billingSummary.planId === 'unactivated'
+            ? 'starter'
+            : billingSummary.planId;
+      if (onStartCheckout) {
+        await onStartCheckout({
+          tier,
+          addonType: 'extra_seats',
+          extraSeats: standaloneExtraSeats,
+          billingCycle: activeWorkspaceCycle,
+          billingCategory: effectiveSeatCategory,
+          ...(targetSeatPass?.entitlementId
+            ? { targetEntitlementId: targetSeatPass.entitlementId }
+            : {}),
+        });
+      } else {
+        const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : undefined;
+        const res = await requestDodoCheckoutSession({
+          workspaceId: workspace?.id || 'default',
+          tier,
+          addonType: 'extra_seats',
+          extraSeats: standaloneExtraSeats,
+          billingCycle: activeWorkspaceCycle,
+          billingCategory: effectiveSeatCategory,
+          targetEntitlementId: targetSeatPass?.entitlementId,
+          idToken,
+        });
+        window.location.assign(res.checkoutUrl);
+      }
     } catch (err) {
       setBillingNotice({
         type: 'error',
@@ -953,6 +985,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     presetLabels={{ one: '+1', five: '+5', ten: '+10' }}
                     testIdPrefix="billing-standalone-seat"
                     onChange={setStandaloneExtraSeats}
+                    onCheckout={() => void handleCheckoutExtraSeats()}
+                    isCheckingOut={loadingTarget === 'extra_seats'}
+                    workspaceId={workspace?.id}
                   />
                 </div>
               )}

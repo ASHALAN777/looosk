@@ -3154,7 +3154,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
-      if (req.path === '/api/billing/create-checkout') {
+      const requestPath = (req.originalUrl || req.path || '').split('?')[0];
+      const isCreateCheckout =
+        requestPath === '/api/billing/create-checkout' ||
+        requestPath.endsWith('/create-checkout') ||
+        req.path === '/api/billing/create-checkout';
+
+      if (isCreateCheckout) {
         res.status(200).json({
           checkout_url: dodoData.checkout_url,
           checkoutUrl: dodoData.checkout_url,
@@ -3175,8 +3181,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   };
 
-  app.post('/api/billing/dodo/checkout', checkoutRouteLimiter, handleDodoCheckout);
   app.post('/api/billing/create-checkout', checkoutRouteLimiter, handleDodoCheckout);
+  app.post('/api/billing/dodo/checkout', checkoutRouteLimiter, handleDodoCheckout);
   app.post('/api/checkout', checkoutRouteLimiter, handleDodoCheckout);
 
   // Public Contact / Sales Inquiry Route (Zod + Sanitization + Strict Rate Limiter)
