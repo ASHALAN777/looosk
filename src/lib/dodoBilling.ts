@@ -303,6 +303,8 @@ export interface SyncWorkspaceEntitlementsResult {
   extraSeats: number;
   activeEntitlementId: string | null;
   scheduledCount: number;
+  workspace?: Record<string, unknown>;
+  entitlements?: Array<Record<string, unknown>>;
 }
 
 export interface CreatedStaffInviteResult {
@@ -995,15 +997,29 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 ...(stateBefore.activePass ? [stateBefore.activePass] : []),
                 ...stateBefore.scheduledQueue,
               ];
+              const categoryPasses = livePasses.filter((p) => p.billingCategory === billingCategory);
               const explicitTarget =
                 typeof metadata.targetEntitlementId === 'string' && metadata.targetEntitlementId.trim()
-                  ? livePasses.find((p) => p.entitlementId === metadata.targetEntitlementId!.trim())
+                  ? categoryPasses.find(
+                      (p) => p.entitlementId === metadata.targetEntitlementId!.trim()
+                    )
                   : null;
-              const matchingCategoryPass =
-                explicitTarget ||
-                livePasses.find((p) => p.billingCategory === billingCategory) ||
-                livePasses[0] ||
-                null;
+              const anchorPass = explicitTarget || categoryPasses[0] || livePasses[0] || null;
+              const tailPass =
+                categoryPasses.length > 0
+                  ? categoryPasses[categoryPasses.length - 1]
+                  : anchorPass;
+              const poolExpiresAt =
+                categoryPasses.length > 0
+                  ? categoryPasses.some((p) => p.expiresAt === null)
+                    ? null
+                    : tailPass?.expiresAt ?? null
+                  : anchorPass
+                    ? anchorPass.expiresAt
+                    : coerceDateOrNull(wsData.licenseExpiresAt);
+              const poolGraceEndsAt = poolExpiresAt
+                ? new Date(poolExpiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+                : null;
 
               const seatEntitlementId = `ent_seats_${now.getTime()}_${crypto.randomBytes(3).toString('hex')}`;
               rawEntitlements.push({
@@ -1011,17 +1027,15 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 entitlementId: seatEntitlementId,
                 paymentId: paymentIdStr,
                 kind: 'extra_seats',
-                planKey: matchingCategoryPass?.planKey || normalizeLegacyOrTierPlan(wsData.plan),
+                planKey: anchorPass?.planKey || normalizeLegacyOrTierPlan(wsData.plan),
                 billingCategory,
                 seats: seatsToAdd,
-                durationDays: matchingCategoryPass?.durationDays ?? 0,
-                startsAt: matchingCategoryPass ? matchingCategoryPass.startsAt : now,
-                expiresAt: matchingCategoryPass
-                  ? matchingCategoryPass.expiresAt
-                  : coerceDateOrNull(wsData.licenseExpiresAt),
-                graceEndsAt: matchingCategoryPass ? matchingCategoryPass.graceEndsAt : null,
-                status: matchingCategoryPass ? matchingCategoryPass.status : 'active',
-                linkedPassEntitlementId: matchingCategoryPass?.entitlementId ?? null,
+                durationDays: anchorPass?.durationDays ?? 0,
+                startsAt: anchorPass ? anchorPass.startsAt : now,
+                expiresAt: poolExpiresAt,
+                graceEndsAt: poolGraceEndsAt,
+                status: anchorPass ? anchorPass.status : 'active',
+                linkedPassEntitlementId: anchorPass?.entitlementId ?? null,
                 amountCents: paidCents,
                 createdAt: now,
               });
@@ -1047,7 +1061,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 kind: 'extra_seats',
                 addonType: 'extra_seats',
                 billingCategory,
-                tier: matchingCategoryPass?.planKey || normalizeLegacyOrTierPlan(wsData.plan),
+                tier: anchorPass?.planKey || normalizeLegacyOrTierPlan(wsData.plan),
                 planName: `${billingCategory === 'monthly' ? '30-Day' : 'Multi-Year'} Extra Staff Seats (+${seatsToAdd})`,
                 amountCents: paidCents,
                 currency: 'USD',
@@ -1055,8 +1069,8 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 seatsGranted: seatsToAdd,
                 extraSeatsGranted: seatsToAdd,
                 daysGranted: 0,
-                expiresAt: matchingCategoryPass?.expiresAt
-                  ? Timestamp.fromDate(matchingCategoryPass.expiresAt)
+                expiresAt: poolExpiresAt
+                  ? Timestamp.fromDate(poolExpiresAt)
                   : wsData.licenseExpiresAt ?? null,
                 createdAt: FieldValue.serverTimestamp(),
               });
@@ -1074,7 +1088,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                   billingCategory,
                   seatsAdded: seatsToAdd,
                   totalExtraSeats: recalc.extraSeats,
-                  linkedPassEntitlementId: matchingCategoryPass?.entitlementId || 'none',
+                  linkedPassEntitlementId: anchorPass?.entitlementId || 'none',
                 }),
                 createdAt: FieldValue.serverTimestamp(),
               });
@@ -1316,6 +1330,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             }
 
             let resolvedRefundCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
+            let updatedOriginalPayment = false;
             if (targetPaymentId && preloadedPaysSnap) {
               for (const pDoc of preloadedPaysSnap.docs) {
                 const pData = pDoc.data() || {};
@@ -1328,33 +1343,36 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                     status: 'refunded',
                     refundedAt: Timestamp.fromDate(now),
                   });
+                  updatedOriginalPayment = true;
                 }
               }
             }
 
-            const refundedPlanCfg =
-              matchedPassTier !== 'unactivated' ? getServerPlanConfig(matchedPassTier) : null;
-            const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-            tx.set(wsRef.collection('payments').doc(paymentDocId), {
-              id: paymentDocId,
-              workspaceId,
-              companyId,
-              paymentId: targetPaymentId || webhookId,
-              webhookId,
-              kind: 'refund',
-              addonType: 'plan',
-              tier: matchedPassTier,
-              planName: `${refundedPlanCfg?.name || matchedPassTier} (Refunded)`,
-              amountCents: resolvedRefundCents,
-              currency: String(payload.data?.currency || 'USD').slice(0, 10),
-              status: normalizedEvent === 'refund.succeeded' ? 'refunded' : 'cancelled',
-              seatsGranted: 0,
-              extraSeatsGranted: 0,
-              daysGranted: 0,
-              expiresAt: matchedPassExpiresAt ? Timestamp.fromDate(matchedPassExpiresAt) : null,
-              refundedAt: Timestamp.fromDate(now),
-              createdAt: FieldValue.serverTimestamp(),
-            });
+            if (!updatedOriginalPayment) {
+              const refundedPlanCfg =
+                matchedPassTier !== 'unactivated' ? getServerPlanConfig(matchedPassTier) : null;
+              const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+              tx.set(wsRef.collection('payments').doc(paymentDocId), {
+                id: paymentDocId,
+                workspaceId,
+                companyId,
+                paymentId: targetPaymentId || webhookId,
+                webhookId,
+                kind: 'refund',
+                addonType: 'plan',
+                tier: matchedPassTier,
+                planName: `${refundedPlanCfg?.name || matchedPassTier} (Refunded)`,
+                amountCents: resolvedRefundCents,
+                currency: String(payload.data?.currency || 'USD').slice(0, 10),
+                status: normalizedEvent === 'refund.succeeded' ? 'refunded' : 'cancelled',
+                seatsGranted: 0,
+                extraSeatsGranted: 0,
+                daysGranted: 0,
+                expiresAt: matchedPassExpiresAt ? Timestamp.fromDate(matchedPassExpiresAt) : null,
+                refundedAt: Timestamp.fromDate(now),
+                createdAt: FieldValue.serverTimestamp(),
+              });
+            }
           }
 
           return { duplicate: false, workspaceId };
@@ -1501,16 +1519,27 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
         const refundJson = (await resp.json().catch(() => ({}))) as {
           refund_id?: string;
           id?: string;
+          status?: string;
           message?: string;
           error?: string;
+          detail?: string;
         };
 
-        if (!resp.ok) {
+        const dodoRefundStatus =
+          typeof refundJson.status === 'string' ? refundJson.status.trim().toLowerCase() : '';
+        const dodoRefundRejected =
+          dodoRefundStatus === 'failed' ||
+          dodoRefundStatus === 'rejected' ||
+          dodoRefundStatus === 'cancelled';
+
+        if (!resp.ok || dodoRefundRejected) {
+          const fallbackMsg =
+            resp.status === 429
+              ? 'Dodo Payments rate limit reached (429). Please wait a moment and try again.'
+              : `Dodo Payments declined the refund request (HTTP ${resp.status}).`;
           const msg =
-            refundJson.message ||
-            refundJson.error ||
-            'Dodo Payments declined the refund request.';
-          throw new BillingHttpError(502, String(msg).slice(0, 240));
+            refundJson.message || refundJson.error || refundJson.detail || fallbackMsg;
+          throw new BillingHttpError(resp.status === 429 ? 429 : 502, String(msg).slice(0, 240));
         }
 
         const refundId =
@@ -1553,6 +1582,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           });
 
           let refundedAmountCents = targetEnt.amountCents || 0;
+          let updatedOriginalPayment = false;
           for (const pDoc of matchedPays.docs) {
             const pData = pDoc.data() || {};
             if (pData.kind !== 'refund' && pData.status === 'succeeded') {
@@ -1563,39 +1593,42 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 refundedAt: Timestamp.fromDate(now),
                 refundId: refundId || '',
               });
+              updatedOriginalPayment = true;
             }
           }
-          const planCfg =
-            targetEnt.planKey !== 'unactivated'
-              ? getServerPlanConfig(targetEnt.planKey)
-              : null;
-          if (refundedAmountCents === 0 && planCfg?.price) {
-            refundedAmountCents = Math.max(0, Math.round(Number(planCfg.price) * 100));
-          }
+          if (!updatedOriginalPayment) {
+            const planCfg =
+              targetEnt.planKey !== 'unactivated'
+                ? getServerPlanConfig(targetEnt.planKey)
+                : null;
+            if (refundedAmountCents === 0 && planCfg?.price) {
+              refundedAmountCents = Math.max(0, Math.round(Number(planCfg.price) * 100));
+            }
 
-          const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-          tx.set(wsRef.collection('payments').doc(paymentDocId), {
-            id: paymentDocId,
-            workspaceId,
-            companyId: String(txWsData.companyId || workspaceId),
-            paymentId: targetPaymentId,
-            entitlementId: targetEntitlementId,
-            refundId: refundId || '',
-            kind: 'refund',
-            addonType: 'plan',
-            billingCategory: targetEnt.billingCategory,
-            tier: targetEnt.planKey,
-            planName: `${planCfg?.name || targetEnt.planKey} (Self-Serve Refund)`,
-            amountCents: refundedAmountCents,
-            currency: 'USD',
-            status: 'refunded',
-            seatsGranted: 0,
-            extraSeatsGranted: 0,
-            daysGranted: 0,
-            expiresAt: targetEnt.expiresAt ? Timestamp.fromDate(targetEnt.expiresAt) : null,
-            refundedAt: Timestamp.fromDate(now),
-            createdAt: FieldValue.serverTimestamp(),
-          });
+            const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            tx.set(wsRef.collection('payments').doc(paymentDocId), {
+              id: paymentDocId,
+              workspaceId,
+              companyId: String(txWsData.companyId || workspaceId),
+              paymentId: targetPaymentId,
+              entitlementId: targetEntitlementId,
+              refundId: refundId || '',
+              kind: 'refund',
+              addonType: 'plan',
+              billingCategory: targetEnt.billingCategory,
+              tier: targetEnt.planKey,
+              planName: `${planCfg?.name || targetEnt.planKey} (Self-Serve Refund)`,
+              amountCents: refundedAmountCents,
+              currency: 'USD',
+              status: 'refunded',
+              seatsGranted: 0,
+              extraSeatsGranted: 0,
+              daysGranted: 0,
+              expiresAt: targetEnt.expiresAt ? Timestamp.fromDate(targetEnt.expiresAt) : null,
+              refundedAt: Timestamp.fromDate(now),
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
 
           const auditRef = wsRef.collection('auditLogs').doc();
           tx.set(auditRef, {
@@ -1788,22 +1821,42 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           }
           const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
           if (rawEntitlements.length === 0) {
+            const fallbackStatus: WorkspaceLicenseStatus =
+              wsData.suspended === true
+                ? 'suspended'
+                : wsData.licenseStatus === 'refunded'
+                  ? 'refunded'
+                  : wsData.licenseStatus === 'expired'
+                    ? 'expired'
+                    : 'unactivated';
+            const fallbackPlanId = normalizeLegacyOrTierPlan(wsData.plan);
+            const fallbackBaseSeats = Math.max(0, Number(wsData.baseSeats) || 0);
+            const fallbackExtraSeats = Math.max(0, Number(wsData.extraSeats) || 0);
             return {
               ok: true,
               workspaceId,
-              licenseStatus:
-                wsData.suspended === true
-                  ? 'suspended'
-                  : wsData.licenseStatus === 'refunded'
-                    ? 'refunded'
-                    : wsData.licenseStatus === 'expired'
-                      ? 'expired'
-                      : 'unactivated',
-              planId: normalizeLegacyOrTierPlan(wsData.plan),
-              baseSeats: Math.max(0, Number(wsData.baseSeats) || 0),
-              extraSeats: Math.max(0, Number(wsData.extraSeats) || 0),
+              licenseStatus: fallbackStatus,
+              planId: fallbackPlanId,
+              baseSeats: fallbackBaseSeats,
+              extraSeats: fallbackExtraSeats,
               activeEntitlementId: null,
               scheduledCount: 0,
+              workspace: {
+                id: workspaceId,
+                plan: fallbackPlanId,
+                licenseStatus: fallbackStatus,
+                suspended: Boolean(wsData.suspended),
+                baseSeats: fallbackBaseSeats,
+                extraSeats: fallbackExtraSeats,
+                licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt)?.toISOString() ?? null,
+                licenseGraceEndsAt:
+                  coerceDateOrNull(wsData.licenseGraceEndsAt)?.toISOString() ?? null,
+                activeEntitlementId: null,
+                activatedAt: coerceDateOrNull(wsData.activatedAt)?.toISOString() ?? null,
+                lastPaymentId:
+                  typeof wsData.lastPaymentId === 'string' ? wsData.lastPaymentId : null,
+              },
+              entitlements: [],
             };
           }
 
@@ -1817,6 +1870,11 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             now,
           });
 
+          const isActiveNow = recalc.effectiveStatus === 'active' && recalc.activePass !== null;
+          const resolvedPlanId = isActiveNow
+            ? recalc.planId
+            : recalc.activePass?.planKey ?? normalizeLegacyOrTierPlan(wsData.plan);
+
           return {
             ok: true,
             workspaceId,
@@ -1826,6 +1884,36 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             extraSeats: recalc.extraSeats,
             activeEntitlementId: recalc.activeEntitlementId,
             scheduledCount: recalc.scheduledQueue.length,
+            workspace: {
+              id: workspaceId,
+              plan: resolvedPlanId,
+              licenseStatus:
+                wsData.suspended === true ? 'suspended' : recalc.effectiveStatus,
+              suspended: Boolean(wsData.suspended),
+              baseSeats: isActiveNow ? recalc.baseSeats : 0,
+              extraSeats: isActiveNow ? recalc.extraSeats : 0,
+              licenseExpiresAt: recalc.expiresAt ? recalc.expiresAt.toISOString() : null,
+              licenseGraceEndsAt: recalc.graceEndsAt ? recalc.graceEndsAt.toISOString() : null,
+              activeEntitlementId: recalc.activeEntitlementId,
+              activatedAt: recalc.activatedAt ? recalc.activatedAt.toISOString() : null,
+              lastPaymentId: recalc.lastPaymentId ?? null,
+            },
+            entitlements: recalc.entitlements.map((ent) => ({
+              id: ent.entitlementId,
+              entitlementId: ent.entitlementId,
+              paymentId: ent.paymentId,
+              kind: ent.kind,
+              planKey: ent.planKey,
+              planName: ent.planName,
+              billingCategory: ent.billingCategory,
+              seats: ent.seats,
+              durationDays: ent.durationDays,
+              startsAt: ent.startsAt.toISOString(),
+              expiresAt: ent.expiresAt ? ent.expiresAt.toISOString() : null,
+              graceEndsAt: ent.graceEndsAt ? ent.graceEndsAt.toISOString() : null,
+              status: ent.status,
+              linkedPassEntitlementId: ent.linkedPassEntitlementId,
+            })),
           };
         });
       } catch (err) {

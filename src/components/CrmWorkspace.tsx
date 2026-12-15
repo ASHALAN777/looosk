@@ -277,6 +277,10 @@ export function CrmWorkspace() {
   const driveConfirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [billingSuccessBanner, setBillingSuccessBanner] = useState(false);
+  const announcementsFetchedRef = useRef(false);
+  const aiModelsFetchedRef = useRef(false);
+  const checkoutReturnKeyRef = useRef<string | null>(null);
+  const checkoutSyncedKeyRef = useRef<string | null>(null);
   const [apiAnnouncements, setApiAnnouncements] = useState<
     Array<{
       id: string;
@@ -335,53 +339,42 @@ export function CrmWorkspace() {
   }, [demoEntryActive, authReady, user, oauthRedirectCompleted, actions]);
 
   useEffect(() => {
+    if (announcementsFetchedRef.current) return;
+    announcementsFetchedRef.current = true;
     let active = true;
-    const loadFromApi = () => {
-      fetch('/api/system/announcements')
-        .then((res) => (res.ok ? res.json() : null))
-        .then(
-          (
-            data: {
-              announcements?: Array<{
-                id: string;
-                title: string;
-                message: string;
-                severity: 'info' | 'warning';
-                updatedAt?: string;
-              }>;
-            } | null
-          ) => {
-            if (!active || !data || !Array.isArray(data.announcements)) return;
-            setApiAnnouncements(
-              data.announcements.map((a) => ({
-                id: String(a.id),
-                title: String(a.title || ''),
-                message: String(a.message || ''),
-                severity: a.severity === 'warning' ? 'warning' : 'info',
-                updatedAt: String(a.updatedAt || `${a.title}:${a.message}`),
-              }))
-            );
-          }
-        )
-        .catch(() => {
-          // Non-fatal: system announcement banner is optional
-        });
-    };
-
-    loadFromApi();
-    const handleFocus = () => {
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        loadFromApi();
-      }
-    };
-    window.addEventListener('focus', handleFocus);
-    document.addEventListener('visibilitychange', handleFocus);
+    fetch('/api/system/announcements')
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            announcements?: Array<{
+              id: string;
+              title: string;
+              message: string;
+              severity: 'info' | 'warning';
+              updatedAt?: string;
+            }>;
+          } | null
+        ) => {
+          if (!active || !data || !Array.isArray(data.announcements)) return;
+          setApiAnnouncements(
+            data.announcements.map((a) => ({
+              id: String(a.id),
+              title: String(a.title || ''),
+              message: String(a.message || ''),
+              severity: a.severity === 'warning' ? 'warning' : 'info',
+              updatedAt: String(a.updatedAt || `${a.title}:${a.message}`),
+            }))
+          );
+        }
+      )
+      .catch(() => {
+        // Non-fatal: system announcement banner is optional
+      });
     return () => {
       active = false;
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleFocus);
     };
-  }, [user?.uid]);
+  }, []);
 
   useEffect(() => {
     if (!isFirebaseConfigured || !user || needsEmailVerification || demoEntryActive) {
@@ -593,6 +586,8 @@ export function CrmWorkspace() {
   const { hasKey: hasByokKey } = useByokApiKey();
 
   useEffect(() => {
+    if (aiModelsFetchedRef.current) return;
+    aiModelsFetchedRef.current = true;
     let active = true;
     fetch('/api/ai/models')
       .then((res) => (res.ok ? res.json() : null))
@@ -623,6 +618,7 @@ export function CrmWorkspace() {
         (!statusParam || statusParam === 'succeeded' || statusParam === 'active'));
     if (!hasCheckoutReturn) return;
 
+    checkoutReturnKeyRef.current = paymentIdParam || billingParam || 'success';
     setBillingSuccessBanner(true);
     setSelectedRecord(null);
     setActiveSection('dashboard');
@@ -631,21 +627,10 @@ export function CrmWorkspace() {
 
   useEffect(() => {
     if (!billingSuccessBanner || !authReady || !user || needsEmailVerification) return;
-    let cancelled = false;
-    const pollSync = () => {
-      if (cancelled) return;
-      void actions.syncEntitlements();
-    };
-    pollSync();
-    const t1 = window.setTimeout(pollSync, 1500);
-    const t2 = window.setTimeout(pollSync, 3500);
-    const t3 = window.setTimeout(pollSync, 6000);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
-      window.clearTimeout(t3);
-    };
+    const key = checkoutReturnKeyRef.current || 'success';
+    if (checkoutSyncedKeyRef.current === key) return;
+    checkoutSyncedKeyRef.current = key;
+    void actions.syncEntitlements();
   }, [billingSuccessBanner, authReady, user, needsEmailVerification, actions]);
 
   useEffect(() => {
@@ -1278,6 +1263,7 @@ export function CrmWorkspace() {
                   onStartCheckout={actions.startDodoCheckout}
                   onRequestRefund={actions.requestSelfServeRefund}
                   onOverridePass={actions.overrideScheduledPass}
+                  onSyncEntitlements={actions.syncEntitlements}
                 />
               )}
 

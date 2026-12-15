@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { DollarSign, TrendingDown, TrendingUp, Users } from 'lucide-react';
+import { DollarSign, RotateCcw, TrendingDown, TrendingUp, Users } from 'lucide-react';
 import type {
   MasterRevenueAnalytics,
   RevenuePeriodMetrics,
@@ -132,31 +132,31 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
       data-testid="master-revenue-section"
       className="space-y-4"
     >
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {periodCards.map((card) => {
           const m = card.metrics;
           const growth = formatGrowthLabel(m ? m.growthPct : null, card.compareLabel);
           return (
             <div
               key={card.id}
-              className={`bg-white border border-slate-200/90 border-t-2 ${card.accentClass} rounded-xl p-5 shadow-xs`}
+              className={`bg-white border border-slate-200/90 border-t-2 ${card.accentClass} rounded-xl p-3.5 shadow-xs`}
             >
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">{card.title}</p>
-                <span className="w-7 h-7 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                <p className="text-xs font-semibold text-slate-600 truncate">{card.title}</p>
+                <span className="w-6 h-6 rounded-md bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
                   <DollarSign className="w-3.5 h-3.5" />
                 </span>
               </div>
 
-              <div className="mt-2 flex items-baseline justify-between gap-2 flex-wrap">
+              <div className="mt-1.5 flex items-baseline justify-between gap-1.5 flex-wrap">
                 <p
                   data-testid={`revenue-net-${card.id}`}
-                  className="text-2xl font-bold text-slate-900 font-mono tabular-nums"
+                  className="text-xl font-bold text-slate-900 font-mono tabular-nums"
                 >
                   {loading && !revenue ? '—' : formatUsdFromCents(m?.netCents ?? 0)}
                 </p>
                 <span
-                  className={`inline-flex items-center gap-1 text-xs font-mono tabular-nums font-semibold ${
+                  className={`inline-flex items-center gap-1 text-[11px] font-mono tabular-nums font-semibold ${
                     growth.tone === 'positive'
                       ? 'text-emerald-700'
                       : growth.tone === 'negative'
@@ -164,8 +164,8 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
                         : 'text-slate-500'
                   }`}
                 >
-                  {growth.tone === 'positive' && <TrendingUp className="w-3.5 h-3.5" />}
-                  {growth.tone === 'negative' && <TrendingDown className="w-3.5 h-3.5" />}
+                  {growth.tone === 'positive' && <TrendingUp className="w-3 h-3" />}
+                  {growth.tone === 'negative' && <TrendingDown className="w-3 h-3" />}
                   <span>{growth.text}</span>
                 </span>
               </div>
@@ -185,6 +185,42 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
             </div>
           );
         })}
+
+        <div
+          data-testid="revenue-refunded-card"
+          className="bg-white border border-slate-200/90 border-t-2 border-t-rose-600 rounded-xl p-3.5 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold text-slate-600 truncate">Refunded Passes</p>
+            <span className="w-6 h-6 rounded-md bg-rose-50 text-rose-700 flex items-center justify-center shrink-0">
+              <RotateCcw className="w-3.5 h-3.5" />
+            </span>
+          </div>
+
+          <div className="mt-1.5 flex items-baseline justify-between gap-1.5 flex-wrap">
+            <p
+              data-testid="revenue-refunded-passes"
+              className="text-xl font-bold text-rose-700 font-mono tabular-nums"
+            >
+              {loading && !revenue
+                ? '—'
+                : `${revenue?.allTime.refundCount ?? 0} refunded · ${formatUsdFromCents(
+                    revenue?.allTime.refundedCents ?? 0
+                  )}`}
+            </p>
+          </div>
+
+          <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px] text-slate-500 font-mono tabular-nums">
+            <span>
+              7d: {revenue?.last7d.refundCount ?? 0} (
+              {formatUsdFromCents(revenue?.last7d.refundedCents ?? 0)})
+            </span>
+            <span>
+              30d: {revenue?.last30d.refundCount ?? 0} (
+              {formatUsdFromCents(revenue?.last30d.refundedCents ?? 0)})
+            </span>
+          </div>
+        </div>
       </div>
 
       <div className="bg-white border border-slate-200/90 rounded-xl p-5 shadow-xs space-y-4">

@@ -732,6 +732,9 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                 status: pd.status,
                 kind: pd.kind,
                 currency: pd.currency,
+                tier: pd.tier,
+                planKey: pd.planKey,
+                planName: pd.planName,
                 createdAt: pd.createdAt,
                 refundedAt: pd.refundedAt,
               };

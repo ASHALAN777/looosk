@@ -3122,7 +3122,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 ? 'admin_grant'
                 : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
                   ? 'extra_seats'
-                  : data.kind === 'refund' || data.type === 'refund' || data.status === 'refunded'
+                  : data.kind === 'refund' || data.type === 'refund'
                     ? 'refund'
                     : data.kind === 'license' || data.type === 'license_redemption'
                       ? 'license'
@@ -7824,29 +7824,54 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }
   }, [user, activeWorkspaceId, workspace?.id]);
 
+  const syncEntitlementsInFlightRef = useRef<Promise<void> | null>(null);
+  const syncEntitlementsBlockedRef = useRef(false);
+
   const syncEntitlements = useCallback<CrmActions['syncEntitlements']>(async () => {
-    if (!user) return;
+    if (!user || syncEntitlementsBlockedRef.current) return;
+    if (syncEntitlementsInFlightRef.current) {
+      return syncEntitlementsInFlightRef.current;
+    }
     const wsId = activeWorkspaceId || workspace?.id || user.uid;
     if (!wsId) return;
-    try {
-      const idToken = await user.getIdToken();
-      await fetch('/api/billing/sync-entitlements', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ workspaceId: wsId }),
-      });
-      await refreshWorkspaceBilling();
-    } catch {
-      // Non-fatal: client summary already recalculates entitlements cleanly
-    }
+    const runSync = (async () => {
+      try {
+        const idToken = await user.getIdToken();
+        const resp = await fetch('/api/billing/sync-entitlements', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ workspaceId: wsId }),
+        });
+        if (resp.status === 404 || resp.status === 429) {
+          syncEntitlementsBlockedRef.current = true;
+          return;
+        }
+        if (resp.ok) {
+          await refreshWorkspaceBilling();
+        }
+      } catch {
+        // Non-fatal: client summary already recalculates entitlements cleanly
+      } finally {
+        syncEntitlementsInFlightRef.current = null;
+      }
+    })();
+    syncEntitlementsInFlightRef.current = runSync;
+    return runSync;
   }, [user, activeWorkspaceId, workspace?.id, refreshWorkspaceBilling]);
 
   const lastEntitlementSyncKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (isDemoMode || !authReady || !user || !workspace || workspace.id !== activeWorkspaceId) {
+    if (
+      isDemoMode ||
+      !authReady ||
+      !user ||
+      !workspace ||
+      workspace.id !== activeWorkspaceId ||
+      syncEntitlementsBlockedRef.current
+    ) {
       return;
     }
     const nowMs = Date.now();
@@ -7930,7 +7955,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       const wsId = activeWorkspaceId || workspace?.id || user.uid;
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/billing/dodo/refund', {
+      const requestInit: RequestInit = {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -7941,7 +7966,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           ...(params?.paymentId ? { paymentId: params.paymentId } : {}),
           ...(params?.entitlementId ? { entitlementId: params.entitlementId } : {}),
         }),
-      });
+      };
+      let resp = await fetch('/api/billing/refund', requestInit);
+      if (resp.status === 404) {
+        resp = await fetch('/api/billing/dodo/refund', requestInit);
+      }
       const body = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
         refundId?: string | null;

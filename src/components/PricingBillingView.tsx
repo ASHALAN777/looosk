@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -78,6 +78,7 @@ interface PricingBillingViewProps {
     licenseExpiresAt: string | null;
     graceEndsAt: string | null;
   }>;
+  onSyncEntitlements?: () => Promise<void>;
 }
 
 function formatDateDisplay(value: Date | null | undefined): string {
@@ -118,6 +119,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   onStartCheckout,
   onRequestRefund,
   onOverridePass,
+  onSyncEntitlements,
 }) => {
   const { plans } = useMemo(() => getClientPlanCatalog(), []);
   const [selectedPlan, setSelectedPlan] = useState<PlanConfig | null>(null);
@@ -142,6 +144,11 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   const [overrideConfirmId, setOverrideConfirmId] = useState<string | null>(null);
   const [overrideProcessingId, setOverrideProcessingId] = useState<string | null>(null);
 
+  const syncOnceForWsRef = useRef<string | null>(null);
+  const checkoutInFlightRef = useRef(false);
+  const refundInFlightRef = useRef(false);
+  const overrideInFlightRef = useRef(false);
+
   const isDemoPreview = isDemoMode || !isAuthenticated;
   const availableCategories = billingSummary.availableExtraSeatCategories;
   const effectiveSeatCategory: EntitlementBillingCategory =
@@ -153,19 +160,76 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   const activeWorkspaceCycle: ExtraSeatBillingCycle = billingCategoryToSeatCycle(
     effectiveSeatCategory
   );
-  const targetSeatPass = useMemo(() => {
-    if (
-      billingSummary.activePass &&
-      billingSummary.activePass.billingCategory === effectiveSeatCategory
-    ) {
-      return billingSummary.activePass;
-    }
-    return (
-      billingSummary.scheduledQueue.find(
-        (q) => q.billingCategory === effectiveSeatCategory
-      ) ?? null
-    );
+  const categorySeatPasses = useMemo(() => {
+    const allLive = [
+      ...(billingSummary.activePass ? [billingSummary.activePass] : []),
+      ...billingSummary.scheduledQueue,
+    ];
+    return allLive.filter((q) => q.billingCategory === effectiveSeatCategory);
   }, [billingSummary.activePass, billingSummary.scheduledQueue, effectiveSeatCategory]);
+
+  const targetSeatPass = categorySeatPasses[0] ?? null;
+  const categoryPoolExpiresAt = useMemo(() => {
+    if (categorySeatPasses.length === 0) return null;
+    if (categorySeatPasses.some((p) => p.expiresAt === null)) return null;
+    return categorySeatPasses[categorySeatPasses.length - 1]?.expiresAt ?? null;
+  }, [categorySeatPasses]);
+
+  useEffect(() => {
+    if (isDemoPreview || !isAuthenticated || !workspace?.id || !onSyncEntitlements) return;
+    if (syncOnceForWsRef.current === workspace.id) return;
+    syncOnceForWsRef.current = workspace.id;
+    void onSyncEntitlements();
+  }, [isDemoPreview, isAuthenticated, workspace?.id, onSyncEntitlements]);
+
+  const displayPayments = useMemo(() => {
+    const nonRefundByPayId = new Map<string, PaymentRecord>();
+    const nonRefundByEntId = new Map<string, PaymentRecord>();
+    for (const p of payments) {
+      if (p.kind !== 'refund') {
+        if (p.paymentId) nonRefundByPayId.set(p.paymentId, p);
+        if (p.entitlementId) nonRefundByEntId.set(p.entitlementId, p);
+      }
+    }
+    const mirrorRefundedPayIds = new Set<string>();
+    const mirrorRefundedEntIds = new Set<string>();
+    for (const p of payments) {
+      if (p.kind === 'refund') {
+        if (p.paymentId && nonRefundByPayId.has(p.paymentId)) {
+          mirrorRefundedPayIds.add(p.paymentId);
+        }
+        if (p.entitlementId && nonRefundByEntId.has(p.entitlementId)) {
+          mirrorRefundedEntIds.add(p.entitlementId);
+        }
+      }
+    }
+    const seenRefundFallbackKeys = new Set<string>();
+    const result: PaymentRecord[] = [];
+    for (const p of payments) {
+      if (p.kind === 'refund') {
+        const matchesOriginal =
+          (p.paymentId && nonRefundByPayId.has(p.paymentId)) ||
+          (p.entitlementId && nonRefundByEntId.has(p.entitlementId));
+        if (matchesOriginal) {
+          continue;
+        }
+        const dedupeKey = p.paymentId || p.entitlementId || p.id;
+        if (seenRefundFallbackKeys.has(dedupeKey)) {
+          continue;
+        }
+        seenRefundFallbackKeys.add(dedupeKey);
+        result.push(p);
+        continue;
+      }
+      const hasMirrorRefund =
+        (p.paymentId && mirrorRefundedPayIds.has(p.paymentId)) ||
+        (p.entitlementId && mirrorRefundedEntIds.has(p.entitlementId));
+      result.push(
+        hasMirrorRefund && p.status !== 'refunded' ? { ...p, status: 'refunded' } : p
+      );
+    }
+    return result;
+  }, [payments]);
 
   const standaloneBreakdown = calculateExtraSeatsBreakdown(
     standaloneExtraSeats,
@@ -227,8 +291,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   };
 
   const handleCheckoutPlan = async () => {
-    if (isDemoPreview || !isCompanyAdmin || !selectedPlan) return;
+    if (isDemoPreview || !isCompanyAdmin || !selectedPlan || checkoutInFlightRef.current) return;
     if (downgradeCheck?.blocked) return;
+    checkoutInFlightRef.current = true;
     setBillingNotice(null);
     setLoadingTarget(selectedPlan.id);
     try {
@@ -262,6 +327,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             : 'Unable to start checkout right now. Please try again.',
       });
     } finally {
+      checkoutInFlightRef.current = false;
       setLoadingTarget(null);
     }
   };
@@ -271,16 +337,19 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
       onOpenAuth?.('signup');
       return;
     }
-    if (!isCompanyAdmin || !billingSummary.isPlanActive) return;
+    if (!isCompanyAdmin || !billingSummary.isPlanActive || checkoutInFlightRef.current) return;
+    checkoutInFlightRef.current = true;
     setBillingNotice(null);
     setLoadingTarget('extra_seats');
     try {
-      const tier =
+      const tier: BillingTierId =
         targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
           ? targetSeatPass.planKey
-          : billingSummary.planId === 'unactivated'
-            ? 'starter'
-            : billingSummary.planId;
+          : effectiveSeatCategory === 'monthly'
+            ? 'custom'
+            : billingSummary.planId === 'unactivated'
+              ? 'starter'
+              : billingSummary.planId;
       if (onStartCheckout) {
         await onStartCheckout({
           tier,
@@ -315,12 +384,16 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             : 'Unable to start extra seat checkout right now.',
       });
     } finally {
+      checkoutInFlightRef.current = false;
       setLoadingTarget(null);
     }
   };
 
   const handleConfirmRefund = async () => {
-    if (refundProcessing || !refundConfirmTarget || !isCompanyAdmin) return;
+    if (refundProcessing || refundInFlightRef.current || !refundConfirmTarget || !isCompanyAdmin) {
+      return;
+    }
+    refundInFlightRef.current = true;
     setBillingNotice(null);
     setRefundProcessing(true);
     try {
@@ -344,12 +417,16 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         text: err instanceof Error ? err.message : 'Unable to process instant refund right now.',
       });
     } finally {
+      refundInFlightRef.current = false;
       setRefundProcessing(false);
     }
   };
 
   const handleConfirmOverride = async (entitlementId: string) => {
-    if (!onOverridePass || overrideProcessingId || !isCompanyAdmin) return;
+    if (!onOverridePass || overrideProcessingId || overrideInFlightRef.current || !isCompanyAdmin) {
+      return;
+    }
+    overrideInFlightRef.current = true;
     setBillingNotice(null);
     setOverrideProcessingId(entitlementId);
     try {
@@ -365,6 +442,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         text: err instanceof Error ? err.message : 'Unable to activate scheduled pass right now.',
       });
     } finally {
+      overrideInFlightRef.current = false;
       setOverrideProcessingId(null);
     }
   };
@@ -926,7 +1004,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             ? '30-Day Monthly'
                             : '1–2 Year Multi-Year'}
                         </strong>{' '}
-                        pass window{targetSeatPass?.expiresAt ? ` (ends ${formatDateDisplay(targetSeatPass.expiresAt)})` : ''} with no cross-category carryover.
+                        pass window{categoryPoolExpiresAt ? ` (ends ${formatDateDisplay(categoryPoolExpiresAt)})` : ''} with no cross-category carryover.
                       </p>
                     </div>
                     <button
@@ -986,8 +1064,19 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     testIdPrefix="billing-standalone-seat"
                     onChange={setStandaloneExtraSeats}
                     onCheckout={() => void handleCheckoutExtraSeats()}
+                    onStartCheckout={onStartCheckout}
                     isCheckingOut={loadingTarget === 'extra_seats'}
                     workspaceId={workspace?.id}
+                    planTier={
+                      targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
+                        ? targetSeatPass.planKey
+                        : effectiveSeatCategory === 'monthly'
+                          ? 'custom'
+                          : billingSummary.planId === 'unactivated'
+                            ? 'starter'
+                            : billingSummary.planId
+                    }
+                    targetEntitlementId={targetSeatPass?.entitlementId}
                   />
                 </div>
               )}
@@ -1447,7 +1536,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               </h3>
             </div>
             <span className="text-xs text-slate-500 font-mono tabular-nums">
-              {payments.length} {payments.length === 1 ? 'record' : 'records'}
+              {displayPayments.length} {displayPayments.length === 1 ? 'record' : 'records'}
             </span>
           </div>
 
@@ -1455,7 +1544,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             <div className="p-5 text-xs text-slate-600">
               Payment receipts, gifted passes, and billing ledger entries are visible only to the workspace Company Admin.
             </div>
-          ) : payments.length === 0 ? (
+          ) : displayPayments.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
               No completed pass purchases, gifted passes, or add-on transactions recorded yet.
             </div>
@@ -1500,7 +1589,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {payments.map((pay) => {
+                    {displayPayments.map((pay) => {
                       const isGranted = pay.kind === 'admin_grant' || pay.status === 'granted';
                       const matchedPass =
                         [billingSummary.activePass, ...billingSummary.scheduledQueue]
@@ -1548,15 +1637,19 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                               </span>
                             ) : (
                               <span
-                                className={`font-semibold capitalize ${
+                                className={`font-semibold ${
                                   pay.status === 'refunded'
                                     ? 'text-red-700'
                                     : pay.status === 'failed'
                                       ? 'text-amber-700'
-                                      : 'text-emerald-700'
+                                      : 'text-emerald-700 capitalize'
                                 }`}
                               >
-                                {pay.status}
+                                {pay.status === 'refunded'
+                                  ? pay.kind === 'refund'
+                                    ? 'Refunded'
+                                    : 'Paid (Refunded)'
+                                  : pay.status}
                               </span>
                             )}
                           </td>
