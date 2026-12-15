@@ -422,6 +422,9 @@ function createInMemoryBillingStore() {
       if (ws.suspended || !targetPass) {
         throw new BillingHttpError(409, 'Only active paid workspaces are eligible for a refund.');
       }
+      if (targetPass.refundBlockedReason) {
+        throw new BillingHttpError(409, targetPass.refundBlockedReason);
+      }
       if (targetPass.billingCategory !== 'multi_year' || targetPass.planKey === 'custom') {
         throw new BillingHttpError(
           403,
@@ -1745,7 +1748,7 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       expect.objectContaining({ workspaceId: 'ws_monthly_pass', action: 'PASS_OVERRIDDEN' })
     );
 
-    // 5) Surgical refund on newly activated Team Pass after queueing another Multi-Year Starter Pass
+    // 5) Top-of-Queue Refund Rule: queueing Starter Pass behind active Team Pass blocks Team Pass refund until Starter is refunded
     const queueStarterBody = JSON.stringify({
       type: 'payment.succeeded',
       data: {
@@ -1769,7 +1772,43 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .send(queueStarterBody)
       .expect(200);
 
-    const surgicalRes = await request(app)
+    // Team Pass sits beneath queued Starter Pass -> refund blocked (409)
+    const blockedRefundRes = await request(app)
+      .post('/api/billing/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        paymentId: 'pay_queued_team_1',
+        entitlementId: String(queuedPass?.entitlementId),
+      })
+      .expect(409);
+    expect(blockedRefundRes.body.error).toBe('Refund unavailable while newer pass is queued');
+
+    // Refunding Top-of-Queue pass (Starter) succeeds cleanly and unlocks Team Pass refund again
+    const queuedStarterEnt = entitlementsByWorkspace
+      .get('ws_monthly_pass')
+      ?.find((e) => e.paymentId === 'pay_queued_starter_2');
+    const refundTopRes = await request(app)
+      .post('/api/billing/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        paymentId: 'pay_queued_starter_2',
+        entitlementId: String(queuedStarterEnt?.entitlementId),
+      })
+      .expect(200);
+    expect(refundTopRes.body).toMatchObject({
+      ok: true,
+      paymentId: 'pay_queued_starter_2',
+      planId: 'team',
+      baseSeats: 10,
+      extraSeats: 5, // Standalone multi_year +5 extra seats preserved across surgical refund!
+      queueRecalculated: true,
+      restoredPlanName: 'Small Team Pass',
+    });
+
+    // Now that Team Pass is back at top of queue, it can be refunded cleanly
+    await request(app)
       .post('/api/billing/refund')
       .set('Authorization', 'Bearer admin-verified')
       .send({
@@ -1779,28 +1818,31 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       })
       .expect(200);
 
-    expect(surgicalRes.body).toMatchObject({
-      ok: true,
-      paymentId: 'pay_queued_team_1',
-      planId: 'starter',
+    // 6) Excess-seat protection: 9 active staff on an 8-seat Starter + 5 pass preserved intact, new invite blocked cleanly
+    workspaces.set('ws_excess_starter', {
+      id: 'ws_excess_starter',
+      ownerId: 'admin_1',
+      name: 'Excess Starter Workspace',
+      plan: 'starter',
+      licenseStatus: 'active',
       baseSeats: 3,
-      extraSeats: 5, // Standalone multi_year +5 extra seats preserved across surgical refund!
-      queueRecalculated: true,
-      restoredPlanName: 'Starter Pass',
+      extraSeats: 5,
+      licenseExpiresAt: new Date(Date.now() + 300 * 86_400_000),
+      activatedAt: new Date(Date.now() - 10 * 86_400_000),
+      lastPaymentId: 'pay_excess_starter',
+      suspended: false,
     });
-
-    // 6) Excess-seat protection: 8 active staff preserved intact, new invite blocked cleanly
     activeStaffByWorkspace.set(
-      'ws_monthly_pass',
+      'ws_excess_starter',
       new Set(['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9'])
     );
     const excessInviteRes = await request(app)
       .post('/api/invites/create')
       .set('Authorization', 'Bearer admin-verified')
-      .send({ workspaceId: 'ws_monthly_pass', email: 'rep10@acme.com' })
+      .send({ workspaceId: 'ws_excess_starter', email: 'rep10@acme.com' })
       .expect(403);
     expect(excessInviteRes.body.error).toContain('Seat Limit Reached');
-    expect(activeStaffByWorkspace.get('ws_monthly_pass')?.size).toBe(9);
+    expect(activeStaffByWorkspace.get('ws_excess_starter')?.size).toBe(9);
 
     // 7) 5-Day Grace Period vs Post-Grace Lock + Sync Endpoint
     const graceWs: BillingWorkspaceRecord = {

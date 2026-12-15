@@ -16,6 +16,7 @@ import {
 } from '../../src/lib/billingPlans';
 import {
   resolveDodoBaseUrl,
+  resolvePackUsdCents,
   syncDodoProductPrices,
   verifyStandardWebhookSignature,
 } from '../../src/lib/dodoBilling';
@@ -873,7 +874,87 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
       totalAllowedStaff: 0,
     });
   });
+
+  it('enforces Top-of-Queue refund lock and unlock cascade, and starts new unpaid workspaces unactivated with no initial free trial', () => {
+    const newUnpaid = computeWorkspaceBillingSummary(null, 0, 0, addDays(baseNow, 0));
+    expect(newUnpaid).toMatchObject({
+      planId: 'unactivated',
+      effectiveStatus: 'unactivated',
+      isPlanActive: false,
+      inGracePeriod: false,
+      totalAllowedStaff: 0,
+      activePass: null,
+      scheduledQueue: [],
+    });
+
+    const stackedQueue: RawEntitlementInput[] = [
+      {
+        entitlementId: 'ent_older_team',
+        paymentId: 'pay_older_team',
+        kind: 'pass',
+        planKey: 'team',
+        billingCategory: 'multi_year',
+        seats: 10,
+        durationDays: 730,
+        startsAt: baseNow,
+        expiresAt: addDays(baseNow, 730),
+        status: 'active',
+        createdAt: baseNow,
+      },
+      {
+        entitlementId: 'ent_newer_starter',
+        paymentId: 'pay_newer_starter',
+        kind: 'pass',
+        planKey: 'starter',
+        billingCategory: 'multi_year',
+        seats: 3,
+        durationDays: 365,
+        startsAt: addDays(baseNow, 730),
+        expiresAt: addDays(baseNow, 1095),
+        status: 'scheduled',
+        createdAt: addDays(baseNow, 1),
+      },
+    ];
+
+    const checkDay3 = recalculateEntitlementsPure(stackedQueue, addDays(baseNow, 3));
+    expect(checkDay3.activePass?.refundEligible).toBe(false);
+    expect(checkDay3.activePass?.refundBlockedReason).toBe(
+      'Refund unavailable while newer pass is queued'
+    );
+    expect(checkDay3.scheduledQueue[0]?.refundEligible).toBe(true);
+    expect(checkDay3.scheduledQueue[0]?.refundBlockedReason).toBeNull();
+
+    // After refunding the newest queued pass, the prior active Multi-Year pass regains refund eligibility
+    const afterTopRefund = recalculateEntitlementsPure(
+      [
+        stackedQueue[0],
+        { ...stackedQueue[1], status: 'refunded', refundedAt: addDays(baseNow, 4) },
+      ],
+      addDays(baseNow, 4)
+    );
+    expect(afterTopRefund.activePass?.refundEligible).toBe(true);
+    expect(afterTopRefund.activePass?.refundBlockedReason).toBeNull();
+
+    // Standalone extra_seats must respect explicit billingCategory even when tier metadata says 'team'
+    expect(
+      resolvePackUsdCents(
+        'team',
+        'extra_seats',
+        { extraSeatsToAdd: '5', billingCategory: 'monthly' },
+        0
+      )
+    ).toBe(350);
+    expect(
+      resolvePackUsdCents(
+        'custom',
+        'extra_seats',
+        { extraSeatsToAdd: '5', billingCategory: 'multi_year' },
+        0
+      )
+    ).toBe(1499);
+  });
 });
+
 
 
 

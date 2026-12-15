@@ -222,8 +222,6 @@ export const TopBar: React.FC<TopBarProps> = ({
 
       {/* Right: Search & Quick Operations */}
       <div className="flex items-center justify-end gap-1 sm:gap-1.5 xl:gap-2 shrink-0">
-        {!isPlanLocked && (
-          <>
             {/* Compact Mobile Search Button (<640px) triggers Command Palette directly */}
             <button
               type="button"
@@ -348,8 +346,6 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </div>
               )}
             </div>
-          </>
-        )}
 
         {isAuthenticated && (
           <div className="hidden xl:flex items-center shrink-0">

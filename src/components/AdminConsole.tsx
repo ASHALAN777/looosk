@@ -128,6 +128,12 @@ type UserStatusFilter =
   | 'suspended'
   | 'refunded'
   | 'auth_disabled';
+type WorkspaceCategoryFilter =
+  | 'all'
+  | 'monthly'
+  | 'multi_year'
+  | 'extra_seats'
+  | 'free_giveaways';
 
 interface WorkspaceInspectorStats {
   companies: number;
@@ -288,12 +294,12 @@ function getPassStatusMeta(params: {
   }
   if (params.effectiveStatus === 'expired') {
     return {
-      label: 'Trial / Expired',
+      label: 'Expired',
       badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
     };
   }
   return {
-    label: 'Trial / Expired',
+    label: 'Unactivated',
     badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
   };
 }
@@ -399,8 +405,11 @@ export const AdminConsole: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<ActivityCategory>('all');
+  const [workspaceCategoryFilter, setWorkspaceCategoryFilter] =
+    useState<WorkspaceCategoryFilter>('all');
 
   const [selectedWorkspace, setSelectedWorkspace] = useState<Workspace | null>(null);
+  const [showHistoricalEntitlements, setShowHistoricalEntitlements] = useState(false);
   const [inspectorStats, setInspectorStats] = useState<WorkspaceInspectorStats | null>(null);
   const [loadingStats, setLoadingStats] = useState(false);
   const [purgingWorkspaceId, setPurgingWorkspaceId] = useState<string | null>(null);
@@ -919,6 +928,7 @@ export const AdminConsole: React.FC = () => {
   }, [authReady, isAuthorizedOwner, isMasterAdmin, authUser]);
 
   useEffect(() => {
+    setShowHistoricalEntitlements(false);
     if (!selectedWorkspace || !isAuthorizedOwner) {
       setInspectorStats(null);
       return;
@@ -1599,6 +1609,21 @@ export const AdminConsole: React.FC = () => {
     };
   }, [workspaces, events, usersDirectory, usersSummary, announcements]);
 
+  const directoryByWorkspaceId = useMemo(() => {
+    const map = new Map<string, MasterUserDirectoryRow>();
+    for (const u of usersDirectory) {
+      if (u.workspaceId && u.membershipRole !== 'company_staff') {
+        map.set(u.workspaceId, u);
+      }
+    }
+    for (const u of usersDirectory) {
+      if (u.workspaceId && !map.has(u.workspaceId)) {
+        map.set(u.workspaceId, u);
+      }
+    }
+    return map;
+  }, [usersDirectory]);
+
   const filteredDirectoryUsers = useMemo(() => {
     const q = debouncedQuery.trim().toLowerCase();
     return usersDirectory.filter((u) => {
@@ -1618,7 +1643,13 @@ export const AdminConsole: React.FC = () => {
       ) {
         return false;
       }
-      if (userStatusFilter === 'expired' && u.effectiveStatus !== 'expired') return false;
+      if (
+        userStatusFilter === 'expired' &&
+        u.effectiveStatus !== 'expired' &&
+        u.effectiveStatus !== 'unactivated'
+      ) {
+        return false;
+      }
       if (userStatusFilter === 'suspended' && u.effectiveStatus !== 'suspended') return false;
       if (userStatusFilter === 'refunded' && u.effectiveStatus !== 'refunded') return false;
       if (userStatusFilter === 'auth_disabled' && !u.authDisabled) return false;
@@ -1633,13 +1664,20 @@ export const AdminConsole: React.FC = () => {
 
   const filteredWorkspaces = useMemo(() => {
     const q = debouncedQuery.trim().toLowerCase();
-    if (!q) return workspaces;
-    return workspaces.filter((w) =>
-      `${w.ownerName} ${w.ownerEmail} ${w.name} ${w.industry} ${w.id}`
-        .toLowerCase()
-        .includes(q)
-    );
-  }, [workspaces, debouncedQuery]);
+    return workspaces.filter((w) => {
+      const flags = directoryByWorkspaceId.get(w.id)?.workspaceCategoryFlags;
+      if (workspaceCategoryFilter === 'monthly' && !flags?.hasMonthlyPass) return false;
+      if (workspaceCategoryFilter === 'multi_year' && !flags?.hasMultiYearPass) return false;
+      if (workspaceCategoryFilter === 'extra_seats' && !flags?.hasExtraSeats) return false;
+      if (workspaceCategoryFilter === 'free_giveaways' && !flags?.hasFreeGiveaway) return false;
+
+      if (q) {
+        const hay = `${w.ownerName} ${w.ownerEmail} ${w.name} ${w.industry} ${w.id}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [workspaces, debouncedQuery, workspaceCategoryFilter, directoryByWorkspaceId]);
 
   const filteredEvents = useMemo(() => {
     const q = debouncedQuery.trim().toLowerCase();
@@ -2255,7 +2293,7 @@ export const AdminConsole: React.FC = () => {
                     <option value="active">Active Pass</option>
                     <option value="expiring_7d">Expiring &le; 7d</option>
                     <option value="expiring_30d">Expiring &le; 30d</option>
-                    <option value="expired">Trial / Expired</option>
+                    <option value="expired">Unactivated / Expired</option>
                     <option value="suspended">Suspended / Revoked</option>
                     <option value="refunded">Refunded</option>
                     <option value="auth_disabled">Auth Disabled</option>
@@ -2449,7 +2487,7 @@ export const AdminConsole: React.FC = () => {
                                   action: 'grant_plan',
                                   tier: 'custom',
                                   baseSeats: 5,
-                                  extraSeats: u.extraSeats || 0,
+                                  extraSeats: 0,
                                   durationDays: 30,
                                 },
                               })
@@ -2508,13 +2546,46 @@ export const AdminConsole: React.FC = () => {
                 </p>
               </div>
             </div>
+            <div className="bg-white border border-slate-200/90 rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
+              <div
+                data-testid="workspaces-category-filters"
+                className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg"
+              >
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'monthly', label: 'Monthly (30-Day)' },
+                    { id: 'multi_year', label: 'Multi-Year (1–2 Year)' },
+                    { id: 'extra_seats', label: 'Extra Seats' },
+                    { id: 'free_giveaways', label: 'Free Giveaways' },
+                  ] as { id: WorkspaceCategoryFilter; label: string }[]
+                ).map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    data-testid={`workspace-filter-${cat.id}`}
+                    onClick={() => setWorkspaceCategoryFilter(cat.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      workspaceCategoryFilter === cat.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-500">
+                Showing {filteredWorkspaces.length} of {workspaces.length} workspaces
+              </span>
+            </div>
             <div className="bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-xs">
               <VirtualizedTable
                 items={filteredWorkspaces}
                 getRowKey={(w) => w.id}
                 estimateSize={66}
                 colSpan={6}
-                resetScrollKey={debouncedQuery}
+                resetScrollKey={`${workspaceCategoryFilter}:${debouncedQuery}`}
                 dataTestId="admin-workspaces-table"
                 header={
                   <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wide font-semibold text-slate-500">
@@ -2532,14 +2603,17 @@ export const AdminConsole: React.FC = () => {
                       {loadingWorkspaces ? 'Loading customer workspaces...' : 'No workspaces found'}
                     </p>
                     <p className="text-xs text-slate-500 mt-1">
-                      {debouncedQuery
-                        ? 'Try clearing your search query.'
+                      {debouncedQuery || workspaceCategoryFilter !== 'all'
+                        ? 'Try clearing your search or category filter.'
                         : 'Verified customer workspaces will appear here as users sign up.'}
                     </p>
-                    {debouncedQuery && (
+                    {(debouncedQuery || workspaceCategoryFilter !== 'all') && (
                       <button
                         type="button"
-                        onClick={() => setSearchQuery('')}
+                        onClick={() => {
+                          setSearchQuery('');
+                          setWorkspaceCategoryFilter('all');
+                        }}
                         className="mt-3 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
                       >
                         Clear Filter
@@ -2561,6 +2635,13 @@ export const AdminConsole: React.FC = () => {
                     isPlanActive: effectiveStatus === 'active',
                     suspended: w.suspended,
                   });
+                  const dirRow = directoryByWorkspaceId.get(w.id);
+                  const flags = dirRow?.workspaceCategoryFlags;
+                  const categoryTokens: string[] = [];
+                  if (flags?.hasMonthlyPass) categoryTokens.push('30-Day');
+                  if (flags?.hasMultiYearPass) categoryTokens.push('Multi-Year');
+                  if (flags?.hasExtraSeats) categoryTokens.push('Extra Seats');
+                  if (flags?.hasFreeGiveaway) categoryTokens.push('Free Giveaway');
                   return (
                     <tr
                       onClick={() => setSelectedWorkspace(w)}
@@ -2578,8 +2659,9 @@ export const AdminConsole: React.FC = () => {
                         <p className="font-medium text-slate-900 truncate max-w-[220px]">
                           {w.name}
                         </p>
-                        <p className="text-xs text-slate-500 truncate max-w-[220px]">
+                        <p className="text-xs text-slate-500 truncate max-w-[260px]">
                           {w.industry} · {w.currency}
+                          {categoryTokens.length > 0 ? ` · ${categoryTokens.join(' · ')}` : ''}
                         </p>
                       </td>
                       <td className="py-2.5 px-4">
@@ -3396,7 +3478,9 @@ export const AdminConsole: React.FC = () => {
                     <Gift className="w-3.5 h-3.5 text-blue-700" />
                     <span>1-Click Gifted Pass Grants</span>
                   </h3>
-                  <span className="text-[11px] text-slate-500">Logged to customer billing ledger</span>
+                  <span className="text-[11px] text-slate-500">
+                    Queues cleanly at tail · $0.00 Free Giveaway
+                  </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <button
@@ -3410,7 +3494,7 @@ export const AdminConsole: React.FC = () => {
                           action: 'grant_plan',
                           tier: 'custom',
                           baseSeats: 5,
-                          extraSeats: managingUser.extraSeats || 0,
+                          extraSeats: 0,
                           durationDays: 30,
                         },
                       })
@@ -3431,7 +3515,7 @@ export const AdminConsole: React.FC = () => {
                           action: 'grant_plan',
                           tier: 'starter',
                           baseSeats: 3,
-                          extraSeats: managingUser.extraSeats || 0,
+                          extraSeats: 0,
                           durationDays: 365,
                         },
                       })
@@ -3452,7 +3536,7 @@ export const AdminConsole: React.FC = () => {
                           action: 'grant_plan',
                           tier: 'team',
                           baseSeats: 10,
-                          extraSeats: managingUser.extraSeats || 0,
+                          extraSeats: 0,
                           durationDays: 730,
                         },
                       })
@@ -3980,71 +4064,180 @@ export const AdminConsole: React.FC = () => {
               </div>
 
               {(() => {
-                const matchedOwner = usersDirectory.find(
-                  (u) =>
-                    u.workspaceId === selectedWorkspace.id ||
-                    u.uid === selectedWorkspace.ownerUid ||
-                    u.uid === selectedWorkspace.ownerId
-                );
+                const matchedOwner =
+                  directoryByWorkspaceId.get(selectedWorkspace.id) ||
+                  usersDirectory.find(
+                    (u) =>
+                      u.workspaceId === selectedWorkspace.id ||
+                      u.uid === selectedWorkspace.ownerUid ||
+                      u.uid === selectedWorkspace.ownerId
+                  );
                 if (!matchedOwner) return null;
-                return (
-                  <div className="p-3.5 bg-blue-50/50 border border-blue-200 rounded-xl space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-900">
-                        Quick Pass Actions for {matchedOwner.email || matchedOwner.displayName}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedWorkspace(null);
-                          openManagingUser(matchedOwner);
-                        }}
-                        className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
-                      >
-                        Open Full Plan Drawer
-                      </button>
+                const lines = matchedOwner.entitlementLines ?? [];
+                const activeOrQueued = lines.filter(
+                  (line) => line.status === 'active' || line.status === 'scheduled'
+                );
+                const historical = lines.filter(
+                  (line) => line.status !== 'active' && line.status !== 'scheduled'
+                );
+                const renderEntitlementRow = (line: (typeof lines)[number]) => {
+                  const statusTone =
+                    line.status === 'active'
+                      ? 'text-emerald-700'
+                      : line.status === 'scheduled'
+                        ? 'text-blue-700'
+                        : line.status === 'refunded'
+                          ? 'text-red-700'
+                          : 'text-slate-500';
+                  const originLabel =
+                    line.origin === 'bug_bounty'
+                      ? 'Bug Bounty'
+                      : line.origin === 'giveaway'
+                        ? 'Free Giveaway'
+                        : line.origin === 'legacy'
+                          ? 'Legacy'
+                          : 'Dodo';
+                  const startLabel = formatShortDate(line.startsAt);
+                  const endLabel = line.expiresAt ? formatShortDate(line.expiresAt) : '—';
+                  const amountLabel =
+                    line.amountCents > 0
+                      ? `$${(line.amountCents / 100).toFixed(2)}`
+                      : '$0.00 (Free)';
+                  return (
+                    <div key={line.entitlementId} className="p-3 text-xs space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {line.planName}
+                        </span>
+                        <span className={`font-semibold uppercase text-[11px] ${statusTone}`}>
+                          {line.status}
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-mono tabular-nums text-slate-600">
+                        {line.billingCategory === 'monthly' ? 'Monthly (30-Day)' : 'Multi-Year'} ·{' '}
+                        {originLabel} · {line.seats} {line.seats === 1 ? 'seat' : 'seats'} ·{' '}
+                        {line.durationDays}d · {amountLabel}
+                      </p>
+                      <p className="text-[11px] font-mono tabular-nums text-slate-500">
+                        Window: {startLabel} &rarr; {endLabel}
+                        {line.reason ? ` · ${line.reason}` : ''}
+                      </p>
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openPlanConfirmation({
-                            user: matchedOwner,
-                            action: 'grant_plan',
-                            label: '30-Day Pass (+30 Days)',
-                            payload: {
+                  );
+                };
+
+                return (
+                  <div className="space-y-4">
+                    <div className="p-3.5 bg-blue-50/50 border border-blue-200 rounded-xl space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900">
+                          Quick Pass Actions for {matchedOwner.email || matchedOwner.displayName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedWorkspace(null);
+                            openManagingUser(matchedOwner);
+                          }}
+                          className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                        >
+                          Open Full Plan Drawer
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openPlanConfirmation({
+                              user: matchedOwner,
                               action: 'grant_plan',
-                              tier: 'custom',
-                              baseSeats: 5,
-                              extraSeats: matchedOwner.extraSeats || 0,
-                              durationDays: 30,
-                            },
-                          })
-                        }
-                        className="px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg cursor-pointer"
-                      >
-                        +30-Day Pass
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openPlanConfirmation({
-                            user: matchedOwner,
-                            action: 'grant_plan',
-                            label: 'Starter Pass (+365 Days)',
-                            payload: {
+                              label: '30-Day Pass (+30 Days)',
+                              payload: {
+                                action: 'grant_plan',
+                                tier: 'custom',
+                                baseSeats: 5,
+                                extraSeats: 0,
+                                durationDays: 30,
+                              },
+                            })
+                          }
+                          className="px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg cursor-pointer"
+                        >
+                          +30-Day Pass
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openPlanConfirmation({
+                              user: matchedOwner,
                               action: 'grant_plan',
-                              tier: 'starter',
-                              baseSeats: 3,
-                              extraSeats: matchedOwner.extraSeats || 0,
-                              durationDays: 365,
-                            },
-                          })
-                        }
-                        className="px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
-                      >
-                        +1-Year Starter
-                      </button>
+                              label: 'Starter Pass (+365 Days)',
+                              payload: {
+                                action: 'grant_plan',
+                                tier: 'starter',
+                                baseSeats: 3,
+                                extraSeats: 0,
+                                durationDays: 365,
+                              },
+                            })
+                          }
+                          className="px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                        >
+                          +1-Year Starter
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      data-testid="inspector-entitlements-breakdown"
+                      className="space-y-3 border-t border-slate-200 pt-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-slate-900">
+                          Passes &amp; Entitlements Breakdown ({activeOrQueued.length} active/queued)
+                        </h3>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          {lines.length} total
+                        </span>
+                      </div>
+
+                      {activeOrQueued.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No active or queued passes/extra-seat entitlements on this workspace.
+                        </p>
+                      ) : (
+                        <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                          {activeOrQueued.map(renderEntitlementRow)}
+                        </div>
+                      )}
+
+                      {historical.length > 0 && (
+                        <div className="border border-slate-200 rounded-lg overflow-hidden">
+                          <button
+                            type="button"
+                            data-testid="inspector-historical-entitlements-toggle"
+                            onClick={() => setShowHistoricalEntitlements((prev) => !prev)}
+                            className="w-full px-3 py-2 bg-slate-50 hover:bg-slate-100 text-left text-xs font-medium text-slate-700 flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <span>
+                              Historical Entitlements ({historical.length} expired / overridden / refunded)
+                            </span>
+                            <ChevronRight
+                              className={`w-3.5 h-3.5 text-slate-500 transition-transform ${
+                                showHistoricalEntitlements ? 'rotate-90' : ''
+                              }`}
+                            />
+                          </button>
+                          {showHistoricalEntitlements && (
+                            <div
+                              data-testid="inspector-historical-entitlements-list"
+                              className="divide-y divide-slate-100 border-t border-slate-200 bg-white"
+                            >
+                              {historical.map(renderEntitlementRow)}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );

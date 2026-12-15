@@ -1030,8 +1030,8 @@ service cloud.firestore {
       }
 
       match /companies/{companyId} {
-        allow get: if isPlatformOperator() || (isValidId(companyId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isPlatformOperator() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isPlatformOperator() || (isValidId(companyId) && isCompanyMember(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
         allow create: if isValidId(companyId) && isValidCompany(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(companyId) && isValidCompany(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
@@ -1041,8 +1041,8 @@ service cloud.firestore {
       }
 
       match /contacts/{contactId} {
-        allow get: if isPlatformOperator() || (isValidId(contactId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isPlatformOperator() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isPlatformOperator() || (isValidId(contactId) && isCompanyMember(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
         allow create: if isValidId(contactId) && isValidContact(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(contactId) && isValidContact(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
@@ -1053,8 +1053,8 @@ service cloud.firestore {
       }
 
       match /deals/{dealId} {
-        allow get: if isPlatformOperator() || (isValidId(dealId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isPlatformOperator() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isPlatformOperator() || (isValidId(dealId) && isCompanyMember(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
         allow create: if isValidId(dealId) && isValidDeal(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(dealId) && isValidDeal(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
@@ -1069,8 +1069,8 @@ service cloud.firestore {
       }
 
       match /activities/{activityId} {
-        allow get: if isPlatformOperator() || (isValidId(activityId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isPlatformOperator() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isPlatformOperator() || (isValidId(activityId) && isCompanyMember(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
         allow create: if isValidId(activityId) && isValidActivity(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(activityId) && isValidActivity(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
@@ -1085,8 +1085,8 @@ service cloud.firestore {
       }
 
       match /campaigns/{campaignId} {
-        allow get: if isMasterAdmin() || (isValidId(campaignId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isMasterAdmin() || (isValidId(campaignId) && isCompanyMember(workspaceId));
+        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
         allow create: if isValidId(campaignId) && isValidCampaign(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(campaignId) && isValidCampaign(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sentCount', 'replyCount', 'conversionCount', 'updatedAt']) ||
@@ -1096,8 +1096,8 @@ service cloud.firestore {
       }
 
       match /quotes/{quoteId} {
-        allow get: if isPlatformOperator() || (isValidId(quoteId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isPlatformOperator() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isPlatformOperator() || (isValidId(quoteId) && isCompanyMember(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
         allow create: if isValidId(quoteId) && isValidQuote(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(quoteId) && isValidQuote(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
@@ -1112,8 +1112,8 @@ service cloud.firestore {
       }
 
       match /automations/{automationId} {
-        allow get: if isMasterAdmin() || (isValidId(automationId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isMasterAdmin() || (isValidId(automationId) && isCompanyMember(workspaceId));
+        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
         allow create: if isValidId(automationId) && isValidAutomation(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(automationId) && isValidAutomation(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'runCount', 'lastRunAt', 'updatedAt']) ||
@@ -1123,8 +1123,8 @@ service cloud.firestore {
       }
 
       match /bookingLinks/{bookingId} {
-        allow get: if isMasterAdmin() || (isValidId(bookingId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isMasterAdmin() || (isValidId(bookingId) && isCompanyMember(workspaceId));
+        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
         allow create: if isValidId(bookingId) && isValidBookingLink(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
         allow update: if isValidId(bookingId) && isValidBookingLink(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
           incoming().diff(existing()).affectedKeys().hasOnly(['active', 'bookingsCount', 'updatedAt']) ||
@@ -1135,8 +1135,8 @@ service cloud.firestore {
 
       // Public form inbound lead queue (write-only for active public forms; read/sync/delete strictly workspace members + master_admin)
       match /inbound_lead_queue/{leadId} {
-        allow get: if isMasterAdmin() || (isValidId(leadId) && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId));
+        allow get: if isMasterAdmin() || (isValidId(leadId) && isCompanyMember(workspaceId));
+        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
         allow create: if isValidId(workspaceId)
           && isValidId(leadId)
           && isWorkspaceActive(workspaceId)

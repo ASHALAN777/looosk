@@ -108,8 +108,9 @@ describe('Clean-Slate Workspace & Seeded Record Cleanup', () => {
     expect(workspaceSrc).not.toContain('workspace-pass-locked-view');
     expect(workspaceSrc).not.toContain('blur-sm');
     expect(/\{!isPassLocked\s*&&[\s\S]*?<LiveCallDock/.test(workspaceSrc)).toBe(true);
-    expect(/\{!isPassLocked\s*&&\s*commandPaletteOpen\s*&&[\s\S]*?<CommandPaletteModal/.test(workspaceSrc)).toBe(true);
-    expect(workspaceSrc).toContain("activeSection !== 'billing' && activeSection !== 'settings'");
+    expect(/\{!isPassLocked\s*&&[\s\S]*?<AiCopilotModal/.test(workspaceSrc)).toBe(true);
+    expect(/<RecordDetailDrawer[\s\S]*?readOnly=\{isPassLocked\}/.test(workspaceSrc)).toBe(true);
+    expect(workspaceSrc).toContain('data-testid="readonly-upgrade-banner"');
     expect(settingsSrc).toContain("Security & Account Deletion");
     expect(settingsSrc).toContain("data-testid=\"byos-locked-readonly-status\"");
   });

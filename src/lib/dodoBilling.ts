@@ -562,7 +562,7 @@ function mapAdminSdkError(err: unknown): never {
   throw err;
 }
 
-function resolvePackUsdCents(
+export function resolvePackUsdCents(
   tier: string,
   addonType: string,
   metadata: DodoWebhookMetadata,
@@ -577,8 +577,10 @@ function resolvePackUsdCents(
       Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 1)
     );
     const cat = resolveEntitlementBillingCategory({
-      billingCategory: metadata.billingCycle,
+      billingCategory: metadata.billingCategory,
+      billingCycle: metadata.billingCycle,
       planKey: cleanTier,
+      durationDays: metadata.durationDays,
     });
     return calculateExtraSeatsBreakdown(seats, billingCategoryToSeatCycle(cat)).totalCents;
   }
@@ -727,8 +729,19 @@ export function syncEntitlementsInTransaction(params: {
   membersSnap?: FirebaseFirestore.QuerySnapshot | null;
   now: Date;
   explicitLicenseStatus?: WorkspaceLicenseStatus;
+  initialWorkspaceFields?: Record<string, unknown>;
 }) {
-  const { tx, db, wsRef, wsData, rawEntitlements, membersSnap, now, explicitLicenseStatus } = params;
+  const {
+    tx,
+    db,
+    wsRef,
+    wsData,
+    rawEntitlements,
+    membersSnap,
+    now,
+    explicitLicenseStatus,
+    initialWorkspaceFields,
+  } = params;
   const recalc = recalculateEntitlementsPure(rawEntitlements, now);
 
   for (const ent of recalc.entitlements) {
@@ -747,6 +760,7 @@ export function syncEntitlementsInTransaction(params: {
   const activatedTs = recalc.activatedAt ? Timestamp.fromDate(recalc.activatedAt) : null;
 
   const wsUpdates: Record<string, unknown> = {
+    ...(initialWorkspaceFields || {}),
     plan: isActive ? recalc.planId : recalc.activePass?.planKey ?? normalizeLegacyOrTierPlan(wsData.plan),
     licenseStatus: nextStatus,
     suspended: nextStatus === 'suspended' ? Boolean(wsData.suspended) : false,
@@ -763,7 +777,7 @@ export function syncEntitlementsInTransaction(params: {
   if (recalc.lastPaymentId) {
     wsUpdates.lastPaymentId = recalc.lastPaymentId.slice(0, 160);
   }
-  tx.update(wsRef, wsUpdates);
+  tx.set(wsRef, wsUpdates, { merge: true });
 
   // Team continuity guarantee: NEVER demote, revoke, or seat-lock existing active members on pass transitions
   if (membersSnap && isActive) {
@@ -965,7 +979,8 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 5)
               );
               const billingCategory = resolveEntitlementBillingCategory({
-                billingCategory: metadata.billingCycle,
+                billingCategory: metadata.billingCategory,
+                billingCycle: metadata.billingCycle,
                 planKey: metadata.tier || wsData.plan,
                 durationDays: metadata.durationDays,
               });
@@ -1452,6 +1467,19 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           throw new BillingHttpError(
             403,
             'The 14-day self-serve refund window for this Multi-Year pass has expired.'
+          );
+        }
+
+        const liveQueueOrder = [
+          ...(stateBefore.activePass ? [stateBefore.activePass] : []),
+          ...stateBefore.scheduledQueue,
+        ];
+        const topQueuePass =
+          liveQueueOrder.length > 0 ? liveQueueOrder[liveQueueOrder.length - 1] : null;
+        if (topQueuePass && targetEnt.entitlementId !== topQueuePass.entitlementId) {
+          throw new BillingHttpError(
+            409,
+            'Refund unavailable while a newer pass is queued. Refund the newest queued pass first.'
           );
         }
 

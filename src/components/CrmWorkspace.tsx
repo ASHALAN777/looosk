@@ -27,7 +27,7 @@ import { TopBar } from './TopBar';
 import type { SettingsTabId } from './SettingsView';
 import { WorkspaceSkeleton } from './WorkspaceSkeleton';
 import { useBackgroundJobs } from '../hooks/useBackgroundJobs';
-import { hasPendingOAuthRedirect, useCrmData } from '../hooks/useCrmData';
+import { CrmActions, hasPendingOAuthRedirect, useCrmData } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { canOperateMasterConsole } from '../lib/adminConfig';
 import { useByokApiKey } from '../lib/byokKeyMemory';
@@ -544,20 +544,6 @@ export function CrmWorkspace() {
       }
       const requested = parseSectionFromLocation();
       if (!requested) return;
-      if (
-        isPassLocked &&
-        requested !== 'billing' &&
-        requested !== 'settings' &&
-        requested !== 'dashboard' &&
-        requested !== 'feedback'
-      ) {
-        setActiveSection('billing');
-        const params = new URLSearchParams(window.location.search);
-        params.set('section', 'billing');
-        const nextUrl = `${window.location.pathname}?${params.toString()}`;
-        window.history.replaceState(null, '', nextUrl);
-        return;
-      }
       setActiveSection(requested);
     };
 
@@ -576,10 +562,6 @@ export function CrmWorkspace() {
     const handleGlobalKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (isPassLocked) {
-          setCommandPaletteOpen(false);
-          return;
-        }
         setCommandPaletteOpen((prev) => !prev);
       } else if (e.key === 'Escape') {
         if (commandPaletteOpen) setCommandPaletteOpen(false);
@@ -593,38 +575,20 @@ export function CrmWorkspace() {
       window.removeEventListener('popstate', handleLocationChange);
       window.removeEventListener('keydown', handleGlobalKey);
     };
-  }, [commandPaletteOpen, isPassLocked]);
+  }, [commandPaletteOpen]);
 
   useEffect(() => {
     if (!isPassLocked) return;
-    setSelectedRecord(null);
     setActiveModal(null);
     setAiCopilotOpen(false);
-    setCommandPaletteOpen(false);
     setCallDockOpen(false);
     setWalkthroughOpen(false);
     setQuoteDealIdToCreate(null);
-    setUpgradeModalOpen(false);
-
-    if (
-      activeSection !== 'billing' && activeSection !== 'settings' &&
-      activeSection !== 'dashboard' &&
-      activeSection !== 'feedback'
-    ) {
-      setActiveSection('billing');
-      if (typeof window !== 'undefined') {
-        const params = new URLSearchParams(window.location.search);
-        if (params.has('section') || window.location.hash) {
-          params.set('section', 'billing');
-          window.history.replaceState(null, '', `${window.location.pathname}?${params.toString()}`);
-        }
-      }
-    }
 
     if (settingsTab !== 'general' && settingsTab !== 'byos' && settingsTab !== 'security') {
       setSettingsTab('general');
     }
-  }, [isPassLocked, activeSection, settingsTab]);
+  }, [isPassLocked, settingsTab]);
 
   const { hasKey: hasByokKey } = useByokApiKey();
 
@@ -650,24 +614,38 @@ export function CrmWorkspace() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    if (params.get('billing') !== 'success') return;
+    const paymentIdParam = params.get('payment_id')?.trim();
+    const statusParam = params.get('status')?.trim().toLowerCase();
+    const billingParam = params.get('billing')?.trim().toLowerCase();
+    const hasCheckoutReturn =
+      billingParam === 'success' ||
+      (Boolean(paymentIdParam) &&
+        (!statusParam || statusParam === 'succeeded' || statusParam === 'active'));
+    if (!hasCheckoutReturn) return;
+
     setBillingSuccessBanner(true);
-    params.delete('billing');
-    const remaining = params.toString();
-    const nextUrl =
-      window.location.pathname +
-      (remaining ? `?${remaining}` : '') +
-      window.location.hash;
-    window.history.replaceState(null, '', nextUrl);
+    setSelectedRecord(null);
+    setActiveSection('dashboard');
+    window.history.replaceState(null, '', '/');
   }, []);
 
   useEffect(() => {
     if (!billingSuccessBanner || !authReady || !user || needsEmailVerification) return;
-    void actions.refreshWorkspaceBilling();
-    const timer = window.setTimeout(() => {
-      void actions.refreshWorkspaceBilling();
-    }, 2000);
-    return () => window.clearTimeout(timer);
+    let cancelled = false;
+    const pollSync = () => {
+      if (cancelled) return;
+      void actions.syncEntitlements();
+    };
+    pollSync();
+    const t1 = window.setTimeout(pollSync, 1500);
+    const t2 = window.setTimeout(pollSync, 3500);
+    const t3 = window.setTimeout(pollSync, 6000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      window.clearTimeout(t3);
+    };
   }, [billingSuccessBanner, authReady, user, needsEmailVerification, actions]);
 
   useEffect(() => {
@@ -763,32 +741,93 @@ export function CrmWorkspace() {
   const customFields = workspace?.customFields || DEFAULT_CUSTOM_FIELDS;
   const userName = user?.displayName || user?.email?.split('@')[0] || 'Workspace Owner';
 
-  const handleSelectSection = useCallback(
-    (next: NavSection) => {
-      if (
-        isPassLocked &&
-        next !== 'billing' &&
-        next !== 'settings' &&
-        next !== 'dashboard' &&
-        next !== 'feedback'
-      ) {
-        setActiveSection('billing');
-        return;
-      }
-      setActiveSection(next);
-    },
-    [isPassLocked]
-  );
+  const handleSelectSection = useCallback((next: NavSection) => {
+    setActiveSection(next);
+  }, []);
 
-  const effectiveSection: NavSection = isPassLocked
-    ? activeSection === 'settings'
-      ? 'settings'
-      : activeSection === 'feedback'
-        ? 'feedback'
-        : activeSection === 'dashboard'
-          ? 'dashboard'
-          : 'billing'
-    : interfaceMode === 'simple' && !SIMPLE_ALLOWED_SECTIONS.includes(activeSection)
+  const workspaceActions = useMemo<CrmActions>(() => {
+    if (!isPassLocked) return actions;
+    const promptUpgradeVoid = async () => {
+      setUpgradeModalOpen(true);
+    };
+    const promptUpgradeId = async () => {
+      setUpgradeModalOpen(true);
+      return '';
+    };
+    const promptUpgradeNum = async () => {
+      setUpgradeModalOpen(true);
+      return 0;
+    };
+    return {
+      ...actions,
+      updateCustomStages: promptUpgradeVoid,
+      updatePipelines: promptUpgradeVoid,
+      updateCustomFields: promptUpgradeVoid,
+      updateServiceCatalog: promptUpgradeVoid,
+      updateSavedViews: promptUpgradeVoid,
+      updateFileLinks: promptUpgradeVoid,
+      updateDashboardLayout: promptUpgradeVoid,
+      applyIndustryBlueprint: promptUpgradeVoid,
+      createCompany: promptUpgradeId,
+      updateCompany: promptUpgradeVoid,
+      deleteCompany: promptUpgradeVoid,
+      createContact: promptUpgradeId,
+      updateContact: promptUpgradeVoid,
+      deleteContact: promptUpgradeVoid,
+      mergeDuplicateContacts: promptUpgradeVoid,
+      importContactsBulk: promptUpgradeNum,
+      importCompaniesBulk: promptUpgradeNum,
+      createDeal: promptUpgradeId,
+      updateDeal: promptUpgradeVoid,
+      moveDealStage: promptUpgradeVoid,
+      cloneDeal: promptUpgradeId,
+      sendDealToOnboarding: promptUpgradeId,
+      deleteDeal: promptUpgradeVoid,
+      createActivity: promptUpgradeId,
+      completeActivity: promptUpgradeVoid,
+      updateActivity: promptUpgradeVoid,
+      deleteActivity: promptUpgradeVoid,
+      restoreRecord: promptUpgradeVoid,
+      permanentlyDeleteRecord: promptUpgradeVoid,
+      emptyTrash: promptUpgradeVoid,
+      bulkUpdateContacts: promptUpgradeVoid,
+      bulkUpdateCompanies: promptUpgradeVoid,
+      bulkUpdateDeals: promptUpgradeVoid,
+      bulkMoveToTrash: promptUpgradeVoid,
+      createCampaign: promptUpgradeId,
+      updateCampaign: promptUpgradeVoid,
+      deleteCampaign: promptUpgradeVoid,
+      sendTemplateToContact: promptUpgradeVoid,
+      submitLeadForm: async () => {
+        setUpgradeModalOpen(true);
+        return { contactId: '', dealId: '' };
+      },
+      createQuote: promptUpgradeId,
+      updateQuote: promptUpgradeVoid,
+      updateQuoteStatus: promptUpgradeVoid,
+      convertQuoteToInvoice: promptUpgradeVoid,
+      deleteQuote: promptUpgradeVoid,
+      createBookingLink: promptUpgradeId,
+      updateBookingLink: promptUpgradeVoid,
+      deleteBookingLink: promptUpgradeVoid,
+      bookMeetingSlot: async () => {
+        setUpgradeModalOpen(true);
+        return { contactId: '', dealId: '' };
+      },
+      createTeamMember: promptUpgradeId,
+      updateTeamMember: promptUpgradeVoid,
+      deleteTeamMember: promptUpgradeVoid,
+      restoreWorkspaceBackup: async () => {
+        setUpgradeModalOpen(true);
+        return { companies: 0, contacts: 0, deals: 0, activities: 0, quotes: 0 };
+      },
+      connectStorageProvider: promptUpgradeVoid,
+      disconnectStorageProvider: promptUpgradeVoid,
+    };
+  }, [actions, isPassLocked]);
+
+  const effectiveSection: NavSection =
+    interfaceMode === 'simple' && !SIMPLE_ALLOWED_SECTIONS.includes(activeSection)
       ? 'dashboard'
       : activeSection;
 
@@ -996,9 +1035,9 @@ export function CrmWorkspace() {
           onChangeInterfaceMode={handleChangeInterfaceMode}
           workspaceName={workspace?.name || 'Veylo CRM'}
           currency={currency}
-          contacts={isPassLocked ? [] : contacts}
-          companies={isPassLocked ? [] : companies}
-          deals={isPassLocked ? [] : deals}
+          contacts={contacts}
+          companies={companies}
+          deals={deals}
           isAuthenticated={Boolean(user)}
           needsEmailVerification={needsEmailVerification}
           isPlanLocked={isPassLocked}
@@ -1006,23 +1045,20 @@ export function CrmWorkspace() {
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onQuickCreate={(type) => {
             if (isPassLocked) {
-              setActiveSection('billing');
+              setUpgradeModalOpen(true);
               return;
             }
             setActiveModal({ kind: type });
           }}
           onOpenAiCopilot={() => {
             if (isPassLocked) {
-              setActiveSection('billing');
+              setUpgradeModalOpen(true);
               return;
             }
             setAiCopilotOpen(true);
           }}
-          onOpenCommandPalette={() => {
-            if (!isPassLocked) setCommandPaletteOpen(true);
-          }}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onJumpToContact={(id) => {
-            if (isPassLocked) return;
             setActiveSection('contacts');
             setSelectedRecord({ kind: 'contact', id });
           }}
@@ -1054,7 +1090,9 @@ export function CrmWorkspace() {
             className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-900 flex items-center justify-between gap-3"
           >
             <span>
-              Payment received — your workspace plan &amp; seats have been updated.
+              {billingSummary.isPlanActive
+                ? 'Payment received — your workspace plan & seats have been updated.'
+                : 'Payment received — confirming payment and syncing your workspace pass...'}
             </span>
             <button
               type="button"
@@ -1065,6 +1103,42 @@ export function CrmWorkspace() {
             </button>
           </div>
         )}
+
+        {!demoEntryActive &&
+          Boolean(user) &&
+          !needsEmailVerification &&
+          isPassLocked &&
+          effectiveSection !== 'billing' && (
+            <div
+              data-testid="readonly-upgrade-banner"
+              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="min-w-0">
+                <span className="font-semibold">Read-Only Mode</span>
+                <span className="text-amber-900">
+                  {' '}
+                  — You can inspect all workspace records. Activate a pass to create, edit, export, or sync BYOS files.
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setUpgradeModalOpen(true)}
+                  className="h-8 px-3 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  Compare Passes
+                </button>
+                <button
+                  type="button"
+                  data-testid="readonly-activate-pass-btn"
+                  onClick={() => setActiveSection('billing')}
+                  className="h-8 px-3.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  Activate Pass
+                </button>
+              </div>
+            </div>
+          )}
 
         {needsEmailVerification && (
           <div className="mx-4 lg:mx-6 mt-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
@@ -1256,25 +1330,23 @@ export function CrmWorkspace() {
                 (interfaceMode === 'simple' ? (
                   <SimpleWorkspaceView
                     workspace={workspace}
-                    contacts={isPassLocked ? [] : contacts}
-                    deals={isPassLocked ? [] : deals}
-                    activities={isPassLocked ? [] : activities}
-                    quotes={isPassLocked ? [] : quotes}
-                    actions={actions}
+                    contacts={contacts}
+                    deals={deals}
+                    activities={activities}
+                    quotes={quotes}
+                    actions={workspaceActions}
                     onNavigate={handleSelectSection}
-                    onSelectRecord={(rec) => {
-                      if (!isPassLocked) setSelectedRecord(rec);
-                    }}
+                    onSelectRecord={(rec) => setSelectedRecord(rec)}
                     onQuickCreate={(type) => {
                       if (isPassLocked) {
-                        setActiveSection('billing');
+                        setUpgradeModalOpen(true);
                         return;
                       }
                       setActiveModal({ kind: type });
                     }}
                     onOpenAiCopilot={() => {
                       if (isPassLocked) {
-                        setActiveSection('billing');
+                        setUpgradeModalOpen(true);
                         return;
                       }
                       setAiCopilotOpen(true);
@@ -1290,18 +1362,16 @@ export function CrmWorkspace() {
                 ) : (
                   <DashboardView
                     workspace={workspace}
-                    contacts={isPassLocked ? [] : contacts}
-                    companies={isPassLocked ? [] : companies}
-                    deals={isPassLocked ? [] : deals}
-                    activities={isPassLocked ? [] : activities}
-                    actions={actions}
+                    contacts={contacts}
+                    companies={companies}
+                    deals={deals}
+                    activities={activities}
+                    actions={workspaceActions}
                     onNavigate={handleSelectSection}
-                    onSelectRecord={(rec) => {
-                      if (!isPassLocked) setSelectedRecord(rec);
-                    }}
+                    onSelectRecord={(rec) => setSelectedRecord(rec)}
                     onQuickCreate={(type) => {
                       if (isPassLocked) {
-                        setActiveSection('billing');
+                        setUpgradeModalOpen(true);
                         return;
                       }
                       setActiveModal({ kind: type });
@@ -1316,8 +1386,7 @@ export function CrmWorkspace() {
 
               {effectiveSection !== 'billing' &&
                 effectiveSection !== 'settings' &&
-                effectiveSection !== 'feedback' &&
-                !isPassLocked && (
+                effectiveSection !== 'feedback' && (
                   <>
                     {effectiveSection === 'pipeline' && (
                       <PipelineView
@@ -1327,11 +1396,15 @@ export function CrmWorkspace() {
                         teamMembers={teamMembers}
                         interfaceMode={interfaceMode}
                         currency={currency}
-                        actions={actions}
+                        actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
-                        onNewDeal={(pipelineId) =>
-                          setActiveModal({ kind: 'deal', defaultPipelineId: pipelineId })
-                        }
+                        onNewDeal={(pipelineId) => {
+                          if (isPassLocked) {
+                            setUpgradeModalOpen(true);
+                            return;
+                          }
+                          setActiveModal({ kind: 'deal', defaultPipelineId: pipelineId });
+                        }}
                       />
                     )}
 
@@ -1344,16 +1417,22 @@ export function CrmWorkspace() {
                         teamMembers={teamMembers}
                         pageLimit={pageLimits.contacts}
                         interfaceMode={interfaceMode}
-                        actions={actions}
+                        actions={workspaceActions}
                         onEnqueueCsvImport={
-                          demoEntryActive
+                          demoEntryActive || isPassLocked
                             ? undefined
                             : async (payload, label) => {
                                 await backgroundJobs.enqueueContactsCsvJob(payload, label);
                               }
                         }
                         onSelectRecord={setSelectedRecord}
-                        onNewContact={() => setActiveModal({ kind: 'contact' })}
+                        onNewContact={() => {
+                          if (isPassLocked) {
+                            setUpgradeModalOpen(true);
+                            return;
+                          }
+                          setActiveModal({ kind: 'contact' });
+                        }}
                       />
                     )}
 
@@ -1367,16 +1446,22 @@ export function CrmWorkspace() {
                         teamMembers={teamMembers}
                         pageLimit={pageLimits.companies}
                         currency={currency}
-                        actions={actions}
+                        actions={workspaceActions}
                         onEnqueueCsvImport={
-                          demoEntryActive
+                          demoEntryActive || isPassLocked
                             ? undefined
                             : async (payload, label) => {
                                 await backgroundJobs.enqueueCompaniesCsvJob(payload, label);
                               }
                         }
                         onSelectRecord={setSelectedRecord}
-                        onNewCompany={() => setActiveModal({ kind: 'company' })}
+                        onNewCompany={() => {
+                          if (isPassLocked) {
+                            setUpgradeModalOpen(true);
+                            return;
+                          }
+                          setActiveModal({ kind: 'company' });
+                        }}
                       />
                     )}
 
@@ -1389,7 +1474,7 @@ export function CrmWorkspace() {
                         serviceCatalog={workspace?.serviceCatalog}
                         currency={currency}
                         workspaceName={workspace?.name || 'Veylo CRM'}
-                        actions={actions}
+                        actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
                         defaultDealIdToCreate={quoteDealIdToCreate}
                         onClearDefaultDeal={() => setQuoteDealIdToCreate(null)}
@@ -1404,9 +1489,15 @@ export function CrmWorkspace() {
                     {effectiveSection === 'activities' && (
                       <ActivitiesView
                         activities={activities}
-                        actions={actions}
+                        actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
-                        onNewActivity={() => setActiveModal({ kind: 'activity' })}
+                        onNewActivity={() => {
+                          if (isPassLocked) {
+                            setUpgradeModalOpen(true);
+                            return;
+                          }
+                          setActiveModal({ kind: 'activity' });
+                        }}
                       />
                     )}
 
@@ -1415,11 +1506,15 @@ export function CrmWorkspace() {
                         campaigns={campaigns}
                         contacts={contacts}
                         customFields={customFields}
-                        actions={actions}
+                        actions={workspaceActions}
                         workspaceId={workspace?.id || (demoEntryActive ? 'demo-workspace' : undefined)}
                         pendingBookingSnippet={pendingBookingSnippet}
                         onConsumeBookingSnippet={() => setPendingBookingSnippet(null)}
                         onEnqueueOutreachBatch={async (payload, label) => {
+                          if (isPassLocked) {
+                            setUpgradeModalOpen(true);
+                            return;
+                          }
                           await backgroundJobs.enqueueOutreachBatchJob(payload, label);
                         }}
                         onJumpToContact={(id) => setSelectedRecord({ kind: 'contact', id })}
@@ -1434,9 +1529,13 @@ export function CrmWorkspace() {
                       <SchedulerView
                         bookingLinks={bookingLinks}
                         customFields={customFields}
-                        actions={actions}
+                        actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
                         onInsertIntoOutreach={(bookingUrl) => {
+                          if (isPassLocked) {
+                            setUpgradeModalOpen(true);
+                            return;
+                          }
                           setPendingBookingSnippet(bookingUrl);
                           setActiveSection('campaigns');
                         }}
@@ -1450,7 +1549,7 @@ export function CrmWorkspace() {
                         contacts={contacts}
                         companies={companies}
                         deals={deals}
-                        actions={actions}
+                        actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
                         onNavigateSettings={() => handleOpenSettingsTab('byos')}
                         isDemoMode={demoEntryActive}
@@ -1497,7 +1596,7 @@ export function CrmWorkspace() {
 
       {/* Lazy Overlays */}
       <Suspense fallback={null}>
-        {!isPassLocked && selectedRecord && (
+        {selectedRecord && (
           <RecordDetailDrawer
             selected={selectedRecord}
             onSelectRecord={setSelectedRecord}
@@ -1510,18 +1609,46 @@ export function CrmWorkspace() {
             deals={deals}
             activities={activities}
             quotes={quotes}
-            actions={actions}
-            onEditContact={(contact) => setActiveModal({ kind: 'contact', editing: contact })}
-            onEditCompany={(company) => setActiveModal({ kind: 'company', editing: company })}
-            onEditDeal={(deal) => setActiveModal({ kind: 'deal', editing: deal })}
-            onNewDealForContext={(ctx) =>
+            actions={workspaceActions}
+            readOnly={isPassLocked}
+            onOpenUpgrade={() => setUpgradeModalOpen(true)}
+            onEditContact={(contact) => {
+              if (isPassLocked) {
+                setUpgradeModalOpen(true);
+                return;
+              }
+              setActiveModal({ kind: 'contact', editing: contact });
+            }}
+            onEditCompany={(company) => {
+              if (isPassLocked) {
+                setUpgradeModalOpen(true);
+                return;
+              }
+              setActiveModal({ kind: 'company', editing: company });
+            }}
+            onEditDeal={(deal) => {
+              if (isPassLocked) {
+                setUpgradeModalOpen(true);
+                return;
+              }
+              setActiveModal({ kind: 'deal', editing: deal });
+            }}
+            onNewDealForContext={(ctx) => {
+              if (isPassLocked) {
+                setUpgradeModalOpen(true);
+                return;
+              }
               setActiveModal({
                 kind: 'deal',
                 defaultContactId: ctx.contactId,
                 defaultCompanyId: ctx.companyId,
-              })
-            }
+              });
+            }}
             onCreateQuoteForDeal={(dealId) => {
+              if (isPassLocked) {
+                setUpgradeModalOpen(true);
+                return;
+              }
               setQuoteDealIdToCreate(dealId);
               setActiveSection('quotes');
             }}
@@ -1551,7 +1678,7 @@ export function CrmWorkspace() {
           />
         )}
 
-        {!isPassLocked && commandPaletteOpen && (
+        {commandPaletteOpen && (
           <CommandPaletteModal
             open={commandPaletteOpen}
             onClose={() => setCommandPaletteOpen(false)}
@@ -1566,19 +1693,25 @@ export function CrmWorkspace() {
             onSelectRecord={setSelectedRecord}
             onQuickCreate={(type) => {
               if (isPassLocked) {
-                setActiveSection('billing');
+                setUpgradeModalOpen(true);
                 return;
               }
               setActiveModal({ kind: type });
             }}
             onOpenAiCopilot={() => {
               if (isPassLocked) {
-                setActiveSection('billing');
+                setUpgradeModalOpen(true);
                 return;
               }
               setAiCopilotOpen(true);
             }}
-            onOpenCallDock={() => setCallDockOpen(true)}
+            onOpenCallDock={() => {
+              if (isPassLocked) {
+                setUpgradeModalOpen(true);
+                return;
+              }
+              setCallDockOpen(true);
+            }}
             onExportBackup={handleExportBackup}
             onOpenAuth={(mode) => openAuthPortal(mode)}
           />

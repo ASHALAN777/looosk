@@ -3,7 +3,10 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getFirebaseAdminApp } from './firebaseAdmin.ts';
 import {
   BillingTierId,
+  EntitlementBillingCategory,
+  EntitlementStatus,
   PASS_GRACE_PERIOD_MS,
+  RawEntitlementInput,
   WorkspaceLicenseStatus,
   WorkspacePlanId,
   coerceDateOrNull,
@@ -16,6 +19,7 @@ import {
 } from './billingPlans.ts';
 import {
   BillingHttpError,
+  bootstrapLegacyEntitlements,
   getAdminFirestore,
   loadEntitlementInputsFromSnap,
   syncEntitlementsInTransaction,
@@ -35,6 +39,32 @@ export type MasterPlanActionType =
   | 'reactivate_plan'
   | 'suspend_auth'
   | 'reactivate_auth';
+
+export interface MasterWorkspaceCategoryFlags {
+  hasMonthlyPass: boolean;
+  hasMultiYearPass: boolean;
+  hasExtraSeats: boolean;
+  hasFreeGiveaway: boolean;
+}
+
+export interface MasterWorkspaceEntitlementLine {
+  entitlementId: string;
+  paymentId: string;
+  kind: 'pass' | 'extra_seats' | 'admin_grant';
+  origin: 'dodo' | 'giveaway' | 'bug_bounty' | 'legacy';
+  planKey: WorkspacePlanId;
+  planName: string;
+  billingCategory: EntitlementBillingCategory;
+  seats: number;
+  durationDays: number;
+  startsAt: string;
+  expiresAt: string | null;
+  status: EntitlementStatus;
+  amountCents: number;
+  reason: string | null;
+  grantedByEmail: string | null;
+  createdAt: string;
+}
 
 export interface MasterUserDirectoryRow {
   uid: string;
@@ -66,6 +96,8 @@ export interface MasterUserDirectoryRow {
   remainingInviteSlots: number;
   storageProvider: StorageProviderId;
   storageConnected: boolean;
+  workspaceCategoryFlags?: MasterWorkspaceCategoryFlags;
+  entitlementLines?: MasterWorkspaceEntitlementLine[];
 }
 
 export interface MasterDirectorySummary {
@@ -231,6 +263,182 @@ export function computeMasterDirectorySummary(
   };
 }
 
+function classifyEntitlementOrigin(params: {
+  kind: 'pass' | 'extra_seats' | 'admin_grant';
+  paymentId: string;
+  reason?: string | null;
+  planName?: string | null;
+  paymentKind?: string | null;
+  paymentStatus?: string | null;
+}): MasterWorkspaceEntitlementLine['origin'] {
+  const combinedLabel = `${params.reason || ''} ${params.planName || ''}`;
+  if (
+    params.kind === 'admin_grant' ||
+    params.paymentKind === 'admin_grant' ||
+    params.paymentStatus === 'granted' ||
+    params.paymentId.startsWith('admin_grant_')
+  ) {
+    return /bug\s*bounty/i.test(combinedLabel) ? 'bug_bounty' : 'giveaway';
+  }
+  if (params.paymentId.startsWith('legacy_')) {
+    return 'legacy';
+  }
+  return 'dodo';
+}
+
+export function buildMasterWorkspaceCategoryAndLines(params: {
+  rawEntitlements: RawEntitlementInput[];
+  payments?: Array<{ id: string; data: Record<string, unknown> }>;
+  wsData?: Record<string, unknown> | null;
+  now?: Date;
+}): {
+  categoryFlags: MasterWorkspaceCategoryFlags;
+  entitlementLines: MasterWorkspaceEntitlementLine[];
+} {
+  const now = params.now ?? new Date();
+  const payments = params.payments ?? [];
+  const wsData = params.wsData ?? null;
+
+  const paymentByPayId = new Map<string, { id: string; data: Record<string, unknown> }>();
+  const paymentByEntId = new Map<string, { id: string; data: Record<string, unknown> }>();
+  for (const p of payments) {
+    const payId = typeof p.data.paymentId === 'string' && p.data.paymentId.trim() ? p.data.paymentId.trim() : p.id;
+    paymentByPayId.set(payId, p);
+    if (typeof p.data.entitlementId === 'string' && p.data.entitlementId.trim()) {
+      paymentByEntId.set(p.data.entitlementId.trim(), p);
+    }
+  }
+
+  const effectiveRaw: RawEntitlementInput[] =
+    params.rawEntitlements.length > 0
+      ? params.rawEntitlements
+      : wsData
+        ? bootstrapLegacyEntitlements(wsData, now)
+        : [];
+
+  const recalc = effectiveRaw.length > 0 ? recalculateEntitlementsPure(effectiveRaw, now) : null;
+  const lines: MasterWorkspaceEntitlementLine[] = [];
+
+  if (recalc) {
+    for (const ent of recalc.entitlements) {
+      const matchedPay =
+        paymentByEntId.get(ent.entitlementId) || paymentByPayId.get(ent.paymentId);
+      const pd = matchedPay?.data || null;
+      const reason =
+        ent.reason ||
+        (typeof pd?.reason === 'string' && pd.reason.trim() ? pd.reason.trim() : null);
+      const grantedByEmail =
+        ent.grantedByEmail ||
+        (typeof pd?.grantedByEmail === 'string' && pd.grantedByEmail.trim()
+          ? pd.grantedByEmail.trim()
+          : null);
+      const amountCents =
+        ent.amountCents > 0
+          ? ent.amountCents
+          : typeof pd?.amountCents === 'number'
+            ? Math.max(0, Math.round(pd.amountCents))
+            : 0;
+      const origin = classifyEntitlementOrigin({
+        kind: ent.kind,
+        paymentId: ent.paymentId,
+        reason,
+        planName: ent.planName,
+        paymentKind: typeof pd?.kind === 'string' ? pd.kind : null,
+        paymentStatus: typeof pd?.status === 'string' ? pd.status : null,
+      });
+
+      lines.push({
+        entitlementId: ent.entitlementId,
+        paymentId: ent.paymentId,
+        kind: ent.kind,
+        origin,
+        planKey: ent.planKey,
+        planName:
+          ent.kind === 'extra_seats'
+            ? `Extra Seats (${ent.billingCategory === 'monthly' ? '30-Day' : 'Multi-Year'})`
+            : ent.planName,
+        billingCategory: ent.billingCategory,
+        seats: ent.seats,
+        durationDays: ent.durationDays,
+        startsAt: ent.startsAt.toISOString(),
+        expiresAt: ent.expiresAt ? ent.expiresAt.toISOString() : null,
+        status: ent.status,
+        amountCents,
+        reason,
+        grantedByEmail,
+        createdAt: ent.createdAt.toISOString(),
+      });
+    }
+  }
+
+  const orderRank: Record<EntitlementStatus, number> = {
+    active: 0,
+    scheduled: 1,
+    expired: 2,
+    overridden: 3,
+    refunded: 4,
+  };
+  lines.sort((a, b) => {
+    const rankDiff = orderRank[a.status] - orderRank[b.status];
+    if (rankDiff !== 0) return rankDiff;
+    if (a.status === 'scheduled' && b.status === 'scheduled') {
+      return new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime();
+    }
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+
+  let hasMonthlyPass = false;
+  let hasMultiYearPass = false;
+  let hasExtraSeats = false;
+  let hasFreeGiveaway = false;
+
+  for (const line of lines) {
+    if (line.status === 'refunded') continue;
+    if (line.kind === 'extra_seats') {
+      hasExtraSeats = true;
+    } else {
+      if (line.billingCategory === 'monthly') hasMonthlyPass = true;
+      if (line.billingCategory === 'multi_year') hasMultiYearPass = true;
+    }
+    if (
+      line.kind === 'admin_grant' ||
+      line.origin === 'giveaway' ||
+      line.origin === 'bug_bounty'
+    ) {
+      hasFreeGiveaway = true;
+    }
+  }
+
+  for (const p of payments) {
+    const pd = p.data;
+    if (pd.status === 'refunded' || pd.status === 'failed' || pd.status === 'cancelled') continue;
+    if (pd.kind === 'admin_grant' || pd.status === 'granted') {
+      hasFreeGiveaway = true;
+      const tier = normalizeLegacyOrTierPlan(pd.tier);
+      const days = Number(pd.daysGranted) || 0;
+      const cat = resolveEntitlementBillingCategory({
+        billingCategory: pd.billingCategory,
+        planKey: tier,
+        durationDays: days,
+      });
+      if (cat === 'monthly') hasMonthlyPass = true;
+      else hasMultiYearPass = true;
+    } else if (pd.kind === 'extra_seats' || pd.addonType === 'extra_seats') {
+      hasExtraSeats = true;
+    }
+  }
+
+  return {
+    categoryFlags: {
+      hasMonthlyPass,
+      hasMultiYearPass,
+      hasExtraSeats,
+      hasFreeGiveaway,
+    },
+    entitlementLines: lines,
+  };
+}
+
 export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryService {
   return {
     async listUsers() {
@@ -247,14 +455,21 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           pageToken = page.pageToken;
         } while (pageToken && allAuthUsers.length < 10_000);
 
-        const [workspacesSnap, membershipsSnap, membersGroupSnap, invitesGroupSnap, paymentsGroupSnap] =
-          await Promise.all([
-            db.collection('workspaces').get(),
-            db.collection('user_memberships').get(),
-            db.collectionGroup('members').get(),
-            db.collectionGroup('inviteCodes').get(),
-            db.collectionGroup('payments').get().catch(() => null),
-          ]);
+        const [
+          workspacesSnap,
+          membershipsSnap,
+          membersGroupSnap,
+          invitesGroupSnap,
+          paymentsGroupSnap,
+          entitlementsGroupSnap,
+        ] = await Promise.all([
+          db.collection('workspaces').get(),
+          db.collection('user_memberships').get(),
+          db.collectionGroup('members').get(),
+          db.collectionGroup('inviteCodes').get(),
+          db.collectionGroup('payments').get().catch(() => null),
+          db.collectionGroup('entitlements').get().catch(() => null),
+        ]);
 
         const workspacesById = new Map<string, FirebaseFirestore.DocumentData>();
         const workspaceIdByOwnerUid = new Map<string, string>();
@@ -312,6 +527,34 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           }
         }
 
+        const entitlementsByWs = new Map<string, RawEntitlementInput[]>();
+        if (entitlementsGroupSnap) {
+          for (const entDoc of entitlementsGroupSnap.docs) {
+            const wsId = entDoc.ref.parent.parent?.id;
+            if (!wsId) continue;
+            const list = entitlementsByWs.get(wsId) || [];
+            list.push({
+              id: entDoc.id,
+              ...(entDoc.data() || {}),
+            } as RawEntitlementInput);
+            entitlementsByWs.set(wsId, list);
+          }
+        }
+
+        const paymentsByWs = new Map<
+          string,
+          Array<{ id: string; data: Record<string, unknown> }>
+        >();
+        if (paymentsGroupSnap) {
+          for (const pDoc of paymentsGroupSnap.docs) {
+            const wsId = pDoc.ref.parent.parent?.id;
+            if (!wsId) continue;
+            const list = paymentsByWs.get(wsId) || [];
+            list.push({ id: pDoc.id, data: (pDoc.data() || {}) as Record<string, unknown> });
+            paymentsByWs.set(wsId, list);
+          }
+        }
+
         const authUserByUid = new Map(allAuthUsers.map((u) => [u.uid, u]));
         const seenUids = new Set<string>();
         const rows: MasterUserDirectoryRow[] = [];
@@ -347,6 +590,9 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           const normalizedPlan = wsData ? normalizeLegacyOrTierPlan(wsData.plan) : 'unactivated';
           const rawStatus = wsData ? normalizeLicenseStatus(wsData.licenseStatus) : 'unactivated';
           const suspended = Boolean(wsData?.suspended);
+          const wsEntitlements = targetWsId ? entitlementsByWs.get(targetWsId) || [] : [];
+          const wsPayments = targetWsId ? paymentsByWs.get(targetWsId) || [] : [];
+
           const summary = computeWorkspaceBillingSummary(
             wsData
               ? {
@@ -355,14 +601,28 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                   baseSeats: Number(wsData.baseSeats) || 0,
                   extraSeats: Number(wsData.extraSeats) || 0,
                   licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+                  licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+                  activeEntitlementId:
+                    typeof wsData.activeEntitlementId === 'string'
+                      ? wsData.activeEntitlementId
+                      : undefined,
                   activatedAt: coerceDateOrNull(wsData.activatedAt),
                   lastPaymentId: typeof wsData.lastPaymentId === 'string' ? wsData.lastPaymentId : undefined,
                   suspended,
                 }
               : null,
             activeStaffCount,
-            pendingInvitesCount
+            pendingInvitesCount,
+            new Date(),
+            undefined,
+            wsEntitlements.length > 0 ? wsEntitlements : undefined
           );
+
+          const { categoryFlags, entitlementLines } = buildMasterWorkspaceCategoryAndLines({
+            rawEntitlements: wsEntitlements,
+            payments: wsPayments,
+            wsData: (wsData as Record<string, unknown> | null) ?? null,
+          });
 
           const wsUpdatedAt = wsData ? toIsoOrNull(wsData.updatedAt) : null;
           const lastActiveAt =
@@ -414,6 +674,8 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             remainingInviteSlots: summary.remainingInviteSlots,
             storageProvider: wsStorageProvider,
             storageConnected: wsStorageConnected,
+            workspaceCategoryFlags: categoryFlags,
+            entitlementLines,
           });
         };
 
@@ -583,7 +845,14 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
         }
 
         return await db.runTransaction(async (tx) => {
-          const wsSnap = await tx.get(wsRef);
+          // Execute ALL transaction reads before ANY writes
+          const [wsSnap, membersSnap, entitlementsSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(wsRef.collection('members')),
+            tx.get(wsRef.collection('entitlements')),
+          ]);
+
+          const isNewWorkspace = !wsSnap.exists;
           let wsData = wsSnap.exists ? wsSnap.data() || {} : null;
 
           if (!wsData) {
@@ -603,6 +872,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               name: `${cleanName}'s Workspace`.slice(0, 140),
               industry: 'B2B & Local Services',
               currency: 'USD',
+              baseCurrency: 'USD',
               monthlyGoal: 35000,
               interfaceMode: 'complete',
               customStages: [],
@@ -628,12 +898,14 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               activatedAt: null,
               suspended: false,
             };
-            tx.set(wsRef, {
-              ...wsData,
-              createdAt: FieldValue.serverTimestamp(),
-              updatedAt: FieldValue.serverTimestamp(),
-            });
           }
+
+          const initialWorkspaceFields = isNewWorkspace
+            ? {
+                ...wsData,
+                createdAt: FieldValue.serverTimestamp(),
+              }
+            : undefined;
 
           const ownerId = String(wsData.ownerId || workspaceId);
           const prevPlan = normalizeLegacyOrTierPlan(wsData.plan);
@@ -652,10 +924,6 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             suspended: prevSuspended,
           };
 
-          const [membersSnap, entitlementsSnap] = await Promise.all([
-            tx.get(wsRef.collection('members')),
-            tx.get(wsRef.collection('entitlements')),
-          ]);
           const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
           const existingSummary = computeWorkspaceBillingSummary(
             {
@@ -665,6 +933,10 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               extraSeats: prevExtraSeats,
               licenseExpiresAt: prevExpiresAt,
               licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+              activeEntitlementId:
+                typeof wsData.activeEntitlementId === 'string'
+                  ? wsData.activeEntitlementId
+                  : undefined,
               activatedAt: coerceDateOrNull(wsData.activatedAt),
               suspended: prevSuspended,
             },
@@ -684,6 +956,12 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           let nextSuspended = prevSuspended;
           let auditAction = 'MASTER_PLAN_GRANTED';
           let grantedDaysForLedger = 0;
+          let createdEntitlementId: string | null = null;
+          let createdPlanKey: WorkspacePlanId = nextPlan;
+          let createdBillingCategory: EntitlementBillingCategory = 'multi_year';
+          let createdBaseSeats = nextBaseSeats;
+          let createdExtraSeats = 0;
+          let createdExpiresAt: Date | null = nextExpiresAt;
           const reasonStr = (payload.reason || '').trim().slice(0, 300);
           const grantId = `admin_grant_${now.getTime()}`;
 
@@ -720,6 +998,13 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               durationDays: days,
             });
             const entId = `ent_grant_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
+            createdEntitlementId = entId;
+            createdPlanKey = grantPlanKey;
+            createdBillingCategory = grantCategory;
+            createdBaseSeats = grantSeats;
+            createdExtraSeats = 0;
+            createdExpiresAt = grantExpiresAt;
+
             rawEntitlements.push({
               id: entId,
               entitlementId: entId,
@@ -749,6 +1034,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               membersSnap,
               now,
               explicitLicenseStatus: 'active',
+              initialWorkspaceFields,
             });
             nextPlan = recalc.planId;
             nextStatus = 'active';
@@ -781,28 +1067,41 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               1,
               Math.min(10000, Math.floor(payload.baseSeats ?? tierCfg?.seats ?? 5))
             );
+            const grantExtraSeats =
+              payload.extraSeats !== undefined && payload.extraSeats > 0
+                ? Math.min(10000, Math.floor(payload.extraSeats))
+                : 0;
             const grantCategory = resolveEntitlementBillingCategory({
               planKey: tier,
               durationDays: days,
             });
+
+            // Queue gifted pass behind active/scheduled tail pass instead of destroying active pass
+            const tail =
+              existingSummary.scheduledQueue[existingSummary.scheduledQueue.length - 1] ||
+              existingSummary.activePass;
+            const startsAt = tail
+              ? new Date(
+                  Math.max(
+                    now.getTime(),
+                    tail.expiresAt ? tail.expiresAt.getTime() : now.getTime()
+                  )
+                )
+              : now;
             const grantExpiresAt =
-              days === 0 ? null : new Date(now.getTime() + days * 86_400_000);
+              days === 0 ? null : new Date(startsAt.getTime() + days * 86_400_000);
             const grantGraceEndsAt = grantExpiresAt
               ? new Date(grantExpiresAt.getTime() + PASS_GRACE_PERIOD_MS)
               : null;
+            const grantStatus = existingSummary.isPlanActive ? 'scheduled' : 'active';
             const entId = `ent_grant_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
 
-            // Supersede any existing active pass so the newly granted plan takes immediate effect
-            const beforeState = recalculateEntitlementsPure(rawEntitlements, now);
-            if (beforeState.activePass) {
-              for (const item of rawEntitlements) {
-                if ((item.entitlementId || item.id) === beforeState.activePass.entitlementId) {
-                  item.status = 'overridden';
-                  item.overriddenAt = now;
-                  item.overriddenByEntitlementId = entId;
-                }
-              }
-            }
+            createdEntitlementId = entId;
+            createdPlanKey = tier;
+            createdBillingCategory = grantCategory;
+            createdBaseSeats = grantSeats;
+            createdExtraSeats = grantExtraSeats;
+            createdExpiresAt = grantExpiresAt;
 
             rawEntitlements.push({
               id: entId,
@@ -814,17 +1113,17 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               billingCategory: grantCategory,
               seats: grantSeats,
               durationDays: days,
-              startsAt: now,
+              startsAt,
               expiresAt: grantExpiresAt,
               graceEndsAt: grantGraceEndsAt,
-              status: 'active',
+              status: grantStatus,
               amountCents: 0,
               grantedByEmail: actorEmail.slice(0, 200),
               reason: reasonStr || null,
               createdAt: now,
             });
 
-            if (payload.extraSeats !== undefined && payload.extraSeats > 0) {
+            if (grantExtraSeats > 0) {
               const seatEntId = `ent_grant_seats_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
               rawEntitlements.push({
                 id: seatEntId,
@@ -833,12 +1132,12 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                 kind: 'extra_seats',
                 planKey: tier,
                 billingCategory: grantCategory,
-                seats: Math.min(10000, Math.floor(payload.extraSeats)),
+                seats: grantExtraSeats,
                 durationDays: days,
-                startsAt: now,
+                startsAt,
                 expiresAt: grantExpiresAt,
                 graceEndsAt: grantGraceEndsAt,
-                status: 'active',
+                status: grantStatus,
                 linkedPassEntitlementId: entId,
                 amountCents: 0,
                 grantedByEmail: actorEmail.slice(0, 200),
@@ -856,6 +1155,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               membersSnap,
               now,
               explicitLicenseStatus: 'active',
+              initialWorkspaceFields,
             });
             nextPlan = recalc.planId;
             nextStatus = 'active';
@@ -868,40 +1168,64 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           } else if (payload.action === 'revoke_plan') {
             nextStatus = 'suspended';
             auditAction = 'MASTER_PLAN_SUSPENDED';
-            tx.update(wsRef, {
-              licenseStatus: 'suspended',
-              updatedAt: FieldValue.serverTimestamp(),
-            });
+            tx.set(
+              wsRef,
+              {
+                ...(initialWorkspaceFields || {}),
+                licenseStatus: 'suspended',
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
           } else if (payload.action === 'reactivate_plan') {
             nextStatus = 'active';
             nextSuspended = false;
             if (nextPlan === 'unactivated') nextPlan = 'custom';
             if (nextBaseSeats <= 0) nextBaseSeats = 5;
             if (!nextActivatedAt) nextActivatedAt = now;
+            createdPlanKey = nextPlan;
+            createdBaseSeats = nextBaseSeats;
+            createdExtraSeats = nextExtraSeats;
+            createdExpiresAt = nextExpiresAt;
             auditAction = 'MASTER_PLAN_GRANTED';
-            tx.update(wsRef, {
-              plan: nextPlan,
-              licenseStatus: 'active',
-              baseSeats: nextBaseSeats,
-              extraSeats: nextExtraSeats,
-              activatedAt: Timestamp.fromDate(nextActivatedAt),
-              suspended: false,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
+            tx.set(
+              wsRef,
+              {
+                ...(initialWorkspaceFields || {}),
+                plan: nextPlan,
+                licenseStatus: 'active',
+                baseSeats: nextBaseSeats,
+                extraSeats: nextExtraSeats,
+                activatedAt: Timestamp.fromDate(nextActivatedAt),
+                suspended: false,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
           } else if (payload.action === 'suspend_auth') {
             nextSuspended = true;
             auditAction = 'MASTER_ACCOUNT_SUSPENDED';
-            tx.update(wsRef, {
-              suspended: true,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
+            tx.set(
+              wsRef,
+              {
+                ...(initialWorkspaceFields || {}),
+                suspended: true,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
           } else if (payload.action === 'reactivate_auth') {
             nextSuspended = false;
             auditAction = 'MASTER_ACCOUNT_REACTIVATED';
-            tx.update(wsRef, {
-              suspended: false,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
+            tx.set(
+              wsRef,
+              {
+                ...(initialWorkspaceFields || {}),
+                suspended: false,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
           }
 
           if (payload.action === 'reactivate_plan') {
@@ -956,23 +1280,28 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                       : `${grantedDaysForLedger}-Day Pass (+${grantedDaysForLedger} Days)`
                 : payload.action === 'grant_plan'
                   ? grantedDaysForLedger === 0
-                    ? `${getPlanDisplayName(nextPlan)} (Lifetime)`
-                    : `${getPlanDisplayName(nextPlan)} (+${grantedDaysForLedger} Days)`
-                  : `${getPlanDisplayName(nextPlan)} (Reactivated)`;
+                    ? `${getPlanDisplayName(createdPlanKey)} (Lifetime)`
+                    : `${getPlanDisplayName(createdPlanKey)} (+${grantedDaysForLedger} Days)`
+                  : `${getPlanDisplayName(createdPlanKey)} (Reactivated)`;
             tx.set(wsRef.collection('payments').doc(), {
               companyId: workspaceId,
               workspaceId,
-              paymentId: `admin_grant_${now.getTime()}`,
+              paymentId: grantId,
+              ...(createdEntitlementId ? { entitlementId: createdEntitlementId } : {}),
               kind: 'admin_grant',
-              tier: nextPlan,
+              addonType: 'plan',
+              tier: createdPlanKey,
+              billingCategory: createdBillingCategory,
               planName: `Gifted by Veylo Admin · ${passLabel}`,
               amountCents: 0,
               currency:
                 typeof wsData.currency === 'string' && wsData.currency
                   ? wsData.currency
                   : 'USD',
-              extraSeatsGranted: 0,
+              seatsGranted: createdBaseSeats + createdExtraSeats,
+              extraSeatsGranted: createdExtraSeats,
               daysGranted: grantedDaysForLedger,
+              expiresAt: createdExpiresAt ? Timestamp.fromDate(createdExpiresAt) : null,
               grantedByEmail: actorEmail.slice(0, 200),
               ...(reasonStr ? { reason: reasonStr } : {}),
               status: 'granted',

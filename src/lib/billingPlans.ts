@@ -106,6 +106,7 @@ export interface QueuedPassSummary {
   refundEligible: boolean;
   refundDeadline: Date | null;
   refundDaysRemaining: number | null;
+  refundBlockedReason: string | null;
 }
 
 export interface PlanConfig {
@@ -843,26 +844,55 @@ export interface RecalculatedEntitlementState {
 
 function buildPassRefundFields(
   pass: NormalizedEntitlement,
-  now: Date
+  now: Date,
+  isTopOfQueue = true
 ): {
   refundEligible: boolean;
   refundDeadline: Date | null;
   refundDaysRemaining: number | null;
+  refundBlockedReason: string | null;
 } {
   const isRefundableStatus = pass.status === 'active' || pass.status === 'scheduled';
   const isPaidPass = pass.kind === 'pass';
   const isMultiYear = pass.billingCategory === 'multi_year';
   const hasPaymentId = Boolean(pass.paymentId && !pass.paymentId.startsWith('legacy_'));
   if (!isRefundableStatus || !isPaidPass || !isMultiYear || !hasPaymentId) {
-    return { refundEligible: false, refundDeadline: null, refundDaysRemaining: null };
+    return {
+      refundEligible: false,
+      refundDeadline: null,
+      refundDaysRemaining: null,
+      refundBlockedReason: null,
+    };
   }
   const purchaseAnchor = pass.createdAt.getTime() > 0 ? pass.createdAt : pass.startsAt;
   const refundDeadline = new Date(purchaseAnchor.getTime() + SELF_SERVE_REFUND_WINDOW_MS);
-  const refundEligible = now.getTime() <= refundDeadline.getTime();
-  const refundDaysRemaining = refundEligible
-    ? Math.max(0, Math.ceil((refundDeadline.getTime() - now.getTime()) / 86_400_000))
-    : null;
-  return { refundEligible, refundDeadline, refundDaysRemaining };
+  const withinWindow = now.getTime() <= refundDeadline.getTime();
+  if (!withinWindow) {
+    return {
+      refundEligible: false,
+      refundDeadline,
+      refundDaysRemaining: null,
+      refundBlockedReason: null,
+    };
+  }
+  if (!isTopOfQueue) {
+    return {
+      refundEligible: false,
+      refundDeadline,
+      refundDaysRemaining: null,
+      refundBlockedReason: 'Refund unavailable while newer pass is queued',
+    };
+  }
+  const refundDaysRemaining = Math.max(
+    0,
+    Math.ceil((refundDeadline.getTime() - now.getTime()) / 86_400_000)
+  );
+  return {
+    refundEligible: true,
+    refundDeadline,
+    refundDaysRemaining,
+    refundBlockedReason: null,
+  };
 }
 
 export function recalculateEntitlementsPure(
@@ -1065,6 +1095,13 @@ export function recalculateEntitlementsPure(
     return total;
   };
 
+  const liveQueueOrder = [
+    ...(activePassEnt ? [activePassEnt] : []),
+    ...remainingQueue,
+  ];
+  const topQueuePassId =
+    liveQueueOrder.length > 0 ? liveQueueOrder[liveQueueOrder.length - 1].entitlementId : null;
+
   const toPassSummary = (pass: NormalizedEntitlement): QueuedPassSummary => {
     const expMs = pass.expiresAt ? pass.expiresAt.getTime() : null;
     const graceMs = pass.graceEndsAt
@@ -1085,7 +1122,11 @@ export function recalculateEntitlementsPure(
         : null;
     const extraForThisPass =
       pass.status === 'active' || pass.status === 'scheduled' ? extraSeatsForPass(pass) : 0;
-    const refundInfo = buildPassRefundFields(pass, now);
+    const refundInfo = buildPassRefundFields(
+      pass,
+      now,
+      topQueuePassId === null || pass.entitlementId === topQueuePassId
+    );
     return {
       entitlementId: pass.entitlementId,
       paymentId: pass.paymentId,
@@ -1342,6 +1383,7 @@ export function computeWorkspaceBillingSummary(
           refundEligible,
           refundDeadline,
           refundDaysRemaining,
+          refundBlockedReason: null,
         }
       : null;
 

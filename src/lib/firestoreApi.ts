@@ -75,6 +75,18 @@ const PAID_CRM_COLLECTIONS = new Set([
   'webhookLogs',
 ]);
 
+const READ_ONLY_UNPAID_CRM_COLLECTIONS = new Set([
+  'companies',
+  'contacts',
+  'deals',
+  'activities',
+  'campaigns',
+  'quotes',
+  'automations',
+  'bookingLinks',
+  'inbound_lead_queue',
+]);
+
 const ADMIN_OVERSIGHT_COLLECTIONS = new Set([
   'auditLogs',
   'payments',
@@ -165,6 +177,7 @@ const AUDIT_ACTIONS = new Set([
   'TEAM_MEMBER_REVOKED',
   'TEAM_MEMBER_REMOVED',
   'PASS_ACTIVATED',
+  'PASS_OVERRIDDEN',
   'PASS_EXPIRED',
   'BYOS_UPDATED',
   'BYOK_UPDATED',
@@ -327,6 +340,8 @@ export function validateEntityPayload(
       'baseSeats',
       'extraSeats',
       'licenseExpiresAt',
+      'licenseGraceEndsAt',
+      'activeEntitlementId',
       'activatedAt',
       'lastPaymentId',
       'dodoSubscriptionId',
@@ -478,6 +493,8 @@ export function validateEntityPayload(
         'baseSeats',
         'extraSeats',
         'licenseExpiresAt',
+        'licenseGraceEndsAt',
+        'activeEntitlementId',
         'activatedAt',
         'lastPaymentId',
         'dodoSubscriptionId',
@@ -1482,6 +1499,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
     'name',
     'industry',
     'currency',
+    'baseCurrency',
     'monthlyGoal',
     'interfaceMode',
     'onboardingCompleted',
@@ -1505,6 +1523,9 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       return true;
     }
     if (mode === 'read' && isCallerPlatformOperator(caller) && ADMIN_OVERSIGHT_COLLECTIONS.has(collection)) {
+      return true;
+    }
+    if (mode === 'read' && READ_ONLY_UNPAID_CRM_COLLECTIONS.has(collection)) {
       return true;
     }
     const active = await options.isWorkspacePassActive(workspaceId, idToken);

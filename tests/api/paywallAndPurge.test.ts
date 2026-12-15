@@ -82,7 +82,7 @@ const validContactPayload = {
 };
 
 describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge Endpoints', () => {
-  it('blocks unpaid/expired workspaces from BOTH reading and writing paid CRM collections & fileLinks', async () => {
+  it('allows unpaid/expired workspaces read-only access to CRM collections while blocking all CRM writes, webhooks, and fileLinks', async () => {
     const activeWorkspaces = new Set(['ws_paid']);
     const app = await createApp({
       enableVite: false,
@@ -94,7 +94,7 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       },
     });
 
-    // Unpaid reads on every paid CRM collection must be rejected with 403 SUBSCRIPTION_REQUIRED
+    // Unpaid reads on CRM collections stay accessible (200) for Read-Only CRM mode
     for (const col of [
       'contacts',
       'companies',
@@ -105,18 +105,23 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       'automations',
       'bookingLinks',
     ]) {
-      const listRes = await request(app)
+      await request(app)
         .get(`/api/firestore/workspaces/ws_unpaid/${col}`)
         .set('Authorization', 'Bearer token-unpaid-admin')
-        .expect(403);
-      expect(listRes.body.code).toBe('SUBSCRIPTION_REQUIRED');
+        .expect(200);
 
-      const docRes = await request(app)
+      await request(app)
         .get(`/api/firestore/workspaces/ws_unpaid/${col}/rec_1`)
         .set('Authorization', 'Bearer token-unpaid-admin')
-        .expect(403);
-      expect(docRes.body.code).toBe('SUBSCRIPTION_REQUIRED');
+        .expect(200);
     }
+
+    // Webhooks remain gated even for reads when unpaid
+    const webhookReadRes = await request(app)
+      .get('/api/firestore/workspaces/ws_unpaid/webhooks')
+      .set('Authorization', 'Bearer token-unpaid-admin')
+      .expect(403);
+    expect(webhookReadRes.body.code).toBe('SUBSCRIPTION_REQUIRED');
 
     // Unpaid writes on CRM records must also be rejected
     await request(app)
