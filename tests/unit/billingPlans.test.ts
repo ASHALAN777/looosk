@@ -56,17 +56,19 @@ describe('billingPlans catalog and owner-excluded billing summaries', () => {
       id: 'growth',
       name: 'Growing Company Pass',
       price: '149',
-      billingLabel: '3 Years',
+      monthlyEquiv: '$6.21/mo',
+      billingLabel: '2 Years',
       seats: 30,
-      durationDays: 1095,
+      durationDays: 730,
     });
     expect(plans[4]).toMatchObject({
       id: 'enterprise',
       name: 'Enterprise Pass',
       price: '499',
-      billingLabel: '4 Years',
+      monthlyEquiv: '$20.79/mo',
+      billingLabel: '2 Years',
       seats: 100,
-      durationDays: 1460,
+      durationDays: 730,
     });
     expect(extraSeats).toMatchObject({ count: 5, price: '14.99' });
 

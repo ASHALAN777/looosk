@@ -609,6 +609,7 @@ export interface CrmActions {
         | 'onboardingSetupCompleted'
         | 'teamSizeBand'
         | 'storageProvider'
+        | 'storageConnected'
         | 'staffVisibilityMode'
       >
     >
@@ -812,7 +813,7 @@ function createEmptyWorkspaceState(): {
     workspace: {
       id: 'local',
       ownerId: 'local',
-      ownerEmail: 'owner@kestrel-crm.local',
+      ownerEmail: 'owner@veylo-crm.local',
       ownerName: 'Workspace Owner',
       name: 'My Workspace',
       industry: 'B2B & Local Services',
@@ -832,7 +833,8 @@ function createEmptyWorkspaceState(): {
       defaultCountryCode: '+1',
       onboardingCompleted: false,
       onboardingSetupCompleted: false,
-      storageProvider: 'google-drive',
+      storageProvider: 'none',
+      storageConnected: false,
       staffVisibilityMode: 'all',
       plan: 'unactivated',
       licenseStatus: 'unactivated',
@@ -856,12 +858,12 @@ function createEmptyWorkspaceState(): {
 
 function createDefaultLocalState(): ReturnType<typeof createEmptyWorkspaceState> {
   const now = new Date();
-  const seed = buildInitialSeedData('Workspace Owner', 'owner@kestrel-crm.local');
+  const seed = buildInitialSeedData('Workspace Owner', 'owner@veylo-crm.local');
   return {
     workspace: {
       id: 'local',
       ownerId: 'local',
-      ownerEmail: 'owner@kestrel-crm.local',
+      ownerEmail: 'owner@veylo-crm.local',
       ownerName: 'Workspace Owner',
       name: 'Veylo Business CRM',
       industry: 'B2B & Local Services',
@@ -881,7 +883,8 @@ function createDefaultLocalState(): ReturnType<typeof createEmptyWorkspaceState>
       defaultCountryCode: '+1',
       onboardingCompleted: true,
       onboardingSetupCompleted: true,
-      storageProvider: 'google-drive',
+      storageProvider: 'none',
+      storageConnected: false,
       staffVisibilityMode: 'all',
       createdAt: now,
       updatedAt: now,
@@ -1026,7 +1029,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
   const [pendingQueueItems, setPendingQueueItems] = useState<InboundLeadQueueItem[]>([]);
   const [activeStorageProvider, setActiveStorageProvider] = useState<StorageProviderId>(
-    () => initialLocal.workspace.storageProvider || 'google-drive'
+    () => initialLocal.workspace.storageProvider || 'none'
   );
   const [activeEmailProvider, setActiveEmailProvider] = useState<EmailProviderId>('gmail');
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
@@ -1953,7 +1956,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             defaultCountryCode: '+1',
             onboardingCompleted: false,
             onboardingSetupCompleted: false,
-            storageProvider: 'google-drive',
+            storageProvider: 'none',
+            storageConnected: false,
             staffVisibilityMode: 'all',
             plan: 'unactivated',
             licenseStatus: 'unactivated',
@@ -2206,6 +2210,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             data.baseCurrency ?? data.currency,
             'USD'
           );
+          const rawStorageProvider = data.storageProvider as StorageProviderId | undefined;
+          const isExplicitStorageConnected = Boolean(
+            data.storageConnected === true &&
+            rawStorageProvider &&
+            rawStorageProvider !== 'none'
+          );
+          const resolvedStorageProvider: StorageProviderId =
+            rawStorageProvider === 'google-drive' ||
+            rawStorageProvider === 'onedrive' ||
+            rawStorageProvider === 'dropbox' ||
+            rawStorageProvider === 'local-folder' ||
+            rawStorageProvider === 'none'
+              ? isExplicitStorageConnected
+                ? rawStorageProvider
+                : rawStorageProvider === 'google-drive' && data.storageConnected === undefined
+                  ? 'none'
+                  : rawStorageProvider
+              : 'none';
           setWorkspace({
             id: snap.id,
             ownerId: data.ownerId,
@@ -2246,7 +2268,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               data.teamSizeBand === '15+'
                 ? data.teamSizeBand
                 : undefined,
-            storageProvider: (data.storageProvider as StorageProviderId) || 'google-drive',
+            storageProvider: resolvedStorageProvider,
+            storageConnected: isExplicitStorageConnected,
             staffVisibilityMode: data.staffVisibilityMode === 'assigned' ? 'assigned' : 'all',
             suspended: Boolean(data.suspended),
             plan: normalizeLegacyOrTierPlan(data.plan),
@@ -2269,9 +2292,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             createdAt: toDate(data.createdAt),
             updatedAt: toDate(data.updatedAt),
           });
-          if (data.storageProvider) {
-            setActiveStorageProvider(data.storageProvider as StorageProviderId);
-          }
+          setActiveStorageProvider(resolvedStorageProvider);
         }
         setLoadingData(false);
         setHydrating(false);
@@ -2904,13 +2925,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             const data = d.data();
             const tier = typeof data.tier === 'string' ? data.tier : 'starter';
             const kind: PaymentRecord['kind'] =
-              data.kind === 'extra_seats' || data.addonType === 'extra_seats'
-                ? 'extra_seats'
-                : data.kind === 'refund' || data.type === 'refund' || data.status === 'refunded'
-                  ? 'refund'
-                  : data.kind === 'license' || data.type === 'license_redemption'
-                    ? 'license'
-                    : 'plan';
+              data.kind === 'admin_grant'
+                ? 'admin_grant'
+                : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
+                  ? 'extra_seats'
+                  : data.kind === 'refund' || data.type === 'refund' || data.status === 'refunded'
+                    ? 'refund'
+                    : data.kind === 'license' || data.type === 'license_redemption'
+                      ? 'license'
+                      : 'plan';
             const amountCents =
               typeof data.amountCents === 'number'
                 ? data.amountCents
@@ -2918,11 +2941,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                   ? Math.round(data.amount)
                   : 0;
             const status: PaymentRecord['status'] =
-              data.status === 'refunded'
-                ? 'refunded'
-                : data.status === 'failed' || data.status === 'cancelled'
-                  ? 'failed'
-                  : 'succeeded';
+              data.status === 'granted'
+                ? 'granted'
+                : data.status === 'refunded'
+                  ? 'refunded'
+                  : data.status === 'failed' || data.status === 'cancelled'
+                    ? 'failed'
+                    : 'succeeded';
             return {
               id: d.id,
               companyId: typeof data.companyId === 'string' ? data.companyId : wsId,
@@ -2947,6 +2972,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 0,
                 Number(data.extraSeatsGranted ?? data.seatsGranted ?? data.extraSeatsAdded) || 0
               ),
+              daysGranted:
+                typeof data.daysGranted === 'number' && Number.isFinite(data.daysGranted)
+                  ? data.daysGranted
+                  : undefined,
+              grantedByEmail:
+                typeof data.grantedByEmail === 'string' ? data.grantedByEmail : undefined,
+              reason: typeof data.reason === 'string' ? data.reason : undefined,
               status,
               createdAt: toDate(data.createdAt),
             } satisfies PaymentRecord;
@@ -3476,6 +3508,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       if (patch.storageProvider !== undefined) {
         updatePayload.storageProvider = patch.storageProvider;
+      }
+      if (patch.storageConnected !== undefined) {
+        updatePayload.storageConnected = Boolean(patch.storageConnected);
       }
       if (patch.staffVisibilityMode !== undefined) {
         updatePayload.staffVisibilityMode =
@@ -6404,7 +6439,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const companyId = workspace?.companyId || targetWsId;
       const invitedByUid = user.uid;
       const invitedByEmail = clampString(
-        user.email || workspace?.ownerEmail || 'owner@kestrel-crm.local',
+        user.email || workspace?.ownerEmail || 'owner@veylo-crm.local',
         FIELD_LIMITS.email
       );
       const inviteRecord: StaffInvite = {
@@ -7138,38 +7173,44 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }
 
     const byosManaged =
-      Boolean(storageProviderRef.current?.isConnected()) ||
-      activeStorageProvider === 'local-folder' ||
-      hadConnectedByosRef.current;
+      Boolean(workspace?.storageConnected) &&
+      activeStorageProvider !== 'none' &&
+      (Boolean(storageProviderRef.current?.isConnected()) ||
+        activeStorageProvider === 'local-folder' ||
+        hadConnectedByosRef.current);
 
-    if (!byosManaged) {
-      setSyncStatus('syncing');
+    if (byosManaged) {
+      try {
+        await waitForPendingWrites(db);
+        setHasFirestoreUnsyncedChanges(false);
+      } catch {
+        setHasFirestoreUnsyncedChanges(true);
+      }
+      return;
     }
 
     try {
       await waitForPendingWrites(db);
       setHasFirestoreUnsyncedChanges(false);
 
-      if (!byosManaged) {
-        const cached = await loadCachedWorkspace(workspaceKey);
-        if (cached && (cached.dirty || cached.localRevision > cached.syncedRevision)) {
-          await markWorkspaceSynced({
-            workspaceKey,
-            syncedRevision: cached.localRevision,
-            activeProviderId: activeStorageProvider,
-          });
-        }
-        setHasByosUnsyncedChanges(false);
-        setSyncTarget('firestore');
-        setSyncStatus('saved');
+      const cached = await loadCachedWorkspace(workspaceKey);
+      if (cached && (cached.dirty || cached.localRevision > cached.syncedRevision)) {
+        await markWorkspaceSynced({
+          workspaceKey,
+          syncedRevision: cached.localRevision,
+          activeProviderId: activeStorageProvider,
+        });
       }
+      setHasByosUnsyncedChanges(false);
+      setSyncTarget('firestore');
+      setSyncStatus('idle');
     } catch {
       setHasFirestoreUnsyncedChanges(true);
       setSyncStatus(
         typeof navigator !== 'undefined' && !navigator.onLine ? 'offline-queued' : 'error'
       );
     }
-  }, [user, activeStorageProvider, workspaceKey]);
+  }, [user, activeStorageProvider, workspace?.storageConnected, workspaceKey]);
 
   // Initialize active BYOS StorageProvider + 5s debounced IndexedDB AutoSyncController (disabled in Demo Mode)
   useEffect(() => {
@@ -7187,13 +7228,18 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         : null;
     const provider = existingSameProvider ?? createStorageProvider(activeStorageProvider);
     storageProviderRef.current = provider;
-    if (provider.isConnected()) {
+    if (provider.isConnected() && activeStorageProvider !== 'none') {
       hadConnectedByosRef.current = true;
       setSyncTarget('byos');
-    } else if (activeStorageProvider === 'local-folder') {
+      setSyncStatus(provider.getSyncStatus());
+    } else if (workspace?.storageConnected && activeStorageProvider !== 'none') {
       setSyncTarget('byos');
+      setSyncStatus('needs-reconnect');
+    } else {
+      hadConnectedByosRef.current = false;
+      setSyncTarget('firestore');
+      setSyncStatus('idle');
     }
-    setSyncStatus(provider.getSyncStatus());
 
     const controller = createAutoSyncController({
       workspaceKey,
@@ -7296,8 +7342,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         throw new Error('Only Company Admins can switch the primary storage provider.');
       }
       setActiveStorageProvider(id);
+      const isNowConnected = id !== 'none' && createStorageProvider(id).isConnected();
       if (workspace) {
-        void updateWorkspace({ storageProvider: id });
+        void updateWorkspace({
+          storageProvider: id,
+          storageConnected: isNowConnected,
+        });
       }
     },
     [accessContext, workspace, updateWorkspace]
@@ -7309,6 +7359,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (!canManageStorageConnections(accessContext)) {
         throw new Error('Only Company Admins can connect primary storage providers.');
       }
+      if (id === 'none') return;
       const provider =
         storageProviderRef.current?.id === id
           ? storageProviderRef.current
@@ -7320,7 +7371,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setActiveStorageProvider(id);
       setSyncStatus(provider.getSyncStatus());
       if (workspace) {
-        await updateWorkspace({ storageProvider: id });
+        await updateWorkspace({ storageProvider: id, storageConnected: true });
       }
 
       try {
@@ -7356,6 +7407,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     },
     [
       accessContext,
+      assertActivePaidPlan,
       workspace,
       updateWorkspace,
       workspaceKey,
@@ -7377,12 +7429,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           : createStorageProvider(id);
       await provider.disconnect();
       hadConnectedByosRef.current = false;
-      if (user) {
-        setSyncTarget('firestore');
+      setActiveStorageProvider('none');
+      if (workspace) {
+        await updateWorkspace({ storageProvider: 'none', storageConnected: false });
       }
-      setSyncStatus(provider.getSyncStatus());
+      setSyncTarget('firestore');
+      setSyncStatus('idle');
     },
-    [accessContext, user]
+    [accessContext, workspace, updateWorkspace]
   );
 
   const setEmailProvider = useCallback<CrmActions['setEmailProvider']>((id) => {

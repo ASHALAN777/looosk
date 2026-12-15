@@ -491,7 +491,7 @@
         "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "paymentId": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "kind": { "type": "string", "enum": ["plan", "extra_seats", "license", "refund"] },
+        "kind": { "type": "string", "enum": ["plan", "extra_seats", "license", "refund", "admin_grant"] },
         "tier": { "type": "string", "maxLength": 40 },
         "planName": { "type": "string", "maxLength": 120 },
         "amountCents": { "type": "number" },
@@ -591,6 +591,31 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["webhookId", "webhookName", "event", "url", "statusCode", "ok", "latencyMs", "responsePreview", "createdAt"]
+    },
+    "FeedbackReport": {
+      "title": "FeedbackReport",
+      "description": "User-submitted bug report and optional isolated admin-review screenshot reference eligible for human-reviewed 30-day bug bounty pass reward.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 200 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceName": { "type": "string", "maxLength": 160 },
+        "module": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 3000 },
+        "hasScreenshot": { "type": "boolean" },
+        "screenshotPath": { "type": ["string", "null"], "maxLength": 260 },
+        "screenshotMime": { "type": ["string", "null"], "maxLength": 64 },
+        "status": { "type": "string", "enum": ["under_review", "verified_gifted", "closed"] },
+        "unreadByAdmin": { "type": "boolean" },
+        "adminReply": { "type": ["string", "null"], "maxLength": 2000 },
+        "rewardGrantedAt": { "type": ["string", "null"], "format": "date-time" },
+        "rewardDays": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "userEmail", "workspaceId", "module", "description", "hasScreenshot", "status", "unreadByAdmin", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -705,6 +730,10 @@
     "/workspaces/{workspaceId}/webhookLogs/{logId}": {
       "schema": { "$ref": "#/entities/WebhookDeliveryLog" },
       "description": "Append-only outbound webhook delivery logs (company_admin only)."
+    },
+    "/feedback_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/FeedbackReport" },
+      "description": "Isolated customer bug reports & bug bounty reviews stored separately from customer BYOS files."
     }
   }
 }

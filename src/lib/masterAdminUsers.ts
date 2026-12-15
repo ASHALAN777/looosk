@@ -7,6 +7,7 @@ import {
   WorkspacePlanId,
   coerceDateOrNull,
   computeWorkspaceBillingSummary,
+  getPlanDisplayName,
   getServerPlanConfig,
   normalizeLegacyOrTierPlan,
 } from './billingPlans.ts';
@@ -15,6 +16,12 @@ import {
   getAdminFirestore,
 } from './dodoBilling.ts';
 import { sanitizeAuditMetadata } from './sanitization.ts';
+import type { StorageProviderId } from '../types/crm.ts';
+import {
+  MasterRevenueAnalytics,
+  RawMasterPaymentRecord,
+  computeMasterRevenueAnalytics,
+} from './masterRevenue.ts';
 
 export type MasterPlanActionType =
   | 'add_days'
@@ -52,6 +59,8 @@ export interface MasterUserDirectoryRow {
   activeStaffCount: number;
   pendingInvitesCount: number;
   remainingInviteSlots: number;
+  storageProvider: StorageProviderId;
+  storageConnected: boolean;
 }
 
 export interface MasterDirectorySummary {
@@ -59,6 +68,15 @@ export interface MasterDirectorySummary {
   activePaidWorkspaces: number;
   expiringSoonWorkspaces: number;
   totalSeatsAllocated: number;
+  verifiedTotal: number;
+  verified7d: number;
+  storageBreakdown: {
+    notConnected: number;
+    googleDrive: number;
+    oneDrive: number;
+    dropbox: number;
+    localFolder: number;
+  };
 }
 
 export interface MasterPlanActionPayload {
@@ -87,6 +105,7 @@ export interface MasterAdminDirectoryService {
   listUsers: () => Promise<{
     users: MasterUserDirectoryRow[];
     summary: MasterDirectorySummary;
+    revenue?: MasterRevenueAnalytics;
   }>;
   executePlanAction: (params: {
     workspaceId: string;
@@ -139,19 +158,54 @@ function mapMasterDirectoryError(err: unknown): never {
 }
 
 export function computeMasterDirectorySummary(
-  rows: MasterUserDirectoryRow[]
+  rows: MasterUserDirectoryRow[],
+  nowMs = Date.now()
 ): MasterDirectorySummary {
   const seenWorkspaces = new Set<string>();
   let activePaidWorkspaces = 0;
   let expiringSoonWorkspaces = 0;
   let totalSeatsAllocated = 0;
+  let verifiedTotal = 0;
+  let verified7d = 0;
+  const sevenDaysMs = 7 * 86_400_000;
+  const storageBreakdown = {
+    notConnected: 0,
+    googleDrive: 0,
+    oneDrive: 0,
+    dropbox: 0,
+    localFolder: 0,
+  };
 
   for (const row of rows) {
+    if (row.emailVerified) {
+      verifiedTotal += 1;
+      if (row.createdAt) {
+        const createdMs = new Date(row.createdAt).getTime();
+        if (Number.isFinite(createdMs) && nowMs - createdMs <= sevenDaysMs) {
+          verified7d += 1;
+        }
+      }
+    }
     if (!row.hasWorkspace || !row.workspaceId || row.membershipRole === 'company_staff') {
       continue;
     }
     if (seenWorkspaces.has(row.workspaceId)) continue;
     seenWorkspaces.add(row.workspaceId);
+
+    if (!row.storageConnected || row.storageProvider === 'none') {
+      storageBreakdown.notConnected += 1;
+    } else if (row.storageProvider === 'google-drive') {
+      storageBreakdown.googleDrive += 1;
+    } else if (row.storageProvider === 'onedrive') {
+      storageBreakdown.oneDrive += 1;
+    } else if (row.storageProvider === 'dropbox') {
+      storageBreakdown.dropbox += 1;
+    } else if (row.storageProvider === 'local-folder') {
+      storageBreakdown.localFolder += 1;
+    } else {
+      storageBreakdown.notConnected += 1;
+    }
+
     if (row.isPlanActive) {
       activePaidWorkspaces += 1;
       totalSeatsAllocated += Math.max(0, row.totalAllowedStaff);
@@ -166,6 +220,9 @@ export function computeMasterDirectorySummary(
     activePaidWorkspaces,
     expiringSoonWorkspaces,
     totalSeatsAllocated,
+    verifiedTotal,
+    verified7d,
+    storageBreakdown,
   };
 }
 
@@ -185,12 +242,13 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           pageToken = page.pageToken;
         } while (pageToken && allAuthUsers.length < 10_000);
 
-        const [workspacesSnap, membershipsSnap, membersGroupSnap, invitesGroupSnap] =
+        const [workspacesSnap, membershipsSnap, membersGroupSnap, invitesGroupSnap, paymentsGroupSnap] =
           await Promise.all([
             db.collection('workspaces').get(),
             db.collection('user_memberships').get(),
             db.collectionGroup('members').get(),
             db.collectionGroup('inviteCodes').get(),
+            db.collectionGroup('payments').get().catch(() => null),
           ]);
 
         const workspacesById = new Map<string, FirebaseFirestore.DocumentData>();
@@ -309,6 +367,18 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                 : params.lastSignInAt
               : wsUpdatedAt || params.lastSignInAt || params.createdAt;
 
+          const rawProvider = wsData?.storageProvider;
+          const validConnectedProvider: StorageProviderId | null =
+            rawProvider === 'google-drive' ||
+            rawProvider === 'onedrive' ||
+            rawProvider === 'dropbox' ||
+            rawProvider === 'local-folder'
+              ? rawProvider
+              : null;
+          const wsStorageConnected = Boolean(wsData?.storageConnected && validConnectedProvider);
+          const wsStorageProvider: StorageProviderId =
+            wsStorageConnected && validConnectedProvider ? validConnectedProvider : 'none';
+
           rows.push({
             uid: params.uid,
             email: params.email,
@@ -337,6 +407,8 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             activeStaffCount: summary.activeStaffCount,
             pendingInvitesCount: summary.pendingInvitesCount,
             remainingInviteSlots: summary.remainingInviteSlots,
+            storageProvider: wsStorageProvider,
+            storageConnected: wsStorageConnected,
           });
         };
 
@@ -384,9 +456,42 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           return bTime - aTime;
         });
 
+        const rawPayments: RawMasterPaymentRecord[] = paymentsGroupSnap
+          ? paymentsGroupSnap.docs.map((pDoc) => {
+              const pd = pDoc.data() || {};
+              return {
+                id: pDoc.id,
+                amountCents: pd.amountCents,
+                status: pd.status,
+                kind: pd.kind,
+                currency: pd.currency,
+                createdAt: pd.createdAt,
+                refundedAt: pd.refundedAt,
+              };
+            })
+          : [];
+
+        const signupDates: Array<string | Date | null> = [];
+        for (const wsData of workspacesById.values()) {
+          if (wsData.createdAt) {
+            signupDates.push(toIsoOrNull(wsData.createdAt));
+          }
+        }
+        if (signupDates.length === 0) {
+          for (const row of rows) {
+            if (row.createdAt) signupDates.push(row.createdAt);
+          }
+        }
+
+        const revenue = computeMasterRevenueAnalytics({
+          payments: rawPayments,
+          signupDates,
+        });
+
         return {
           users: rows,
           summary: computeMasterDirectorySummary(rows),
+          revenue,
         };
       } catch (err) {
         mapMasterDirectoryError(err);
@@ -507,7 +612,8 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               defaultCountryCode: '+1',
               onboardingCompleted: false,
               onboardingSetupCompleted: false,
-              storageProvider: 'google-drive',
+              storageProvider: 'none',
+              storageConnected: false,
               staffVisibilityMode: 'all',
               plan: 'unactivated',
               licenseStatus: 'unactivated',
@@ -567,8 +673,11 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
 
           const membersSnap = await tx.get(wsRef.collection('members'));
 
+          let grantedDaysForLedger = 0;
+
           if (payload.action === 'add_days') {
             const days = Math.max(1, Math.min(3650, Math.floor(payload.durationDays ?? 30)));
+            grantedDaysForLedger = days;
             const baseStart =
               existingSummary.isPlanActive && prevExpiresAt && prevExpiresAt.getTime() > now.getTime()
                 ? prevExpiresAt.getTime()
@@ -583,10 +692,22 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           } else if (payload.action === 'grant_plan') {
             const tier: BillingTierId = payload.tier || 'team';
             const tierCfg = getServerPlanConfig(tier);
+            const defaultDaysByTier: Record<BillingTierId, number> = {
+              custom: 30,
+              starter: 365,
+              team: 730,
+              growth: 730,
+              enterprise: 730,
+            };
+            const fallbackDays =
+              tier === 'custom'
+                ? Math.max(30, tierCfg?.durationDays ?? 30)
+                : tierCfg?.durationDays ?? defaultDaysByTier[tier] ?? 365;
             const days =
               payload.durationDays !== undefined
                 ? Math.max(0, Math.min(3650, Math.floor(payload.durationDays)))
-                : tierCfg?.durationDays ?? 365;
+                : fallbackDays;
+            grantedDaysForLedger = days;
             nextPlan = tier;
             nextBaseSeats = Math.max(1, Math.min(10000, Math.floor(payload.baseSeats ?? tierCfg?.seats ?? 5)));
             nextExtraSeats = Math.max(
@@ -688,6 +809,49 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
 
           const reasonStr = (payload.reason || '').trim().slice(0, 300);
 
+          if (
+            payload.action === 'add_days' ||
+            payload.action === 'grant_plan' ||
+            payload.action === 'reactivate_plan'
+          ) {
+            const isBugBountyGrant = /^Bug Bounty/i.test(reasonStr);
+            const passLabel =
+              payload.action === 'add_days'
+                ? grantedDaysForLedger === 30
+                  ? isBugBountyGrant
+                    ? 'Bug Bounty 30-Day Pass (+30 Days)'
+                    : '30-Day Pass (+30 Days)'
+                  : grantedDaysForLedger === 365
+                    ? '1-Year Pass (+365 Days)'
+                    : grantedDaysForLedger === 730
+                      ? '2-Year Pass (+730 Days)'
+                      : `${grantedDaysForLedger}-Day Pass (+${grantedDaysForLedger} Days)`
+                : payload.action === 'grant_plan'
+                  ? grantedDaysForLedger === 0
+                    ? `${getPlanDisplayName(nextPlan)} (Lifetime)`
+                    : `${getPlanDisplayName(nextPlan)} (+${grantedDaysForLedger} Days)`
+                  : `${getPlanDisplayName(nextPlan)} (Reactivated)`;
+            tx.set(wsRef.collection('payments').doc(), {
+              companyId: workspaceId,
+              workspaceId,
+              paymentId: `admin_grant_${now.getTime()}`,
+              kind: 'admin_grant',
+              tier: nextPlan,
+              planName: `Gifted by Veylo Admin · ${passLabel}`,
+              amountCents: 0,
+              currency:
+                typeof wsData.currency === 'string' && wsData.currency
+                  ? wsData.currency
+                  : 'USD',
+              extraSeatsGranted: 0,
+              daysGranted: grantedDaysForLedger,
+              grantedByEmail: actorEmail.slice(0, 200),
+              ...(reasonStr ? { reason: reasonStr } : {}),
+              status: 'granted',
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          }
+
           tx.set(wsRef.collection('auditLogs').doc(), {
             ownerId: actorUid,
             actorEmail: actorEmail.slice(0, 200),
@@ -702,6 +866,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               licenseStatus: nextStatus,
               baseSeats: nextBaseSeats,
               extraSeats: nextExtraSeats,
+              daysGranted: grantedDaysForLedger,
               licenseExpiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : 'none',
               reason: reasonStr || 'master_admin_action',
             }),

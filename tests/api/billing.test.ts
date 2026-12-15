@@ -220,7 +220,7 @@ function createInMemoryBillingStore() {
       if (ws.licenseExpiresAt !== null || ws.plan === 'custom') {
         throw new BillingHttpError(
           403,
-          '14-day self-serve refunds apply strictly to Multi-Year (1–4 Year) passes.'
+          '14-day self-serve refunds apply strictly to Multi-Year (1–2 Year) passes.'
         );
       }
       if (!ws.lastPaymentId) {

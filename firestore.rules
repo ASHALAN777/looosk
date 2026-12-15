@@ -171,7 +171,7 @@ service cloud.firestore {
         && isValidId(data.ownerUid)
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
         && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
-        && data.storageProvider in ['google-drive', 'onedrive', 'dropbox', 'local-folder']
+        && data.storageProvider in ['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder']
         && data.status in ['active', 'suspended']
         && isNum(data.userCount) && data.userCount >= 0 && data.userCount <= 10000
         && data.lastActiveAt is timestamp
@@ -195,7 +195,7 @@ service cloud.firestore {
     // Entity validation helpers
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'dashboardLayout', 'seeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'staffVisibilityMode', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
@@ -223,7 +223,8 @@ service cloud.firestore {
         && (!('onboardingCompleted' in data) || data.onboardingCompleted is bool)
         && (!('onboardingSetupCompleted' in data) || data.onboardingSetupCompleted is bool)
         && (!('teamSizeBand' in data) || data.teamSizeBand in ['just-me', '2-5', '6-15', '15+'])
-        && (!('storageProvider' in data) || data.storageProvider in ['google-drive', 'onedrive', 'dropbox', 'local-folder'])
+        && (!('storageProvider' in data) || data.storageProvider in ['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder'])
+        && (!('storageConnected' in data) || data.storageConnected is bool)
         && (!('staffVisibilityMode' in data) || data.staffVisibilityMode in ['all', 'assigned'])
         && (!('suspended' in data) || data.suspended is bool)
         && (!('plan' in data) || data.plan in ['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom'])
@@ -267,7 +268,8 @@ service cloud.firestore {
         && (!('onboardingCompleted' in changed) || data.onboardingCompleted is bool)
         && (!('onboardingSetupCompleted' in changed) || data.onboardingSetupCompleted is bool)
         && (!('teamSizeBand' in changed) || data.teamSizeBand in ['just-me', '2-5', '6-15', '15+'])
-        && (!('storageProvider' in changed) || data.storageProvider in ['google-drive', 'onedrive', 'dropbox', 'local-folder'])
+        && (!('storageProvider' in changed) || data.storageProvider in ['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder'])
+        && (!('storageConnected' in changed) || data.storageConnected is bool)
         && (!('staffVisibilityMode' in changed) || data.staffVisibilityMode in ['all', 'assigned'])
         && (!('suspended' in changed) || data.suspended is bool)
         && (!('plan' in changed) || data.plan in ['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom'])
@@ -797,8 +799,8 @@ service cloud.firestore {
     }
 
     match /system_announcements/{announcementId} {
-      allow get: if isPlatformOperator() && isValidId(announcementId);
-      allow list: if isPlatformOperator();
+      allow get: if (isPlatformOperator() || (isSignedIn() && isVerified() && resource != null && resource.data.active == true)) && isValidId(announcementId);
+      allow list: if isPlatformOperator() || (isSignedIn() && isVerified() && resource.data.active == true);
       allow create: if isPlatformOperator() && isValidId(announcementId) && isValidSystemAnnouncement(incoming()) && incoming().createdAt == request.time;
       allow update: if isPlatformOperator() && isValidId(announcementId) && isValidSystemAnnouncement(incoming()) && incoming().createdAt == existing().createdAt;
       allow delete: if isMasterAdmin() && isValidId(announcementId);
@@ -940,9 +942,9 @@ service cloud.firestore {
           isCompanyAdmin(workspaceId)
           && (!('suspended' in incoming()) || incoming().suspended == existing().get('suspended', false))
           && (
-            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'staffVisibilityMode', 'updatedAt'])) ||
+            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'updatedAt'])) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'defaultCountryCode', 'onboardingCompleted', 'updatedAt']) ||
-            (existing().get('onboardingSetupCompleted', true) == false && incoming().onboardingSetupCompleted == true && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storageProvider', 'onboardingSetupCompleted', 'seeded', 'updatedAt'])) ||
+            (existing().get('onboardingSetupCompleted', true) == false && incoming().onboardingSetupCompleted == true && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storageProvider', 'storageConnected', 'onboardingSetupCompleted', 'seeded', 'updatedAt'])) ||
             (existing().get('seeded', false) == true && incoming().seeded == false && (!('fileLinks' in incoming().diff(existing()).affectedKeys()) || incoming().fileLinks.size() == 0) && incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'fileLinks', 'updatedAt']))
           )
         ) ||
@@ -1226,6 +1228,18 @@ service cloud.firestore {
     // Backend-only Dodo webhook idempotency records (Admin SDK bypasses rules; zero client access)
     match /processed_webhooks/{webhookId} {
       allow read, write: if false;
+    }
+
+    match /processedWebhooks/{webhookId} {
+      allow read, write: if false;
+    }
+
+    // Isolated customer bug bounty / feedback reports (server Admin SDK writes only; reporters can read own reports; Master Console admins can read all)
+    match /feedback_reports/{reportId} {
+      allow get, list: if isMasterAdmin()
+        || isPlatformOperator()
+        || (isSignedIn() && isVerified() && resource != null && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false;
     }
 
     // Server-written Master Admin plan lifecycle & directory audit trail

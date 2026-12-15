@@ -271,6 +271,7 @@ export type SystemRole = 'master_admin' | 'admin_staff' | 'company_admin' | 'com
 export type PlatformOperatorRole = 'master_admin' | 'admin_staff';
 
 export type StorageProviderId =
+  | 'none'
   | 'google-drive'
   | 'onedrive'
   | 'dropbox'
@@ -357,6 +358,7 @@ export type NavSection =
   | 'files'
   | 'reports'
   | 'billing'
+  | 'feedback'
   | 'settings';
 
 export const CURRENCIES: CurrencyCode[] = [
@@ -528,6 +530,7 @@ export interface Workspace {
   onboardingSetupCompleted?: boolean;
   teamSizeBand?: WorkspaceTeamSizeBand;
   storageProvider?: StorageProviderId;
+  storageConnected?: boolean;
   staffVisibilityMode?: 'all' | 'assigned';
   suspended?: boolean;
   plan?: WorkspacePlanId;
@@ -604,14 +607,39 @@ export interface PaymentRecord {
   workspaceId: string;
   companyId: string;
   paymentId: string;
-  kind: 'plan' | 'extra_seats' | 'license' | 'refund';
+  kind: 'plan' | 'extra_seats' | 'license' | 'refund' | 'admin_grant';
   tier: string;
   planName: string;
   amountCents: number;
   currency: string;
   extraSeatsGranted: number;
-  status: 'succeeded' | 'refunded' | 'failed';
+  daysGranted?: number;
+  grantedByEmail?: string;
+  reason?: string;
+  status: 'succeeded' | 'refunded' | 'failed' | 'granted';
   createdAt: Date;
+}
+
+export type FeedbackStatus = 'under_review' | 'verified_gifted' | 'closed';
+
+export interface FeedbackReport {
+  id: string;
+  workspaceId: string;
+  workspaceName: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  module: string;
+  description: string;
+  screenshotUrl?: string | null;
+  status: FeedbackStatus;
+  adminReply?: string | null;
+  unreadByAdmin?: boolean;
+  rewardDays?: number;
+  rewardGrantedAt?: string | null;
+  rewardGrantedByEmail?: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface Company {
@@ -891,6 +919,7 @@ export interface WorkspaceBackupSnapshot {
     defaultCountryCode?: string;
     onboardingCompleted?: boolean;
     storageProvider?: StorageProviderId;
+    storageConnected?: boolean;
     staffVisibilityMode?: 'all' | 'assigned';
   };
   companies: Array<Omit<Company, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;

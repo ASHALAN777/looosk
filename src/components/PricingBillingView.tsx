@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  CheckCircle2,
   CreditCard,
+  Gift,
   HardDrive,
   Receipt,
   RotateCcw,
@@ -141,13 +143,15 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   const isUnpaidOrExpired = Boolean(!isDemoPreview && isAuthenticated && !billingSummary.isPlanActive);
 
   const storageLabel =
-    workspace?.storageProvider === 'onedrive'
-      ? 'Microsoft OneDrive'
-      : workspace?.storageProvider === 'dropbox'
-        ? 'Dropbox'
-        : workspace?.storageProvider === 'local-folder'
-          ? 'Local Folder'
-          : 'Google Drive';
+    !workspace?.storageConnected || !workspace?.storageProvider || workspace.storageProvider === 'none'
+      ? 'Not Connected (Local Cache)'
+      : workspace.storageProvider === 'onedrive'
+        ? 'Microsoft OneDrive'
+        : workspace.storageProvider === 'dropbox'
+          ? 'Dropbox'
+          : workspace.storageProvider === 'local-folder'
+            ? 'Local Folder'
+            : 'Google Drive';
 
   const handleSelectPlan = (plan: PlanConfig) => {
     if (isDemoPreview) {
@@ -630,11 +634,20 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                         </div>
 
                         <div>
-                          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                            ${plan.price}
+                          <div className="flex items-baseline gap-1.5">
+                            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
+                              ${plan.price}
+                            </span>
+                            {plan.monthlyEquiv && (
+                              <span className="text-xs font-mono tabular-nums text-slate-500">
+                                ({plan.monthlyEquiv})
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-slate-500 mt-0.5">
-                            {plan.billingLabel} · One-time pass
+                            {(plan.id === 'growth' || plan.id === 'enterprise' || plan.billingLabel === '3 Years' || plan.billingLabel === '4 Years'
+                              ? '2 Years'
+                              : plan.billingLabel)} · One-time pass
                           </p>
                           <p className="text-xs font-semibold text-slate-800 mt-2 font-mono tabular-nums">
                             You + {plan.seats} Staff Invites
@@ -737,7 +750,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   </h4>
                   <p className="text-xs text-slate-600 mt-0.5 font-mono tabular-nums">
                     Includes You (Owner) + {selectedPlan.seats} Base Staff Invites ·{' '}
-                    {selectedPlan.billingLabel}
+                    {selectedPlan.id === 'growth' || selectedPlan.id === 'enterprise' || selectedPlan.billingLabel === '3 Years' || selectedPlan.billingLabel === '4 Years'
+                      ? '2 Years'
+                      : selectedPlan.billingLabel}
                   </p>
                 </div>
                 {billingSummary.isPlanActive &&
@@ -853,14 +868,17 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         </section>
       )}
 
-      {/* Payment History Ledger */}
+      {/* Payment & Pass History Ledger */}
       {!isDemoPreview && isAuthenticated && (
-        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <section
+          data-testid="payment-pass-history-card"
+          className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+        >
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Receipt className="w-4 h-4 text-slate-600 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 font-display">
-                Payment History
+                Payment &amp; Pass History
               </h3>
             </div>
             <span className="text-xs text-slate-500 font-mono tabular-nums">
@@ -870,11 +888,11 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
 
           {!isCompanyAdmin ? (
             <div className="p-5 text-xs text-slate-600">
-              Payment receipts and billing ledger entries are visible only to the workspace Company Admin.
+              Payment receipts, gifted passes, and billing ledger entries are visible only to the workspace Company Admin.
             </div>
           ) : payments.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
-              No completed pass purchases or add-on transactions recorded yet.
+              No completed pass purchases, gifted passes, or add-on transactions recorded yet.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -889,36 +907,63 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {payments.map((pay) => (
-                    <tr key={pay.id} className="hover:bg-slate-50/70">
-                      <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                        {formatDateDisplay(pay.createdAt)}
-                      </td>
-                      <td className="py-3 px-4 text-slate-900 font-medium">
-                        {pay.planName || pay.tier}
-                        {pay.extraSeatsGranted ? ` (+${pay.extraSeatsGranted} seats)` : ''}
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <span
-                          className={`font-semibold capitalize ${
-                            pay.status === 'refunded'
-                              ? 'text-red-700'
-                              : pay.status === 'failed'
-                                ? 'text-amber-700'
-                                : 'text-emerald-700'
-                          }`}
-                        >
-                          {pay.status}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 font-mono tabular-nums font-semibold text-slate-900 text-right whitespace-nowrap">
-                        {formatPaymentAmount(pay.amountCents, pay.currency)}
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
-                        {pay.paymentId || pay.id}
-                      </td>
-                    </tr>
-                  ))}
+                  {payments.map((pay) => {
+                    const isGranted = pay.kind === 'admin_grant' || pay.status === 'granted';
+                    return (
+                      <tr key={pay.id} className="hover:bg-slate-50/70">
+                        <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                          {formatDateDisplay(pay.createdAt)}
+                        </td>
+                        <td className="py-3 px-4 text-slate-900 font-medium">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {isGranted && (
+                              <Gift className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            )}
+                            <span>
+                              {pay.planName || pay.tier}
+                              {pay.extraSeatsGranted ? ` (+${pay.extraSeatsGranted} seats)` : ''}
+                            </span>
+                          </div>
+                          {pay.reason && (
+                            <p className="text-[11px] text-slate-500 mt-0.5 font-normal">
+                              Note: {pay.reason}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {isGranted ? (
+                            <span
+                              data-testid="payment-status-granted"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold"
+                            >
+                              <CheckCircle2 className="w-3 h-3 shrink-0" />
+                              <span>Granted</span>
+                            </span>
+                          ) : (
+                            <span
+                              className={`font-semibold capitalize ${
+                                pay.status === 'refunded'
+                                  ? 'text-red-700'
+                                  : pay.status === 'failed'
+                                    ? 'text-amber-700'
+                                    : 'text-emerald-700'
+                              }`}
+                            >
+                              {pay.status}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 font-mono tabular-nums font-semibold text-slate-900 text-right whitespace-nowrap">
+                          {isGranted
+                            ? '$0.00 (Gifted)'
+                            : formatPaymentAmount(pay.amountCents, pay.currency)}
+                        </td>
+                        <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
+                          {pay.paymentId || pay.id}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

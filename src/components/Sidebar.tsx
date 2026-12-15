@@ -15,6 +15,7 @@ import {
   LogIn,
   LogOut,
   Mail,
+  MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
   Sliders,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react';
 import { InterfaceMode, NavSection, Workspace } from '../types/crm';
 import { getInitials } from '../utils/formatters';
+import { BrandLogo } from './BrandLogo';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -86,6 +88,7 @@ const COMPLETE_NAV_GROUPS: {
     label: 'Workspace',
     items: [
       { id: 'billing', label: 'Pricing & Billing', icon: CreditCard },
+      { id: 'feedback', label: 'Feedback', icon: MessageSquarePlus },
       { id: 'settings', label: 'Settings', icon: Sliders },
     ],
   },
@@ -109,6 +112,7 @@ const SIMPLE_NAV_GROUPS: {
     label: 'Workspace',
     items: [
       { id: 'billing', label: 'Pricing & Billing', icon: CreditCard },
+      { id: 'feedback', label: 'Feedback', icon: MessageSquarePlus },
       { id: 'settings', label: 'Settings', icon: Sliders },
     ],
   },
@@ -181,19 +185,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
       >
         {/* Top Brand + Collapse Row */}
         <div
-          className={`h-12 flex items-center border-b border-slate-800/80 shrink-0 ${
-            isRail ? 'justify-center px-2' : 'justify-between px-3.5'
+          className={`h-13 flex items-center border-b border-slate-800/80 shrink-0 ${
+            isRail ? 'justify-center px-1.5 gap-1' : 'justify-between px-3.5'
           }`}
         >
-          {!isRail && (
-            <div className="min-w-0 flex-1 pr-2">
-              <span className="text-sm font-bold tracking-tight text-white font-display whitespace-nowrap block truncate">
-                Veylo CRM
-              </span>
-              <span className="text-[11px] text-slate-400 truncate block leading-tight">
-                {workspace?.name || 'Business Workspace'}
-              </span>
-            </div>
+          {isRail ? (
+            <BrandLogo theme="dark" size="sm" compact />
+          ) : (
+            <BrandLogo
+              theme="dark"
+              size="sm"
+              wordmarkText="Veylo"
+              subtitle={workspace?.name || 'Business Workspace'}
+              className="min-w-0 flex-1 pr-2"
+            />
           )}
 
           {!isMobileDrawer && (
@@ -249,6 +254,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     !isPlanActive &&
                     item.id !== 'dashboard' &&
                     item.id !== 'billing' &&
+                    item.id !== 'feedback' &&
                     item.id !== 'settings';
 
                   return (

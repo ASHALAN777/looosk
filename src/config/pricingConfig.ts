@@ -128,12 +128,24 @@ export function getDynamicPricing(envOverride?: EnvRecord): DynamicPricingSnapsh
         envOverride
       ),
       growing3y: readPriceEnv(
-        ['VITE_PRICE_GROWING_3Y', 'PRICE_GROWING_3Y', 'VITE_PLAN_GROWTH_PRICE'],
+        [
+          'VITE_PRICE_GROWING_2Y',
+          'PRICE_GROWING_2Y',
+          'VITE_PRICE_GROWING_3Y',
+          'PRICE_GROWING_3Y',
+          'VITE_PLAN_GROWTH_PRICE',
+        ],
         PRICING_DEFAULTS.plans.growing3y,
         envOverride
       ),
       enterprise4y: readPriceEnv(
-        ['VITE_PRICE_ENTERPRISE_4Y', 'PRICE_ENTERPRISE_4Y', 'VITE_PLAN_ENTERPRISE_PRICE'],
+        [
+          'VITE_PRICE_ENTERPRISE_2Y',
+          'PRICE_ENTERPRISE_2Y',
+          'VITE_PRICE_ENTERPRISE_4Y',
+          'PRICE_ENTERPRISE_4Y',
+          'VITE_PLAN_ENTERPRISE_PRICE',
+        ],
         PRICING_DEFAULTS.plans.enterprise4y,
         envOverride
       ),

@@ -57,7 +57,7 @@ export function OnboardingSetupModal({
 }: OnboardingSetupModalProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [workspaceName, setWorkspaceName] = useState(initialWorkspaceName);
-  const [storageChoice, setStorageChoice] = useState<StorageProviderId | 'later'>('google-drive');
+  const [storageChoice, setStorageChoice] = useState<StorageProviderId | 'later'>('later');
   const [selectedPlanTier, setSelectedPlanTier] = useState<string>('team');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -135,7 +135,7 @@ export function OnboardingSetupModal({
                 ? 'Give your team workspace a recognizable name, or skip directly to your dashboard.'
                 : step === 2
                   ? 'Select where your CRM snapshots stay stored under your own account (optional).'
-                  : 'Compare our 30-Day Pass and 1–4 Year Multi-Year Passes — zero recurring lock-in.'}
+                  : 'Compare our 30-Day Pass and 1–2 Year Multi-Year Passes — zero recurring lock-in.'}
             </p>
           </div>
           <button
@@ -259,13 +259,13 @@ export function OnboardingSetupModal({
             </div>
           )}
 
-          {/* STEP 3: Plan Showcase (30-Day Pass & 1–4 Year Multi-Year Passes) */}
+          {/* STEP 3: Plan Showcase (30-Day Pass & 1–2 Year Multi-Year Passes) */}
           {step === 3 && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
                   <CreditCard className="w-3.5 h-3.5 text-blue-600" />
-                  <span>30-Day Pass &amp; 1–4 Year Multi-Year Passes</span>
+                  <span>30-Day Pass &amp; 1–2 Year Multi-Year Passes</span>
                 </span>
                 <span>All passes include full CRM suite · Owner excluded from staff seat count</span>
               </div>

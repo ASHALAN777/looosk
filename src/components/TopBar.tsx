@@ -5,6 +5,7 @@ import {
   CloudOff,
   Command,
   CreditCard,
+  HardDrive,
   Layers,
   LogIn,
   Menu,
@@ -49,6 +50,7 @@ interface TopBarProps {
   syncTarget?: 'byos' | 'firestore';
   hasUnsyncedChanges?: boolean;
   storageProvider?: StorageProviderId;
+  storageConnected?: boolean;
   onReconnectStorage?: () => void;
   billingSummary?: WorkspaceBillingSummary;
   isCompanyAdmin?: boolean;
@@ -68,6 +70,7 @@ const COMPLETE_TITLES: Record<NavSection, string> = {
   scheduler: 'Meeting Scheduler',
   files: 'BYOS Files & Contracts',
   reports: 'Sales & Funnel Reports',
+  feedback: 'User Feedback & Bug Bounty',
   billing: 'Pricing & Billing',
   settings: 'Settings',
 };
@@ -83,6 +86,7 @@ const SIMPLE_TITLES: Record<NavSection, string> = {
   scheduler: 'Booking Links',
   files: 'Files',
   reports: 'Reports',
+  feedback: 'Feedback',
   billing: 'Pricing & Billing',
   settings: 'Settings',
 };
@@ -107,9 +111,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onJumpToCompany,
   onJumpToDeal,
   syncStatus,
-  syncTarget = 'byos',
+  syncTarget: _syncTarget = 'byos',
   hasUnsyncedChanges = false,
-  storageProvider = 'google-drive',
+  storageProvider = 'none',
+  storageConnected = false,
   onReconnectStorage,
   billingSummary,
   isCompanyAdmin = false,
@@ -346,9 +351,31 @@ export const TopBar: React.FC<TopBarProps> = ({
           </>
         )}
 
-        {((syncStatus && syncStatus !== 'idle') || hasUnsyncedChanges) && (
+        {isAuthenticated && (
           <div className="hidden xl:flex items-center shrink-0">
-            {syncStatus === 'needs-reconnect' || syncStatus === 'error' ? (
+            {!storageConnected || storageProvider === 'none' ? (
+              syncStatus === 'offline-queued' ? (
+                <span
+                  data-testid="topbar-sync-status"
+                  data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
+                  title="Offline — changes are queued in local browser cache until connection returns."
+                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <CloudOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="hidden 2xl:inline">Offline</span>
+                </span>
+              ) : (
+                <span
+                  data-testid="topbar-sync-status"
+                  data-unsynced="false"
+                  title="Local Cache only — connect Google Drive, OneDrive, Dropbox, or Local Folder in Settings → BYOS Storage."
+                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="hidden 2xl:inline">Local Cache</span>
+                </span>
+              )
+            ) : syncStatus === 'needs-reconnect' || syncStatus === 'error' ? (
               <button
                 type="button"
                 data-testid="topbar-sync-reconnect"
@@ -409,29 +436,25 @@ export const TopBar: React.FC<TopBarProps> = ({
                 data-testid="topbar-sync-status"
                 data-unsynced="false"
                 title={
-                  syncTarget === 'firestore'
-                    ? 'Saved to Firestore'
-                    : storageProvider === 'google-drive'
-                      ? 'Saved to Google Drive'
-                      : storageProvider === 'onedrive'
-                        ? 'Saved to OneDrive'
-                        : storageProvider === 'dropbox'
-                          ? 'Saved to Dropbox'
-                          : 'Saved Locally'
+                  storageProvider === 'google-drive'
+                    ? 'Saved to Google Drive'
+                    : storageProvider === 'onedrive'
+                      ? 'Saved to OneDrive'
+                      : storageProvider === 'dropbox'
+                        ? 'Saved to Dropbox'
+                        : 'Saved to Local Folder'
                 }
                 className="h-9 px-2 2xl:px-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                 <span className="hidden 2xl:inline">
-                  {syncTarget === 'firestore'
-                    ? 'Cloud Saved'
-                    : storageProvider === 'google-drive'
-                      ? 'Drive Saved'
-                      : storageProvider === 'onedrive'
-                        ? 'OneDrive Saved'
-                        : storageProvider === 'dropbox'
-                          ? 'Dropbox Saved'
-                          : 'Saved'}
+                  {storageProvider === 'google-drive'
+                    ? 'Drive Saved'
+                    : storageProvider === 'onedrive'
+                      ? 'OneDrive Saved'
+                      : storageProvider === 'dropbox'
+                        ? 'Dropbox Saved'
+                        : 'Folder Saved'}
                 </span>
               </span>
             )}

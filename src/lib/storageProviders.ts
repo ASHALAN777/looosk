@@ -18,8 +18,8 @@ import {
 } from './indexedDbStore';
 import { launchOAuthPopup } from './oauthPopup';
 
-export const DRIVE_FOLDER_NAME = 'Kestrel_CRM_Data';
-export const DRIVE_WORKSPACE_FILE_NAME = 'kestrel_workspace.json';
+export const DRIVE_FOLDER_NAME = 'Veylo_CRM_Data';
+export const DRIVE_WORKSPACE_FILE_NAME = 'veylo_workspace.json';
 
 export interface StorageLoadResult {
   snapshot: WorkspaceBackupSnapshot | null;
@@ -277,7 +277,7 @@ export function createGoogleDriveStorageProvider(
             }
           );
         } else {
-          const boundary = 'kestrel_drive_boundary_9x4';
+          const boundary = 'veylo_drive_boundary_9x4';
           const metadata = JSON.stringify({
             name: DRIVE_WORKSPACE_FILE_NAME,
             parents: [folderId],
@@ -378,7 +378,7 @@ export function createGoogleDriveStorageProvider(
       const folderId = await findOrCreateDriveFolder(token);
       const safeName = file.name === DRIVE_WORKSPACE_FILE_NAME ? `upload_${file.name}` : file.name;
       const mimeType = file.type || 'application/octet-stream';
-      const boundary = 'kestrel_file_upload_7m2';
+      const boundary = 'veylo_file_upload_7m2';
       const metadataPart =
         `--${boundary}\r\n` +
         'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
@@ -919,28 +919,32 @@ interface DirectoryPickerWindow extends Window {
 }
 
 let sharedLocalDirectoryHandle: FileSystemDirectoryHandle | null = null;
+let localFolderExplicitlyConnected = false;
 
 export function createLocalFolderStorageProvider(): StorageProvider {
-  let syncStatus: SyncStatus = 'idle';
+  let syncStatus: SyncStatus = localFolderExplicitlyConnected || sharedLocalDirectoryHandle ? 'saved' : 'idle';
 
   return {
     id: 'local-folder',
     label: 'Local / Synced Folder',
     isConnected() {
-      return Boolean(sharedLocalDirectoryHandle);
+      return Boolean(sharedLocalDirectoryHandle || localFolderExplicitlyConnected);
     },
     async connect() {
       if (typeof window === 'undefined') return;
       const picker = (window as DirectoryPickerWindow).showDirectoryPicker;
       if (!picker) {
+        localFolderExplicitlyConnected = true;
         syncStatus = 'saved';
         return;
       }
       sharedLocalDirectoryHandle = await picker({ mode: 'readwrite' });
+      localFolderExplicitlyConnected = true;
       syncStatus = 'saved';
     },
     async disconnect() {
       sharedLocalDirectoryHandle = null;
+      localFolderExplicitlyConnected = false;
       syncStatus = 'idle';
     },
     async loadWorkspace(): Promise<StorageLoadResult> {
@@ -1047,11 +1051,38 @@ export function createLocalFolderStorageProvider(): StorageProvider {
   };
 }
 
+export function createUnconfiguredStorageProvider(): StorageProvider {
+  return {
+    id: 'none',
+    label: 'Local Cache Only',
+    isConnected() {
+      return false;
+    },
+    async connect() {
+      throw new Error('Choose a BYOS storage provider in Settings → BYOS Storage first.');
+    },
+    async disconnect() {
+      // No-op when unconfigured
+    },
+    async loadWorkspace(): Promise<StorageLoadResult> {
+      return { snapshot: null };
+    },
+    async saveWorkspace(): Promise<StorageSaveResult> {
+      return { remoteUpdatedAt: new Date().toISOString() };
+    },
+    getSyncStatus() {
+      return 'idle';
+    },
+  };
+}
+
 export function createStorageProvider(
   providerId: StorageProviderId,
   fetchImpl: typeof fetch = fetch
 ): StorageProvider {
   switch (providerId) {
+    case 'none':
+      return createUnconfiguredStorageProvider();
     case 'onedrive':
       return createOneDriveStorageProvider(fetchImpl);
     case 'dropbox':
@@ -1175,7 +1206,21 @@ export function createAutoSyncController(params: {
       return;
     }
 
-    if (!params.provider.isConnected() && params.provider.id !== 'local-folder') {
+    if (params.provider.id === 'none') {
+      const targetRev = latestQueuedRevision || cached?.localRevision || 1;
+      await markWorkspaceSynced({
+        workspaceKey: params.workspaceKey,
+        syncedRevision: targetRev,
+        activeProviderId: 'none',
+      });
+      if (destroyed) return;
+      pendingSnapshot = null;
+      setStatus('idle');
+      setUnsynced(false);
+      return;
+    }
+
+    if (!params.provider.isConnected()) {
       setStatus('needs-reconnect');
       return;
     }
@@ -1201,7 +1246,7 @@ export function createAutoSyncController(params: {
         setUnsynced(true);
         if (!checkOnline()) {
           setStatus('offline-queued');
-        } else if (!params.provider.isConnected() && params.provider.id !== 'local-folder') {
+        } else if (!params.provider.isConnected()) {
           setStatus('needs-reconnect');
         } else {
           setStatus('syncing');
@@ -1265,10 +1310,14 @@ export function createAutoSyncController(params: {
       if (cached && (cached.dirty || cached.localRevision > cached.syncedRevision)) {
         pendingSnapshot = cached.snapshot;
         latestQueuedRevision = cached.localRevision;
+        if (params.provider.id === 'none') {
+          void flushNow();
+          return;
+        }
         setUnsynced(true);
         if (!checkOnline()) {
           setStatus('offline-queued');
-        } else if (!params.provider.isConnected() && params.provider.id !== 'local-folder') {
+        } else if (!params.provider.isConnected()) {
           setStatus('needs-reconnect');
         } else {
           void flushNow();
@@ -1290,6 +1339,19 @@ export function createAutoSyncController(params: {
       });
       if (destroyed) return;
       latestQueuedRevision = cached.localRevision;
+
+      if (params.provider.id === 'none') {
+        await markWorkspaceSynced({
+          workspaceKey: params.workspaceKey,
+          syncedRevision: cached.localRevision,
+          activeProviderId: 'none',
+        });
+        pendingSnapshot = null;
+        setUnsynced(false);
+        setStatus(checkOnline() ? 'idle' : 'offline-queued');
+        return;
+      }
+
       setUnsynced(true);
 
       if (!checkOnline()) {
@@ -1297,7 +1359,7 @@ export function createAutoSyncController(params: {
         return;
       }
 
-      if (!params.provider.isConnected() && params.provider.id !== 'local-folder') {
+      if (!params.provider.isConnected()) {
         setStatus('needs-reconnect');
         return;
       }
@@ -1308,7 +1370,7 @@ export function createAutoSyncController(params: {
     flushNow,
     async pullRemoteIfNewer() {
       const local = await loadCachedWorkspace(params.workspaceKey);
-      if (!params.provider.isConnected()) {
+      if (params.provider.id === 'none' || !params.provider.isConnected()) {
         return local?.snapshot ?? null;
       }
       const remote = await params.provider.loadWorkspace();

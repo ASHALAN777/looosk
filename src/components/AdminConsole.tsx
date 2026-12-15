@@ -26,13 +26,22 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  Activity as ActivityIcon,
   AlertTriangle,
+  Building2,
   Check,
+  CheckCircle2,
   ChevronRight,
+  Clock,
+  Cloud,
+  CloudOff,
   Copy,
+  Gift,
+  HardDrive,
   KeyRound,
   Lock,
   LogOut,
+  Megaphone,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -55,6 +64,7 @@ import {
   MasterPlanActionType,
   MasterUserDirectoryRow,
 } from '../lib/masterAdminUsers';
+import type { MasterRevenueAnalytics } from '../lib/masterRevenue';
 import {
   PurgeSeededSummary,
   SEEDED_CRM_SUBCOLLECTIONS,
@@ -88,16 +98,22 @@ import {
   PlatformAdminInvite,
   PlatformAdminMember,
   PlatformOperatorRole,
+  StorageProviderId,
   SystemAnnouncement,
   Workspace,
 } from '../types/crm';
 import { formatCurrency, formatShortDate } from '../utils/formatters';
+import { BrandLogo } from './BrandLogo';
+import type { ClientFeedbackReport } from './FeedbackView';
+import { MasterFeedbackTab } from './MasterFeedbackTab';
+import { MasterRevenueSection } from './MasterRevenueSection';
 import { VirtualizedTable } from './VirtualizedTable';
 
 type AdminTab =
   | 'users'
   | 'accounts'
   | 'licenses'
+  | 'feedback'
   | 'announcements'
   | 'activity'
   | 'team'
@@ -195,6 +211,93 @@ function getNormalizedPath(): string {
   return window.location.pathname.replace(/\/+$/, '') || '/';
 }
 
+function getByosBadgeMeta(
+  provider: StorageProviderId | undefined,
+  connected: boolean | undefined
+): { label: string; isConnected: boolean; badgeClass: string } {
+  if (!connected || !provider || provider === 'none') {
+    return {
+      label: 'Not Connected',
+      isConnected: false,
+      badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+    };
+  }
+  switch (provider) {
+    case 'google-drive':
+      return {
+        label: 'Google Drive',
+        isConnected: true,
+        badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
+      };
+    case 'onedrive':
+      return {
+        label: 'OneDrive',
+        isConnected: true,
+        badgeClass: 'bg-sky-50 text-sky-800 border-sky-200',
+      };
+    case 'dropbox':
+      return {
+        label: 'Dropbox',
+        isConnected: true,
+        badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+      };
+    case 'local-folder':
+      return {
+        label: 'Local Folder',
+        isConnected: true,
+        badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      };
+    default:
+      return {
+        label: 'Not Connected',
+        isConnected: false,
+        badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+      };
+  }
+}
+
+function getPassStatusMeta(params: {
+  effectiveStatus?: string;
+  isPlanActive?: boolean;
+  authDisabled?: boolean;
+  suspended?: boolean;
+}): { label: string; badgeClass: string } {
+  if (params.authDisabled) {
+    return {
+      label: 'Auth Disabled',
+      badgeClass: 'bg-red-50 text-red-800 border-red-200',
+    };
+  }
+  if (params.suspended || params.effectiveStatus === 'suspended') {
+    return {
+      label: 'Suspended',
+      badgeClass: 'bg-red-50 text-red-800 border-red-200',
+    };
+  }
+  if (params.effectiveStatus === 'refunded') {
+    return {
+      label: 'Refunded',
+      badgeClass: 'bg-rose-50 text-rose-800 border-rose-200',
+    };
+  }
+  if (params.effectiveStatus === 'active' && params.isPlanActive !== false) {
+    return {
+      label: 'Active Pass',
+      badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+    };
+  }
+  if (params.effectiveStatus === 'expired') {
+    return {
+      label: 'Trial / Expired',
+      badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+    };
+  }
+  return {
+    label: 'Trial / Expired',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+  };
+}
+
 const PlainNotFound: React.FC = () => (
   <div
     data-testid="master-strict-404"
@@ -241,7 +344,11 @@ export const AdminConsole: React.FC = () => {
   // All Users & Plans Control Center state
   const [usersDirectory, setUsersDirectory] = useState<MasterUserDirectoryRow[]>([]);
   const [usersSummary, setUsersSummary] = useState<MasterDirectorySummary | null>(null);
+  const [revenueAnalytics, setRevenueAnalytics] = useState<MasterRevenueAnalytics | null>(null);
   const [loadingUsers, setLoadingUsers] = useState(false);
+  const [feedbackReports, setFeedbackReports] = useState<ClientFeedbackReport[]>([]);
+  const [unreadFeedbackCount, setUnreadFeedbackCount] = useState(0);
+  const [loadingFeedback, setLoadingFeedback] = useState(false);
   const [usersError, setUsersError] = useState<string | null>(null);
   const [userPlanFilter, setUserPlanFilter] = useState<string>('all');
   const [userStatusFilter, setUserStatusFilter] = useState<UserStatusFilter>('all');
@@ -483,6 +590,7 @@ export const AdminConsole: React.FC = () => {
         ok?: boolean;
         users?: MasterUserDirectoryRow[];
         summary?: MasterDirectorySummary;
+        revenue?: MasterRevenueAnalytics;
         code?: string;
         error?: string;
       } | null;
@@ -501,6 +609,7 @@ export const AdminConsole: React.FC = () => {
       const nextUsers = Array.isArray(data.users) ? data.users : [];
       setUsersDirectory(nextUsers);
       setUsersSummary(data.summary || null);
+      setRevenueAnalytics(data.revenue || null);
       setManagingUser((prev) =>
         prev ? nextUsers.find((u) => u.uid === prev.uid) ?? prev : null
       );
@@ -511,14 +620,44 @@ export const AdminConsole: React.FC = () => {
     }
   }, [authUser, isAuthorizedOwner]);
 
+  const loadFeedbackReports = useCallback(async () => {
+    if (!authUser || !isAuthorizedOwner) return;
+    setLoadingFeedback(true);
+    try {
+      const token = await authUser.getIdToken();
+      const resp = await fetch('/api/master/feedback', {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        reports?: ClientFeedbackReport[];
+        unreadCount?: number;
+      } | null;
+      if (resp.ok && data?.ok) {
+        setFeedbackReports(Array.isArray(data.reports) ? data.reports : []);
+        setUnreadFeedbackCount(Number(data.unreadCount) || 0);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingFeedback(false);
+    }
+  }, [authUser, isAuthorizedOwner]);
+
   useEffect(() => {
     if (isAuthorizedOwner) {
       void loadUsersDirectory();
+      void loadFeedbackReports();
     } else {
       setUsersDirectory([]);
       setUsersSummary(null);
+      setRevenueAnalytics(null);
+      setFeedbackReports([]);
+      setUnreadFeedbackCount(0);
     }
-  }, [isAuthorizedOwner, loadUsersDirectory]);
+  }, [isAuthorizedOwner, loadUsersDirectory, loadFeedbackReports]);
 
   useEffect(() => {
     if (!authReady || !isAuthorizedOwner) {
@@ -546,6 +685,18 @@ export const AdminConsole: React.FC = () => {
       (snap) => {
         const list: Workspace[] = snap.docs.map((docSnap) => {
           const d = docSnap.data();
+          const rawProvider = typeof d.storageProvider === 'string' ? d.storageProvider : 'none';
+          const storageConnected = Boolean(
+            d.storageConnected === true && rawProvider !== 'none'
+          );
+          const storageProvider: StorageProviderId =
+            storageConnected &&
+            (rawProvider === 'google-drive' ||
+              rawProvider === 'onedrive' ||
+              rawProvider === 'dropbox' ||
+              rawProvider === 'local-folder')
+              ? rawProvider
+              : 'none';
           return {
             id: docSnap.id,
             ownerId: String(d.ownerId || docSnap.id),
@@ -564,7 +715,14 @@ export const AdminConsole: React.FC = () => {
             dashboardLayout: Array.isArray(d.dashboardLayout) ? d.dashboardLayout : [],
             seeded: Boolean(d.seeded),
             companyId: typeof d.companyId === 'string' ? d.companyId : docSnap.id,
-            storageProvider: d.storageProvider || 'google-drive',
+            storageProvider,
+            storageConnected,
+            plan: typeof d.plan === 'string' ? (d.plan as Workspace['plan']) : 'unactivated',
+            licenseStatus:
+              typeof d.licenseStatus === 'string'
+                ? (d.licenseStatus as Workspace['licenseStatus'])
+                : 'unactivated',
+            licenseExpiresAt: d.licenseExpiresAt ? toDate(d.licenseExpiresAt) : null,
             suspended: Boolean(d.suspended),
             createdAt: toDate(d.createdAt),
             updatedAt: toDate(d.updatedAt),
@@ -910,10 +1068,14 @@ export const AdminConsole: React.FC = () => {
     const initialTier: BillingTierId =
       user.planId !== 'unactivated' ? user.planId : 'team';
     const matchedCfg = billingPlanCatalog.find((p) => p.id === initialTier);
+    const resolvedDays =
+      initialTier === 'custom'
+        ? Math.max(30, matchedCfg?.durationDays ?? 30)
+        : matchedCfg?.durationDays ?? 730;
     setGrantPlanTier(initialTier);
     setGrantBaseSeats(user.baseSeats > 0 ? user.baseSeats : matchedCfg?.seats ?? 10);
     setGrantExtraSeats(user.extraSeats || 0);
-    setGrantDurationDays(matchedCfg?.durationDays ?? 730);
+    setGrantDurationDays(resolvedDays);
     setCustomAddDays(30);
     setPlanActionReason('');
   };
@@ -1120,7 +1282,7 @@ export const AdminConsole: React.FC = () => {
     const bytes = new Uint8Array(12);
     window.crypto.getRandomValues(bytes);
     const chars = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
-    return `KST-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+    return `VYL-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
   };
 
   const syncAnnouncementToServer = async (payload: {
@@ -1129,11 +1291,11 @@ export const AdminConsole: React.FC = () => {
     message: string;
     severity: 'info' | 'warning';
     active: boolean;
-  }) => {
-    if (!authUser) return;
+  }): Promise<boolean> => {
+    if (!authUser) return false;
     try {
       const token = await authUser.getIdToken();
-      await fetch('/api/master/announcements', {
+      const resp = await fetch('/api/master/announcements', {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -1142,8 +1304,9 @@ export const AdminConsole: React.FC = () => {
         },
         body: JSON.stringify(payload),
       });
+      return resp.ok;
     } catch {
-      // Non-fatal fallback
+      return false;
     }
   };
 
@@ -1198,7 +1361,7 @@ export const AdminConsole: React.FC = () => {
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      void syncAnnouncementToServer({
+      await syncAnnouncementToServer({
         id: docRef.id,
         title: cleanTitle,
         message: cleanMessage,
@@ -1207,7 +1370,15 @@ export const AdminConsole: React.FC = () => {
       });
       setNewAnnouncementTitle('');
       setNewAnnouncementMessage('');
+      setActionFeedback({
+        type: 'success',
+        message: `Published announcement "${cleanTitle}" to all customer workspaces.`,
+      });
     } catch (err) {
+      setActionFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to publish announcement.',
+      });
       handleFirestoreError(err, OperationType.CREATE, 'system_announcements');
     }
   };
@@ -1220,15 +1391,52 @@ export const AdminConsole: React.FC = () => {
         active: nextActive,
         updatedAt: serverTimestamp(),
       });
-      void syncAnnouncementToServer({
+      await syncAnnouncementToServer({
         id: ann.id,
         title: ann.title,
         message: ann.message,
         severity: ann.severity,
         active: nextActive,
       });
+      setActionFeedback({
+        type: 'success',
+        message: nextActive
+          ? `Activated announcement "${ann.title}".`
+          : `Paused announcement "${ann.title}".`,
+      });
     } catch (err) {
+      setActionFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to update announcement.',
+      });
       handleFirestoreError(err, OperationType.UPDATE, `system_announcements/${ann.id}`);
+    }
+  };
+
+  const handleDeleteAnnouncement = async (ann: SystemAnnouncement) => {
+    if (!isAuthorizedOwner) return;
+    try {
+      await deleteDoc(doc(db, 'system_announcements', ann.id));
+      if (authUser) {
+        const token = await authUser.getIdToken();
+        await fetch(`/api/master/announcements/${encodeURIComponent(ann.id)}`, {
+          method: 'DELETE',
+          credentials: 'include',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }).catch(() => undefined);
+      }
+      setActionFeedback({
+        type: 'success',
+        message: `Deleted announcement "${ann.title}".`,
+      });
+    } catch (err) {
+      setActionFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to delete announcement.',
+      });
+      handleFirestoreError(err, OperationType.DELETE, `system_announcements/${ann.id}`);
     }
   };
 
@@ -1263,7 +1471,7 @@ export const AdminConsole: React.FC = () => {
         role: 'admin_staff',
         status: 'pending',
         invitedByUid: authUser.uid,
-        invitedByEmail: (authUser.email || 'master@kestrel-crm.local').toLowerCase().slice(0, 200),
+        invitedByEmail: (authUser.email || 'master@veylo-crm.local').toLowerCase().slice(0, 200),
         expiresAt: Timestamp.fromDate(expiresAt),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1339,25 +1547,57 @@ export const AdminConsole: React.FC = () => {
     const sevenDaysMs = 7 * oneDayMs;
 
     const active24h = workspaces.filter((w) => now - w.updatedAt.getTime() <= oneDayMs).length;
-    const signups7d = events.filter(
+
+    const verifiedFromDirectory = usersDirectory.filter((u) => u.emailVerified);
+    const verified7dFromDirectory = verifiedFromDirectory.filter(
+      (u) => u.createdAt && now - new Date(u.createdAt).getTime() <= sevenDaysMs
+    ).length;
+    const signups7dFallback = events.filter(
       (ev) => ev.action === 'USER_SIGNED_UP' && now - ev.createdAt.getTime() <= sevenDaysMs
     ).length;
 
+    const verifiedTotal =
+      usersSummary?.verifiedTotal ??
+      (usersDirectory.length > 0 ? verifiedFromDirectory.length : signups7dFallback);
+    const verified7d =
+      usersSummary?.verified7d ??
+      (usersDirectory.length > 0 ? verified7dFromDirectory : signups7dFallback);
+
     const storageBreakdown = {
-      googleDrive: workspaces.filter((w) => (w.storageProvider || 'google-drive') === 'google-drive').length,
-      oneDrive: workspaces.filter((w) => w.storageProvider === 'onedrive').length,
-      dropbox: workspaces.filter((w) => w.storageProvider === 'dropbox').length,
-      localFolder: workspaces.filter((w) => w.storageProvider === 'local-folder').length,
+      notConnected: workspaces.filter(
+        (w) => !w.storageConnected || !w.storageProvider || w.storageProvider === 'none'
+      ).length,
+      googleDrive: workspaces.filter(
+        (w) => w.storageConnected === true && w.storageProvider === 'google-drive'
+      ).length,
+      oneDrive: workspaces.filter(
+        (w) => w.storageConnected === true && w.storageProvider === 'onedrive'
+      ).length,
+      dropbox: workspaces.filter(
+        (w) => w.storageConnected === true && w.storageProvider === 'dropbox'
+      ).length,
+      localFolder: workspaces.filter(
+        (w) => w.storageConnected === true && w.storageProvider === 'local-folder'
+      ).length,
     };
+
+    const byosConnectedTotal =
+      storageBreakdown.googleDrive +
+      storageBreakdown.oneDrive +
+      storageBreakdown.dropbox +
+      storageBreakdown.localFolder;
 
     return {
       totalWorkspaces: workspaces.length,
       active24h,
-      signups7d,
+      verifiedTotal,
+      verified7d,
       totalEvents: events.length,
       storageBreakdown,
+      byosConnectedTotal,
+      activeNoticesCount: announcements.filter((a) => a.active).length,
     };
-  }, [workspaces, events]);
+  }, [workspaces, events, usersDirectory, usersSummary, announcements]);
 
   const filteredDirectoryUsers = useMemo(() => {
     const q = debouncedQuery.trim().toLowerCase();
@@ -1455,10 +1695,8 @@ export const AdminConsole: React.FC = () => {
             data-testid="master-login-card"
             className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-5 shadow-xs"
           >
-            <div className="space-y-1.5">
-              <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center">
-                <Lock className="w-4 h-4" />
-              </div>
+            <div className="space-y-2">
+              <BrandLogo theme="light" size="md" wordmarkText="Veylo" />
               <h1 className="text-lg font-semibold text-slate-900 font-display pt-1">
                 Master Admin Sign In
               </h1>
@@ -1673,43 +1911,92 @@ export const AdminConsole: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen w-full overflow-x-clip bg-slate-50 flex flex-col">
-      {/* Clean 3-Zone Top Bar */}
-      <header className="bg-slate-900 text-white border-b border-slate-800 px-4 sm:px-6 h-14 flex items-center justify-between gap-4 lg:gap-8 shrink-0">
-        <span className="text-base font-bold tracking-tight text-white font-display whitespace-nowrap shrink-0">
-          Veylo Master Console
-        </span>
+    <div className="min-h-screen w-full overflow-x-clip bg-slate-50 flex flex-col text-slate-900">
+      {/* Crisp Dark Slate Top Navigation Bar */}
+      <header className="sticky top-0 z-30 bg-slate-950 text-white border-b border-slate-800/90 px-4 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-3 shrink-0 shadow-xs">
+        <BrandLogo
+          theme="dark"
+          size="md"
+          wordmarkText="Veylo Master Console"
+          subtitle="Executive Operations"
+          className="shrink-0"
+        />
 
-        <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-300">
+        <nav className="hidden lg:flex items-center gap-1 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
           {(
             [
-              { id: 'users', label: 'Users & Plans' },
-              { id: 'accounts', label: 'Workspaces' },
-              { id: 'licenses', label: 'Licenses' },
-              { id: 'announcements', label: 'Announcements' },
-              { id: 'activity', label: 'Audit Feed' },
-              { id: 'team', label: 'Admin Staff' },
-              { id: 'performance', label: 'Performance' },
-            ] as { id: AdminTab; label: string }[]
-          ).map((navItem) => (
-            <button
-              key={navItem.id}
-              type="button"
-              onClick={() => setActiveTab(navItem.id)}
-              className={`whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeTab === navItem.id ? 'text-white underline underline-offset-4' : 'hover:text-white'
-              }`}
-            >
-              {navItem.label}
-            </button>
-          ))}
+              { id: 'users', label: 'Users & Plans', count: filteredDirectoryUsers.length },
+              { id: 'accounts', label: 'Workspaces', count: filteredWorkspaces.length },
+              { id: 'licenses', label: 'Licenses', count: licenses.length },
+              { id: 'feedback', label: 'Feedback', count: unreadFeedbackCount },
+              { id: 'announcements', label: 'Notices', count: kpis.activeNoticesCount },
+              { id: 'activity', label: 'Audit Feed', count: filteredEvents.length },
+              { id: 'team', label: 'Admin Staff', count: platformAdmins.length },
+              { id: 'performance', label: 'Perf', count: perfEntries.length },
+            ] as { id: AdminTab; label: string; count: number }[]
+          ).map((navItem) => {
+            const isActive = activeTab === navItem.id;
+            return (
+              <button
+                key={navItem.id}
+                type="button"
+                onClick={() => setActiveTab(navItem.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isActive
+                    ? 'bg-slate-800 text-white shadow-xs border border-slate-700'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-900 border border-transparent'
+                }`}
+              >
+                <span>{navItem.label}</span>
+                <span
+                  className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-md ${
+                    navItem.id === 'feedback' && navItem.count > 0
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : isActive
+                        ? 'bg-slate-950 text-blue-300'
+                        : 'bg-slate-800/80 text-slate-400'
+                  }`}
+                >
+                  {navItem.count}
+                </span>
+              </button>
+            );
+          })}
         </nav>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 flex-1 lg:flex-initial justify-end min-w-[220px]">
+          <div className="relative flex-1 sm:flex-initial sm:w-64">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                activeTab === 'users'
+                  ? 'Search email, name, UID...'
+                  : activeTab === 'accounts'
+                    ? 'Search workspace, owner...'
+                    : activeTab === 'feedback'
+                      ? 'Search bug reporter, module...'
+                      : 'Search actor, action, entity...'
+              }
+              className="w-full h-8.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-400 bg-slate-900 border border-slate-700/80 rounded-lg focus:outline-none focus:bg-slate-900 focus:border-blue-400"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadUsersDirectory()}
+            disabled={loadingUsers}
+            title="Refresh directory"
+            className="h-8.5 px-2.5 text-xs font-medium text-slate-200 bg-slate-900 hover:bg-slate-800 border border-slate-700/80 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">Refresh</span>
+          </button>
           <button
             type="button"
             onClick={handleSignOut}
-            className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8.5 px-3 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Sign Out</span>
@@ -1717,30 +2004,33 @@ export const AdminConsole: React.FC = () => {
         </div>
       </header>
 
-      <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto p-4 sm:p-6 space-y-6">
-        {/* Header & Mobile Tab Bar */}
-        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+      <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto p-4 sm:p-6 space-y-5">
+        {/* Executive Page Heading & Mobile Tabs */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2 text-xs text-slate-500">
-              <ShieldCheck className="w-4 h-4 text-emerald-700" />
-              <span>
-                Verified Master Admin · 2FA Active Session · {authUser?.email}
+            <div className="inline-flex items-center gap-2 text-xs text-slate-600">
+              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>2FA Active Session</span>
               </span>
+              <span className="text-slate-300">/</span>
+              <span className="font-mono text-slate-500">{authUser?.email}</span>
             </div>
-            <h1 className="text-xl font-bold text-slate-900 font-display mt-1">
-              All Users, Plan Lifecycle &amp; Platform Oversight
+            <h1 className="text-xl font-bold text-slate-900 font-display tracking-tight mt-0.5">
+              Users, Pass Lifecycle &amp; Workspace Oversight
             </h1>
           </div>
 
-          <div className="flex md:hidden items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start overflow-x-auto max-w-full">
+          <div className="flex lg:hidden items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start overflow-x-auto max-w-full">
             {(
               [
-                { id: 'users', label: 'Users & Plans' },
-                { id: 'accounts', label: 'Workspaces' },
-                { id: 'licenses', label: 'Licenses' },
-                { id: 'announcements', label: 'Notices' },
-                { id: 'activity', label: 'Activity' },
-                { id: 'team', label: 'Team' },
+                { id: 'users', label: `Users (${filteredDirectoryUsers.length})` },
+                { id: 'accounts', label: `Workspaces (${filteredWorkspaces.length})` },
+                { id: 'licenses', label: `Licenses (${licenses.length})` },
+                { id: 'feedback', label: `Feedback (${unreadFeedbackCount})` },
+                { id: 'announcements', label: `Notices (${kpis.activeNoticesCount})` },
+                { id: 'activity', label: `Audit (${filteredEvents.length})` },
+                { id: 'team', label: `Staff (${platformAdmins.length})` },
                 { id: 'performance', label: 'Perf' },
               ] as { id: AdminTab; label: string }[]
             ).map((t) => (
@@ -1749,7 +2039,7 @@ export const AdminConsole: React.FC = () => {
                 type="button"
                 onClick={() => setActiveTab(t.id)}
                 className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
-                  activeTab === t.id ? 'bg-white text-slate-900' : 'text-slate-600'
+                  activeTab === t.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                 }`}
               >
                 {t.label}
@@ -1761,259 +2051,255 @@ export const AdminConsole: React.FC = () => {
         {actionFeedback && (
           <div
             data-testid="master-action-feedback"
-            className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+            className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 shadow-xs ${
               actionFeedback.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-red-50 border-red-200 text-red-900'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                : 'bg-red-50 border-red-200 text-red-950'
             }`}
           >
-            <span>{actionFeedback.message}</span>
+            <div className="flex items-center gap-2 min-w-0">
+              {actionFeedback.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+              )}
+              <span className="font-medium">{actionFeedback.message}</span>
+            </div>
             <button
               type="button"
               onClick={() => setActionFeedback(null)}
-              className="text-xs font-medium underline cursor-pointer shrink-0"
+              className="text-xs font-semibold underline cursor-pointer shrink-0"
             >
               Dismiss
             </button>
           </div>
         )}
 
-        {/* 4-Column KPI Strip */}
+        {/* Elevated Executive KPI Cards (Top Semantic Accent Indicator + Domain Icon + 2-Line Subtitle) */}
         {activeTab === 'users' ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Total Users</p>
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-emerald-600 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">Verified Accounts</p>
+                <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-4 h-4" />
+                </span>
+              </div>
               <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingUsers && !usersSummary ? '—' : usersSummary?.totalUsers ?? usersDirectory.length}
+                {loadingUsers && !usersSummary && usersDirectory.length === 0
+                  ? '—'
+                  : kpis.verifiedTotal}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Merged Firebase Auth &amp; Workspaces</p>
+              <p className="mt-1.5 text-xs text-slate-600 font-medium">
+                {kpis.verifiedTotal} verified total · {kpis.verified7d} in last 7d
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Total auth directory: {usersSummary?.totalUsers ?? usersDirectory.length} users
+              </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Active Paid Workspaces</p>
-              <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono tabular-nums">
+
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-blue-600 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">Active Paid Passes</p>
+                <span className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                  <Building2 className="w-4 h-4" />
+                </span>
+              </div>
+              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
                 {loadingUsers && !usersSummary ? '—' : usersSummary?.activePaidWorkspaces ?? 0}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Valid unexpired passes</p>
+              <p className="mt-1.5 text-xs text-slate-600">
+                Unexpired customer workspaces
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-400 font-mono tabular-nums">
+                {usersSummary?.totalSeatsAllocated ?? 0} total seats allocated
+              </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Expiring Soon (&le; 7d)</p>
+
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-amber-500 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">Expiring Soon (&le; 7d)</p>
+                <span className="w-8 h-8 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                  <Clock className="w-4 h-4" />
+                </span>
+              </div>
               <p className="mt-2 text-2xl font-bold text-amber-700 font-mono tabular-nums">
                 {loadingUsers && !usersSummary ? '—' : usersSummary?.expiringSoonWorkspaces ?? 0}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Passes nearing renewal</p>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Total Seats Allocated</p>
-              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingUsers && !usersSummary ? '—' : usersSummary?.totalSeatsAllocated ?? 0}
+              <p className="mt-1.5 text-xs text-slate-600">
+                Passes nearing renewal
               </p>
-              <p className="mt-1 text-xs text-slate-500">Active staff seat capacity</p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Use 1-click pass extend below
+              </p>
+            </div>
+
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-slate-900 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">BYOS Cloud Connected</p>
+                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                  <Cloud className="w-4 h-4" />
+                </span>
+              </div>
+              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+                {loadingWorkspaces && usersDirectory.length === 0 ? '—' : kpis.byosConnectedTotal}
+              </p>
+              <p className="mt-1.5 text-xs text-slate-600">
+                {kpis.storageBreakdown.notConnected} workspaces Not Connected
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Excludes Auth / Gmail OAuth logins
+              </p>
             </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Customer Workspaces</p>
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-slate-900 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">Customer Workspaces</p>
+                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                  <Building2 className="w-4 h-4" />
+                </span>
+              </div>
               <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
                 {loadingWorkspaces ? '—' : kpis.totalWorkspaces}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Total provisioned tenants</p>
+              <p className="mt-1.5 text-xs text-slate-600">Total provisioned tenants</p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                {kpis.storageBreakdown.notConnected} on Local Cache only
+              </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Active (Last 24h)</p>
+
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-blue-600 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">Active (Last 24h)</p>
+                <span className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                  <ActivityIcon className="w-4 h-4" />
+                </span>
+              </div>
               <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
                 {loadingWorkspaces ? '—' : kpis.active24h}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Workspaces updated today</p>
+              <p className="mt-1.5 text-xs text-slate-600">Workspaces updated today</p>
+              <p className="mt-0.5 text-[11px] text-slate-400">Live Firestore tenant writes</p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Verified Signups (7d)</p>
+
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-emerald-600 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">Verified Accounts</p>
+                <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-4 h-4" />
+                </span>
+              </div>
               <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono tabular-nums">
-                {loadingEvents ? '—' : kpis.signups7d}
+                {loadingUsers && loadingEvents ? '—' : kpis.verifiedTotal}
               </p>
-              <p className="mt-1 text-xs text-slate-500">New accounts onboarded</p>
+              <p className="mt-1.5 text-xs text-slate-600 font-medium">
+                {kpis.verifiedTotal} verified total · {kpis.verified7d} in last 7d
+              </p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Across Email, Google &amp; Microsoft
+              </p>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Tracked Events</p>
+
+            <div className="bg-white border border-slate-200/90 border-t-2 border-t-indigo-600 rounded-xl p-5 shadow-xs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-600">Tracked Events</p>
+                <span className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-700 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-4 h-4" />
+                </span>
+              </div>
               <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
                 {loadingEvents ? '—' : kpis.totalEvents}
               </p>
-              <p className="mt-1 text-xs text-slate-500">Auth &amp; security audit trail</p>
+              <p className="mt-1.5 text-xs text-slate-600">Auth &amp; security audit trail</p>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                {kpis.activeNoticesCount} active system notices
+              </p>
             </div>
           </div>
         )}
 
-        {/* Filter Toolbar */}
-        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
-            <button
-              type="button"
-              onClick={() => setActiveTab('users')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'users'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              All Users &amp; Plans ({filteredDirectoryUsers.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('accounts')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'accounts'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Workspaces ({filteredWorkspaces.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('licenses')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'licenses'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Licenses ({licenses.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('announcements')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'announcements'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Announcements ({announcements.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('activity')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'activity'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Live Activity Feed ({filteredEvents.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('team')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'team'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Admin Staff ({platformAdmins.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('performance')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeTab === 'performance'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Memory &amp; Perf ({perfEntries.length})
-            </button>
-          </div>
+        {activeTab === 'users' && (
+          <MasterRevenueSection revenue={revenueAnalytics} loading={loadingUsers} />
+        )}
 
-          <div className="flex flex-wrap items-center gap-2.5">
+        {/* Contextual Secondary Filter Strip (when needed) */}
+        {(activeTab === 'users' || activeTab === 'activity') && (
+          <div className="bg-white border border-slate-200/90 rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
             {activeTab === 'users' && (
               <>
-                <select
-                  aria-label="Filter users by plan"
-                  value={userPlanFilter}
-                  onChange={(e) => setUserPlanFilter(e.target.value)}
-                  className="h-9 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                >
-                  <option value="all">All Plans</option>
-                  <option value="starter">Starter Pass</option>
-                  <option value="team">Small Team Pass</option>
-                  <option value="growth">Growing Company Pass</option>
-                  <option value="enterprise">Enterprise Pass</option>
-                  <option value="custom">30-Day Pass</option>
-                  <option value="unactivated">Unactivated</option>
-                </select>
-                <select
-                  aria-label="Filter users by status or expiry"
-                  value={userStatusFilter}
-                  onChange={(e) => setUserStatusFilter(e.target.value as UserStatusFilter)}
-                  className="h-9 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                >
-                  <option value="all">All Statuses</option>
-                  <option value="active">Active</option>
-                  <option value="expiring_7d">Expiring &le; 7d</option>
-                  <option value="expiring_30d">Expiring &le; 30d</option>
-                  <option value="expired">Expired</option>
-                  <option value="suspended">Suspended / Revoked</option>
-                  <option value="refunded">Refunded</option>
-                  <option value="auth_disabled">Auth Disabled</option>
-                </select>
-                <button
-                  type="button"
-                  onClick={() => void loadUsersDirectory()}
-                  disabled={loadingUsers}
-                  className="h-9 px-3 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-xs font-medium text-slate-500">Filter Directory:</span>
+                  <select
+                    aria-label="Filter users by plan"
+                    value={userPlanFilter}
+                    onChange={(e) => setUserPlanFilter(e.target.value)}
+                    className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  >
+                    <option value="all">All Plans</option>
+                    <option value="starter">Starter Pass</option>
+                    <option value="team">Small Team Pass</option>
+                    <option value="growth">Growing Company Pass</option>
+                    <option value="enterprise">Enterprise Pass</option>
+                    <option value="custom">30-Day Pass</option>
+                    <option value="unactivated">Unactivated</option>
+                  </select>
+                  <select
+                    aria-label="Filter users by status or expiry"
+                    value={userStatusFilter}
+                    onChange={(e) => setUserStatusFilter(e.target.value as UserStatusFilter)}
+                    className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="active">Active Pass</option>
+                    <option value="expiring_7d">Expiring &le; 7d</option>
+                    <option value="expiring_30d">Expiring &le; 30d</option>
+                    <option value="expired">Trial / Expired</option>
+                    <option value="suspended">Suspended / Revoked</option>
+                    <option value="refunded">Refunded</option>
+                    <option value="auth_disabled">Auth Disabled</option>
+                  </select>
+                </div>
+                <span className="text-xs font-mono tabular-nums text-slate-500">
+                  Showing {filteredDirectoryUsers.length} of {usersDirectory.length} accounts
+                </span>
               </>
             )}
 
             {activeTab === 'activity' && (
-              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                {(
-                  [
-                    { id: 'all', label: 'All Events' },
-                    { id: 'auth', label: 'Accounts & Auth' },
-                    { id: 'exports', label: 'Exports & Backups' },
-                    { id: 'imports', label: 'Imports & Merges' },
-                    { id: 'deletions', label: 'Deletions' },
-                  ] as { id: ActivityCategory; label: string }[]
-                ).map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setCategoryFilter(cat.id)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      categoryFilter === cat.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-3 w-full">
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  {(
+                    [
+                      { id: 'all', label: 'All Events' },
+                      { id: 'auth', label: 'Accounts & Auth' },
+                      { id: 'exports', label: 'Exports & Backups' },
+                      { id: 'imports', label: 'Imports & Merges' },
+                      { id: 'deletions', label: 'Deletions' },
+                    ] as { id: ActivityCategory; label: string }[]
+                  ).map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat.id)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        categoryFilter === cat.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-xs font-mono tabular-nums text-slate-500">
+                  {filteredEvents.length} events
+                </span>
               </div>
             )}
-
-            <div className="relative flex-1 sm:flex-initial min-w-[200px]">
-              <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={
-                  activeTab === 'users'
-                    ? 'Search email, name, UID, workspace...'
-                    : activeTab === 'accounts'
-                      ? 'Search owner, email, workspace...'
-                      : 'Search actor, action, entity...'
-                }
-                className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-64"
-              />
-            </div>
           </div>
-        </div>
+        )}
 
         {/* Active View Content */}
         {activeTab === 'users' ? (
@@ -2031,22 +2317,22 @@ export const AdminConsole: React.FC = () => {
               </div>
             )}
 
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-xs">
               <VirtualizedTable
                 items={filteredDirectoryUsers}
                 getRowKey={(u) => u.uid}
-                estimateSize={66}
+                estimateSize={72}
                 colSpan={6}
                 resetScrollKey={`${userPlanFilter}:${userStatusFilter}:${debouncedQuery}`}
                 dataTestId="master-users-table"
                 header={
-                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
-                    <th className="py-2.5 px-4">User / Account</th>
-                    <th className="py-2.5 px-4">Created &amp; Last Active</th>
-                    <th className="py-2.5 px-4">Workspace</th>
-                    <th className="py-2.5 px-4">Plan &amp; Status</th>
-                    <th className="py-2.5 px-4">Expiry &amp; Seats</th>
-                    <th className="py-2.5 px-4 text-right">Action</th>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+                    <th className="py-3 px-4">User &amp; Verification</th>
+                    <th className="py-3 px-4">Workspace &amp; BYOS Storage</th>
+                    <th className="py-3 px-4">Plan &amp; Status</th>
+                    <th className="py-3 px-4">Expiry &amp; Seats</th>
+                    <th className="py-3 px-4">Created</th>
+                    <th className="py-3 px-4 text-right">Pass Grants &amp; Actions</th>
                   </tr>
                 }
                 emptyState={
@@ -2061,57 +2347,67 @@ export const AdminConsole: React.FC = () => {
                   </>
                 }
                 renderRow={(u) => {
-                  const statusTone = u.authDisabled
-                    ? 'text-red-700 font-semibold'
-                    : u.effectiveStatus === 'active' && u.isPlanActive
-                      ? 'text-emerald-700 font-semibold'
-                      : u.effectiveStatus === 'suspended' || u.effectiveStatus === 'refunded'
-                        ? 'text-red-700 font-semibold'
-                        : u.effectiveStatus === 'expired'
-                          ? 'text-amber-700 font-semibold'
-                          : 'text-slate-500 font-medium';
+                  const statusMeta = getPassStatusMeta({
+                    effectiveStatus: u.effectiveStatus,
+                    isPlanActive: u.isPlanActive,
+                    authDisabled: u.authDisabled,
+                    suspended: u.suspended,
+                  });
+                  const storageMeta = getByosBadgeMeta(u.storageProvider, u.storageConnected);
                   return (
-                    <tr className="h-[66px] hover:bg-slate-50">
+                    <tr className="h-[72px] hover:bg-slate-50/90">
                       <td className="py-2.5 px-4">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-medium text-slate-900 truncate max-w-[180px]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-medium text-slate-900 truncate max-w-[165px]">
                             {u.displayName || 'Unnamed User'}
                           </span>
-                          {u.authDisabled && (
-                            <span className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-red-100 text-red-800 shrink-0">
-                              Auth Disabled
-                            </span>
-                          )}
+                          <span
+                            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
+                              u.emailVerified
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            {u.emailVerified ? 'Verified' : 'Unverified'}
+                          </span>
                           {u.membershipRole === 'company_staff' && (
-                            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 shrink-0">
+                            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 shrink-0">
                               Staff
                             </span>
                           )}
                         </div>
-                        <p className="text-xs text-slate-500 truncate max-w-[240px]">
+                        <p className="text-xs text-slate-500 truncate max-w-[230px] mt-0.5">
                           {u.email || u.uid}
                         </p>
                       </td>
-                      <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600">
-                        <p>{u.createdAt ? formatShortDate(u.createdAt) : '—'}</p>
-                        <p className="text-[11px] text-slate-400">
-                          {u.lastActiveAt ? `Active ${formatShortDate(u.lastActiveAt)}` : 'No activity'}
-                        </p>
-                      </td>
+
                       <td className="py-2.5 px-4">
                         <p className="text-xs font-medium text-slate-900 truncate max-w-[180px]">
                           {u.hasWorkspace ? u.workspaceName : 'No workspace created'}
                         </p>
-                        <p className="text-[11px] font-mono text-slate-400 truncate max-w-[180px]">
-                          {u.workspaceId || u.uid}
-                        </p>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded border ${storageMeta.badgeClass}`}
+                          >
+                            {storageMeta.isConnected ? (
+                              <Cloud className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <CloudOff className="w-3 h-3 shrink-0" />
+                            )}
+                            <span>{storageMeta.label}</span>
+                          </span>
+                        </div>
                       </td>
+
                       <td className="py-2.5 px-4 text-xs">
                         <p className="font-medium text-slate-900">{u.planName}</p>
-                        <p className={statusTone}>
-                          {u.effectiveStatus.toUpperCase()}
-                        </p>
+                        <span
+                          className={`mt-1 inline-flex items-center text-[10px] font-semibold px-1.5 py-0.5 rounded border ${statusMeta.badgeClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
                       </td>
+
                       <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600">
                         <p>
                           {u.licenseExpiresAt
@@ -2128,18 +2424,49 @@ export const AdminConsole: React.FC = () => {
                         </p>
                         <p className="text-[11px] text-slate-400">
                           {u.activeStaffCount}/{u.totalAllowedStaff} staff
-                          {u.extraSeats > 0 ? ` (+${u.extraSeats} extra)` : ''}
+                          {u.extraSeats > 0 ? ` (+${u.extraSeats})` : ''}
                         </p>
                       </td>
+
+                      <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600">
+                        <p>{u.createdAt ? formatShortDate(u.createdAt) : '—'}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {u.lastActiveAt ? `Active ${formatShortDate(u.lastActiveAt)}` : 'No activity'}
+                        </p>
+                      </td>
+
                       <td className="py-2.5 px-4 text-right">
-                        <button
-                          type="button"
-                          data-testid={`manage-user-${u.uid}`}
-                          onClick={() => openManagingUser(u)}
-                          className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer whitespace-nowrap"
-                        >
-                          Manage Plan
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            title="Grant 30-Day Pass (+30 Days)"
+                            onClick={() =>
+                              openPlanConfirmation({
+                                user: u,
+                                action: 'grant_plan',
+                                label: '30-Day Pass (+30 Days)',
+                                payload: {
+                                  action: 'grant_plan',
+                                  tier: 'custom',
+                                  baseSeats: 5,
+                                  extraSeats: u.extraSeats || 0,
+                                  durationDays: 30,
+                                },
+                              })
+                            }
+                            className="px-2.5 py-1.5 text-[11px] font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            +30d Pass
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`manage-user-${u.uid}`}
+                            onClick={() => openManagingUser(u)}
+                            className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer whitespace-nowrap"
+                          >
+                            Manage Plan
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -2149,48 +2476,54 @@ export const AdminConsole: React.FC = () => {
           </div>
         ) : activeTab === 'accounts' ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-white border border-slate-200 rounded-xl p-3.5">
-              <div className="border-r border-slate-100 pr-3">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-white border border-slate-200/90 rounded-xl p-4 shadow-xs">
+              <div className="sm:border-r border-slate-100 sm:pr-3">
+                <p className="text-[11px] font-medium text-slate-500">Not Connected</p>
+                <p className="text-lg font-mono tabular-nums font-bold text-slate-700 mt-0.5">
+                  {kpis.storageBreakdown.notConnected}
+                </p>
+              </div>
+              <div className="sm:border-r border-slate-100 sm:pr-3">
                 <p className="text-[11px] font-medium text-slate-500">Google Drive BYOS</p>
-                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                <p className="text-lg font-mono tabular-nums font-bold text-blue-700 mt-0.5">
                   {kpis.storageBreakdown.googleDrive}
                 </p>
               </div>
               <div className="sm:border-r border-slate-100 sm:pr-3">
                 <p className="text-[11px] font-medium text-slate-500">OneDrive AppFolder</p>
-                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                <p className="text-lg font-mono tabular-nums font-bold text-sky-700 mt-0.5">
                   {kpis.storageBreakdown.oneDrive}
                 </p>
               </div>
-              <div className="border-r border-slate-100 pr-3">
+              <div className="sm:border-r border-slate-100 sm:pr-3">
                 <p className="text-[11px] font-medium text-slate-500">Dropbox AppFolder</p>
-                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                <p className="text-lg font-mono tabular-nums font-bold text-indigo-700 mt-0.5">
                   {kpis.storageBreakdown.dropbox}
                 </p>
               </div>
               <div>
                 <p className="text-[11px] font-medium text-slate-500">Local Synced Folder</p>
-                <p className="text-lg font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                <p className="text-lg font-mono tabular-nums font-bold text-emerald-700 mt-0.5">
                   {kpis.storageBreakdown.localFolder}
                 </p>
               </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-xs">
               <VirtualizedTable
                 items={filteredWorkspaces}
                 getRowKey={(w) => w.id}
-                estimateSize={60}
+                estimateSize={66}
                 colSpan={6}
                 resetScrollKey={debouncedQuery}
                 dataTestId="admin-workspaces-table"
                 header={
-                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
-                    <th className="py-2.5 px-4">Owner</th>
-                    <th className="py-2.5 px-4">Workspace &amp; Industry</th>
-                    <th className="py-2.5 px-4">Interface &amp; Goal</th>
-                    <th className="py-2.5 px-4">Created</th>
-                    <th className="py-2.5 px-4">Last Updated</th>
-                    <th className="py-2.5 px-4 text-right">Inspect</th>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+                    <th className="py-3 px-4">Owner</th>
+                    <th className="py-3 px-4">Workspace &amp; Industry</th>
+                    <th className="py-3 px-4">BYOS Storage</th>
+                    <th className="py-3 px-4">Pass Status</th>
+                    <th className="py-3 px-4">Last Updated</th>
+                    <th className="py-3 px-4 text-right">Audit &amp; Inspect</th>
                   </tr>
                 }
                 emptyState={
@@ -2214,51 +2547,72 @@ export const AdminConsole: React.FC = () => {
                     )}
                   </>
                 }
-                renderRow={(w) => (
-                  <tr
-                    onClick={() => setSelectedWorkspace(w)}
-                    className="h-[60px] hover:bg-slate-50 cursor-pointer"
-                  >
-                    <td className="py-2.5 px-4">
-                      <p className="font-medium text-slate-900 truncate max-w-[240px]">
-                        {w.ownerName}
-                      </p>
-                      <p className="text-xs text-slate-500 truncate max-w-[240px]">
-                        {w.ownerEmail}
-                      </p>
-                    </td>
-                    <td className="py-2.5 px-4">
-                      <p className="font-medium text-slate-900 truncate max-w-[240px]">
-                        {w.name}
-                      </p>
-                      <p className="text-xs text-slate-500 truncate max-w-[240px]">
-                        {w.industry} · {w.currency}
-                      </p>
-                    </td>
-                    <td className="py-2.5 px-4 text-xs text-slate-700 font-mono tabular-nums">
-                      <span>{w.interfaceMode === 'simple' ? 'Simple' : 'Complete'}</span>
-                      <span className="text-slate-300 mx-1.5" aria-hidden="true">
-                        ·
-                      </span>
-                      <span>{formatCurrency(w.monthlyGoal, w.currency)}</span>
-                    </td>
-                    <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
-                      {formatShortDate(w.createdAt.toISOString())}
-                    </td>
-                    <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
-                      {w.updatedAt.toLocaleString()}
-                    </td>
-                    <td className="py-2.5 px-4 text-right">
-                      <span className="inline-flex items-center gap-2 text-xs font-medium text-blue-700">
-                        {w.suspended && (
-                          <span className="text-red-700 font-semibold">Suspended ·</span>
-                        )}
-                        <span>Inspect</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </span>
-                    </td>
-                  </tr>
-                )}
+                renderRow={(w) => {
+                  const storageMeta = getByosBadgeMeta(w.storageProvider, w.storageConnected);
+                  const isExpiredByDate =
+                    w.licenseExpiresAt ? w.licenseExpiresAt.getTime() < Date.now() : false;
+                  const effectiveStatus = w.suspended
+                    ? 'suspended'
+                    : w.licenseStatus === 'active' && isExpiredByDate
+                      ? 'expired'
+                      : w.licenseStatus || 'unactivated';
+                  const statusMeta = getPassStatusMeta({
+                    effectiveStatus,
+                    isPlanActive: effectiveStatus === 'active',
+                    suspended: w.suspended,
+                  });
+                  return (
+                    <tr
+                      onClick={() => setSelectedWorkspace(w)}
+                      className="h-[66px] hover:bg-slate-50/90 cursor-pointer"
+                    >
+                      <td className="py-2.5 px-4">
+                        <p className="font-medium text-slate-900 truncate max-w-[220px]">
+                          {w.ownerName}
+                        </p>
+                        <p className="text-xs text-slate-500 truncate max-w-[220px]">
+                          {w.ownerEmail}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <p className="font-medium text-slate-900 truncate max-w-[220px]">
+                          {w.name}
+                        </p>
+                        <p className="text-xs text-slate-500 truncate max-w-[220px]">
+                          {w.industry} · {w.currency}
+                        </p>
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border ${storageMeta.badgeClass}`}
+                        >
+                          {storageMeta.isConnected ? (
+                            <HardDrive className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <CloudOff className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>{storageMeta.label}</span>
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <span
+                          className={`inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded border ${statusMeta.badgeClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                        {w.updatedAt.toLocaleString()}
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg">
+                          <span>Inspect</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                }}
               />
             </div>
           </div>
@@ -2456,28 +2810,44 @@ export const AdminConsole: React.FC = () => {
               </div>
             </form>
 
-            <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+            <div className="bg-white border border-slate-200/90 rounded-xl divide-y divide-slate-100 shadow-xs">
               {announcements.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
-                  No platform announcements published.
+                  <Megaphone className="w-5 h-5 text-slate-400 mx-auto mb-2" />
+                  <p className="font-medium text-slate-900">No platform announcements published.</p>
+                  <p className="mt-0.5 text-slate-500">
+                    Active notices appear automatically as a top workspace banner for CRM customers.
+                  </p>
                 </div>
               ) : (
                 announcements.map((ann) => (
                   <div key={ann.id} className="p-4 flex items-start justify-between gap-4">
                     <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900">
-                        {ann.title}{' '}
-                        <span className="text-xs font-normal text-slate-500">
-                          · {ann.severity} ·{' '}
-                          <span className={ann.active ? 'text-emerald-700 font-medium' : 'text-slate-400'}>
-                            {ann.active ? 'Active' : 'Paused'}
-                          </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-semibold text-slate-900">{ann.title}</p>
+                        <span
+                          className={`text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded border ${
+                            ann.severity === 'warning'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-blue-50 text-blue-800 border-blue-200'
+                          }`}
+                        >
+                          {ann.severity}
                         </span>
-                      </p>
+                        <span
+                          className={`text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded border ${
+                            ann.active
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {ann.active ? 'Active' : 'Paused'}
+                        </span>
+                      </div>
                       <p className="text-xs text-slate-600 mt-1">{ann.message}</p>
                     </div>
-                    <div className="flex items-center gap-3 shrink-0">
-                      <span className="text-xs font-mono tabular-nums text-slate-400">
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-mono tabular-nums text-slate-400 mr-1">
                         {ann.createdAt.toLocaleDateString()}
                       </span>
                       <button
@@ -2486,6 +2856,14 @@ export const AdminConsole: React.FC = () => {
                         className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
                       >
                         {ann.active ? 'Deactivate' : 'Activate'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteAnnouncement(ann)}
+                        className="px-2.5 py-1 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Delete</span>
                       </button>
                     </div>
                   </div>
@@ -2779,6 +3157,25 @@ export const AdminConsole: React.FC = () => {
               )}
             </div>
           </div>
+        ) : activeTab === 'feedback' ? (
+          <MasterFeedbackTab
+            authUser={authUser}
+            reports={feedbackReports}
+            unreadCount={unreadFeedbackCount}
+            loading={loadingFeedback}
+            searchQuery={debouncedQuery}
+            onRefresh={loadFeedbackReports}
+            onActionSuccess={async (message, giftedPass) => {
+              setActionFeedback({ type: 'success', message });
+              await loadFeedbackReports();
+              if (giftedPass) {
+                await loadUsersDirectory();
+              }
+            }}
+            onActionError={(message) => {
+              setActionFeedback({ type: 'error', message });
+            }}
+          />
         ) : (
           <div className="space-y-4" data-testid="admin-performance-panel">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -2968,12 +3365,12 @@ export const AdminConsole: React.FC = () => {
                   </span>
                 </div>
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                  <span className="text-[11px] text-slate-500 block">Seat Allocation</span>
-                  <span className="text-xs font-mono font-semibold text-slate-900 block mt-0.5">
-                    {managingUser.activeStaffCount} / {managingUser.totalAllowedStaff} staff
+                  <span className="text-[11px] text-slate-500 block">BYOS Cloud Storage</span>
+                  <span className="text-xs font-semibold text-slate-900 block mt-0.5">
+                    {getByosBadgeMeta(managingUser.storageProvider, managingUser.storageConnected).label}
                   </span>
-                  <span className="text-[11px] text-slate-600">
-                    {managingUser.pendingInvitesCount} pending invites
+                  <span className="text-[11px] text-slate-600 font-mono">
+                    {managingUser.activeStaffCount}/{managingUser.totalAllowedStaff} seats
                   </span>
                 </div>
               </div>
@@ -2987,9 +3384,85 @@ export const AdminConsole: React.FC = () => {
                   type="text"
                   value={planActionReason}
                   onChange={(e) => setPlanActionReason(e.target.value)}
-                  placeholder="e.g. Manual bank wire renewal, VIP trial extension..."
+                  placeholder="e.g. Manual bank wire renewal, VIP 30-day courtesy pass..."
                   className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
                 />
+              </div>
+
+              {/* 1-Click Executive Pass Presets (Recorded in Customer Payment & Pass History) */}
+              <div className="border border-blue-200/80 bg-blue-50/40 rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide inline-flex items-center gap-1.5">
+                    <Gift className="w-3.5 h-3.5 text-blue-700" />
+                    <span>1-Click Gifted Pass Grants</span>
+                  </h3>
+                  <span className="text-[11px] text-slate-500">Logged to customer billing ledger</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPlanConfirmation({
+                        user: managingUser,
+                        action: 'grant_plan',
+                        label: '30-Day Pass (+30 Days)',
+                        payload: {
+                          action: 'grant_plan',
+                          tier: 'custom',
+                          baseSeats: 5,
+                          extraSeats: managingUser.extraSeats || 0,
+                          durationDays: 30,
+                        },
+                      })
+                    }
+                    className="p-2.5 text-left bg-white hover:bg-blue-50 border border-blue-200 rounded-lg cursor-pointer transition-colors"
+                  >
+                    <p className="text-xs font-semibold text-blue-900">30-Day Pass</p>
+                    <p className="text-[11px] font-mono text-blue-700 mt-0.5">+30 Days · 5 seats</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPlanConfirmation({
+                        user: managingUser,
+                        action: 'grant_plan',
+                        label: 'Starter Pass (+365 Days)',
+                        payload: {
+                          action: 'grant_plan',
+                          tier: 'starter',
+                          baseSeats: 3,
+                          extraSeats: managingUser.extraSeats || 0,
+                          durationDays: 365,
+                        },
+                      })
+                    }
+                    className="p-2.5 text-left bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 rounded-lg cursor-pointer transition-colors"
+                  >
+                    <p className="text-xs font-semibold text-slate-900">1-Year Starter</p>
+                    <p className="text-[11px] font-mono text-slate-600 mt-0.5">+365 Days · 3 seats</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openPlanConfirmation({
+                        user: managingUser,
+                        action: 'grant_plan',
+                        label: 'Small Team Pass (+730 Days)',
+                        payload: {
+                          action: 'grant_plan',
+                          tier: 'team',
+                          baseSeats: 10,
+                          extraSeats: managingUser.extraSeats || 0,
+                          durationDays: 730,
+                        },
+                      })
+                    }
+                    className="p-2.5 text-left bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 rounded-lg cursor-pointer transition-colors"
+                  >
+                    <p className="text-xs font-semibold text-slate-900">2-Year Team</p>
+                    <p className="text-[11px] font-mono text-slate-600 mt-0.5">+730 Days · 10 seats</p>
+                  </button>
+                </div>
               </div>
 
               {/* Section 1: Quick Extend Days */}
@@ -2998,7 +3471,7 @@ export const AdminConsole: React.FC = () => {
                   1. Quick Add Days (Extend Expiry)
                 </h3>
                 <div className="flex flex-wrap gap-2">
-                  {[7, 30, 90, 365].map((days) => (
+                  {[30, 90, 365, 730].map((days) => (
                     <button
                       key={days}
                       type="button"
@@ -3045,7 +3518,7 @@ export const AdminConsole: React.FC = () => {
               {/* Section 2: Grant / Change Plan Tier & Seats */}
               <div className="border border-slate-200 rounded-xl p-4 space-y-3">
                 <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
-                  2. Grant or Change Plan &amp; Seats
+                  2. Custom Plan Tier &amp; Seat Override
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -3060,14 +3533,16 @@ export const AdminConsole: React.FC = () => {
                         const cfg = billingPlanCatalog.find((p) => p.id === next);
                         if (cfg) {
                           setGrantBaseSeats(cfg.seats);
-                          setGrantDurationDays(cfg.durationDays);
+                          setGrantDurationDays(
+                            next === 'custom' ? Math.max(30, cfg.durationDays) : cfg.durationDays
+                          );
                         }
                       }}
                       className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg"
                     >
                       {billingPlanCatalog.map((plan) => (
                         <option key={plan.id} value={plan.id}>
-                          {plan.name} ({plan.seats} seats · {plan.durationDays}d)
+                          {plan.name} ({plan.seats} seats · {plan.id === 'custom' ? Math.max(30, plan.durationDays) : plan.durationDays}d)
                         </option>
                       ))}
                     </select>
@@ -3118,7 +3593,7 @@ export const AdminConsole: React.FC = () => {
                     openPlanConfirmation({
                       user: managingUser,
                       action: 'grant_plan',
-                      label: `Grant ${grantPlanTier} plan (${grantBaseSeats} + ${grantExtraSeats} seats)`,
+                      label: `Grant ${grantPlanTier} plan (+${grantDurationDays} Days · ${grantBaseSeats} + ${grantExtraSeats} seats)`,
                       payload: {
                         action: 'grant_plan',
                         tier: grantPlanTier,
@@ -3483,9 +3958,18 @@ export const AdminConsole: React.FC = () => {
                   <span className="font-medium text-slate-900">Workspace UID:</span>{' '}
                   <span className="font-mono">{selectedWorkspace.id}</span>
                 </p>
-                <p>
-                  <span className="font-medium text-slate-900">Industry &amp; Storage:</span>{' '}
-                  {selectedWorkspace.industry} · {selectedWorkspace.storageProvider || 'google-drive'}
+                <p className="flex items-center gap-2">
+                  <span className="font-medium text-slate-900">Industry &amp; BYOS Storage:</span>
+                  <span>{selectedWorkspace.industry}</span>
+                  <span
+                    className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border ${
+                      getByosBadgeMeta(selectedWorkspace.storageProvider, selectedWorkspace.storageConnected)
+                        .badgeClass
+                    }`}
+                  >
+                    {getByosBadgeMeta(selectedWorkspace.storageProvider, selectedWorkspace.storageConnected)
+                      .label}
+                  </span>
                 </p>
                 <p>
                   <span className="font-medium text-slate-900">Created:</span>{' '}
@@ -3494,6 +3978,77 @@ export const AdminConsole: React.FC = () => {
                   </span>
                 </p>
               </div>
+
+              {(() => {
+                const matchedOwner = usersDirectory.find(
+                  (u) =>
+                    u.workspaceId === selectedWorkspace.id ||
+                    u.uid === selectedWorkspace.ownerUid ||
+                    u.uid === selectedWorkspace.ownerId
+                );
+                if (!matchedOwner) return null;
+                return (
+                  <div className="p-3.5 bg-blue-50/50 border border-blue-200 rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900">
+                        Quick Pass Actions for {matchedOwner.email || matchedOwner.displayName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedWorkspace(null);
+                          openManagingUser(matchedOwner);
+                        }}
+                        className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                      >
+                        Open Full Plan Drawer
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openPlanConfirmation({
+                            user: matchedOwner,
+                            action: 'grant_plan',
+                            label: '30-Day Pass (+30 Days)',
+                            payload: {
+                              action: 'grant_plan',
+                              tier: 'custom',
+                              baseSeats: 5,
+                              extraSeats: matchedOwner.extraSeats || 0,
+                              durationDays: 30,
+                            },
+                          })
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg cursor-pointer"
+                      >
+                        +30-Day Pass
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openPlanConfirmation({
+                            user: matchedOwner,
+                            action: 'grant_plan',
+                            label: 'Starter Pass (+365 Days)',
+                            payload: {
+                              action: 'grant_plan',
+                              tier: 'starter',
+                              baseSeats: 3,
+                              extraSeats: matchedOwner.extraSeats || 0,
+                              durationDays: 365,
+                            },
+                          })
+                        }
+                        className="px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                      >
+                        +1-Year Starter
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="space-y-3 border-t border-slate-200 pt-4">
                 <h3 className="text-xs font-semibold text-slate-900">

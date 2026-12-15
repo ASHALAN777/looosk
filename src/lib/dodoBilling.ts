@@ -455,7 +455,7 @@ export async function purgeWorkspaceSeededRecords(params: {
     if (summary.totalDeleted > 0 || summary.removedFileLinksCount > 0 || summary.workspaceSeededCleared) {
       await wsRef.collection('auditLogs').doc().set({
         ownerId: params.actorUid || String(wsData.ownerId || params.workspaceId),
-        actorEmail: (params.actorEmail || 'system@kestrel-crm.local').slice(0, 200),
+        actorEmail: (params.actorEmail || 'system@veylocrm.com').slice(0, 200),
         actorName: (params.actorName || 'Platform Operations').slice(0, 120),
         action: 'SETTINGS_UPDATED',
         entityType: 'workspace',
@@ -677,25 +677,30 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               }
 
               const paymentDocId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+              const paidCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
               tx.set(wsRef.collection('payments').doc(paymentDocId), {
                 id: paymentDocId,
                 workspaceId,
                 companyId,
                 paymentId: String(payload.data?.payment_id || webhookId).slice(0, 160),
                 webhookId,
+                kind: 'extra_seats',
                 addonType: 'extra_seats',
                 tier: normalizeLegacyOrTierPlan(wsData.plan),
-                amountCents: Math.max(0, Math.round(Number(payload.data?.total_amount) || 0)),
+                planName: 'Extra Staff Seats Add-On',
+                amountCents: paidCents,
                 currency: String(payload.data?.currency || 'USD').slice(0, 10),
                 status: 'succeeded',
                 seatsGranted: seatsToAdd,
+                extraSeatsGranted: seatsToAdd,
+                daysGranted: 0,
                 expiresAt: wsData.licenseExpiresAt ?? null,
                 createdAt: FieldValue.serverTimestamp(),
               });
 
               tx.set(wsRef.collection('auditLogs').doc(), {
                 ownerId,
-                actorEmail: String(wsData.ownerEmail || 'billing@kestrel-crm.local').slice(0, 200),
+                actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
                 actorName: String(wsData.ownerName || 'Company Admin').slice(0, 120),
                 action: 'PASS_ACTIVATED',
                 entityType: 'billing',
@@ -790,25 +795,30 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               }
 
               const paymentDocId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+              const paidCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
               tx.set(wsRef.collection('payments').doc(paymentDocId), {
                 id: paymentDocId,
                 workspaceId,
                 companyId,
                 paymentId: String(payload.data?.payment_id || webhookId).slice(0, 160),
                 webhookId,
+                kind: 'plan',
                 addonType: 'plan',
                 tier: targetTier,
-                amountCents: Math.max(0, Math.round(Number(payload.data?.total_amount) || 0)),
+                planName: serverPlan?.name || targetTier,
+                amountCents: paidCents,
                 currency: String(payload.data?.currency || 'USD').slice(0, 10),
                 status: 'succeeded',
                 seatsGranted: baseSeats + extraSeatsToAdd,
+                extraSeatsGranted: extraSeatsToAdd,
+                daysGranted: durationDays,
                 expiresAt,
                 createdAt: FieldValue.serverTimestamp(),
               });
 
               tx.set(wsRef.collection('auditLogs').doc(), {
                 ownerId,
-                actorEmail: String(wsData.ownerEmail || 'billing@kestrel-crm.local').slice(0, 200),
+                actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
                 actorName: String(wsData.ownerName || 'Company Admin').slice(0, 120),
                 action: 'PASS_ACTIVATED',
                 entityType: 'billing',
@@ -828,6 +838,23 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             normalizedEvent === 'refund.succeeded' ||
             normalizedEvent === 'subscription.cancelled'
           ) {
+            const refundPaymentId = String(payload.data?.payment_id || wsData.lastPaymentId || webhookId).slice(0, 160);
+            let resolvedRefundCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
+            if (normalizedEvent === 'refund.succeeded' && resolvedRefundCents === 0 && refundPaymentId) {
+              const matchingPays = await tx.get(
+                wsRef.collection('payments').where('paymentId', '==', refundPaymentId).limit(5)
+              );
+              for (const pDoc of matchingPays.docs) {
+                const pData = pDoc.data() || {};
+                const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
+                if (amt > 0 && pData.status === 'succeeded') {
+                  resolvedRefundCents = amt;
+                  break;
+                }
+              }
+            }
+            const refundedTier = normalizeLegacyOrTierPlan(wsData.plan);
+            const refundedPlanCfg = refundedTier !== 'unactivated' ? getServerPlanConfig(refundedTier) : null;
             tx.update(wsRef, {
               licenseStatus: normalizedEvent === 'refund.succeeded' ? 'refunded' : 'suspended',
               extraSeats: 0,
@@ -838,14 +865,18 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               id: paymentDocId,
               workspaceId,
               companyId,
-              paymentId: String(payload.data?.payment_id || webhookId).slice(0, 160),
+              paymentId: refundPaymentId,
               webhookId,
+              kind: 'refund',
               addonType: 'plan',
-              tier: normalizeLegacyOrTierPlan(wsData.plan),
-              amountCents: Math.max(0, Math.round(Number(payload.data?.total_amount) || 0)),
+              tier: refundedTier,
+              planName: `${refundedPlanCfg?.name || refundedTier} (Refunded)`,
+              amountCents: resolvedRefundCents,
               currency: String(payload.data?.currency || 'USD').slice(0, 10),
               status: normalizedEvent === 'refund.succeeded' ? 'refunded' : 'cancelled',
               seatsGranted: 0,
+              extraSeatsGranted: 0,
+              daysGranted: 0,
               expiresAt: wsData.licenseExpiresAt ?? null,
               createdAt: FieldValue.serverTimestamp(),
             });
@@ -901,7 +932,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
         if (plan === 'custom' || plan === 'unactivated') {
           throw new BillingHttpError(
             403,
-            '14-day self-serve refunds are only available for Multi-Year (1–4 Year) passes. The 30-Day Pass is non-refundable.'
+            '14-day self-serve refunds are only available for Multi-Year (1–2 Year) passes. The 30-Day Pass is non-refundable.'
           );
         }
         if (!lastPaymentId) {
@@ -955,6 +986,23 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               : null;
 
         await db.runTransaction(async (tx) => {
+          let refundedAmountCents = 0;
+          const matchedPays = await tx.get(
+            wsRef.collection('payments').where('paymentId', '==', lastPaymentId).limit(5)
+          );
+          for (const pDoc of matchedPays.docs) {
+            const pData = pDoc.data() || {};
+            const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
+            if (amt > 0 && pData.status === 'succeeded') {
+              refundedAmountCents = amt;
+              break;
+            }
+          }
+          const planCfg = getServerPlanConfig(plan);
+          if (refundedAmountCents === 0 && planCfg?.price) {
+            refundedAmountCents = Math.max(0, Math.round(Number(planCfg.price) * 100));
+          }
+
           tx.update(wsRef, {
             licenseStatus: 'refunded',
             extraSeats: 0,
@@ -967,19 +1015,23 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             companyId: String(wsData.companyId || workspaceId),
             paymentId: lastPaymentId,
             refundId: refundId || '',
+            kind: 'refund',
             addonType: 'plan',
             tier: plan,
-            amountCents: 0,
+            planName: `${planCfg?.name || plan} (Self-Serve Refund)`,
+            amountCents: refundedAmountCents,
             currency: 'USD',
             status: 'refunded',
             seatsGranted: 0,
+            extraSeatsGranted: 0,
+            daysGranted: 0,
             expiresAt: wsData.licenseExpiresAt ?? null,
             createdAt: FieldValue.serverTimestamp(),
           });
           const auditRef = wsRef.collection('auditLogs').doc();
           tx.set(auditRef, {
             ownerId: callerUid,
-            actorEmail: callerEmail.trim().slice(0, 200) || 'admin@kestrel-crm.local',
+            actorEmail: callerEmail.trim().slice(0, 200) || 'admin@veylocrm.com',
             actorName: callerName.trim().slice(0, 120) || 'Company Admin',
             action: 'PLAN_REFUNDED',
             entityType: 'billing',
@@ -1426,7 +1478,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
 
           tx.set(wsRef.collection('auditLogs').doc(), {
             ownerId: callerUid,
-            actorEmail: String(wsData.ownerEmail || 'admin@kestrel-crm.local').slice(0, 200),
+            actorEmail: String(wsData.ownerEmail || 'admin@veylocrm.com').slice(0, 200),
             actorName: String(wsData.ownerName || 'Company Admin').slice(0, 120),
             action: 'PASS_ACTIVATED',
             entityType: 'billing',
@@ -1595,7 +1647,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
 
           tx.set(wsRef.collection('auditLogs').doc(), {
             ownerId: callerUid,
-            actorEmail: (callerEmail || String(wsData.ownerEmail || 'owner@kestrel-crm.local')).slice(0, 200),
+            actorEmail: (callerEmail || String(wsData.ownerEmail || 'owner@veylocrm.com')).slice(0, 200),
             actorName: (callerName || String(wsData.ownerName || 'Company Admin')).slice(0, 120),
             action: 'OWNERSHIP_TRANSFERRED',
             entityType: 'workspace',

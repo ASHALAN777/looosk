@@ -69,7 +69,12 @@ import {
   getSmtpRuntimeConfig,
   setSmtpRuntimeConfig,
 } from '../lib/emailProviders';
-import { getGoogleWorkspaceConnectionInfo } from '../lib/googleWorkspaceAuth';
+import {
+  connectGoogleWorkspace,
+  getGoogleWorkspaceConnectionInfo,
+  revokeGoogleWorkspaceAccess,
+} from '../lib/googleWorkspaceAuth';
+import { isByosProviderConnected } from '../lib/byosFiles';
 import {
   OAuthAvailabilityConfig,
   OAuthSetupRequiredError,
@@ -216,7 +221,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   actions,
   accessContext = DEFAULT_SETTINGS_ACCESS,
   syncStatus = 'idle',
-  activeStorageProvider = 'google-drive',
+  activeStorageProvider = 'none',
   activeEmailProvider = 'gmail',
   onChangeStorageProvider,
   onConnectStorage,
@@ -1045,6 +1050,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleGmailEmailAction = async (mode: 'connect' | 'disconnect') => {
+    if (isDemoMode) {
+      onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
+      return;
+    }
+    if (mode === 'connect' && workspaceLocked) return;
+    setIntegrationError(null);
+    setIntegrationNotice(null);
+    setOauthSetupGuide(null);
+    try {
+      if (mode === 'connect') {
+        const res = await connectGoogleWorkspace();
+        onChangeEmailProvider?.('gmail');
+        setIntegrationNotice(
+          res.email
+            ? `Connected Gmail email account (${res.email}).`
+            : 'Connected Gmail email account.'
+        );
+      } else {
+        await revokeGoogleWorkspaceAccess();
+        setIntegrationNotice('Disconnected Gmail email session token.');
+      }
+      scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
+    } catch (err) {
+      setIntegrationError(
+        err instanceof Error ? err.message : 'Unable to update Gmail connection.'
+      );
+    }
+  };
+
   const handleOutlookConnect = async () => {
     if (isDemoMode) {
       onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
@@ -1840,7 +1875,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           ? 'Microsoft OneDrive'
                           : activeStorageProvider === 'dropbox'
                             ? 'Dropbox'
-                            : 'Local / Other Drive'}
+                            : activeStorageProvider === 'local-folder'
+                              ? 'Local / Other Drive'
+                              : 'Not Connected (Local Cache)'}
                     </p>
                   </div>
                   <div>
@@ -1880,22 +1917,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {
                     id: 'google-drive',
                     label: 'Google Drive',
-                    connected: !isDemoMode && googleInfo.connected,
+                    connected:
+                      !isDemoMode &&
+                      Boolean(
+                        workspace?.storageConnected &&
+                          activeStorageProvider === 'google-drive' &&
+                          googleInfo.connected
+                      ),
                   },
                   {
                     id: 'onedrive',
                     label: 'Microsoft OneDrive',
-                    connected: !isDemoMode && Boolean(externalTokenStore.getOneDriveToken()),
+                    connected:
+                      !isDemoMode &&
+                      Boolean(
+                        workspace?.storageConnected &&
+                          activeStorageProvider === 'onedrive' &&
+                          externalTokenStore.getOneDriveToken()
+                      ),
                   },
                   {
                     id: 'dropbox',
                     label: 'Dropbox',
-                    connected: !isDemoMode && Boolean(externalTokenStore.getDropboxToken()),
+                    connected:
+                      !isDemoMode &&
+                      Boolean(
+                        workspace?.storageConnected &&
+                          activeStorageProvider === 'dropbox' &&
+                          externalTokenStore.getDropboxToken()
+                      ),
                   },
                   {
                     id: 'local-folder',
                     label: 'Local / Other Drive',
-                    connected: !isDemoMode && activeStorageProvider === 'local-folder',
+                    connected:
+                      !isDemoMode &&
+                      Boolean(
+                        workspace?.storageConnected &&
+                          activeStorageProvider === 'local-folder' &&
+                          isByosProviderConnected('local-folder')
+                      ),
                   },
                 ] as Array<{ id: StorageProviderId; label: string; connected: boolean }>
               ).map((item) => {
@@ -1942,13 +2003,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-slate-900">Google Drive (BYOS)</span>
-                  {googleInfo.connected ? (
+                  {workspace?.storageConnected &&
+                  activeStorageProvider === 'google-drive' &&
+                  googleInfo.connected ? (
                     <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{googleInfo.email || 'Connected'}</span>
                     </span>
                   ) : (
-                    <span className="text-xs text-slate-500">drive.file scope only</span>
+                    <span className="text-xs text-slate-500">Not connected · drive.file</span>
                   )}
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
@@ -1969,19 +2032,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     >
                       {connectingStorage === 'google-drive'
                         ? 'Connecting...'
-                        : googleInfo.connected
+                        : workspace?.storageConnected &&
+                            activeStorageProvider === 'google-drive' &&
+                            googleInfo.connected
                           ? 'Sync Google Drive Now'
                           : 'Connect Google Drive'}
                     </button>
-                    {googleInfo.connected && (
-                      <button
-                        type="button"
-                        onClick={() => void handleStorageAction('google-drive', 'disconnect')}
-                        className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Disconnect
-                      </button>
-                    )}
+                    {workspace?.storageConnected &&
+                      activeStorageProvider === 'google-drive' &&
+                      googleInfo.connected && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStorageAction('google-drive', 'disconnect')}
+                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Disconnect
+                        </button>
+                      )}
                   </div>
                 )}
               </div>
@@ -1996,7 +2063,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-slate-900">Microsoft OneDrive</span>
-                  {externalTokenStore.getOneDriveToken() ? (
+                  {workspace?.storageConnected &&
+                  activeStorageProvider === 'onedrive' &&
+                  externalTokenStore.getOneDriveToken() ? (
                     <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{externalTokenStore.getOneDriveAccountEmail() || 'Connected'}</span>
@@ -2004,7 +2073,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ) : (
                     <span className="text-xs text-slate-500">
                       {oauthAvailability?.microsoftConfigured
-                        ? 'Files.ReadWrite.AppFolder'
+                        ? 'Not connected · AppFolder'
                         : 'AppFolder · OAuth'}
                     </span>
                   )}
@@ -2023,19 +2092,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     >
                       {connectingStorage === 'onedrive'
                         ? 'Connecting...'
-                        : externalTokenStore.getOneDriveToken()
+                        : workspace?.storageConnected &&
+                            activeStorageProvider === 'onedrive' &&
+                            externalTokenStore.getOneDriveToken()
                           ? 'Sync OneDrive Now'
                           : 'Connect Microsoft OneDrive'}
                     </button>
-                    {externalTokenStore.getOneDriveToken() && (
-                      <button
-                        type="button"
-                        onClick={() => void handleStorageAction('onedrive', 'disconnect')}
-                        className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Disconnect
-                      </button>
-                    )}
+                    {workspace?.storageConnected &&
+                      activeStorageProvider === 'onedrive' &&
+                      externalTokenStore.getOneDriveToken() && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStorageAction('onedrive', 'disconnect')}
+                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Disconnect
+                        </button>
+                      )}
                   </div>
                 )}
               </div>
@@ -2050,13 +2123,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-semibold text-slate-900">Dropbox (App Folder)</span>
-                  {externalTokenStore.getDropboxToken() ? (
+                  {workspace?.storageConnected &&
+                  activeStorageProvider === 'dropbox' &&
+                  externalTokenStore.getDropboxToken() ? (
                     <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{externalTokenStore.getDropboxAccountEmail() || 'Connected'}</span>
                     </span>
                   ) : (
-                    <span className="text-xs text-slate-500">Dropbox API v2</span>
+                    <span className="text-xs text-slate-500">Not connected · AppFolder</span>
                   )}
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
@@ -2073,19 +2148,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     >
                       {connectingStorage === 'dropbox'
                         ? 'Connecting...'
-                        : externalTokenStore.getDropboxToken()
+                        : workspace?.storageConnected &&
+                            activeStorageProvider === 'dropbox' &&
+                            externalTokenStore.getDropboxToken()
                           ? 'Sync Dropbox Now'
                           : 'Connect Dropbox'}
                     </button>
-                    {externalTokenStore.getDropboxToken() && (
-                      <button
-                        type="button"
-                        onClick={() => void handleStorageAction('dropbox', 'disconnect')}
-                        className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Disconnect
-                      </button>
-                    )}
+                    {workspace?.storageConnected &&
+                      activeStorageProvider === 'dropbox' &&
+                      externalTokenStore.getDropboxToken() && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStorageAction('dropbox', 'disconnect')}
+                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Disconnect
+                        </button>
+                      )}
                   </div>
                 )}
               </div>
@@ -2102,7 +2181,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span className="text-sm font-semibold text-slate-900">
                     Local / Desktop Synced Folder
                   </span>
-                  <span className="text-xs text-slate-500">iCloud · Proton · Zoho</span>
+                  {workspace?.storageConnected &&
+                  activeStorageProvider === 'local-folder' &&
+                  isByosProviderConnected('local-folder') ? (
+                    <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Connected</span>
+                    </span>
+                  ) : (
+                    <span className="text-xs text-slate-500">Not connected · iCloud/Proton</span>
+                  )}
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Pick any local folder synced by iCloud Drive, Proton Drive, or Zoho WorkDrive.
@@ -2118,6 +2206,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     >
                       Choose Local Synced Folder
                     </button>
+                    {workspace?.storageConnected &&
+                      activeStorageProvider === 'local-folder' &&
+                      isByosProviderConnected('local-folder') && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStorageAction('local-folder', 'disconnect')}
+                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Disconnect
+                        </button>
+                      )}
                     {!workspaceLocked && (
                       <button
                         type="button"
@@ -2680,7 +2779,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="button"
                         disabled={workspaceLocked}
                         data-testid="connect-gmail-btn"
-                        onClick={() => void handleStorageAction('google-drive', 'connect')}
+                        onClick={() => void handleGmailEmailAction('connect')}
                         className="h-8 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         {googleInfo.connected ? 'Reconnect Google' : 'Connect with Google'}
@@ -2688,7 +2787,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       {googleInfo.connected && (
                         <button
                           type="button"
-                          onClick={() => void handleStorageAction('google-drive', 'disconnect')}
+                          onClick={() => void handleGmailEmailAction('disconnect')}
                           className="h-8 px-3 bg-white border border-red-200 text-red-700 hover:bg-red-50 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Disconnect

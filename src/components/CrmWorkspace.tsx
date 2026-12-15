@@ -1,5 +1,6 @@
-import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Lock } from 'lucide-react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Lock, Megaphone, X } from 'lucide-react';
+import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AuthViewMode,
   buildAuthUrl,
@@ -8,6 +9,7 @@ import {
   isDirectDemoLocation,
   parseAuthRouteFromLocation,
 } from '../lib/authRouting';
+import { db, isFirebaseConfigured } from '../lib/firebase';
 import { BackgroundJobsTray } from './BackgroundJobsTray';
 import { DashboardView } from './DashboardView';
 import { LiveCallDock } from './LiveCallDock';
@@ -79,6 +81,9 @@ const ReportsView = lazyWithRetry(() =>
 const PricingBillingView = lazyWithRetry(() =>
   import('./PricingBillingView').then((m) => ({ default: m.PricingBillingView }))
 );
+const FeedbackView = lazyWithRetry(() =>
+  import('./FeedbackView').then((m) => ({ default: m.FeedbackView }))
+);
 const SettingsView = lazyWithRetry(() =>
   import('./SettingsView').then((m) => ({ default: m.SettingsView }))
 );
@@ -145,6 +150,7 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'quotes',
   'activities',
   'billing',
+  'feedback',
   'settings',
 ];
 
@@ -160,6 +166,7 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'files',
   'reports',
   'billing',
+  'feedback',
   'settings',
 ]);
 
@@ -270,15 +277,37 @@ export function CrmWorkspace() {
   const driveConfirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [billingSuccessBanner, setBillingSuccessBanner] = useState(false);
-  const [systemAnnouncements, setSystemAnnouncements] = useState<
+  const [apiAnnouncements, setApiAnnouncements] = useState<
     Array<{
       id: string;
       title: string;
       message: string;
       severity: 'info' | 'warning';
-      dismissed?: boolean;
+      updatedAt: string;
     }>
   >([]);
+  const [firestoreAnnouncements, setFirestoreAnnouncements] = useState<
+    Array<{
+      id: string;
+      title: string;
+      message: string;
+      severity: 'info' | 'warning';
+      updatedAt: string;
+    }>
+  >([]);
+  const [dismissedAnnouncementVersions, setDismissedAnnouncementVersions] = useState<
+    Record<string, string>
+  >(() => {
+    if (typeof window === 'undefined') return {};
+    try {
+      const raw = window.localStorage.getItem('veylo_dismissed_announcements_v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
 
   useEffect(() => {
     if (!user) {
@@ -307,26 +336,128 @@ export function CrmWorkspace() {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/system/announcements')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { announcements?: Array<{ id: string; title: string; message: string; severity: 'info' | 'warning' }> } | null) => {
-        if (!active || !data || !Array.isArray(data.announcements)) return;
-        setSystemAnnouncements(
-          data.announcements.map((a) => ({
-            id: String(a.id),
-            title: String(a.title || ''),
-            message: String(a.message || ''),
-            severity: a.severity === 'warning' ? 'warning' : 'info',
-            dismissed: false,
-          }))
-        );
-      })
-      .catch(() => {
-        // Non-fatal: system announcement banner is optional
-      });
+    const loadFromApi = () => {
+      fetch('/api/system/announcements')
+        .then((res) => (res.ok ? res.json() : null))
+        .then(
+          (
+            data: {
+              announcements?: Array<{
+                id: string;
+                title: string;
+                message: string;
+                severity: 'info' | 'warning';
+                updatedAt?: string;
+              }>;
+            } | null
+          ) => {
+            if (!active || !data || !Array.isArray(data.announcements)) return;
+            setApiAnnouncements(
+              data.announcements.map((a) => ({
+                id: String(a.id),
+                title: String(a.title || ''),
+                message: String(a.message || ''),
+                severity: a.severity === 'warning' ? 'warning' : 'info',
+                updatedAt: String(a.updatedAt || `${a.title}:${a.message}`),
+              }))
+            );
+          }
+        )
+        .catch(() => {
+          // Non-fatal: system announcement banner is optional
+        });
+    };
+
+    loadFromApi();
+    const handleFocus = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        loadFromApi();
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleFocus);
     return () => {
       active = false;
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleFocus);
     };
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured || !user || needsEmailVerification || demoEntryActive) {
+      setFirestoreAnnouncements([]);
+      return;
+    }
+    const q = query(
+      collection(db, 'system_announcements'),
+      where('active', '==', true),
+      limit(10)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const items = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() || {};
+            const rawUpdated = d.updatedAt || d.createdAt;
+            const updatedIso =
+              rawUpdated && typeof (rawUpdated as { toDate?: () => Date }).toDate === 'function'
+                ? (rawUpdated as { toDate: () => Date }).toDate().toISOString()
+                : typeof rawUpdated === 'string' && rawUpdated
+                  ? rawUpdated
+                  : `${d.title || ''}:${d.message || ''}`;
+            return {
+              id: docSnap.id,
+              title: String(d.title || ''),
+              message: String(d.message || ''),
+              severity: d.severity === 'warning' ? ('warning' as const) : ('info' as const),
+              updatedAt: updatedIso,
+            };
+          })
+          .filter((a) => a.title && a.message);
+        setFirestoreAnnouncements(items);
+      },
+      () => {
+        // Non-fatal fallback to API announcements
+      }
+    );
+    return () => unsub();
+  }, [user, needsEmailVerification, demoEntryActive]);
+
+  const visibleAnnouncements = useMemo(() => {
+    const merged = new Map<
+      string,
+      {
+        id: string;
+        title: string;
+        message: string;
+        severity: 'info' | 'warning';
+        updatedAt: string;
+      }
+    >();
+    for (const item of apiAnnouncements) {
+      merged.set(item.id, item);
+    }
+    for (const item of firestoreAnnouncements) {
+      merged.set(item.id, item);
+    }
+    return Array.from(merged.values()).filter(
+      (ann) => dismissedAnnouncementVersions[ann.id] !== ann.updatedAt
+    );
+  }, [apiAnnouncements, firestoreAnnouncements, dismissedAnnouncementVersions]);
+
+  const handleDismissAnnouncement = useCallback((id: string, updatedAt: string) => {
+    setDismissedAnnouncementVersions((prev) => {
+      const next = { ...prev, [id]: updatedAt };
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('veylo_dismissed_announcements_v1', JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+      return next;
+    });
   }, []);
 
   const openAuthPortal = useCallback((mode: AuthViewMode = 'login') => {
@@ -413,7 +544,13 @@ export function CrmWorkspace() {
       }
       const requested = parseSectionFromLocation();
       if (!requested) return;
-      if (isPassLocked && requested !== 'billing' && requested !== 'settings' && requested !== 'dashboard') {
+      if (
+        isPassLocked &&
+        requested !== 'billing' &&
+        requested !== 'settings' &&
+        requested !== 'dashboard' &&
+        requested !== 'feedback'
+      ) {
         setActiveSection('billing');
         const params = new URLSearchParams(window.location.search);
         params.set('section', 'billing');
@@ -469,7 +606,11 @@ export function CrmWorkspace() {
     setQuoteDealIdToCreate(null);
     setUpgradeModalOpen(false);
 
-    if (activeSection !== 'billing' && activeSection !== 'settings' && activeSection !== 'dashboard') {
+    if (
+      activeSection !== 'billing' && activeSection !== 'settings' &&
+      activeSection !== 'dashboard' &&
+      activeSection !== 'feedback'
+    ) {
       setActiveSection('billing');
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
@@ -624,7 +765,13 @@ export function CrmWorkspace() {
 
   const handleSelectSection = useCallback(
     (next: NavSection) => {
-      if (isPassLocked && next !== 'billing' && next !== 'settings' && next !== 'dashboard') {
+      if (
+        isPassLocked &&
+        next !== 'billing' &&
+        next !== 'settings' &&
+        next !== 'dashboard' &&
+        next !== 'feedback'
+      ) {
         setActiveSection('billing');
         return;
       }
@@ -636,9 +783,11 @@ export function CrmWorkspace() {
   const effectiveSection: NavSection = isPassLocked
     ? activeSection === 'settings'
       ? 'settings'
-      : activeSection === 'dashboard'
-        ? 'dashboard'
-        : 'billing'
+      : activeSection === 'feedback'
+        ? 'feedback'
+        : activeSection === 'dashboard'
+          ? 'dashboard'
+          : 'billing'
     : interfaceMode === 'simple' && !SIMPLE_ALLOWED_SECTIONS.includes(activeSection)
       ? 'dashboard'
       : activeSection;
@@ -677,7 +826,9 @@ export function CrmWorkspace() {
       const cleanName = result.workspaceName.trim();
       await actions.updateWorkspace({
         ...(cleanName ? { name: cleanName } : {}),
-        ...(result.storageProvider ? { storageProvider: result.storageProvider } : {}),
+        ...(result.storageProvider
+          ? { storageProvider: result.storageProvider, storageConnected: false }
+          : {}),
         onboardingSetupCompleted: true,
       });
       setActiveSection(result.goToBilling ? 'billing' : 'dashboard');
@@ -689,7 +840,9 @@ export function CrmWorkspace() {
     async (partial?: { workspaceName?: string; storageProvider?: StorageProviderId }) => {
       await actions.updateWorkspace({
         ...(partial?.workspaceName ? { name: partial.workspaceName } : {}),
-        ...(partial?.storageProvider ? { storageProvider: partial.storageProvider } : {}),
+        ...(partial?.storageProvider
+          ? { storageProvider: partial.storageProvider, storageConnected: false }
+          : {}),
         onboardingSetupCompleted: true,
       });
       setActiveSection('dashboard');
@@ -884,7 +1037,8 @@ export function CrmWorkspace() {
           syncStatus={syncStatus}
           syncTarget={syncTarget}
           hasUnsyncedChanges={hasUnsyncedChanges}
-          storageProvider={activeStorageProvider}
+          storageProvider={workspace?.storageConnected ? activeStorageProvider : 'none'}
+          storageConnected={Boolean(workspace?.storageConnected)}
           onReconnectStorage={handleReconnectFromTopBar}
           billingSummary={billingSummary}
           isCompanyAdmin={isCompanyAdmin}
@@ -962,35 +1116,60 @@ export function CrmWorkspace() {
           </div>
         )}
 
-        {systemAnnouncements
-          .filter((ann) => !ann.dismissed)
-          .map((ann) => (
+        {visibleAnnouncements.map((ann) => {
+          const isWarning = ann.severity === 'warning';
+          return (
             <div
               key={ann.id}
+              role="status"
               data-testid={`system-announcement-${ann.id}`}
-              className={`mx-4 lg:mx-6 mt-4 p-3 border rounded-lg text-xs flex items-center justify-between gap-3 ${
-                ann.severity === 'warning'
-                  ? 'bg-amber-50 border-amber-200 text-amber-900'
-                  : 'bg-blue-50 border-blue-200 text-blue-900'
+              className={`mx-4 lg:mx-6 mt-4 px-4 py-3 border rounded-xl text-xs flex items-center justify-between gap-3 shadow-xs ${
+                isWarning
+                  ? 'bg-amber-50 border-amber-300 text-amber-950'
+                  : 'bg-slate-900 border-slate-800 text-white'
               }`}
             >
-              <div className="min-w-0">
-                <strong className="font-semibold">{ann.title}:</strong>{' '}
-                <span>{ann.message}</span>
+              <div className="flex items-start sm:items-center gap-3 min-w-0">
+                <span
+                  className={`w-7 h-7 rounded-lg inline-flex items-center justify-center shrink-0 ${
+                    isWarning
+                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                      : 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
+                  }`}
+                >
+                  {isWarning ? (
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  ) : (
+                    <Megaphone className="w-3.5 h-3.5" />
+                  )}
+                </span>
+                <div className="min-w-0">
+                  <p className="font-semibold text-xs leading-snug">{ann.title}</p>
+                  <p
+                    className={`text-xs mt-0.5 leading-relaxed ${
+                      isWarning ? 'text-amber-900' : 'text-slate-200'
+                    }`}
+                  >
+                    {ann.message}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() =>
-                  setSystemAnnouncements((prev) =>
-                    prev.map((item) => (item.id === ann.id ? { ...item, dismissed: true } : item))
-                  )
-                }
-                className="font-semibold underline shrink-0 cursor-pointer"
+                aria-label={`Dismiss announcement ${ann.title}`}
+                onClick={() => handleDismissAnnouncement(ann.id, ann.updatedAt)}
+                className={`px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                  isWarning
+                    ? 'bg-amber-100 hover:bg-amber-200 text-amber-950'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700'
+                }`}
               >
-                Dismiss
+                <X className="w-3.5 h-3.5" />
+                <span>Dismiss</span>
               </button>
             </div>
-          ))}
+          );
+        })}
 
         {backupToast && (
           <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800 flex items-center justify-between gap-2">
@@ -1024,6 +1203,18 @@ export function CrmWorkspace() {
                   onOpenSettingsTab={handleOpenSettingsTab}
                   onStartCheckout={actions.startDodoCheckout}
                   onRequestRefund={actions.requestSelfServeRefund}
+                />
+              )}
+
+              {effectiveSection === 'feedback' && (
+                <FeedbackView
+                  user={user}
+                  workspace={workspace}
+                  displayName={userName}
+                  isDemoMode={demoEntryActive}
+                  onRequireAuth={() => requireAuthForDemo('submit feedback')}
+                  onNavigateBilling={() => setActiveSection('billing')}
+                  onRefreshWorkspaceBilling={actions.refreshWorkspaceBilling}
                 />
               )}
 
@@ -1124,6 +1315,7 @@ export function CrmWorkspace() {
 
               {effectiveSection !== 'billing' &&
                 effectiveSection !== 'settings' &&
+                effectiveSection !== 'feedback' &&
                 !isPassLocked && (
                   <>
                     {effectiveSection === 'pipeline' && (

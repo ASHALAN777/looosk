@@ -76,6 +76,8 @@ function createInMemoryDirectoryService(): {
       activeStaffCount: 1,
       pendingInvitesCount: 0,
       remainingInviteSlots: 2,
+      storageProvider: 'none',
+      storageConnected: false,
     },
     {
       uid: 'auth_only_1',
@@ -105,6 +107,8 @@ function createInMemoryDirectoryService(): {
       activeStaffCount: 0,
       pendingInvitesCount: 0,
       remainingInviteSlots: 0,
+      storageProvider: 'none',
+      storageConnected: false,
     },
   ];
   const actionsExecuted: Array<{ workspaceId: string; action: string; actorUid: string }> = [];

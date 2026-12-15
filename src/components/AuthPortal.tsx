@@ -16,6 +16,7 @@ import heroImg from '../assets/images/crm_login_hero_1794328076182.jpg';
 import { CrmActions } from '../hooks/useCrmData';
 import type { AuthViewMode } from '../lib/authRouting';
 import { isFirebaseConfigured } from '../lib/firebase';
+import { BrandLogo } from './BrandLogo';
 
 export type { AuthViewMode };
 
@@ -316,10 +317,12 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           className="absolute inset-0 w-full h-full object-cover opacity-20"
         />
         <div className="relative z-10 flex items-center justify-between gap-4">
-          <div>
-            <p className="text-lg font-bold tracking-tight font-display">Veylo CRM</p>
-            <p className="text-xs text-slate-400">Dual-Mode Revenue Workspace</p>
-          </div>
+          <BrandLogo
+            theme="dark"
+            size="lg"
+            wordmarkText="Veylo"
+            subtitle="Dual-Mode Revenue CRM"
+          />
           <button
             type="button"
             data-testid="auth-try-live-demo"
@@ -373,7 +376,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       <div className="flex-1 min-w-0 flex flex-col justify-center px-5 py-5 sm:px-8 lg:px-12 lg:py-6 bg-slate-50">
         <div className="w-full max-w-md mx-auto">
           <div className="flex items-center justify-between gap-3 mb-4 lg:hidden">
-            <span className="text-base font-bold text-slate-900 font-display">Veylo CRM</span>
+            <BrandLogo theme="light" size="md" wordmarkText="Veylo" />
             <button
               type="button"
               data-testid="auth-try-live-demo-mobile"

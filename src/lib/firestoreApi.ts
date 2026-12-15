@@ -6,6 +6,7 @@ import { isValidIsoCurrencyCode } from '../utils/currency.ts';
 export interface VerifiedCaller {
   uid: string;
   email: string;
+  displayName?: string;
   emailVerified: boolean;
   admin?: boolean;
   role?: 'master_admin' | 'admin_staff' | 'company_admin' | 'company_staff';
@@ -130,7 +131,7 @@ const AUTOMATION_ACTIONS = new Set([
 const BOOKING_PROVIDERS = new Set(['calcom', 'google_calendar', 'calendly', 'custom']);
 const TEAM_ROLES = new Set(['Owner', 'Manager', 'Sales Rep']);
 const SYSTEM_TEAM_ROLES = new Set(['company_admin', 'company_staff']);
-const STORAGE_PROVIDERS = new Set(['google-drive', 'onedrive', 'dropbox', 'local-folder']);
+const STORAGE_PROVIDERS = new Set(['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder']);
 const STAFF_VISIBILITY_MODES = new Set(['all', 'assigned']);
 const WORKSPACE_PLANS = new Set(['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom']);
 const WORKSPACE_LICENSE_STATUSES = new Set([
@@ -318,6 +319,7 @@ export function validateEntityPayload(
       'onboardingSetupCompleted',
       'teamSizeBand',
       'storageProvider',
+      'storageConnected',
       'staffVisibilityMode',
       'suspended',
       'plan',
@@ -456,6 +458,9 @@ export function validateEntityPayload(
     }
     if ('storageProvider' in payload && !STORAGE_PROVIDERS.has(String(payload.storageProvider))) {
       return { valid: false, status: 400, error: 'Invalid storageProvider enum.' };
+    }
+    if ('storageConnected' in payload && typeof payload.storageConnected !== 'boolean') {
+      return { valid: false, status: 400, error: 'storageConnected must be a boolean.' };
     }
     if (
       'staffVisibilityMode' in payload &&
@@ -1321,6 +1326,7 @@ export async function verifyFirebaseIdTokenViaIdentityToolkit(idToken: string): 
       users?: Array<{
         localId?: string;
         email?: string;
+        displayName?: string;
         emailVerified?: boolean;
         customAttributes?: string;
       }>;
@@ -1345,6 +1351,9 @@ export async function verifyFirebaseIdTokenViaIdentityToolkit(idToken: string): 
     return {
       uid: user.localId,
       email: user.email,
+      ...(typeof user.displayName === 'string' && user.displayName.trim()
+        ? { displayName: user.displayName.trim() }
+        : {}),
       emailVerified: Boolean(user.emailVerified),
       admin: claims.admin === true,
       role: claims.admin === true ? 'master_admin' : claimRole,
@@ -1636,7 +1645,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       const isInitialOnboarding =
         bodyObj.onboardingSetupCompleted === true &&
         Object.keys(bodyObj).every((k) =>
-          ['name', 'storageProvider', 'onboardingSetupCompleted', 'seeded', 'updatedAt'].includes(k)
+          ['name', 'storageProvider', 'storageConnected', 'onboardingSetupCompleted', 'seeded', 'updatedAt'].includes(k)
         );
       const isClearingSeededFileLinksOnly =
         Array.isArray(bodyObj.fileLinks) &&

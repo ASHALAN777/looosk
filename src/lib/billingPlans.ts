@@ -24,12 +24,21 @@ export interface PlanConfig {
   id: BillingTierId;
   name: string;
   price: string;
+  monthlyEquiv?: string;
   billingLabel: string;
   seats: number;
   durationDays: number;
   popular?: boolean;
   dodoProductId: string;
   description: string;
+}
+
+function formatMonthlyEquiv(priceRaw: string, durationDays: number): string | undefined {
+  if (durationDays < 180) return undefined;
+  const priceNum = Number(priceRaw);
+  if (!Number.isFinite(priceNum) || priceNum <= 0) return undefined;
+  const months = Math.max(1, Math.round(durationDays / 30.4167));
+  return `$${(priceNum / months).toFixed(2)}/mo`;
 }
 
 export interface ExtraSeatsAddonConfig {
@@ -102,6 +111,10 @@ export function getClientPlanCatalog(envOverride?: EnvRecord): {
       id: 'starter',
       name: readPricingEnvRaw(['VITE_PLAN_STARTER_NAME'], envOverride) || 'Starter Pass',
       price: pricing.plans.starter1y,
+      monthlyEquiv: formatMonthlyEquiv(
+        pricing.plans.starter1y,
+        readPositiveIntEnv(['DODO_DAYS_STARTER'], 365, envOverride)
+      ),
       billingLabel:
         readPricingEnvRaw(['VITE_PLAN_STARTER_BILLING'], envOverride) || '1 Year',
       seats: readPositiveIntEnv(['VITE_PLAN_STARTER_SEATS'], 3, envOverride),
@@ -113,6 +126,10 @@ export function getClientPlanCatalog(envOverride?: EnvRecord): {
       id: 'team',
       name: readPricingEnvRaw(['VITE_PLAN_TEAM_NAME'], envOverride) || 'Small Team Pass',
       price: pricing.plans.team2y,
+      monthlyEquiv: formatMonthlyEquiv(
+        pricing.plans.team2y,
+        readPositiveIntEnv(['DODO_DAYS_TEAM'], 730, envOverride)
+      ),
       billingLabel:
         readPricingEnvRaw(['VITE_PLAN_TEAM_BILLING'], envOverride) || '2 Years',
       seats: readPositiveIntEnv(['VITE_PLAN_TEAM_SEATS'], 10, envOverride),
@@ -127,10 +144,16 @@ export function getClientPlanCatalog(envOverride?: EnvRecord): {
         readPricingEnvRaw(['VITE_PLAN_GROWTH_NAME'], envOverride) ||
         'Growing Company Pass',
       price: pricing.plans.growing3y,
-      billingLabel:
-        readPricingEnvRaw(['VITE_PLAN_GROWTH_BILLING'], envOverride) || '3 Years',
+      monthlyEquiv: formatMonthlyEquiv(
+        pricing.plans.growing3y,
+        readPositiveIntEnv(['DODO_DAYS_GROWTH'], 730, envOverride)
+      ),
+      billingLabel: (() => {
+        const raw = readPricingEnvRaw(['VITE_PLAN_GROWTH_BILLING'], envOverride);
+        return raw === '3 Years' || raw === '4 Years' || !raw ? '2 Years' : raw;
+      })(),
       seats: readPositiveIntEnv(['VITE_PLAN_GROWTH_SEATS'], 30, envOverride),
-      durationDays: readPositiveIntEnv(['DODO_DAYS_GROWTH'], 1095, envOverride),
+      durationDays: readPositiveIntEnv(['DODO_DAYS_GROWTH'], 730, envOverride),
       dodoProductId: readPricingEnvRaw(['DODO_PRODUCT_GROWTH'], envOverride),
       description: 'Department-scale visibility controls, automations, and analytics.',
     },
@@ -140,12 +163,18 @@ export function getClientPlanCatalog(envOverride?: EnvRecord): {
         readPricingEnvRaw(['VITE_PLAN_ENTERPRISE_NAME'], envOverride) ||
         'Enterprise Pass',
       price: pricing.plans.enterprise4y,
-      billingLabel:
-        readPricingEnvRaw(['VITE_PLAN_ENTERPRISE_BILLING'], envOverride) || '4 Years',
+      monthlyEquiv: formatMonthlyEquiv(
+        pricing.plans.enterprise4y,
+        readPositiveIntEnv(['DODO_DAYS_ENTERPRISE'], 730, envOverride)
+      ),
+      billingLabel: (() => {
+        const raw = readPricingEnvRaw(['VITE_PLAN_ENTERPRISE_BILLING'], envOverride);
+        return raw === '3 Years' || raw === '4 Years' || !raw ? '2 Years' : raw;
+      })(),
       seats: readPositiveIntEnv(['VITE_PLAN_ENTERPRISE_SEATS'], 100, envOverride),
-      durationDays: readPositiveIntEnv(['DODO_DAYS_ENTERPRISE'], 1460, envOverride),
+      durationDays: readPositiveIntEnv(['DODO_DAYS_ENTERPRISE'], 730, envOverride),
       dodoProductId: readPricingEnvRaw(['DODO_PRODUCT_ENTERPRISE'], envOverride),
-      description: 'High-volume multi-team workspace with 4-year capacity lock.',
+      description: 'High-volume multi-team workspace with 2-year capacity lock.',
     },
   ];
 
@@ -608,7 +637,7 @@ export function computeWorkspaceBillingSummary(
   const safeActiveStaff = Math.max(0, Math.floor(activeStaffCount));
   const safePendingInvites = Math.max(0, Math.floor(pendingInvitesCount));
 
-  // Strictly Multi-Year Passes (1–4 Year tiers, never 30-Day Pass) within 14 days of activatedAt
+  // Strictly Multi-Year Passes (1–2 Year tiers, never 30-Day Pass) within 14 days of activatedAt
   const refundDeadline =
     isPlanActive && isMultiYearPass && activatedAt
       ? new Date(activatedAt.getTime() + SELF_SERVE_REFUND_WINDOW_MS)

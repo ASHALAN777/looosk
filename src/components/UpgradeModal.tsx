@@ -343,11 +343,20 @@ export function UpgradeModal({
                         </div>
 
                         <div>
-                          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                            ${plan.price}
+                          <div className="flex items-baseline gap-1.5">
+                            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
+                              ${plan.price}
+                            </span>
+                            {plan.monthlyEquiv && (
+                              <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                                ({plan.monthlyEquiv})
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] font-medium text-slate-500 mt-0.5">
-                            {plan.billingLabel}
+                            {plan.id === 'growth' || plan.id === 'enterprise' || plan.billingLabel === '3 Years' || plan.billingLabel === '4 Years'
+                              ? '2 Years'
+                              : plan.billingLabel}
                           </p>
                           <p className="text-xs font-semibold text-slate-800 mt-2 font-mono tabular-nums">
                             You + {plan.seats} Staff Invites
@@ -366,7 +375,9 @@ export function UpgradeModal({
                           <li className="flex items-center gap-2">
                             <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                             <span>
-                              {plan.billingLabel} access ({plan.durationDays} days, no auto-renew)
+                              {plan.id === 'growth' || plan.id === 'enterprise' || plan.billingLabel === '3 Years' || plan.billingLabel === '4 Years'
+                                ? '2 Years'
+                                : plan.billingLabel} access ({plan.durationDays} days, no auto-renew)
                             </span>
                           </li>
                           <li className="flex items-center gap-2">
@@ -450,7 +461,9 @@ export function UpgradeModal({
                   </h3>
                   <p className="text-xs text-slate-600 mt-0.5">
                     Selected plan: <strong>{selectedPlan.name}</strong> (${selectedPlan.price} ·{' '}
-                    {selectedPlan.billingLabel} · You + {selectedPlan.seats} staff invites).
+                    {selectedPlan.id === 'growth' || selectedPlan.id === 'enterprise' || selectedPlan.billingLabel === '3 Years' || selectedPlan.billingLabel === '4 Years'
+                      ? '2 Years'
+                      : selectedPlan.billingLabel} · You + {selectedPlan.seats} staff invites).
                   </p>
                 </div>
                 <button

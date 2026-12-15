@@ -92,6 +92,7 @@ import {
   BillingPersistenceStore,
   createFirebaseBillingStore,
   DodoWebhookPayload,
+  getAdminFirestore,
   getWorkspaceAccessStatus,
   purgeWorkspaceSeededRecords,
   resolveDodoBaseUrl,
@@ -115,6 +116,12 @@ import {
   createFirebaseMasterDirectoryService,
   MasterAdminDirectoryService,
 } from './src/lib/masterAdminUsers.ts';
+import { computeMasterRevenueAnalytics } from './src/lib/masterRevenue.ts';
+import {
+  createFeedbackService,
+  FeedbackService,
+  MAX_FEEDBACK_SCREENSHOT_BYTES,
+} from './src/lib/feedbackService.ts';
 import {
   BASELINE_UNITS_PER_USD,
   getCurrencyMinorUnits,
@@ -232,6 +239,7 @@ export interface CreateAppOptions {
   ) => Promise<{ id: string; queued: true; spamFiltered?: boolean }>;
   publicFormFetcher?: (workspaceId: string, formId: string) => Promise<PublicFormFetchResult>;
   outboundWebhookFetch?: typeof fetch;
+  feedbackService?: FeedbackService;
 }
 
 const aiRoutingSchema = z
@@ -380,6 +388,7 @@ const dodoCheckoutSchema = z
       .trim()
       .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid workspaceId format.'),
     tier: z.enum(['starter', 'team', 'growth', 'enterprise', 'custom']).optional(),
+    planTier: z.enum(['starter', 'team', 'growth', 'enterprise', 'custom']).optional(),
     addonType: z.enum(['plan', 'extra_seats']).optional(),
     extraSeats: z.number().int().min(0).max(MAX_EXTRA_SEATS).optional(),
     extraSeatPackCount: z
@@ -443,6 +452,32 @@ const transferOwnershipSchema = z
       .string()
       .trim()
       .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid target member ID.'),
+  })
+  .strict();
+
+const MAX_FEEDBACK_SCREENSHOT_DATA_URL_CHARS = Math.ceil((MAX_FEEDBACK_SCREENSHOT_BYTES * 4) / 3) + 128;
+
+const feedbackCreateSchema = z
+  .object({
+    workspaceId: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid workspaceId format.')
+      .optional(),
+    module: z.string().trim().min(2, 'Please select where the issue happened.').max(120),
+    description: z
+      .string()
+      .trim()
+      .min(10, 'Please describe the issue in at least 10 characters.')
+      .max(4000),
+    screenshotDataUrl: z.string().max(MAX_FEEDBACK_SCREENSHOT_DATA_URL_CHARS).nullable().optional(),
+  })
+  .strict();
+
+const masterFeedbackActionSchema = z
+  .object({
+    action: z.enum(['reply', 'close', 'verify_and_gift_30d']),
+    adminReply: z.string().trim().max(2000).optional(),
   })
   .strict();
 
@@ -2484,6 +2519,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   const masterDirectoryService: MasterAdminDirectoryService =
     options.masterDirectoryService ?? createFirebaseMasterDirectoryService();
+  const feedbackService: FeedbackService =
+    options.feedbackService ??
+    createFeedbackService({
+      useFirestore: !isTestRuntime && process.env.NODE_ENV !== 'test',
+    });
 
   const resolveMasterBearerCaller = async (
     req: express.Request
@@ -2497,7 +2537,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     return {
       uid: caller.uid,
-      email: caller.email || 'master@kestrel-crm.local',
+      email: caller.email || 'master@veylo-crm.local',
     };
   };
 
@@ -2679,7 +2719,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     options.announcementsStorePath === undefined
       ? isTestRuntime
         ? null
-        : path.join(os.tmpdir(), 'kestrel-system-announcements.json')
+        : path.join(os.tmpdir(), 'veylo-system-announcements.json')
       : options.announcementsStorePath;
   const useRedisForAnnouncements =
     redisPool.isConfigured() && (Boolean(options.redisPool) || !isTestRuntime);
@@ -2731,9 +2771,68 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const activeAnnouncementsStore: SystemAnnouncementBanner[] = await loadPersistedAnnouncements();
 
-  app.get('/api/system/announcements', (_req, res) => {
+  const loadFirestoreActiveAnnouncements = async (): Promise<SystemAnnouncementBanner[]> => {
+    if (isTestRuntime || process.env.NODE_ENV === 'test') return [];
+    try {
+      const db = getAdminFirestore();
+      const snap = await db
+        .collection('system_announcements')
+        .where('active', '==', true)
+        .limit(10)
+        .get();
+      return snap.docs
+        .map((docSnap) => {
+          const d = docSnap.data() || {};
+          const rawUpdated = d.updatedAt || d.createdAt;
+          const updatedIso =
+            rawUpdated && typeof (rawUpdated as { toDate?: () => Date }).toDate === 'function'
+              ? (rawUpdated as { toDate: () => Date }).toDate().toISOString()
+              : typeof rawUpdated === 'string' && rawUpdated
+                ? rawUpdated
+                : new Date(0).toISOString();
+          return {
+            id: docSnap.id,
+            title: sanitizeExternalText(typeof d.title === 'string' ? d.title : '', 160),
+            message: sanitizeExternalText(typeof d.message === 'string' ? d.message : '', 2000),
+            severity: d.severity === 'warning' ? ('warning' as const) : ('info' as const),
+            active: Boolean(d.active),
+            updatedAt: updatedIso,
+          } satisfies SystemAnnouncementBanner;
+        })
+        .filter((a) => a.title && a.message && a.active);
+    } catch {
+      return [];
+    }
+  };
+
+  app.get('/api/system/announcements', async (_req, res) => {
+    const mergedById = new Map<string, SystemAnnouncementBanner>();
+    const fsItems = await loadFirestoreActiveAnnouncements();
+    for (const item of fsItems) {
+      mergedById.set(item.id, item);
+    }
+    for (const item of activeAnnouncementsStore) {
+      const existing = mergedById.get(item.id);
+      if (!existing) {
+        if (item.active) mergedById.set(item.id, item);
+      } else {
+        const storeTime = new Date(item.updatedAt).getTime() || 0;
+        const fsTime = new Date(existing.updatedAt).getTime() || 0;
+        if (storeTime >= fsTime) {
+          if (item.active) {
+            mergedById.set(item.id, item);
+          } else {
+            mergedById.delete(item.id);
+          }
+        }
+      }
+    }
+    const list = Array.from(mergedById.values())
+      .filter((a) => a.active)
+      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+      .slice(0, 5);
     res.json({
-      announcements: activeAnnouncementsStore.filter((a) => a.active).slice(0, 5),
+      announcements: list,
     });
   });
 
@@ -2827,17 +2926,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     let durationDays = 0;
 
     if (addonType === 'extra_seats') {
+      const requestedTier = parsed.data.tier ?? parsed.data.planTier;
       const cycle: ExtraSeatBillingCycle =
         normalizeSeatBillingCycle(parsed.data.billingCycle) ??
         resolvePlanSeatBillingCycle({
-          id: verifiedWorkspace?.plan ?? parsed.data.tier,
+          id: verifiedWorkspace?.plan ?? requestedTier,
           expiresAt: verifiedWorkspace?.licenseExpiresAt ?? null,
         });
       const legacyCfg = getServerExtraSeatsConfig(envMap);
       const packs = getPlanAwareExtraSeatPacks(cycle, envMap);
 
       resolvedTier =
-        parsed.data.tier ??
+        requestedTier ??
         (verifiedWorkspace?.plan && verifiedWorkspace.plan !== 'unactivated'
           ? verifiedWorkspace.plan
           : 'starter');
@@ -2876,7 +2976,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         productCart.push({ product_id: seatProductId, quantity: 1 });
       }
     } else {
-      const targetTier = parsed.data.tier;
+      const targetTier = parsed.data.tier ?? parsed.data.planTier;
       if (!targetTier) {
         res.status(400).json({ error: 'A valid plan tier is required.' });
         return;
@@ -2999,10 +3099,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
-      res.status(200).json({
-        checkoutUrl: dodoData.checkout_url,
-        sessionId: dodoData.session_id || null,
-      });
+      if (req.path === '/api/billing/create-checkout') {
+        res.status(200).json({
+          checkout_url: dodoData.checkout_url,
+          checkoutUrl: dodoData.checkout_url,
+          sessionId: dodoData.session_id || null,
+        });
+      } else {
+        res.status(200).json({
+          checkoutUrl: dodoData.checkout_url,
+          sessionId: dodoData.session_id || null,
+        });
+      }
     } catch (err) {
       console.warn(
         'Dodo checkout creation failed:',
@@ -3013,6 +3121,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   };
 
   app.post('/api/billing/dodo/checkout', checkoutRouteLimiter, handleDodoCheckout);
+  app.post('/api/billing/create-checkout', checkoutRouteLimiter, handleDodoCheckout);
   app.post('/api/checkout', checkoutRouteLimiter, handleDodoCheckout);
 
   // Public Contact / Sales Inquiry Route (Zod + Sanitization + Strict Rate Limiter)
@@ -3048,8 +3157,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   });
 
-  // 14-Day Self-Serve Instant Refund (strictly Multi-Year 1–4 Year passes only, verified company_admin)
-  app.post('/api/billing/dodo/refund', checkoutRouteLimiter, async (req, res) => {
+  // 14-Day Self-Serve Instant Refund (strictly Multi-Year 1–2 Year passes only, verified company_admin)
+  const handleDodoRefund: express.RequestHandler = async (req, res) => {
     const authHeader = req.headers.authorization || '';
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     if (!bearerMatch || !bearerMatch[1].trim()) {
@@ -3108,7 +3217,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       );
       res.status(502).json({ error: 'Payment gateway refund request failed.' });
     }
-  });
+  };
+
+  app.post('/api/billing/dodo/refund', checkoutRouteLimiter, handleDodoRefund);
+  app.post('/api/billing/refund', checkoutRouteLimiter, handleDodoRefund);
 
   // Atomic owner-excluded staff invite creation ((activeStaff + pendingInvites) < totalAllowedStaff)
   app.post('/api/invites/create', authInviteRouteLimiter, async (req, res) => {
@@ -3290,6 +3402,135 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  // User Feedback & Bug Bounty Submissions (isolated from user BYOS storage; accessible regardless of pass state)
+  app.get('/api/feedback', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: 'Verify your email address before submitting feedback.' });
+      return;
+    }
+    try {
+      const reports = await feedbackService.listUserReports(caller.uid);
+      res.json({ ok: true, reports });
+    } catch (err) {
+      console.error('Feedback list failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to load your feedback reports.' });
+    }
+  });
+
+  app.post('/api/feedback', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: 'Verify your email address before submitting feedback.' });
+      return;
+    }
+    const parsed = feedbackCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid bug report payload.',
+      });
+      return;
+    }
+
+    const requestedWsId = (parsed.data.workspaceId || caller.companyId || caller.uid).trim();
+    const isMember = await verifyWorkspaceMemberAccess(caller, requestedWsId, idToken);
+    if (!isMember) {
+      res.status(403).json({
+        error: 'Forbidden: you cannot submit a bug report for another organization workspace.',
+      });
+      return;
+    }
+
+    try {
+      const report = await feedbackService.submitReport({
+        userId: caller.uid,
+        userEmail: caller.email,
+        userDisplayName:
+          caller.displayName || caller.email.split('@')[0] || 'Veylo User',
+        workspaceId: requestedWsId,
+        module: parsed.data.module,
+        description: parsed.data.description,
+        screenshotDataUrl: parsed.data.screenshotDataUrl ?? null,
+      });
+      res.status(201).json({ ok: true, report });
+    } catch (err) {
+      if (err instanceof BillingHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.error('Feedback submit failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to submit bug report right now.' });
+    }
+  });
+
+  app.get('/api/feedback/screenshots/:reportId', async (req, res) => {
+    const reportId = String(req.params.reportId || '').trim();
+    if (!isValidFirestoreId(reportId)) {
+      res.status(400).json({ error: 'Invalid reportId.' });
+      return;
+    }
+
+    const sessionCookie = getMasterSessionCookie(req);
+    let requesterUid = sessionCookie?.twoFactorVerified ? sessionCookie.uid : '';
+    let isMaster = Boolean(sessionCookie?.twoFactorVerified && sessionCookie.role === 'master_admin');
+
+    if (!requesterUid) {
+      const authHeader = req.headers.authorization || '';
+      const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+      if (bearerMatch && bearerMatch[1].trim()) {
+        const caller = await masterTokenVerifier(bearerMatch[1].trim());
+        if (caller && caller.emailVerified) {
+          requesterUid = caller.uid;
+          isMaster = caller.admin === true;
+        }
+      }
+    }
+
+    if (!requesterUid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    try {
+      const file = await feedbackService.readScreenshot({
+        reportId,
+        requesterUid,
+        isMasterAdmin: isMaster,
+      });
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(file.buffer);
+    } catch (err) {
+      if (err instanceof BillingHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to read screenshot.' });
+    }
+  });
+
   app.use('/api/master', async (req, res, next) => {
     const authHeader = req.headers.authorization || '';
     const hasBearer = /^Bearer\s+(.+)$/i.test(authHeader);
@@ -3326,7 +3567,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     res.locals.masterOperatorRole = sessionCookie.role;
     res.locals.masterSession = sessionCookie;
-    res.locals.masterEmail = bearerCaller?.email || 'master@kestrel-crm.local';
+    res.locals.masterEmail = bearerCaller?.email || 'master@veylo-crm.local';
     next();
   });
 
@@ -3344,7 +3585,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.get('/api/master/users', async (_req, res) => {
     try {
       const directory = await masterDirectoryService.listUsers();
-      res.json({ ok: true, ...directory });
+      const revenue =
+        directory.revenue ??
+        computeMasterRevenueAnalytics({
+          payments: [],
+          signupDates: directory.users.map((u) => u.createdAt),
+        });
+      res.json({ ok: true, ...directory, revenue });
     } catch (err) {
       if (err instanceof BillingHttpError) {
         res.status(err.status).json({ error: err.message });
@@ -3355,6 +3602,29 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: 'Unable to load Master Admin user directory.' });
+    }
+  });
+
+  app.get('/api/master/revenue', async (_req, res) => {
+    try {
+      const directory = await masterDirectoryService.listUsers();
+      const revenue =
+        directory.revenue ??
+        computeMasterRevenueAnalytics({
+          payments: [],
+          signupDates: directory.users.map((u) => u.createdAt),
+        });
+      res.json({ ok: true, revenue });
+    } catch (err) {
+      if (err instanceof BillingHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.error(
+        'Master Admin revenue analytics failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to load Master Admin revenue analytics.' });
     }
   });
 
@@ -3390,7 +3660,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const result = await masterDirectoryService.executePlanAction({
         workspaceId,
         actorUid: session.uid,
-        actorEmail: String(res.locals.masterEmail || 'master@kestrel-crm.local'),
+        actorEmail: String(res.locals.masterEmail || 'master@veylo-crm.local'),
         actorName: 'Master Admin',
         payload: {
           action: parsed.data.action,
@@ -3440,6 +3710,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       if (activeAnnouncementsStore.length > 20) activeAnnouncementsStore.pop();
     }
     await persistAnnouncements(activeAnnouncementsStore);
+    if (!isTestRuntime && process.env.NODE_ENV !== 'test') {
+      try {
+        const db = getAdminFirestore();
+        await db.collection('system_announcements').doc(id).set(
+          {
+            title: cleanItem.title,
+            message: cleanItem.message,
+            severity: cleanItem.severity,
+            active: cleanItem.active,
+            updatedAt: cleanItem.updatedAt,
+          },
+          { merge: true }
+        );
+      } catch {
+        // Non-fatal when Admin credentials absent
+      }
+    }
     res.status(201).json({ ok: true, announcement: cleanItem });
   });
 
@@ -3459,6 +3746,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (idx >= 0) {
       activeAnnouncementsStore.splice(idx, 1);
       await persistAnnouncements(activeAnnouncementsStore);
+    }
+    if (!isTestRuntime && process.env.NODE_ENV !== 'test') {
+      try {
+        const db = getAdminFirestore();
+        await db.collection('system_announcements').doc(targetId).delete();
+      } catch {
+        // Non-fatal
+      }
     }
     res.json({ ok: true });
   });
@@ -3480,7 +3775,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const summary = await purgeSeededFn({
         workspaceId,
         actorUid: session?.uid || 'master_admin',
-        actorEmail: String(res.locals.masterEmail || 'master@kestrel-crm.local'),
+        actorEmail: String(res.locals.masterEmail || 'master@veylo-crm.local'),
         actorName: 'Master Admin',
       });
       res.json({ ok: true, ...summary });
@@ -3494,6 +3789,57 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: 'Unable to purge seeded workspace data.' });
+    }
+  });
+
+  app.get('/api/master/feedback', async (_req, res) => {
+    try {
+      const data = await feedbackService.listAllReports();
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      console.error(
+        'Master Admin feedback list failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to load customer feedback reports.' });
+    }
+  });
+
+  app.post('/api/master/feedback/:reportId/action', async (req, res) => {
+    const reportId = String(req.params.reportId || '').trim();
+    if (!isValidFirestoreId(reportId)) {
+      res.status(400).json({ error: 'Invalid reportId format.' });
+      return;
+    }
+    const parsed = masterFeedbackActionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid feedback action payload.',
+      });
+      return;
+    }
+    const session = res.locals.masterSession as VerifiedMasterSession;
+    try {
+      const result = await feedbackService.actOnReport({
+        reportId,
+        action: parsed.data.action,
+        adminReply: parsed.data.adminReply,
+        actorUid: session.uid,
+        actorEmail: String(res.locals.masterEmail || 'master@veylocrm.com'),
+        actorName: 'Master Admin',
+        executePlanAction: masterDirectoryService.executePlanAction,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof BillingHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.error(
+        'Master Admin feedback action failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to process feedback report action.' });
     }
   });
 
