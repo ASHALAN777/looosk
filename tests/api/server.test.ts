@@ -972,6 +972,66 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     expect(res.body.ok).toBe(false);
     expect(res.body.error).toContain('loopback');
   });
+
+  it('POST /api/workspaces/bootstrap enforces auth, email verification, and idempotent creation', async () => {
+    const existing = new Set<string>();
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: async (token) => {
+        if (token === 'valid-verified') {
+          return {
+            uid: 'user_abc123',
+            email: 'owner@example.com',
+            displayName: 'Owner Person',
+            emailVerified: true,
+          };
+        }
+        if (token === 'valid-unverified') {
+          return {
+            uid: 'user_unverified',
+            email: 'unverified@example.com',
+            emailVerified: false,
+          };
+        }
+        return null;
+      },
+      workspaceBootstrap: async ({ uid }) => {
+        if (existing.has(uid)) {
+          return { workspaceId: uid, created: false };
+        }
+        existing.add(uid);
+        return { workspaceId: uid, created: true };
+      },
+    });
+
+    await request(app).post('/api/workspaces/bootstrap').send({}).expect(401);
+
+    await request(app)
+      .post('/api/workspaces/bootstrap')
+      .set('Authorization', 'Bearer bad-token')
+      .send({})
+      .expect(401);
+
+    await request(app)
+      .post('/api/workspaces/bootstrap')
+      .set('Authorization', 'Bearer valid-unverified')
+      .send({})
+      .expect(403);
+
+    const first = await request(app)
+      .post('/api/workspaces/bootstrap')
+      .set('Authorization', 'Bearer valid-verified')
+      .send({ name: "Owner's Workspace" })
+      .expect(201);
+    expect(first.body).toEqual({ ok: true, workspaceId: 'user_abc123', created: true });
+
+    const second = await request(app)
+      .post('/api/workspaces/bootstrap')
+      .set('Authorization', 'Bearer valid-verified')
+      .send({ name: "Owner's Workspace" })
+      .expect(200);
+    expect(second.body).toEqual({ ok: true, workspaceId: 'user_abc123', created: false });
+  });
 });
 
 

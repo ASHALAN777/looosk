@@ -14,6 +14,8 @@ import {
   resolvePlanSeatBillingCycle,
 } from '../lib/billingPlans';
 import { ExtraSeatStepper } from './ExtraSeatStepper';
+import { requestDodoCheckoutSession } from '../lib/clientCheckout';
+import { auth } from '../lib/firebase';
 
 interface UpgradeModalProps {
   open: boolean;
@@ -27,7 +29,7 @@ interface UpgradeModalProps {
   pendingInvitesCount?: number;
   onOpenSettingsTab?: (tab: 'team') => void;
   onOpenAuth?: (mode?: 'login' | 'signup') => void;
-  onStartCheckout: (params: {
+  onStartCheckout?: (params: {
     tier?: BillingTierId;
     addonType?: 'plan' | 'extra_seats';
     extraSeats?: number;
@@ -123,13 +125,27 @@ export function UpgradeModal({
     setCheckoutMessage(null);
     setLoadingTarget(selectedPlan.id);
     try {
-      await onStartCheckout({
-        tier: selectedPlan.id,
-        addonType: 'plan',
-        extraSeats: step2ExtraSeats,
-        billingCycle: cycle,
-        overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPass : false,
-      });
+      if (onStartCheckout) {
+        await onStartCheckout({
+          tier: selectedPlan.id,
+          addonType: 'plan',
+          extraSeats: step2ExtraSeats,
+          billingCycle: cycle,
+          overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPass : false,
+        });
+      } else {
+        const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : undefined;
+        const res = await requestDodoCheckoutSession({
+          workspaceId: 'current',
+          tier: selectedPlan.id,
+          addonType: 'plan',
+          extraSeats: step2ExtraSeats,
+          billingCycle: cycle,
+          overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPass : false,
+          idToken,
+        });
+        window.location.assign(res.checkoutUrl);
+      }
     } catch (err) {
       setCheckoutMessage(
         err instanceof Error
@@ -151,21 +167,37 @@ export function UpgradeModal({
     setCheckoutMessage(null);
     setLoadingTarget('extra_seats');
     try {
-      await onStartCheckout({
-        tier:
-          targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
-            ? targetSeatPass.planKey
-            : billingSummary.planId === 'unactivated'
-              ? 'starter'
-              : billingSummary.planId,
-        addonType: 'extra_seats',
-        extraSeats: standaloneExtraSeats,
-        billingCycle: activeWorkspaceCycle,
-        billingCategory: effectiveSeatCategory,
-        ...(targetSeatPass?.entitlementId
-          ? { targetEntitlementId: targetSeatPass.entitlementId }
-          : {}),
-      });
+      const tier =
+        targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
+          ? targetSeatPass.planKey
+          : billingSummary.planId === 'unactivated'
+            ? 'starter'
+            : billingSummary.planId;
+      if (onStartCheckout) {
+        await onStartCheckout({
+          tier,
+          addonType: 'extra_seats',
+          extraSeats: standaloneExtraSeats,
+          billingCycle: activeWorkspaceCycle,
+          billingCategory: effectiveSeatCategory,
+          ...(targetSeatPass?.entitlementId
+            ? { targetEntitlementId: targetSeatPass.entitlementId }
+            : {}),
+        });
+      } else {
+        const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : undefined;
+        const res = await requestDodoCheckoutSession({
+          workspaceId: 'current',
+          tier,
+          addonType: 'extra_seats',
+          extraSeats: standaloneExtraSeats,
+          billingCycle: activeWorkspaceCycle,
+          billingCategory: effectiveSeatCategory,
+          targetEntitlementId: targetSeatPass?.entitlementId,
+          idToken,
+        });
+        window.location.assign(res.checkoutUrl);
+      }
     } catch (err) {
       setCheckoutMessage(
         err instanceof Error
@@ -512,6 +544,8 @@ export function UpgradeModal({
                     presetLabels={{ one: '+1', five: '+5', ten: '+10' }}
                     testIdPrefix="upgrade-standalone-seat"
                     onChange={setStandaloneExtraSeats}
+                    onCheckout={() => void handleExtraSeatsCheckout()}
+                    isCheckingOut={loadingTarget === 'extra_seats'}
                   />
                 </div>
               )}
