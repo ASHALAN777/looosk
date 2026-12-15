@@ -65,13 +65,16 @@ service cloud.firestore {
     }
 
     function hasActiveWorkspacePass(workspaceId) {
+      let ws = get(/databases/$(database)/documents/workspaces/$(workspaceId)).data;
       return isWorkspaceActive(workspaceId)
-        && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.get('licenseStatus', 'unactivated') == 'active'
-        && !(get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.get('plan', 'unactivated') in ['unactivated', 'free'])
+        && ws.get('licenseStatus', 'unactivated') == 'active'
+        && !(ws.get('plan', 'unactivated') in ['unactivated', 'free'])
         && (
-          !('licenseExpiresAt' in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data)
-          || get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.licenseExpiresAt == null
-          || get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.licenseExpiresAt > request.time
+          !('licenseExpiresAt' in ws)
+          || ws.licenseExpiresAt == null
+          || ws.licenseExpiresAt > request.time
+          || (('licenseGraceEndsAt' in ws) && ws.licenseGraceEndsAt != null && ws.licenseGraceEndsAt > request.time)
+          || (ws.licenseExpiresAt + duration.value(5, 'd') > request.time)
         );
     }
 
@@ -195,7 +198,7 @@ service cloud.firestore {
     // Entity validation helpers
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'dashboardLayout', 'seeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
@@ -232,6 +235,8 @@ service cloud.firestore {
         && (!('baseSeats' in data) || (isNum(data.baseSeats) && data.baseSeats >= 0 && data.baseSeats <= 10000))
         && (!('extraSeats' in data) || (isNum(data.extraSeats) && data.extraSeats >= 0 && data.extraSeats <= 10000))
         && (!('licenseExpiresAt' in data) || data.licenseExpiresAt == null || data.licenseExpiresAt is timestamp)
+        && (!('licenseGraceEndsAt' in data) || data.licenseGraceEndsAt == null || data.licenseGraceEndsAt is timestamp)
+        && (!('activeEntitlementId' in data) || data.activeEntitlementId == null || (data.activeEntitlementId is string && data.activeEntitlementId.size() <= 160))
         && (!('activatedAt' in data) || data.activatedAt == null || data.activatedAt is timestamp)
         && (!('lastPaymentId' in data) || (data.lastPaymentId is string && data.lastPaymentId.size() <= 160))
         && (!('dodoSubscriptionId' in data) || (data.dodoSubscriptionId is string && data.dodoSubscriptionId.size() <= 160))
@@ -277,6 +282,8 @@ service cloud.firestore {
         && (!('baseSeats' in changed) || (isNum(data.baseSeats) && data.baseSeats >= 0 && data.baseSeats <= 10000))
         && (!('extraSeats' in changed) || (isNum(data.extraSeats) && data.extraSeats >= 0 && data.extraSeats <= 10000))
         && (!('licenseExpiresAt' in changed) || data.licenseExpiresAt == null || data.licenseExpiresAt is timestamp)
+        && (!('licenseGraceEndsAt' in changed) || data.licenseGraceEndsAt == null || data.licenseGraceEndsAt is timestamp)
+        && (!('activeEntitlementId' in changed) || data.activeEntitlementId == null || (data.activeEntitlementId is string && data.activeEntitlementId.size() <= 160))
         && (!('activatedAt' in changed) || data.activatedAt == null || data.activatedAt is timestamp)
         && (!('lastPaymentId' in changed) || (data.lastPaymentId is string && data.lastPaymentId.size() <= 160))
         && (!('dodoSubscriptionId' in changed) || (data.dodoSubscriptionId is string && data.dodoSubscriptionId.size() <= 160))
@@ -569,7 +576,7 @@ service cloud.firestore {
         && data.ownerId == request.auth.uid
         && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 200
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
-        && data.action in ['USER_SIGNED_UP', 'USER_LOGGED_IN', 'WORKSPACE_CREATED', 'DEAL_DELETED', 'CONTACT_DELETED', 'COMPANY_DELETED', 'ACTIVITY_DELETED', 'QUOTE_DELETED', 'RECORD_RESTORED', 'RECORD_PURGED', 'CONTACTS_EXPORTED', 'BACKUP_EXPORTED', 'BACKUP_RESTORED', 'BULK_CONTACTS_IMPORTED', 'BULK_COMPANIES_IMPORTED', 'CONTACTS_MERGED', 'PLAN_REFUNDED', 'TEAM_MEMBER_INVITED', 'TEAM_MEMBER_REVOKED', 'TEAM_MEMBER_REMOVED', 'PASS_ACTIVATED', 'PASS_EXPIRED', 'BYOS_UPDATED', 'BYOK_UPDATED', 'SETTINGS_UPDATED', 'MASTER_PLAN_GRANTED', 'MASTER_PLAN_EXTENDED', 'MASTER_PLAN_SUSPENDED', 'MASTER_ACCOUNT_SUSPENDED', 'MASTER_ACCOUNT_REACTIVATED', 'OWNERSHIP_TRANSFERRED']
+        && data.action in ['USER_SIGNED_UP', 'USER_LOGGED_IN', 'WORKSPACE_CREATED', 'DEAL_DELETED', 'CONTACT_DELETED', 'COMPANY_DELETED', 'ACTIVITY_DELETED', 'QUOTE_DELETED', 'RECORD_RESTORED', 'RECORD_PURGED', 'CONTACTS_EXPORTED', 'BACKUP_EXPORTED', 'BACKUP_RESTORED', 'BULK_CONTACTS_IMPORTED', 'BULK_COMPANIES_IMPORTED', 'CONTACTS_MERGED', 'PLAN_REFUNDED', 'TEAM_MEMBER_INVITED', 'TEAM_MEMBER_REVOKED', 'TEAM_MEMBER_REMOVED', 'PASS_ACTIVATED', 'PASS_OVERRIDDEN', 'PASS_EXPIRED', 'BYOS_UPDATED', 'BYOK_UPDATED', 'SETTINGS_UPDATED', 'MASTER_PLAN_GRANTED', 'MASTER_PLAN_EXTENDED', 'MASTER_PLAN_SUSPENDED', 'MASTER_ACCOUNT_SUSPENDED', 'MASTER_ACCOUNT_REACTIVATED', 'OWNERSHIP_TRANSFERRED']
         && data.entityType in ['account', 'deal', 'contact', 'company', 'activity', 'quote', 'workspace', 'backup', 'team', 'billing', 'settings']
         && data.entityId is string && data.entityId.size() <= 128
         && data.entityName is string && data.entityName.size() <= 200
@@ -929,6 +936,8 @@ service cloud.firestore {
           && (!('baseSeats' in incoming()) || incoming().baseSeats == 0)
           && (!('extraSeats' in incoming()) || incoming().extraSeats == 0)
           && (!('licenseExpiresAt' in incoming()) || incoming().licenseExpiresAt == null)
+          && (!('licenseGraceEndsAt' in incoming()) || incoming().licenseGraceEndsAt == null)
+          && (!('activeEntitlementId' in incoming()) || incoming().activeEntitlementId == null)
           && (!('activatedAt' in incoming()) || incoming().activatedAt == null)
           && !('lastPaymentId' in incoming())
           && !('dodoSubscriptionId' in incoming())
@@ -1011,6 +1020,13 @@ service cloud.firestore {
         allow get: if isPlatformOperator() || (isValidId(paymentId) && isCompanyAdmin(workspaceId));
         allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
         allow create, update, delete: if isMasterAdmin() && isValidId(paymentId);
+      }
+
+      // Server-written Subscription Queue & Per-Pass Entitlements (immutable from client; Admin SDK writes only)
+      match /entitlements/{entitlementId} {
+        allow get: if isPlatformOperator() || (isValidId(entitlementId) && isCompanyMember(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
+        allow create, update, delete: if false;
       }
 
       match /companies/{companyId} {

@@ -2,13 +2,21 @@ import crypto from 'node:crypto';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../../server';
-import { computeWorkspaceBillingSummary } from '../../src/lib/billingPlans';
+import {
+  computeWorkspaceBillingSummary,
+  EntitlementBillingCategory,
+  getPlanDisplayName,
+  PASS_GRACE_PERIOD_MS,
+  RawEntitlementInput,
+  recalculateEntitlementsPure,
+  resolveEntitlementBillingCategory,
+  SELF_SERVE_REFUND_WINDOW_MS,
+} from '../../src/lib/billingPlans';
 import {
   BillingHttpError,
   BillingPersistenceStore,
   BillingWorkspaceRecord,
 } from '../../src/lib/dodoBilling';
-import { SELF_SERVE_REFUND_WINDOW_MS } from '../../src/lib/billingPlans';
 
 interface MockAuditLog {
   workspaceId: string;
@@ -126,6 +134,7 @@ function createInMemoryBillingStore() {
     ['ws_multiyear_old', new Set()],
     ['ws_monthly_pass', new Set()],
   ]);
+  const entitlementsByWorkspace = new Map<string, RawEntitlementInput[]>();
   const invites = new Map<string, MockInviteRecord>();
   const processedWebhooks = new Set<string>();
   const auditLogs: MockAuditLog[] = [];
@@ -143,6 +152,77 @@ function createInMemoryBillingStore() {
   ]);
 
   let inviteSeq = 0;
+  let entSeq = 0;
+
+  const bootstrapMockEntitlements = (ws: BillingWorkspaceRecord): RawEntitlementInput[] => {
+    const existing = entitlementsByWorkspace.get(ws.id);
+    if (existing) return existing;
+    const seeded: RawEntitlementInput[] = [];
+    if (ws.plan && ws.plan !== 'unactivated' && ws.licenseStatus === 'active') {
+      const createdAt = ws.activatedAt || new Date();
+      const durationDays =
+        ws.plan === 'custom' ? 30 : ws.licenseExpiresAt === null ? 0 : ws.plan === 'starter' ? 365 : 730;
+      const category: EntitlementBillingCategory =
+        ws.plan === 'custom' ? 'monthly' : 'multi_year';
+      const activePassId = `ent_boot_${ws.id}`;
+      seeded.push({
+        entitlementId: activePassId,
+        paymentId: ws.lastPaymentId || `legacy_${ws.id}`,
+        kind: 'pass',
+        planKey: ws.plan,
+        billingCategory: category,
+        seats: ws.baseSeats || 0,
+        durationDays,
+        startsAt: createdAt,
+        expiresAt: ws.licenseExpiresAt ?? null,
+        graceEndsAt: ws.licenseExpiresAt
+          ? new Date(ws.licenseExpiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+          : null,
+        status: 'active',
+        createdAt,
+      });
+      if ((ws.extraSeats || 0) > 0) {
+        seeded.push({
+          entitlementId: `ent_boot_seats_${ws.id}`,
+          paymentId: ws.lastPaymentId || `legacy_${ws.id}`,
+          kind: 'extra_seats',
+          planKey: ws.plan,
+          billingCategory: category,
+          seats: ws.extraSeats || 0,
+          durationDays,
+          startsAt: createdAt,
+          expiresAt: ws.licenseExpiresAt ?? null,
+          graceEndsAt: ws.licenseExpiresAt
+            ? new Date(ws.licenseExpiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+            : null,
+          linkedPassEntitlementId: activePassId,
+          status: 'active',
+          createdAt,
+        });
+      }
+    }
+    entitlementsByWorkspace.set(ws.id, seeded);
+    return seeded;
+  };
+
+  const syncMockWorkspace = (ws: BillingWorkspaceRecord, now: Date) => {
+    const list = bootstrapMockEntitlements(ws);
+    if (list.length === 0) return null;
+    const state = recalculateEntitlementsPure(list, now);
+    entitlementsByWorkspace.set(ws.id, state.entitlements);
+    if (!ws.suspended) {
+      ws.licenseStatus = state.effectiveStatus;
+      ws.plan = state.planId;
+      ws.baseSeats = state.baseSeats;
+      ws.extraSeats = state.extraSeats;
+      ws.licenseExpiresAt = state.expiresAt;
+      ws.licenseGraceEndsAt = state.graceEndsAt;
+      ws.activeEntitlementId = state.activeEntitlementId;
+      ws.activatedAt = state.activatedAt;
+      if (state.lastPaymentId) ws.lastPaymentId = state.lastPaymentId;
+    }
+    return state;
+  };
 
   const store: BillingPersistenceStore = {
     async verifyWorkspaceAdmin(workspaceId, callerUid) {
@@ -176,23 +256,133 @@ function createInMemoryBillingStore() {
 
       const event = eventType.toLowerCase();
       if (event === 'payment.succeeded' || event === 'subscription.active') {
+        const list = bootstrapMockEntitlements(ws);
+        const stateBefore = recalculateEntitlementsPure(list, now);
+        const working: RawEntitlementInput[] = [...stateBefore.entitlements];
+        const paymentId = payload.data?.payment_id || `pay_${webhookId}`;
+
         if (md.addonType === 'extra_seats') {
           const add = Math.max(1, Number(md.extraSeatsToAdd ?? md.seatsToAdd) || 5);
-          ws.extraSeats = (ws.extraSeats || 0) + add;
-          if (payload.data?.payment_id) ws.lastPaymentId = payload.data.payment_id;
-          // Preserve existing activatedAt & licenseExpiresAt
+          const category = resolveEntitlementBillingCategory({
+            billingCategory: md.billingCategory,
+            billingCycle: md.billingCycle,
+            planKey: ws.plan,
+            expiresAt: ws.licenseExpiresAt,
+          });
+          const livePasses = [
+            ...(stateBefore.activePass ? [stateBefore.activePass] : []),
+            ...stateBefore.scheduledQueue,
+          ];
+          const explicitTarget = md.targetEntitlementId
+            ? livePasses.find(
+                (p) => p.entitlementId === md.targetEntitlementId && p.billingCategory === category
+              )
+            : undefined;
+          const matchedPass =
+            explicitTarget || livePasses.find((p) => p.billingCategory === category) || null;
+          entSeq += 1;
+          working.push({
+            entitlementId: `ent_seat_${entSeq}`,
+            paymentId,
+            kind: 'extra_seats',
+            planKey: matchedPass?.planKey || ws.plan || 'starter',
+            billingCategory: category,
+            seats: add,
+            durationDays: matchedPass?.durationDays || 0,
+            startsAt: matchedPass?.startsAt || now,
+            expiresAt: matchedPass?.expiresAt ?? null,
+            graceEndsAt: matchedPass?.graceEndsAt ?? null,
+            linkedPassEntitlementId: matchedPass?.entitlementId ?? null,
+            status: matchedPass?.status || 'scheduled',
+            createdAt: now,
+          });
+          entitlementsByWorkspace.set(workspaceId, working);
+          syncMockWorkspace(ws, now);
+          ws.lastPaymentId = paymentId;
         } else {
           const durationDays = Math.max(0, Number(md.durationDays) || 0);
           const extraAdd = Math.max(0, Number(md.extraSeatsToAdd ?? md.seatsToAdd) || 0);
-          ws.licenseStatus = 'active';
+          const planKey = (md.tier as BillingWorkspaceRecord['plan']) || 'starter';
+          const baseSeats = Number(md.baseSeats) || 3;
+          const billingCategory: EntitlementBillingCategory =
+            planKey === 'custom' || (durationDays > 0 && durationDays <= 90)
+              ? 'monthly'
+              : 'multi_year';
+          const overrideFlag =
+            md.overrideCurrentPass === true ||
+            String(md.overrideCurrentPass || '').toLowerCase() === 'true';
+
+          entSeq += 1;
+          const newPassId = `ent_pass_${entSeq}`;
+
+          let startsAt = now;
+          if (!overrideFlag && stateBefore.activePass) {
+            const tail =
+              stateBefore.scheduledQueue.length > 0
+                ? stateBefore.scheduledQueue[stateBefore.scheduledQueue.length - 1]
+                : stateBefore.activePass;
+            if (tail.expiresAt) {
+              startsAt = new Date(Math.max(now.getTime(), tail.expiresAt.getTime()));
+            }
+          } else if (overrideFlag && stateBefore.activePass) {
+            const prevActive = working.find(
+              (e) => e.entitlementId === stateBefore.activePass?.entitlementId
+            );
+            if (prevActive) {
+              prevActive.status = 'overridden';
+              prevActive.overriddenAt = now;
+              prevActive.overriddenByEntitlementId = newPassId;
+            }
+          }
+
+          const expiresAt =
+            durationDays === 0 ? null : new Date(startsAt.getTime() + durationDays * 86_400_000);
+          const graceEndsAt = expiresAt
+            ? new Date(expiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+            : null;
+          const initialStatus =
+            !overrideFlag && stateBefore.activePass && startsAt.getTime() >= now.getTime()
+              ? 'scheduled'
+              : 'active';
+
+          working.push({
+            entitlementId: newPassId,
+            paymentId,
+            kind: 'pass',
+            planKey,
+            billingCategory,
+            seats: baseSeats,
+            durationDays,
+            startsAt,
+            expiresAt,
+            graceEndsAt,
+            status: initialStatus,
+            createdAt: now,
+          });
+
+          if (extraAdd > 0) {
+            entSeq += 1;
+            working.push({
+              entitlementId: `ent_bseat_${entSeq}`,
+              paymentId,
+              kind: 'extra_seats',
+              planKey,
+              billingCategory,
+              seats: extraAdd,
+              durationDays,
+              startsAt,
+              expiresAt,
+              graceEndsAt,
+              linkedPassEntitlementId: newPassId,
+              status: initialStatus,
+              createdAt: now,
+            });
+          }
+
+          entitlementsByWorkspace.set(workspaceId, working);
           ws.suspended = false;
-          ws.plan = (md.tier as BillingWorkspaceRecord['plan']) || 'starter';
-          ws.baseSeats = Number(md.baseSeats) || 3;
-          if (extraAdd > 0) ws.extraSeats = (ws.extraSeats || 0) + extraAdd;
-          ws.activatedAt = now;
-          if (payload.data?.payment_id) ws.lastPaymentId = payload.data.payment_id;
-          ws.licenseExpiresAt =
-            durationDays === 0 ? null : new Date(now.getTime() + durationDays * 86_400_000);
+          syncMockWorkspace(ws, now);
+          ws.lastPaymentId = paymentId;
         }
       } else if (event === 'refund.succeeded' || event === 'subscription.cancelled') {
         ws.licenseStatus = 'suspended';
@@ -207,6 +397,8 @@ function createInMemoryBillingStore() {
       dodoApiKey,
       dodoBaseUrl,
       dodoFetch,
+      paymentId,
+      entitlementId,
       now = new Date(),
     }) {
       const ws = workspaces.get(workspaceId);
@@ -214,19 +406,34 @@ function createInMemoryBillingStore() {
       if (ws.ownerId !== callerUid) {
         throw new BillingHttpError(403, 'Forbidden: only Company Admins can request a refund.');
       }
-      if (ws.suspended || ws.licenseStatus !== 'active') {
+      const ents = bootstrapMockEntitlements(ws);
+      const state = recalculateEntitlementsPure(ents, now);
+      const allPasses = [
+        ...(state.activePass ? [state.activePass] : []),
+        ...state.scheduledQueue,
+      ];
+      const targeted = Boolean(paymentId || entitlementId);
+      const targetPass = entitlementId
+        ? allPasses.find((p) => p.entitlementId === entitlementId)
+        : paymentId
+          ? allPasses.find((p) => p.paymentId === paymentId)
+          : state.activePass;
+
+      if (ws.suspended || !targetPass) {
         throw new BillingHttpError(409, 'Only active paid workspaces are eligible for a refund.');
       }
-      if (ws.licenseExpiresAt !== null || ws.plan === 'custom') {
+      if (targetPass.billingCategory !== 'multi_year' || targetPass.planKey === 'custom') {
         throw new BillingHttpError(
           403,
           '14-day self-serve refunds apply strictly to Multi-Year (1–2 Year) passes.'
         );
       }
-      if (!ws.lastPaymentId) {
+      const resolvedPaymentId = targetPass.paymentId || ws.lastPaymentId || '';
+      if (!resolvedPaymentId) {
         throw new BillingHttpError(400, 'No refundable Dodo payment ID is recorded.');
       }
-      if (!ws.activatedAt || now.getTime() - ws.activatedAt.getTime() > SELF_SERVE_REFUND_WINDOW_MS) {
+      const purchaseTime = targetPass.createdAt.getTime();
+      if (now.getTime() - purchaseTime > SELF_SERVE_REFUND_WINDOW_MS) {
         throw new BillingHttpError(
           403,
           'The 14-day self-serve refund window has expired for this Multi-Year pass.'
@@ -240,7 +447,7 @@ function createInMemoryBillingStore() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          payment_id: ws.lastPaymentId,
+          payment_id: resolvedPaymentId,
           reason: '14-day customer self-serve refund',
         }),
       });
@@ -249,25 +456,138 @@ function createInMemoryBillingStore() {
         throw new BillingHttpError(502, 'Unable to process Dodo Payments refund.');
       }
 
-      ws.licenseStatus = 'refunded';
-      ws.extraSeats = 0;
+      const hadOtherLivePasses = allPasses.length > 1;
+      for (const item of state.entitlements) {
+        if (
+          item.entitlementId === targetPass.entitlementId ||
+          (item.kind === 'extra_seats' && item.paymentId === resolvedPaymentId)
+        ) {
+          item.status = 'refunded';
+          item.refundedAt = now;
+          item.refundId = dodoJson.refund_id || null;
+        }
+      }
+      entitlementsByWorkspace.set(workspaceId, state.entitlements);
+      const nextState = syncMockWorkspace(ws, now);
       auditLogs.push({
         workspaceId,
         action: 'PLAN_REFUNDED',
         entityType: 'workspace',
         entityId: workspaceId,
         metadata: {
-          plan: ws.plan || 'unactivated',
-          paymentId: ws.lastPaymentId,
+          plan: targetPass.planKey,
+          paymentId: resolvedPaymentId,
+          entitlementId: targetPass.entitlementId,
           refundId: dodoJson.refund_id || '',
+        },
+      });
+
+      if (!targeted && !hadOtherLivePasses) {
+        return {
+          ok: true,
+          workspaceId,
+          refundId: dodoJson.refund_id || null,
+          paymentId: resolvedPaymentId,
+          licenseStatus: 'refunded',
+        };
+      }
+
+      return {
+        ok: true,
+        workspaceId,
+        refundId: dodoJson.refund_id || null,
+        paymentId: resolvedPaymentId,
+        entitlementId: targetPass.entitlementId,
+        licenseStatus: nextState?.effectiveStatus || 'refunded',
+        planId: nextState?.planId || 'unactivated',
+        planName: nextState?.planName || getPlanDisplayName('unactivated'),
+        baseSeats: nextState?.baseSeats ?? 0,
+        extraSeats: nextState?.extraSeats ?? 0,
+        activeEntitlementId: nextState?.activeEntitlementId ?? null,
+        queueRecalculated: hadOtherLivePasses,
+        restoredPlanName: nextState?.activePass?.planName ?? null,
+        queuedCount: nextState?.scheduledQueue.length ?? 0,
+      };
+    },
+
+    async overrideWorkspacePass({
+      workspaceId,
+      entitlementId,
+      callerUid,
+      now = new Date(),
+    }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      if (ws.ownerId !== callerUid) {
+        throw new BillingHttpError(403, 'Forbidden: only Company Admins can override passes.');
+      }
+      const ents = bootstrapMockEntitlements(ws);
+      const state = recalculateEntitlementsPure(ents, now);
+      const target = state.scheduledQueue.find((q) => q.entitlementId === entitlementId);
+      if (!target) {
+        throw new BillingHttpError(404, 'Scheduled pass not found in queue.');
+      }
+      const prevActiveId = state.activePass?.entitlementId ?? null;
+      if (prevActiveId) {
+        const prevDoc = state.entitlements.find((e) => e.entitlementId === prevActiveId);
+        if (prevDoc) {
+          prevDoc.status = 'overridden';
+          prevDoc.overriddenAt = now;
+          prevDoc.overriddenByEntitlementId = entitlementId;
+        }
+      }
+      const targetDoc = state.entitlements.find((e) => e.entitlementId === entitlementId);
+      if (targetDoc) {
+        targetDoc.status = 'active';
+        targetDoc.startsAt = now;
+        targetDoc.expiresAt =
+          targetDoc.durationDays > 0
+            ? new Date(now.getTime() + targetDoc.durationDays * 86_400_000)
+            : null;
+        targetDoc.graceEndsAt = targetDoc.expiresAt
+          ? new Date(targetDoc.expiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+          : null;
+      }
+      entitlementsByWorkspace.set(workspaceId, state.entitlements);
+      const nextState = syncMockWorkspace(ws, now)!;
+      auditLogs.push({
+        workspaceId,
+        action: 'PASS_OVERRIDDEN',
+        entityType: 'workspace',
+        entityId: workspaceId,
+        metadata: {
+          activatedEntitlementId: entitlementId,
+          overriddenEntitlementId: prevActiveId || '',
+          planId: nextState.planId,
         },
       });
       return {
         ok: true,
         workspaceId,
-        refundId: dodoJson.refund_id || null,
-        paymentId: ws.lastPaymentId,
-        licenseStatus: 'refunded',
+        activatedEntitlementId: entitlementId,
+        overriddenEntitlementId: prevActiveId,
+        planId: nextState.planId,
+        planName: nextState.planName,
+        baseSeats: nextState.baseSeats,
+        extraSeats: nextState.extraSeats,
+        licenseExpiresAt: nextState.expiresAt ? nextState.expiresAt.toISOString() : null,
+        graceEndsAt: nextState.graceEndsAt ? nextState.graceEndsAt.toISOString() : null,
+      };
+    },
+
+    async recalculateWorkspaceEntitlements({ workspaceId, now = new Date() }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      const nextState = syncMockWorkspace(ws, now);
+      return {
+        ok: true,
+        workspaceId,
+        licenseStatus: ws.licenseStatus || 'unactivated',
+        planId: ws.plan || 'unactivated',
+        baseSeats: ws.baseSeats || 0,
+        extraSeats: ws.extraSeats || 0,
+        activeEntitlementId: nextState?.activeEntitlementId ?? null,
+        scheduledCount: nextState?.scheduledQueue.length ?? 0,
       };
     },
 
@@ -281,7 +601,15 @@ function createInMemoryBillingStore() {
       const pendingInvites = Array.from(invites.values()).filter(
         (i) => i.workspaceId === workspaceId && i.status === 'pending' && i.expiresAt > now
       ).length;
-      const summary = computeWorkspaceBillingSummary(ws, activeStaff.size, pendingInvites, now);
+      const ents = entitlementsByWorkspace.get(workspaceId);
+      const summary = computeWorkspaceBillingSummary(
+        ws,
+        activeStaff.size,
+        pendingInvites,
+        now,
+        undefined,
+        ents
+      );
       if (!summary.isPlanActive) {
         throw new BillingHttpError(403, 'Activate workspace plan before inviting staff.');
       }
@@ -328,7 +656,15 @@ function createInMemoryBillingStore() {
         throw new BillingHttpError(409, 'Already redeemed.');
       }
       const activeStaff = activeStaffByWorkspace.get(workspaceId) || new Set<string>();
-      const summary = computeWorkspaceBillingSummary(ws, activeStaff.size, 0, now);
+      const ents = entitlementsByWorkspace.get(workspaceId);
+      const summary = computeWorkspaceBillingSummary(
+        ws,
+        activeStaff.size,
+        0,
+        now,
+        undefined,
+        ents
+      );
       if (!summary.isPlanActive || activeStaff.size >= summary.totalAllowedStaff) {
         throw new BillingHttpError(403, 'Seat Limit Reached');
       }
@@ -415,7 +751,7 @@ function createInMemoryBillingStore() {
     },
   };
 
-  return { store, workspaces, activeStaffByWorkspace, invites, auditLogs };
+  return { store, workspaces, activeStaffByWorkspace, entitlementsByWorkspace, invites, auditLogs };
 }
 
 function signWebhook(secretKey: Buffer, id: string, timestamp: string, rawBody: string) {
@@ -1245,5 +1581,281 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .send({ newOwnerUid: 'staff_2' })
       .expect(403);
   });
+
+  it('queues subsequent passes without leaking seats, supports checkout & post-purchase overrides, surgical multi-year refunds, and 5-day grace / excess-seat continuity', async () => {
+    const {
+      store,
+      workspaces,
+      activeStaffByWorkspace,
+      entitlementsByWorkspace,
+      auditLogs,
+    } = createInMemoryBillingStore();
+    const rawKey = crypto.randomBytes(32);
+    const whsecSecret = `whsec_${rawKey.toString('base64')}`;
+    const capturedCheckouts: Array<{ metadata: Record<string, string>; product_cart: unknown[] }> = [];
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+        DODO_WEBHOOK_SECRET: whsecSecret,
+        DODO_PRODUCT_CUSTOM: 'pdt_custom_1',
+        DODO_PRODUCT_TEAM: 'pdt_team_1',
+        DODO_PRODUCT_LIFETIME_ADDON_5: 'pdt_life_5',
+        DODO_PRODUCT_MONTHLY_ADDON_5: 'pdt_month_5',
+        APP_BASE_URL: 'https://crm.example.com',
+      },
+      dodoFetch: async (url, init) => {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        if (String(url).includes('/refunds')) {
+          return new Response(
+            JSON.stringify({ refund_id: 'rfnd_surgical_1', status: 'succeeded' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        capturedCheckouts.push({
+          metadata: (body.metadata || {}) as Record<string, string>,
+          product_cart: (body.product_cart || []) as unknown[],
+        });
+        return new Response(
+          JSON.stringify({
+            checkout_url: 'https://checkout.dodopayments.com/session/sess_q',
+            session_id: 'sess_q',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    // 1) Checkout includes overrideCurrentPass flag & dual-category billingCategory metadata
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        tier: 'team',
+        addonType: 'plan',
+        overrideCurrentPass: true,
+      })
+      .expect(200);
+    expect(capturedCheckouts[0].metadata.overrideCurrentPass).toBe('true');
+
+    await request(app)
+      .post('/api/billing/dodo/checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        addonType: 'extra_seats',
+        extraSeats: 5,
+        billingCategory: 'multi_year',
+      })
+      .expect(200);
+    expect(capturedCheckouts[1].product_cart).toEqual([
+      { product_id: 'pdt_life_5', quantity: 1 },
+    ]);
+    expect(capturedCheckouts[1].metadata.billingCategory).toBe('multi_year');
+
+    // 2) Webhook queueing: active 30-Day Pass (5 base + 1 monthly extra) receives queued Small Team Pass (10 seats)
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const queueTeamBody = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_queued_team_1',
+        metadata: {
+          workspaceId: 'ws_monthly_pass',
+          tier: 'team',
+          addonType: 'plan',
+          baseSeats: '10',
+          durationDays: '730',
+          overrideCurrentPass: 'false',
+        },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_q_team_1')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_q_team_1', nowSec, queueTeamBody))
+      .send(queueTeamBody)
+      .expect(200);
+
+    // Base seats must remain strictly 5 (NO early seat leakage from queued Team Pass)
+    expect(workspaces.get('ws_monthly_pass')?.plan).toBe('custom');
+    expect(workspaces.get('ws_monthly_pass')?.baseSeats).toBe(5);
+    expect(workspaces.get('ws_monthly_pass')?.extraSeats).toBe(1);
+    const queuedPass = entitlementsByWorkspace
+      .get('ws_monthly_pass')
+      ?.find((e) => e.paymentId === 'pay_queued_team_1');
+    expect(queuedPass?.status).toBe('scheduled');
+
+    // 3) Purchase standalone multi_year extra seats (+5) while monthly is active -> locked to queued Team Pass!
+    const multiSeatBody = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_extra_my_5',
+        metadata: {
+          workspaceId: 'ws_monthly_pass',
+          addonType: 'extra_seats',
+          extraSeatsToAdd: '5',
+          billingCategory: 'multi_year',
+        },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_q_seat_my')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_q_seat_my', nowSec, multiSeatBody))
+      .send(multiSeatBody)
+      .expect(200);
+
+    // Active extra seats stay 1 (only monthly seat applies right now)
+    expect(workspaces.get('ws_monthly_pass')?.extraSeats).toBe(1);
+
+    // 4) Override-pass endpoint enforces Company Admin RBAC and promotes queued Team Pass immediately
+    await request(app)
+      .post('/api/billing/override-pass')
+      .send({ workspaceId: 'ws_monthly_pass', entitlementId: String(queuedPass?.entitlementId) })
+      .expect(401);
+    await request(app)
+      .post('/api/billing/override-pass')
+      .set('Authorization', 'Bearer staff-verified')
+      .send({ workspaceId: 'ws_monthly_pass', entitlementId: String(queuedPass?.entitlementId) })
+      .expect(403);
+
+    const overrideRes = await request(app)
+      .post('/api/billing/override-pass')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_monthly_pass', entitlementId: String(queuedPass?.entitlementId) })
+      .expect(200);
+
+    expect(overrideRes.body).toMatchObject({
+      ok: true,
+      workspaceId: 'ws_monthly_pass',
+      planId: 'team',
+      baseSeats: 10,
+      extraSeats: 5, // Multi-year +5 seats now active, monthly +1 did NOT carry over!
+    });
+    expect(auditLogs).toContainEqual(
+      expect.objectContaining({ workspaceId: 'ws_monthly_pass', action: 'PASS_OVERRIDDEN' })
+    );
+
+    // 5) Surgical refund on newly activated Team Pass after queueing another Multi-Year Starter Pass
+    const queueStarterBody = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_queued_starter_2',
+        metadata: {
+          workspaceId: 'ws_monthly_pass',
+          tier: 'starter',
+          addonType: 'plan',
+          baseSeats: '3',
+          durationDays: '365',
+          overrideCurrentPass: 'false',
+        },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_q_starter_2')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_q_starter_2', nowSec, queueStarterBody))
+      .send(queueStarterBody)
+      .expect(200);
+
+    const surgicalRes = await request(app)
+      .post('/api/billing/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_monthly_pass',
+        paymentId: 'pay_queued_team_1',
+        entitlementId: String(queuedPass?.entitlementId),
+      })
+      .expect(200);
+
+    expect(surgicalRes.body).toMatchObject({
+      ok: true,
+      paymentId: 'pay_queued_team_1',
+      planId: 'starter',
+      baseSeats: 3,
+      extraSeats: 5, // Standalone multi_year +5 extra seats preserved across surgical refund!
+      queueRecalculated: true,
+      restoredPlanName: 'Starter Pass',
+    });
+
+    // 6) Excess-seat protection: 8 active staff preserved intact, new invite blocked cleanly
+    activeStaffByWorkspace.set(
+      'ws_monthly_pass',
+      new Set(['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9'])
+    );
+    const excessInviteRes = await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_monthly_pass', email: 'rep10@acme.com' })
+      .expect(403);
+    expect(excessInviteRes.body.error).toContain('Seat Limit Reached');
+    expect(activeStaffByWorkspace.get('ws_monthly_pass')?.size).toBe(9);
+
+    // 7) 5-Day Grace Period vs Post-Grace Lock + Sync Endpoint
+    const graceWs: BillingWorkspaceRecord = {
+      id: 'ws_grace',
+      ownerId: 'admin_1',
+      name: 'Grace Workspace',
+      plan: 'custom',
+      licenseStatus: 'active',
+      baseSeats: 5,
+      extraSeats: 0,
+      licenseExpiresAt: new Date(Date.now() - 2 * 86_400_000),
+      licenseGraceEndsAt: new Date(Date.now() + 3 * 86_400_000),
+      activatedAt: new Date(Date.now() - 32 * 86_400_000),
+      lastPaymentId: 'pay_grace_1',
+      suspended: false,
+    };
+    workspaces.set('ws_grace', graceWs);
+    activeStaffByWorkspace.set('ws_grace', new Set(['staff_1']));
+
+    // Invites still succeed inside 5-day grace window
+    await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ workspaceId: 'ws_grace', email: 'grace_rep@acme.com' })
+      .expect(201);
+
+    // Ownership transfer during grace preserves staff continuity and sync recalculates cleanly
+    await request(app)
+      .post('/api/workspaces/ws_grace/transfer-ownership')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({ newOwnerUid: 'staff_1' })
+      .expect(200);
+
+    // Advance past 5-day grace window -> sync marks workspace expired and blocks new invites (403)
+    graceWs.licenseExpiresAt = new Date(Date.now() - 7 * 86_400_000);
+    graceWs.licenseGraceEndsAt = new Date(Date.now() - 2 * 86_400_000);
+    const graceEnt = entitlementsByWorkspace.get('ws_grace')?.[0];
+    if (graceEnt) {
+      graceEnt.expiresAt = graceWs.licenseExpiresAt;
+      graceEnt.graceEndsAt = graceWs.licenseGraceEndsAt;
+    }
+
+    const syncAfterGrace = await request(app)
+      .post('/api/billing/sync-entitlements')
+      .set('Authorization', 'Bearer staff-verified')
+      .send({ workspaceId: 'ws_grace' })
+      .expect(200);
+    expect(syncAfterGrace.body.licenseStatus).toBe('expired');
+
+    await request(app)
+      .post('/api/invites/create')
+      .set('Authorization', 'Bearer staff-verified')
+      .send({ workspaceId: 'ws_grace', email: 'post_grace@acme.com' })
+      .expect(403);
+  });
 });
+
 

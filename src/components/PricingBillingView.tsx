@@ -14,10 +14,12 @@ import {
 } from 'lucide-react';
 import {
   BillingTierId,
+  EntitlementBillingCategory,
   ExtraSeatBillingCycle,
   PlanConfig,
   SELF_SERVE_REFUND_WINDOW_DAYS,
   WorkspaceBillingSummary,
+  billingCategoryToSeatCycle,
   calculateExtraSeatsBreakdown,
   evaluateDowngradeSeatRequirement,
   formatCombinedPlanAndSeatsTotal,
@@ -46,8 +48,34 @@ interface PricingBillingViewProps {
     extraSeats?: number;
     extraSeatPackCount?: 0 | 1 | 5 | 10;
     billingCycle?: ExtraSeatBillingCycle;
+    billingCategory?: EntitlementBillingCategory;
+    overrideCurrentPass?: boolean;
+    targetEntitlementId?: string;
   }) => Promise<void>;
-  onRequestRefund: () => Promise<{ refundId: string | null; paymentId: string }>;
+  onRequestRefund: (params?: {
+    paymentId?: string;
+    entitlementId?: string;
+  }) => Promise<{
+    refundId: string | null;
+    paymentId: string;
+    entitlementId?: string | null;
+    licenseStatus?: string;
+    planName?: string;
+    restoredPlanName?: string | null;
+    queuedCount?: number;
+    queueRecalculated?: boolean;
+  }>;
+  onOverridePass?: (entitlementId: string) => Promise<{
+    ok: true;
+    activatedEntitlementId: string;
+    overriddenEntitlementId: string | null;
+    planId: string;
+    planName: string;
+    baseSeats: number;
+    extraSeats: number;
+    licenseExpiresAt: string | null;
+    graceEndsAt: string | null;
+  }>;
 }
 
 function formatDateDisplay(value: Date | null | undefined): string {
@@ -87,25 +115,55 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   onOpenSettingsTab,
   onStartCheckout,
   onRequestRefund,
+  onOverridePass,
 }) => {
   const { plans } = useMemo(() => getClientPlanCatalog(), []);
   const [selectedPlan, setSelectedPlan] = useState<PlanConfig | null>(null);
   const [step2ExtraSeats, setStep2ExtraSeats] = useState<number>(0);
+  const [overrideCurrentPassOnCheckout, setOverrideCurrentPassOnCheckout] = useState(false);
   const [standaloneExtraSeats, setStandaloneExtraSeats] = useState<number>(1);
+  const [selectedSeatCategory, setSelectedSeatCategory] =
+    useState<EntitlementBillingCategory | null>(null);
   const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [billingNotice, setBillingNotice] = useState<{
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
 
-  const [refundConfirmOpen, setRefundConfirmOpen] = useState(false);
+  const [refundConfirmTarget, setRefundConfirmTarget] = useState<{
+    paymentId?: string;
+    entitlementId?: string;
+    planName: string;
+  } | null>(null);
   const [refundProcessing, setRefundProcessing] = useState(false);
+  const [overrideConfirmId, setOverrideConfirmId] = useState<string | null>(null);
+  const [overrideProcessingId, setOverrideProcessingId] = useState<string | null>(null);
 
   const isDemoPreview = isDemoMode || !isAuthenticated;
-  const activeWorkspaceCycle = resolvePlanSeatBillingCycle({
-    id: billingSummary.planId,
-    expiresAt: billingSummary.expiresAt,
-  });
+  const availableCategories = billingSummary.availableExtraSeatCategories;
+  const effectiveSeatCategory: EntitlementBillingCategory =
+    selectedSeatCategory && availableCategories.includes(selectedSeatCategory)
+      ? selectedSeatCategory
+      : billingSummary.activeBillingCategory ??
+        availableCategories[0] ??
+        (billingSummary.planId === 'custom' ? 'monthly' : 'multi_year');
+  const activeWorkspaceCycle: ExtraSeatBillingCycle = billingCategoryToSeatCycle(
+    effectiveSeatCategory
+  );
+  const targetSeatPass = useMemo(() => {
+    if (
+      billingSummary.activePass &&
+      billingSummary.activePass.billingCategory === effectiveSeatCategory
+    ) {
+      return billingSummary.activePass;
+    }
+    return (
+      billingSummary.scheduledQueue.find(
+        (q) => q.billingCategory === effectiveSeatCategory
+      ) ?? null
+    );
+  }, [billingSummary.activePass, billingSummary.scheduledQueue, effectiveSeatCategory]);
+
   const standaloneBreakdown = calculateExtraSeatsBreakdown(
     standaloneExtraSeats,
     activeWorkspaceCycle
@@ -162,6 +220,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     setBillingNotice(null);
     setSelectedPlan(plan);
     setStep2ExtraSeats(0);
+    setOverrideCurrentPassOnCheckout(false);
   };
 
   const handleCheckoutPlan = async () => {
@@ -175,6 +234,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         addonType: 'plan',
         extraSeats: step2ExtraSeats,
         billingCycle: step2Cycle,
+        overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPassOnCheckout : false,
       });
     } catch (err) {
       setBillingNotice({
@@ -199,10 +259,19 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     setLoadingTarget('extra_seats');
     try {
       await onStartCheckout({
-        tier: billingSummary.planId === 'unactivated' ? 'starter' : billingSummary.planId,
+        tier:
+          targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
+            ? targetSeatPass.planKey
+            : billingSummary.planId === 'unactivated'
+              ? 'starter'
+              : billingSummary.planId,
         addonType: 'extra_seats',
         extraSeats: standaloneExtraSeats,
         billingCycle: activeWorkspaceCycle,
+        billingCategory: effectiveSeatCategory,
+        ...(targetSeatPass?.entitlementId
+          ? { targetEntitlementId: targetSeatPass.entitlementId }
+          : {}),
       });
     } catch (err) {
       setBillingNotice({
@@ -217,17 +286,24 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     }
   };
 
-
   const handleConfirmRefund = async () => {
-    if (refundProcessing || !billingSummary.refundEligible || !isCompanyAdmin) return;
+    if (refundProcessing || !refundConfirmTarget || !isCompanyAdmin) return;
     setBillingNotice(null);
     setRefundProcessing(true);
     try {
-      const res = await onRequestRefund();
-      setRefundConfirmOpen(false);
+      const res = await onRequestRefund({
+        ...(refundConfirmTarget.paymentId ? { paymentId: refundConfirmTarget.paymentId } : {}),
+        ...(refundConfirmTarget.entitlementId
+          ? { entitlementId: refundConfirmTarget.entitlementId }
+          : {}),
+      });
+      setRefundConfirmTarget(null);
+      const nextQueueMsg = res.restoredPlanName
+        ? ` Queue recalculated: ${res.restoredPlanName} is now active (${res.queuedCount ?? 0} queued remaining).`
+        : ' No active passes remain; existing team members & CRM records remain preserved while edits pause until a new pass activates.';
       setBillingNotice({
         type: 'info',
-        text: `Instant refund issued (Ref: ${res.refundId || res.paymentId}). Your workspace pass has been deactivated; BYOS storage files remain in your own connected folder.`,
+        text: `Instant refund issued for ${refundConfirmTarget.planName} (Ref: ${res.refundId || res.paymentId}).${nextQueueMsg}`,
       });
     } catch (err) {
       setBillingNotice({
@@ -236,6 +312,27 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
       });
     } finally {
       setRefundProcessing(false);
+    }
+  };
+
+  const handleConfirmOverride = async (entitlementId: string) => {
+    if (!onOverridePass || overrideProcessingId || !isCompanyAdmin) return;
+    setBillingNotice(null);
+    setOverrideProcessingId(entitlementId);
+    try {
+      const res = await onOverridePass(entitlementId);
+      setOverrideConfirmId(null);
+      setBillingNotice({
+        type: 'success',
+        text: `Activated ${res.planName} immediately (${res.baseSeats} base + ${res.extraSeats} extra seats). The previous active pass was marked Overridden and downstream queued passes were shifted cleanly.`,
+      });
+    } catch (err) {
+      setBillingNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to activate scheduled pass right now.',
+      });
+    } finally {
+      setOverrideProcessingId(null);
     }
   };
 
@@ -336,6 +433,36 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         </div>
       )}
 
+      {/* Excess-Seat Alert (team preserved cleanly, new invites blocked) */}
+      {!isDemoPreview && isAuthenticated && billingSummary.excessSeatsCount > 0 && (
+        <div
+          data-testid="billing-excess-seats-banner"
+          className="p-4 bg-amber-50 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-950 space-y-0.5">
+              <p className="font-semibold font-mono tabular-nums">
+                Seat Capacity Exceeded: {activeStaffCount} active staff on a{' '}
+                {billingSummary.totalAllowedStaff}-seat pass ({billingSummary.excessSeatsCount}{' '}
+                over limit)
+              </p>
+              <p className="text-amber-900">
+                All existing team members, roles, and CRM history stay intact. New staff invites are paused until you add Extra Seats or remove {billingSummary.excessSeatsCount}{' '}
+                {billingSummary.excessSeatsCount === 1 ? 'member' : 'members'}.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenSettingsTab('team')}
+            className="h-9 px-3.5 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Manage Team &amp; Roles
+          </button>
+        </div>
+      )}
+
       {/* Summary Row: Active Pass + Seat Allocation */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Card 1: Current Pass & Instant Refund */}
@@ -352,24 +479,45 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 className={`text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 ${
                   isDemoPreview
                     ? 'text-slate-600'
-                    : billingSummary.isPlanActive
-                      ? 'text-emerald-700'
-                      : 'text-amber-700'
+                    : billingSummary.inGracePeriod
+                      ? 'text-amber-700'
+                      : billingSummary.isPlanActive
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
                 }`}
               >
                 {isDemoPreview
                   ? 'Sandbox Mode'
-                  : billingSummary.effectiveStatus === 'active'
-                    ? 'Active'
-                    : billingSummary.effectiveStatus === 'expired'
-                      ? 'Expired'
-                      : billingSummary.effectiveStatus === 'refunded'
-                        ? 'Refunded'
-                        : billingSummary.effectiveStatus === 'suspended'
-                          ? 'Suspended'
-                          : 'Unactivated'}
+                  : billingSummary.inGracePeriod
+                    ? `Grace Window (${billingSummary.graceDaysRemaining ?? 1}d left)`
+                    : billingSummary.effectiveStatus === 'active'
+                      ? 'Active'
+                      : billingSummary.effectiveStatus === 'expired'
+                        ? 'Expired'
+                        : billingSummary.effectiveStatus === 'refunded'
+                          ? 'Refunded'
+                          : billingSummary.effectiveStatus === 'suspended'
+                            ? 'Suspended'
+                            : 'Unactivated'}
               </span>
             </div>
+
+            {!isDemoPreview && billingSummary.inGracePeriod && (
+              <div
+                data-testid="billing-grace-period-banner"
+                className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950"
+              >
+                <strong className="font-semibold">5-Day Grace Period Active:</strong> Your pass reached its nominal end date on{' '}
+                <span className="font-mono tabular-nums">
+                  {formatDateDisplay(billingSummary.expiresAt)}
+                </span>
+                . Full CRM access and all {billingSummary.totalAllowedStaff} seats remain operational through{' '}
+                <span className="font-mono tabular-nums">
+                  {formatDateDisplay(billingSummary.graceEndsAt)}
+                </span>
+                .
+              </div>
+            )}
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
               <div>
@@ -385,11 +533,15 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 </p>
               </div>
               <div>
-                <p className="text-slate-500">Days Left</p>
+                <p className="text-slate-500">
+                  {billingSummary.inGracePeriod ? 'Grace Left' : 'Days Left'}
+                </p>
                 <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
-                  {billingSummary.daysRemaining !== null
-                    ? `${Math.max(0, billingSummary.daysRemaining)}d`
-                    : '—'}
+                  {billingSummary.inGracePeriod
+                    ? `${billingSummary.graceDaysRemaining ?? 1}d`
+                    : billingSummary.daysRemaining !== null
+                      ? `${Math.max(0, billingSummary.daysRemaining)}d`
+                      : '—'}
                 </p>
               </div>
             </div>
@@ -398,7 +550,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
           {/* 14-Day Self-Serve Instant Refund (Multi-Year passes only) */}
           {!isDemoPreview && isCompanyAdmin && billingSummary.refundEligible && (
             <div className="pt-3 border-t border-slate-100 space-y-2.5">
-              {!refundConfirmOpen ? (
+              {!refundConfirmTarget ||
+              (refundConfirmTarget.entitlementId &&
+                refundConfirmTarget.entitlementId !== billingSummary.activeEntitlementId) ? (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <p className="text-xs text-slate-600 font-mono tabular-nums">
                     {SELF_SERVE_REFUND_WINDOW_DAYS}-Day Instant Refund eligible ·{' '}
@@ -407,7 +561,17 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   <button
                     type="button"
                     data-testid="billing-open-refund-confirm"
-                    onClick={() => setRefundConfirmOpen(true)}
+                    onClick={() =>
+                      setRefundConfirmTarget({
+                        paymentId: billingSummary.lastPaymentId || undefined,
+                        entitlementId:
+                          billingSummary.activePass?.entitlementId &&
+                          !billingSummary.activePass.entitlementId.startsWith('legacy_')
+                            ? billingSummary.activePass.entitlementId
+                            : undefined,
+                        planName: billingSummary.planName,
+                      })
+                    }
                     className="h-9 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5 shrink-0" />
@@ -417,7 +581,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               ) : (
                 <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2.5">
                   <p className="text-xs text-red-900">
-                    Confirm instant full refund for this Multi-Year pass? Access ends immediately upon refund; connected BYOS files remain safe in your own Drive or Folder.
+                    Confirm instant full refund for <strong>{refundConfirmTarget.planName}</strong>? Only this pass is refunded—any other queued passes are recalculated automatically and separate Multi-Year extra seats stay preserved.
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -432,7 +596,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     <button
                       type="button"
                       disabled={refundProcessing}
-                      onClick={() => setRefundConfirmOpen(false)}
+                      onClick={() => setRefundConfirmTarget(null)}
                       className="h-9 px-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Cancel
@@ -474,7 +638,11 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               </div>
               <div>
                 <p className="text-slate-500">Open Slots</p>
-                <p className="font-semibold text-emerald-700 font-mono tabular-nums mt-0.5">
+                <p
+                  className={`font-semibold font-mono tabular-nums mt-0.5 ${
+                    billingSummary.excessSeatsCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+                  }`}
+                >
                   {billingSummary.remainingInviteSlots}
                 </p>
               </div>
@@ -496,6 +664,160 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Scheduled Subscription Queue */}
+      {!isDemoPreview && isAuthenticated && billingSummary.scheduledQueue.length > 0 && (
+        <section
+          data-testid="scheduled-pass-queue-card"
+          className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+        >
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 font-display">
+                Queued &amp; Upcoming Passes
+              </h3>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Queued passes start automatically when the previous pass ends. Their base seats unlock on start unless you activate a pass now.
+              </p>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
+              {billingSummary.scheduledQueue.length} queued
+            </span>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            {billingSummary.scheduledQueue.map((item) => {
+              const isOverrideConfirming = overrideConfirmId === item.entitlementId;
+              const isRefundConfirming =
+                refundConfirmTarget?.entitlementId === item.entitlementId;
+              return (
+                <div
+                  key={item.entitlementId}
+                  data-testid={`queued-pass-row-${item.entitlementId}`}
+                  className="p-4 sm:px-5 space-y-3"
+                >
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-900 font-display">
+                          {item.planName}
+                        </span>
+                        <span className="text-xs font-mono tabular-nums text-slate-500">
+                          {item.billingCategory === 'monthly'
+                            ? '30-Day Monthly'
+                            : '1–2 Year Multi-Year'}
+                        </span>
+                        <span className="text-xs font-semibold text-blue-700">Scheduled</span>
+                      </div>
+                      <p className="text-xs text-slate-600 font-mono tabular-nums">
+                        Starts {formatDateDisplay(item.startsAt)} &rarr; Ends{' '}
+                        {formatDateDisplay(item.expiresAt)} · {item.baseSeats} base seats
+                        {item.extraSeats > 0 ? ` + ${item.extraSeats} extra` : ''} (Locked until start)
+                      </p>
+                    </div>
+
+                    {isCompanyAdmin && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {onOverridePass && !isOverrideConfirming && (
+                          <button
+                            type="button"
+                            data-testid={`override-pass-btn-${item.entitlementId}`}
+                            disabled={overrideProcessingId !== null || refundProcessing}
+                            onClick={() => {
+                              setRefundConfirmTarget(null);
+                              setOverrideConfirmId(item.entitlementId);
+                            }}
+                            className="h-9 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                          >
+                            Activate Now (Override)
+                          </button>
+                        )}
+                        {item.refundEligible && !isRefundConfirming && (
+                          <button
+                            type="button"
+                            data-testid={`refund-queued-pass-btn-${item.entitlementId}`}
+                            disabled={refundProcessing || overrideProcessingId !== null}
+                            onClick={() => {
+                              setOverrideConfirmId(null);
+                              setRefundConfirmTarget({
+                                paymentId: item.paymentId,
+                                entitlementId: item.entitlementId,
+                                planName: item.planName,
+                              });
+                            }}
+                            className="h-9 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                          >
+                            Refund ({item.refundDaysRemaining ?? 0}d left)
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {isOverrideConfirming && (
+                    <div
+                      data-testid={`override-confirm-${item.entitlementId}`}
+                      className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2"
+                    >
+                      <p className="text-xs text-slate-800">
+                        Activating <strong>{item.planName}</strong> immediately unlocks its{' '}
+                        <span className="font-mono tabular-nums">{item.baseSeats}</span> base seats now and marks your current active pass as <strong>Overridden</strong>. Remaining queued passes stay scheduled right after it.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={overrideProcessingId !== null}
+                          data-testid={`confirm-override-pass-${item.entitlementId}`}
+                          onClick={() => void handleConfirmOverride(item.entitlementId)}
+                          className="h-8 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
+                        >
+                          {overrideProcessingId === item.entitlementId
+                            ? 'Activating...'
+                            : 'Confirm Immediate Activation'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={overrideProcessingId !== null}
+                          onClick={() => setOverrideConfirmId(null)}
+                          className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {isRefundConfirming && refundConfirmTarget && (
+                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2">
+                      <p className="text-xs text-red-900">
+                        Confirm instant full refund for queued <strong>{item.planName}</strong>? Your current active pass and separately purchased Multi-Year seats remain untouched.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={refundProcessing}
+                          onClick={() => void handleConfirmRefund()}
+                          className="h-8 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
+                        >
+                          {refundProcessing ? 'Issuing Refund...' : 'Confirm Refund'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={refundProcessing}
+                          onClick={() => setRefundConfirmTarget(null)}
+                          className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Company Staff Read-Only Notice */}
       {isAuthenticated && !isDemoPreview && !isCompanyAdmin && (
@@ -702,13 +1024,19 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               {!isDemoPreview && billingSummary.isPlanActive && isCompanyAdmin && (
                 <div className="p-5 bg-white border border-slate-200 rounded-xl space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
+                    <div className="space-y-1">
                       <h4 className="text-sm font-semibold text-slate-900 font-display">
                         Extra Seat Add-On Packs (
                         {activeWorkspaceCycle === '30d' ? '30-Day Rate' : 'Multi-Year Rate'})
                       </h4>
-                      <p className="text-xs text-slate-600 mt-0.5">
-                        Unlock extra staff invite slots immediately on top of your active pass without extending or altering your pass expiry.
+                      <p className="text-xs text-slate-600">
+                        Seats bind strictly to your{' '}
+                        <strong>
+                          {effectiveSeatCategory === 'monthly'
+                            ? '30-Day Monthly'
+                            : '1–2 Year Multi-Year'}
+                        </strong>{' '}
+                        pass window{targetSeatPass?.expiresAt ? ` (ends ${formatDateDisplay(targetSeatPass.expiresAt)})` : ''} with no cross-category carryover.
                       </p>
                     </div>
                     <button
@@ -723,6 +1051,40 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                         : `Buy ${standaloneBreakdown.grantedSeats} Extra ${standaloneBreakdown.grantedSeats === 1 ? 'Seat' : 'Seats'} ($${standaloneBreakdown.formattedTotal})`}
                     </button>
                   </div>
+
+                  {availableCategories.length > 1 && (
+                    <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-slate-700">
+                        Apply extra seats to pass category:
+                      </span>
+                      <div className="inline-flex border border-slate-200 rounded-lg bg-white overflow-hidden shrink-0">
+                        <button
+                          type="button"
+                          data-testid="extra-seat-category-monthly"
+                          onClick={() => setSelectedSeatCategory('monthly')}
+                          className={`h-8 px-3 font-semibold cursor-pointer ${
+                            effectiveSeatCategory === 'monthly'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          30-Day Pass ($1/$3.50/$6)
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="extra-seat-category-multi"
+                          onClick={() => setSelectedSeatCategory('multi_year')}
+                          className={`h-8 px-3 font-semibold border-l border-slate-200 cursor-pointer ${
+                            effectiveSeatCategory === 'multi_year'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          Multi-Year Pass ($3.99/$14.99/$26.99)
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <ExtraSeatStepper
                     value={standaloneExtraSeats}
@@ -828,6 +1190,30 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 onChange={setStep2ExtraSeats}
               />
 
+              {billingSummary.isPlanActive && (
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                  <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="billing-override-current-pass-checkbox"
+                      checked={overrideCurrentPassOnCheckout}
+                      onChange={(e) => setOverrideCurrentPassOnCheckout(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span>
+                      <strong className="font-semibold text-slate-900">
+                        Activate immediately (Override current {billingSummary.planName})
+                      </strong>
+                      <span className="block text-slate-600 mt-0.5">
+                        {overrideCurrentPassOnCheckout
+                          ? 'Your current active pass will be marked Overridden and this pass will start immediately upon payment, unlocking its seat count right away.'
+                          : 'Leave unchecked to queue this pass cleanly after your current pass (and any scheduled passes) without changing your active seats early.'}
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              )}
+
               <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="space-y-0.5">
                   <p className="text-xs text-slate-600">
@@ -904,11 +1290,26 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     <th className="py-2.5 px-4 whitespace-nowrap">Status</th>
                     <th className="py-2.5 px-4 whitespace-nowrap text-right">Amount</th>
                     <th className="py-2.5 px-4 whitespace-nowrap">Reference</th>
+                    <th className="py-2.5 px-4 whitespace-nowrap text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {payments.map((pay) => {
                     const isGranted = pay.kind === 'admin_grant' || pay.status === 'granted';
+                    const matchedPass =
+                      [billingSummary.activePass, ...billingSummary.scheduledQueue]
+                        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+                        .find(
+                          (p) =>
+                            (pay.entitlementId && p.entitlementId === pay.entitlementId) ||
+                            (pay.paymentId && p.paymentId === pay.paymentId)
+                        ) ?? null;
+                    const rowRefundEligible = Boolean(
+                      !isGranted &&
+                        pay.kind === 'plan' &&
+                        pay.status === 'succeeded' &&
+                        matchedPass?.refundEligible
+                    );
                     return (
                       <tr key={pay.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
@@ -960,6 +1361,29 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                         </td>
                         <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
                           {pay.paymentId || pay.id}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {rowRefundEligible && matchedPass ? (
+                            <button
+                              type="button"
+                              data-testid={`ledger-refund-btn-${pay.paymentId || pay.id}`}
+                              disabled={refundProcessing}
+                              onClick={() => {
+                                setOverrideConfirmId(null);
+                                setRefundConfirmTarget({
+                                  paymentId: pay.paymentId || pay.id,
+                                  entitlementId: matchedPass.entitlementId,
+                                  planName: pay.planName || pay.tier,
+                                });
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                              }}
+                              className="h-7 px-2.5 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-[11px] font-semibold rounded-md cursor-pointer"
+                            >
+                              Refund
+                            </button>
+                          ) : (
+                            <span className="text-slate-400">—</span>
+                          )}
                         </td>
                       </tr>
                     );

@@ -19,6 +19,94 @@ export type ExtraSeatBillingCycle = '30d' | 'multi-year';
 
 export const SELF_SERVE_REFUND_WINDOW_DAYS = 14;
 export const SELF_SERVE_REFUND_WINDOW_MS = SELF_SERVE_REFUND_WINDOW_DAYS * 86_400_000;
+export const PASS_GRACE_PERIOD_DAYS = 5;
+export const PASS_GRACE_PERIOD_MS = PASS_GRACE_PERIOD_DAYS * 86_400_000;
+
+export type EntitlementKind = 'pass' | 'extra_seats' | 'admin_grant';
+export type EntitlementBillingCategory = 'monthly' | 'multi_year';
+export type EntitlementStatus =
+  | 'active'
+  | 'scheduled'
+  | 'expired'
+  | 'refunded'
+  | 'overridden';
+
+export interface RawEntitlementInput {
+  id?: string;
+  entitlementId?: string;
+  paymentId?: unknown;
+  kind?: unknown;
+  planKey?: unknown;
+  planName?: unknown;
+  billingCategory?: unknown;
+  billingCycle?: unknown;
+  seats?: unknown;
+  baseSeats?: unknown;
+  extraSeats?: unknown;
+  durationDays?: unknown;
+  startsAt?: unknown;
+  expiresAt?: unknown;
+  graceEndsAt?: unknown;
+  status?: unknown;
+  linkedPassEntitlementId?: unknown;
+  overriddenAt?: unknown;
+  overriddenByEntitlementId?: unknown;
+  refundedAt?: unknown;
+  refundId?: unknown;
+  amountCents?: unknown;
+  grantedByEmail?: unknown;
+  reason?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface NormalizedEntitlement {
+  id: string;
+  entitlementId: string;
+  paymentId: string;
+  kind: EntitlementKind;
+  planKey: WorkspacePlanId;
+  planName: string;
+  billingCategory: EntitlementBillingCategory;
+  seats: number;
+  durationDays: number;
+  startsAt: Date;
+  expiresAt: Date | null;
+  graceEndsAt: Date | null;
+  status: EntitlementStatus;
+  linkedPassEntitlementId: string | null;
+  overriddenAt: Date | null;
+  overriddenByEntitlementId: string | null;
+  refundedAt: Date | null;
+  refundId: string | null;
+  amountCents: number;
+  grantedByEmail: string | null;
+  reason: string | null;
+  createdAt: Date;
+}
+
+export interface QueuedPassSummary {
+  entitlementId: string;
+  paymentId: string;
+  kind: 'pass' | 'admin_grant';
+  planKey: WorkspacePlanId;
+  planName: string;
+  billingCategory: EntitlementBillingCategory;
+  baseSeats: number;
+  extraSeats: number;
+  totalSeats: number;
+  durationDays: number;
+  startsAt: Date;
+  expiresAt: Date | null;
+  graceEndsAt: Date | null;
+  status: EntitlementStatus;
+  createdAt: Date;
+  inGracePeriod: boolean;
+  graceDaysRemaining: number | null;
+  refundEligible: boolean;
+  refundDeadline: Date | null;
+  refundDaysRemaining: number | null;
+}
 
 export interface PlanConfig {
   id: BillingTierId;
@@ -62,6 +150,9 @@ export interface WorkspaceBillingSummary {
   effectiveStatus: WorkspaceLicenseStatus;
   isPlanActive: boolean;
   isMultiYearPass: boolean;
+  inGracePeriod: boolean;
+  graceEndsAt: Date | null;
+  graceDaysRemaining: number | null;
   expiresAt: Date | null;
   daysRemaining: number | null;
   baseSeats: number;
@@ -71,8 +162,16 @@ export interface WorkspaceBillingSummary {
   activeStaffCount: number;
   pendingInvitesCount: number;
   remainingInviteSlots: number;
+  excessSeatsCount: number;
   activatedAt: Date | null;
   lastPaymentId: string | null;
+  activeEntitlementId: string | null;
+  activeBillingCategory: EntitlementBillingCategory | null;
+  availableExtraSeatCategories: EntitlementBillingCategory[];
+  hasQueuedPasses: boolean;
+  activePass: QueuedPassSummary | null;
+  scheduledQueue: QueuedPassSummary[];
+  allEntitlements: NormalizedEntitlement[];
   refundEligible: boolean;
   refundDeadline: Date | null;
   refundDaysRemaining: number | null;
@@ -84,8 +183,59 @@ export function normalizeSeatBillingCycle(
   if (typeof raw !== 'string') return undefined;
   const val = raw.trim().toLowerCase();
   if (val === '30d' || val === 'monthly') return '30d';
-  if (val === 'multi-year' || val === 'lifetime') return 'multi-year';
+  if (val === 'multi-year' || val === 'multi_year' || val === 'lifetime') return 'multi-year';
   return undefined;
+}
+
+export function normalizeEntitlementBillingCategory(
+  raw: unknown
+): EntitlementBillingCategory | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const val = raw.trim().toLowerCase();
+  if (val === '30d' || val === 'monthly') return 'monthly';
+  if (val === 'multi-year' || val === 'multi_year' || val === 'lifetime') return 'multi_year';
+  return undefined;
+}
+
+export function seatCycleToBillingCategory(
+  cycle: ExtraSeatBillingCycle
+): EntitlementBillingCategory {
+  return cycle === '30d' ? 'monthly' : 'multi_year';
+}
+
+export function billingCategoryToSeatCycle(
+  category: EntitlementBillingCategory
+): ExtraSeatBillingCycle {
+  return category === 'monthly' ? '30d' : 'multi-year';
+}
+
+export function resolveEntitlementBillingCategory(input: {
+  billingCategory?: unknown;
+  billingCycle?: unknown;
+  planKey?: unknown;
+  durationDays?: unknown;
+  expiresAt?: unknown;
+}): EntitlementBillingCategory {
+  const explicitCat = normalizeEntitlementBillingCategory(
+    input.billingCategory ?? input.billingCycle
+  );
+  if (explicitCat) return explicitCat;
+  const planId = normalizeLegacyOrTierPlan(input.planKey);
+  if (planId === 'custom') return 'monthly';
+  if (
+    planId === 'starter' ||
+    planId === 'team' ||
+    planId === 'growth' ||
+    planId === 'enterprise'
+  ) {
+    return 'multi_year';
+  }
+  const dur = Number(input.durationDays);
+  if (Number.isFinite(dur) && dur > 0 && dur <= 90) {
+    return 'monthly';
+  }
+  if (input.expiresAt) return 'monthly';
+  return 'multi_year';
 }
 
 export function getClientPlanCatalog(envOverride?: EnvRecord): {
@@ -576,6 +726,440 @@ export function coerceDateOrNull(value: unknown): Date | null {
   return null;
 }
 
+export function normalizeEntitlementRecord(
+  raw: RawEntitlementInput,
+  envOverride?: EnvRecord
+): NormalizedEntitlement | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const entitlementId = String(raw.entitlementId || raw.id || '').trim();
+  if (!entitlementId) return null;
+
+  const rawKind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : 'pass';
+  const kind: EntitlementKind =
+    rawKind === 'extra_seats' || rawKind === 'admin_grant' ? rawKind : 'pass';
+
+  const planKey = normalizeLegacyOrTierPlan(raw.planKey);
+  const createdAt = coerceDateOrNull(raw.createdAt) || coerceDateOrNull(raw.startsAt) || new Date(0);
+  const startsAt = coerceDateOrNull(raw.startsAt) || createdAt;
+  const durationDays = Math.max(0, Math.floor(Number(raw.durationDays) || 0));
+  const rawExpiresAt = coerceDateOrNull(raw.expiresAt);
+  const expiresAt =
+    rawExpiresAt ??
+    (durationDays > 0 ? new Date(startsAt.getTime() + durationDays * 86_400_000) : null);
+  const rawGraceEndsAt = coerceDateOrNull(raw.graceEndsAt);
+  const graceEndsAt =
+    rawGraceEndsAt ?? (expiresAt ? new Date(expiresAt.getTime() + PASS_GRACE_PERIOD_MS) : null);
+
+  const rawStatus = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : 'scheduled';
+  const status: EntitlementStatus =
+    rawStatus === 'active' ||
+    rawStatus === 'scheduled' ||
+    rawStatus === 'expired' ||
+    rawStatus === 'refunded' ||
+    rawStatus === 'overridden'
+      ? rawStatus
+      : 'scheduled';
+
+  const billingCategory = resolveEntitlementBillingCategory({
+    billingCategory: raw.billingCategory,
+    billingCycle: raw.billingCycle,
+    planKey,
+    durationDays,
+    expiresAt,
+  });
+
+  const seatsRaw =
+    raw.seats !== undefined
+      ? raw.seats
+      : kind === 'extra_seats'
+        ? raw.extraSeats
+        : raw.baseSeats;
+  const seats = Math.max(0, Math.floor(Number(seatsRaw) || 0));
+
+  const planName =
+    typeof raw.planName === 'string' && raw.planName.trim()
+      ? raw.planName.trim()
+      : kind === 'extra_seats'
+        ? `${billingCategory === 'monthly' ? '30-Day' : 'Multi-Year'} +${seats} Extra Seat${seats === 1 ? '' : 's'}`
+        : getPlanDisplayName(planKey, envOverride);
+
+  return {
+    id: String(raw.id || entitlementId),
+    entitlementId,
+    paymentId: typeof raw.paymentId === 'string' ? raw.paymentId.trim() : '',
+    kind,
+    planKey,
+    planName,
+    billingCategory,
+    seats,
+    durationDays,
+    startsAt,
+    expiresAt,
+    graceEndsAt,
+    status,
+    linkedPassEntitlementId:
+      typeof raw.linkedPassEntitlementId === 'string' && raw.linkedPassEntitlementId.trim()
+        ? raw.linkedPassEntitlementId.trim()
+        : null,
+    overriddenAt: coerceDateOrNull(raw.overriddenAt),
+    overriddenByEntitlementId:
+      typeof raw.overriddenByEntitlementId === 'string' && raw.overriddenByEntitlementId.trim()
+        ? raw.overriddenByEntitlementId.trim()
+        : null,
+    refundedAt: coerceDateOrNull(raw.refundedAt),
+    refundId:
+      typeof raw.refundId === 'string' && raw.refundId.trim() ? raw.refundId.trim() : null,
+    amountCents: Math.max(0, Math.round(Number(raw.amountCents) || 0)),
+    grantedByEmail:
+      typeof raw.grantedByEmail === 'string' && raw.grantedByEmail.trim()
+        ? raw.grantedByEmail.trim()
+        : null,
+    reason: typeof raw.reason === 'string' && raw.reason.trim() ? raw.reason.trim() : null,
+    createdAt,
+  };
+}
+
+export interface RecalculatedEntitlementState {
+  entitlements: NormalizedEntitlement[];
+  activePass: QueuedPassSummary | null;
+  scheduledQueue: QueuedPassSummary[];
+  effectiveStatus: WorkspaceLicenseStatus;
+  isPlanActive: boolean;
+  inGracePeriod: boolean;
+  graceEndsAt: Date | null;
+  graceDaysRemaining: number | null;
+  planId: WorkspacePlanId;
+  planName: string;
+  baseSeats: number;
+  extraSeats: number;
+  expiresAt: Date | null;
+  daysRemaining: number | null;
+  activatedAt: Date | null;
+  lastPaymentId: string | null;
+  activeEntitlementId: string | null;
+  activeBillingCategory: EntitlementBillingCategory | null;
+  availableExtraSeatCategories: EntitlementBillingCategory[];
+}
+
+function buildPassRefundFields(
+  pass: NormalizedEntitlement,
+  now: Date
+): {
+  refundEligible: boolean;
+  refundDeadline: Date | null;
+  refundDaysRemaining: number | null;
+} {
+  const isRefundableStatus = pass.status === 'active' || pass.status === 'scheduled';
+  const isPaidPass = pass.kind === 'pass';
+  const isMultiYear = pass.billingCategory === 'multi_year';
+  const hasPaymentId = Boolean(pass.paymentId && !pass.paymentId.startsWith('legacy_'));
+  if (!isRefundableStatus || !isPaidPass || !isMultiYear || !hasPaymentId) {
+    return { refundEligible: false, refundDeadline: null, refundDaysRemaining: null };
+  }
+  const purchaseAnchor = pass.createdAt.getTime() > 0 ? pass.createdAt : pass.startsAt;
+  const refundDeadline = new Date(purchaseAnchor.getTime() + SELF_SERVE_REFUND_WINDOW_MS);
+  const refundEligible = now.getTime() <= refundDeadline.getTime();
+  const refundDaysRemaining = refundEligible
+    ? Math.max(0, Math.ceil((refundDeadline.getTime() - now.getTime()) / 86_400_000))
+    : null;
+  return { refundEligible, refundDeadline, refundDaysRemaining };
+}
+
+export function recalculateEntitlementsPure(
+  rawList: RawEntitlementInput[],
+  now: Date = new Date(),
+  envOverride?: EnvRecord
+): RecalculatedEntitlementState {
+  const nowMs = now.getTime();
+  const cloned: NormalizedEntitlement[] = [];
+  for (const item of rawList || []) {
+    const norm = normalizeEntitlementRecord(item, envOverride);
+    if (norm) {
+      cloned.push({
+        ...norm,
+        startsAt: new Date(norm.startsAt.getTime()),
+        expiresAt: norm.expiresAt ? new Date(norm.expiresAt.getTime()) : null,
+        graceEndsAt: norm.graceEndsAt ? new Date(norm.graceEndsAt.getTime()) : null,
+        overriddenAt: norm.overriddenAt ? new Date(norm.overriddenAt.getTime()) : null,
+        refundedAt: norm.refundedAt ? new Date(norm.refundedAt.getTime()) : null,
+        createdAt: new Date(norm.createdAt.getTime()),
+      });
+    }
+  }
+
+  const passLike = cloned.filter((e) => e.kind === 'pass' || e.kind === 'admin_grant');
+  const seatRecords = cloned.filter((e) => e.kind === 'extra_seats');
+
+  // Preserve refunded, overridden, and permanently expired historical passes as terminal
+  const livePasses = passLike
+    .filter((e) => e.status === 'active' || e.status === 'scheduled')
+    .sort((a, b) => {
+      // Currently active pass goes first unless already expired and superseded
+      const sa = a.startsAt.getTime() - b.startsAt.getTime();
+      if (sa !== 0) return sa;
+      const ca = a.createdAt.getTime() - b.createdAt.getTime();
+      if (ca !== 0) return ca;
+      return a.entitlementId.localeCompare(b.entitlementId);
+    });
+
+  let activePassEnt: NormalizedEntitlement | null = null;
+  const remainingQueue: NormalizedEntitlement[] = [];
+
+  // Determine the single active pass and contiguously stitch scheduled passes behind it
+  for (let i = 0; i < livePasses.length; i += 1) {
+    const candidate = livePasses[i];
+    const hasSuccessor = i + 1 < livePasses.length;
+
+    if (!activePassEnt) {
+      // If candidate was scheduled in the future because an earlier active pass was removed/refunded, promote it now
+      if (candidate.status === 'scheduled' && candidate.startsAt.getTime() > nowMs) {
+        candidate.startsAt = new Date(nowMs);
+        candidate.expiresAt =
+          candidate.durationDays > 0
+            ? new Date(nowMs + candidate.durationDays * 86_400_000)
+            : candidate.expiresAt && candidate.expiresAt.getTime() > nowMs
+              ? candidate.expiresAt
+              : null;
+        candidate.graceEndsAt = candidate.expiresAt
+          ? new Date(candidate.expiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+          : null;
+      }
+
+      if (candidate.expiresAt) {
+        const expMs = candidate.expiresAt.getTime();
+        const graceMs = (
+          candidate.graceEndsAt ?? new Date(expMs + PASS_GRACE_PERIOD_MS)
+        ).getTime();
+        candidate.graceEndsAt = new Date(graceMs);
+
+        if (expMs <= nowMs) {
+          if (hasSuccessor || nowMs >= graceMs) {
+            candidate.status = 'expired';
+            continue;
+          }
+          // Within 5-day grace window with no queued successor -> remains active
+          candidate.status = 'active';
+          activePassEnt = candidate;
+          continue;
+        }
+      }
+
+      candidate.status = 'active';
+      activePassEnt = candidate;
+    } else {
+      remainingQueue.push(candidate);
+    }
+  }
+
+  // Stitch scheduled queue contiguously right after activePassEnt without leaving gaps
+  let cursorMs: number | null = activePassEnt?.expiresAt
+    ? activePassEnt.expiresAt.getTime()
+    : null;
+
+  for (const queued of remainingQueue) {
+    if (cursorMs !== null) {
+      const targetStartMs = Math.max(nowMs, cursorMs);
+      if (queued.startsAt.getTime() !== targetStartMs) {
+        queued.startsAt = new Date(targetStartMs);
+        if (queued.durationDays > 0) {
+          queued.expiresAt = new Date(targetStartMs + queued.durationDays * 86_400_000);
+        } else if (queued.expiresAt) {
+          const spanMs = Math.max(0, queued.expiresAt.getTime() - queued.startsAt.getTime());
+          queued.expiresAt = spanMs > 0 ? new Date(targetStartMs + spanMs) : null;
+        }
+        queued.graceEndsAt = queued.expiresAt
+          ? new Date(queued.expiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+          : null;
+      }
+      cursorMs = queued.expiresAt ? queued.expiresAt.getTime() : null;
+    }
+    queued.status = 'scheduled';
+  }
+
+  const passById = new Map<string, NormalizedEntitlement>();
+  for (const p of passLike) {
+    passById.set(p.entitlementId, p);
+  }
+
+  // Reconcile category-scoped extra_seats entitlements against passes
+  for (const seat of seatRecords) {
+    if (seat.status === 'refunded' || seat.status === 'overridden') continue;
+
+    const linked = seat.linkedPassEntitlementId
+      ? passById.get(seat.linkedPassEntitlementId) ?? null
+      : null;
+
+    const bundledWithPass = Boolean(
+      linked && seat.paymentId && linked.paymentId && seat.paymentId === linked.paymentId
+    );
+
+    if (bundledWithPass && linked) {
+      seat.startsAt = new Date(linked.startsAt.getTime());
+      seat.expiresAt = linked.expiresAt ? new Date(linked.expiresAt.getTime()) : null;
+      seat.graceEndsAt = linked.graceEndsAt ? new Date(linked.graceEndsAt.getTime()) : null;
+      seat.status = linked.status;
+      continue;
+    }
+
+    if (linked && (linked.status === 'active' || linked.status === 'scheduled')) {
+      seat.startsAt = new Date(linked.startsAt.getTime());
+      seat.expiresAt = linked.expiresAt ? new Date(linked.expiresAt.getTime()) : null;
+      seat.graceEndsAt = linked.graceEndsAt ? new Date(linked.graceEndsAt.getTime()) : null;
+      seat.status = linked.status;
+      continue;
+    }
+
+    if (linked && linked.status === 'expired') {
+      // Natural expiration of linked pass -> extra seats expire strictly with that pass (no carryover!)
+      seat.startsAt = new Date(linked.startsAt.getTime());
+      seat.expiresAt = linked.expiresAt ? new Date(linked.expiresAt.getTime()) : null;
+      seat.graceEndsAt = linked.graceEndsAt ? new Date(linked.graceEndsAt.getTime()) : null;
+      seat.status = 'expired';
+      continue;
+    }
+
+    // Separately purchased extra seats whose original linked pass was refunded or overridden (or unlinked)
+    // Preserve multi_year extra seats across valid remaining multi_year passes; never leak across categories!
+    const liveCandidates = [
+      ...(activePassEnt ? [activePassEnt] : []),
+      ...remainingQueue,
+    ].filter((p) => p.billingCategory === seat.billingCategory);
+
+    if (seat.billingCategory === 'multi_year' && liveCandidates.length > 0) {
+      const target = liveCandidates[0];
+      seat.linkedPassEntitlementId = target.entitlementId;
+      seat.startsAt = new Date(target.startsAt.getTime());
+      seat.expiresAt = target.expiresAt ? new Date(target.expiresAt.getTime()) : null;
+      seat.graceEndsAt = target.graceEndsAt ? new Date(target.graceEndsAt.getTime()) : null;
+      seat.status = target.status;
+    } else if (
+      seat.billingCategory === 'monthly' &&
+      linked?.status === 'refunded' &&
+      liveCandidates.length > 0
+    ) {
+      const target = liveCandidates[0];
+      seat.linkedPassEntitlementId = target.entitlementId;
+      seat.startsAt = new Date(target.startsAt.getTime());
+      seat.expiresAt = target.expiresAt ? new Date(target.expiresAt.getTime()) : null;
+      seat.graceEndsAt = target.graceEndsAt ? new Date(target.graceEndsAt.getTime()) : null;
+      seat.status = target.status;
+    } else if (linked?.status === 'overridden' && seat.billingCategory === 'monthly') {
+      seat.status = 'overridden';
+    } else {
+      // Preserved standalone extra_seats waiting for a matching-category pass (strictly locked while mismatched)
+      seat.linkedPassEntitlementId = null;
+      seat.status = 'scheduled';
+    }
+  }
+
+  // Build strict per-pass extra seat sums (scoped to passId + matching billingCategory)
+  const extraSeatsForPass = (pass: NormalizedEntitlement): number => {
+    let total = 0;
+    for (const s of seatRecords) {
+      if (s.status !== 'active' && s.status !== 'scheduled') continue;
+      if (s.billingCategory !== pass.billingCategory) continue;
+      if (s.linkedPassEntitlementId === pass.entitlementId) {
+        total += s.seats;
+      }
+    }
+    return total;
+  };
+
+  const toPassSummary = (pass: NormalizedEntitlement): QueuedPassSummary => {
+    const expMs = pass.expiresAt ? pass.expiresAt.getTime() : null;
+    const graceMs = pass.graceEndsAt
+      ? pass.graceEndsAt.getTime()
+      : expMs !== null
+        ? expMs + PASS_GRACE_PERIOD_MS
+        : null;
+    const inGrace = Boolean(
+      pass.status === 'active' &&
+        expMs !== null &&
+        expMs <= nowMs &&
+        graceMs !== null &&
+        nowMs < graceMs
+    );
+    const graceDaysRemaining =
+      inGrace && graceMs !== null
+        ? Math.max(1, Math.ceil((graceMs - nowMs) / 86_400_000))
+        : null;
+    const extraForThisPass =
+      pass.status === 'active' || pass.status === 'scheduled' ? extraSeatsForPass(pass) : 0;
+    const refundInfo = buildPassRefundFields(pass, now);
+    return {
+      entitlementId: pass.entitlementId,
+      paymentId: pass.paymentId,
+      kind: pass.kind === 'admin_grant' ? 'admin_grant' : 'pass',
+      planKey: pass.planKey,
+      planName: pass.planName,
+      billingCategory: pass.billingCategory,
+      baseSeats: pass.seats,
+      extraSeats: extraForThisPass,
+      totalSeats: pass.seats + extraForThisPass,
+      durationDays: pass.durationDays,
+      startsAt: pass.startsAt,
+      expiresAt: pass.expiresAt,
+      graceEndsAt: pass.graceEndsAt,
+      status: pass.status,
+      createdAt: pass.createdAt,
+      inGracePeriod: inGrace,
+      graceDaysRemaining,
+      ...refundInfo,
+    };
+  };
+
+  const activePass = activePassEnt ? toPassSummary(activePassEnt) : null;
+  const scheduledQueue = remainingQueue.map(toPassSummary);
+
+  const categorySet = new Set<EntitlementBillingCategory>();
+  if (activePass) categorySet.add(activePass.billingCategory);
+  for (const q of scheduledQueue) categorySet.add(q.billingCategory);
+
+  let effectiveStatus: WorkspaceLicenseStatus = 'unactivated';
+  if (activePass) {
+    effectiveStatus = 'active';
+  } else if (passLike.length > 0) {
+    const latestTerminal = [...passLike].sort(
+      (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
+    )[0];
+    if (latestTerminal?.status === 'refunded') effectiveStatus = 'refunded';
+    else if (latestTerminal?.status === 'expired' || latestTerminal?.status === 'overridden') {
+      effectiveStatus = 'expired';
+    }
+  }
+
+  let daysRemaining: number | null = null;
+  if (activePass?.expiresAt) {
+    const diffMs = activePass.expiresAt.getTime() - nowMs;
+    daysRemaining =
+      diffMs >= 0 ? Math.ceil(diffMs / 86_400_000) : Math.floor(diffMs / 86_400_000);
+  }
+
+  return {
+    entitlements: cloned,
+    activePass,
+    scheduledQueue,
+    effectiveStatus,
+    isPlanActive: Boolean(activePass && activePass.planKey !== 'unactivated'),
+    inGracePeriod: Boolean(activePass?.inGracePeriod),
+    graceEndsAt: activePass?.graceEndsAt ?? null,
+    graceDaysRemaining: activePass?.graceDaysRemaining ?? null,
+    planId: activePass ? activePass.planKey : 'unactivated',
+    planName: activePass
+      ? activePass.planName
+      : getPlanDisplayName('unactivated', envOverride),
+    baseSeats: activePass ? activePass.baseSeats : 0,
+    extraSeats: activePass ? activePass.extraSeats : 0,
+    expiresAt: activePass?.expiresAt ?? null,
+    daysRemaining,
+    activatedAt: activePass?.startsAt ?? null,
+    lastPaymentId: activePass?.paymentId || null,
+    activeEntitlementId: activePass?.entitlementId ?? null,
+    activeBillingCategory: activePass?.billingCategory ?? null,
+    availableExtraSeatCategories: Array.from(categorySet),
+  };
+}
+
 export function computeWorkspaceBillingSummary(
   workspace: {
     plan?: unknown;
@@ -583,6 +1167,8 @@ export function computeWorkspaceBillingSummary(
     baseSeats?: unknown;
     extraSeats?: unknown;
     licenseExpiresAt?: unknown;
+    licenseGraceEndsAt?: unknown;
+    activeEntitlementId?: unknown;
     activatedAt?: unknown;
     lastPaymentId?: unknown;
     suspended?: unknown;
@@ -590,11 +1176,74 @@ export function computeWorkspaceBillingSummary(
   activeStaffCount: number,
   pendingInvitesCount: number,
   now: Date = new Date(),
-  envOverride?: EnvRecord
+  envOverride?: EnvRecord,
+  entitlements?: RawEntitlementInput[]
 ): WorkspaceBillingSummary {
+  const safeActiveStaff = Math.max(0, Math.floor(activeStaffCount));
+  const safePendingInvites = Math.max(0, Math.floor(pendingInvitesCount));
+
+  if (Array.isArray(entitlements) && entitlements.length > 0) {
+    const engine = recalculateEntitlementsPure(entitlements, now, envOverride);
+    const suspended = workspace?.suspended === true || workspace?.licenseStatus === 'suspended';
+    const effectiveStatus: WorkspaceLicenseStatus = suspended
+      ? 'suspended'
+      : engine.effectiveStatus;
+    const isPlanActive = !suspended && engine.isPlanActive;
+    const activePass = engine.activePass;
+    const isMultiYearPass = activePass ? activePass.billingCategory === 'multi_year' : false;
+    const baseSeats = isPlanActive ? engine.baseSeats : 0;
+    const effectiveExtraSeats = isPlanActive ? engine.extraSeats : 0;
+    const totalAllowedStaff = isPlanActive ? baseSeats + effectiveExtraSeats : 0;
+
+    return {
+      planId: isPlanActive ? engine.planId : 'unactivated',
+      planName: isPlanActive
+        ? engine.planName
+        : getPlanDisplayName(normalizeLegacyOrTierPlan(workspace?.plan), envOverride),
+      rawStatus:
+        workspace?.licenseStatus === 'active' ||
+        workspace?.licenseStatus === 'expired' ||
+        workspace?.licenseStatus === 'suspended' ||
+        workspace?.licenseStatus === 'refunded'
+          ? workspace.licenseStatus
+          : effectiveStatus,
+      effectiveStatus,
+      isPlanActive,
+      isMultiYearPass,
+      inGracePeriod: isPlanActive ? engine.inGracePeriod : false,
+      graceEndsAt: isPlanActive ? engine.graceEndsAt : null,
+      graceDaysRemaining: isPlanActive ? engine.graceDaysRemaining : null,
+      expiresAt: engine.expiresAt,
+      daysRemaining: engine.daysRemaining,
+      baseSeats,
+      extraSeats: engine.extraSeats,
+      effectiveExtraSeats,
+      totalAllowedStaff,
+      activeStaffCount: safeActiveStaff,
+      pendingInvitesCount: safePendingInvites,
+      remainingInviteSlots: Math.max(0, totalAllowedStaff - safeActiveStaff - safePendingInvites),
+      excessSeatsCount: isPlanActive ? Math.max(0, safeActiveStaff - totalAllowedStaff) : 0,
+      activatedAt: engine.activatedAt,
+      lastPaymentId: engine.lastPaymentId,
+      activeEntitlementId: engine.activeEntitlementId,
+      activeBillingCategory: engine.activeBillingCategory,
+      availableExtraSeatCategories: engine.availableExtraSeatCategories,
+      hasQueuedPasses: engine.scheduledQueue.length > 0,
+      activePass,
+      scheduledQueue: engine.scheduledQueue,
+      allEntitlements: engine.entitlements,
+      refundEligible: Boolean(isPlanActive && activePass?.refundEligible),
+      refundDeadline: activePass?.refundDeadline ?? null,
+      refundDaysRemaining: activePass?.refundDaysRemaining ?? null,
+    };
+  }
+
   const planId = normalizeLegacyOrTierPlan(workspace?.plan);
   const planName = getPlanDisplayName(planId, envOverride);
   const expiresAt = coerceDateOrNull(workspace?.licenseExpiresAt);
+  const graceEndsAt =
+    coerceDateOrNull(workspace?.licenseGraceEndsAt) ??
+    (expiresAt ? new Date(expiresAt.getTime() + PASS_GRACE_PERIOD_MS) : null);
   const activatedAt = coerceDateOrNull(workspace?.activatedAt);
   const lastPaymentId =
     typeof workspace?.lastPaymentId === 'string' && workspace.lastPaymentId.trim()
@@ -619,9 +1268,21 @@ export function computeWorkspaceBillingSummary(
       diffMs >= 0 ? Math.ceil(diffMs / 86_400_000) : Math.floor(diffMs / 86_400_000);
   }
 
+  let inGracePeriod = false;
+  let graceDaysRemaining: number | null = null;
   let effectiveStatus: WorkspaceLicenseStatus = rawStatus;
+
   if (rawStatus === 'active' && expiresAt && expiresAt.getTime() <= now.getTime()) {
-    effectiveStatus = 'expired';
+    if (graceEndsAt && now.getTime() < graceEndsAt.getTime()) {
+      inGracePeriod = true;
+      graceDaysRemaining = Math.max(
+        1,
+        Math.ceil((graceEndsAt.getTime() - now.getTime()) / 86_400_000)
+      );
+      effectiveStatus = 'active';
+    } else {
+      effectiveStatus = 'expired';
+    }
   }
 
   const isPlanActive = effectiveStatus === 'active' && planId !== 'unactivated';
@@ -634,8 +1295,8 @@ export function computeWorkspaceBillingSummary(
   const extraSeats = Math.max(0, Number(workspace?.extraSeats) || 0);
   const effectiveExtraSeats = isPlanActive ? extraSeats : 0;
   const totalAllowedStaff = isPlanActive ? baseSeats + effectiveExtraSeats : 0;
-  const safeActiveStaff = Math.max(0, Math.floor(activeStaffCount));
-  const safePendingInvites = Math.max(0, Math.floor(pendingInvitesCount));
+  const activeCategory: EntitlementBillingCategory | null =
+    planId === 'unactivated' ? null : isMultiYearPass ? 'multi_year' : 'monthly';
 
   // Strictly Multi-Year Passes (1–2 Year tiers, never 30-Day Pass) within 14 days of activatedAt
   const refundDeadline =
@@ -655,6 +1316,35 @@ export function computeWorkspaceBillingSummary(
       ? Math.max(0, Math.ceil((refundDeadline.getTime() - now.getTime()) / 86_400_000))
       : null;
 
+  const syntheticActivePass: QueuedPassSummary | null =
+    isPlanActive
+      ? {
+          entitlementId:
+            typeof workspace?.activeEntitlementId === 'string' && workspace.activeEntitlementId.trim()
+              ? workspace.activeEntitlementId.trim()
+              : 'legacy_active',
+          paymentId: lastPaymentId || '',
+          kind: 'pass',
+          planKey: planId,
+          planName,
+          billingCategory: activeCategory || 'multi_year',
+          baseSeats,
+          extraSeats: effectiveExtraSeats,
+          totalSeats: baseSeats + effectiveExtraSeats,
+          durationDays: isMultiYearPass ? (planId === 'starter' ? 365 : 730) : 30,
+          startsAt: activatedAt || now,
+          expiresAt,
+          graceEndsAt,
+          status: 'active',
+          createdAt: activatedAt || now,
+          inGracePeriod,
+          graceDaysRemaining,
+          refundEligible,
+          refundDeadline,
+          refundDaysRemaining,
+        }
+      : null;
+
   return {
     planId,
     planName,
@@ -662,6 +1352,9 @@ export function computeWorkspaceBillingSummary(
     effectiveStatus,
     isPlanActive,
     isMultiYearPass,
+    inGracePeriod,
+    graceEndsAt: isPlanActive ? graceEndsAt : null,
+    graceDaysRemaining,
     expiresAt,
     daysRemaining,
     baseSeats,
@@ -671,8 +1364,16 @@ export function computeWorkspaceBillingSummary(
     activeStaffCount: safeActiveStaff,
     pendingInvitesCount: safePendingInvites,
     remainingInviteSlots: Math.max(0, totalAllowedStaff - safeActiveStaff - safePendingInvites),
+    excessSeatsCount: isPlanActive ? Math.max(0, safeActiveStaff - totalAllowedStaff) : 0,
     activatedAt,
     lastPaymentId,
+    activeEntitlementId: syntheticActivePass?.entitlementId ?? null,
+    activeBillingCategory: activeCategory,
+    availableExtraSeatCategories: activeCategory ? [activeCategory] : [],
+    hasQueuedPasses: false,
+    activePass: syntheticActivePass,
+    scheduledQueue: [],
+    allEntitlements: [],
     refundEligible,
     refundDeadline,
     refundDaysRemaining,

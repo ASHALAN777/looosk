@@ -33,7 +33,9 @@ import {
 } from 'firebase/firestore';
 import {
   BillingTierId,
+  EntitlementBillingCategory,
   ExtraSeatBillingCycle,
+  RawEntitlementInput,
   WorkspaceBillingSummary,
   coerceDateOrNull,
   computeWorkspaceBillingSummary,
@@ -785,11 +787,35 @@ export interface CrmActions {
     extraSeats?: number;
     extraSeatPackCount?: 0 | 1 | 5 | 10;
     billingCycle?: ExtraSeatBillingCycle;
+    billingCategory?: EntitlementBillingCategory;
+    overrideCurrentPass?: boolean;
+    targetEntitlementId?: string;
   }) => Promise<void>;
-  requestSelfServeRefund: () => Promise<{
+  requestSelfServeRefund: (params?: {
+    paymentId?: string;
+    entitlementId?: string;
+  }) => Promise<{
     refundId: string | null;
     paymentId: string;
+    entitlementId?: string | null;
+    licenseStatus?: string;
+    planName?: string;
+    restoredPlanName?: string | null;
+    queuedCount?: number;
+    queueRecalculated?: boolean;
   }>;
+  overrideScheduledPass: (entitlementId: string) => Promise<{
+    ok: true;
+    activatedEntitlementId: string;
+    overriddenEntitlementId: string | null;
+    planId: string;
+    planName: string;
+    baseSeats: number;
+    extraSeats: number;
+    licenseExpiresAt: string | null;
+    graceEndsAt: string | null;
+  }>;
+  syncEntitlements: () => Promise<void>;
   refreshWorkspaceBilling: () => Promise<void>;
   transferOwnership: (newOwnerUid: string) => Promise<void>;
   deleteWorkspace: () => Promise<void>;
@@ -1027,6 +1053,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [activeStaffCount, setActiveStaffCount] = useState(0);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
+  const [entitlements, setEntitlements] = useState<RawEntitlementInput[]>([]);
   const [pendingQueueItems, setPendingQueueItems] = useState<InboundLeadQueueItem[]>([]);
   const [activeStorageProvider, setActiveStorageProvider] = useState<StorageProviderId>(
     () => initialLocal.workspace.storageProvider || 'none'
@@ -1215,6 +1242,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setActiveStaffCount(0);
       setAuditLogs([]);
       setPayments([]);
+      setEntitlements([]);
       setLoadingData(false);
       setHydrating(false);
       return;
@@ -1296,6 +1324,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         setActiveStaffCount(0);
         setAuditLogs([]);
         setPayments([]);
+        setEntitlements([]);
         setLoadingData(false);
         setHydrating(false);
       }
@@ -2283,6 +2312,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             baseSeats: Math.max(0, Number(data.baseSeats) || 0),
             extraSeats: Math.max(0, Number(data.extraSeats) || 0),
             licenseExpiresAt: coerceDateOrNull(data.licenseExpiresAt),
+            licenseGraceEndsAt: coerceDateOrNull(data.licenseGraceEndsAt),
+            activeEntitlementId:
+              typeof data.activeEntitlementId === 'string' && data.activeEntitlementId
+                ? data.activeEntitlementId
+                : null,
             activatedAt: coerceDateOrNull(data.activatedAt),
             lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : undefined,
             dodoSubscriptionId:
@@ -2344,9 +2378,56 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
     );
 
+    const unsubEntitlements = onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'entitlements'), limit(200)),
+      (snap) => {
+        const rows: RawEntitlementInput[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            entitlementId: typeof data.entitlementId === 'string' ? data.entitlementId : d.id,
+            paymentId: typeof data.paymentId === 'string' ? data.paymentId : '',
+            kind: data.kind,
+            planKey: data.planKey,
+            planName: typeof data.planName === 'string' ? data.planName : undefined,
+            billingCategory: data.billingCategory,
+            billingCycle: data.billingCycle,
+            seats: data.seats,
+            baseSeats: data.baseSeats,
+            extraSeats: data.extraSeats,
+            durationDays: data.durationDays,
+            startsAt: coerceDateOrNull(data.startsAt),
+            expiresAt: coerceDateOrNull(data.expiresAt),
+            graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+            status: data.status,
+            linkedPassEntitlementId:
+              typeof data.linkedPassEntitlementId === 'string'
+                ? data.linkedPassEntitlementId
+                : null,
+            overriddenAt: coerceDateOrNull(data.overriddenAt),
+            overriddenByEntitlementId:
+              typeof data.overriddenByEntitlementId === 'string'
+                ? data.overriddenByEntitlementId
+                : null,
+            refundedAt: coerceDateOrNull(data.refundedAt),
+            refundId: typeof data.refundId === 'string' ? data.refundId : null,
+            amountCents: data.amountCents,
+            grantedByEmail: typeof data.grantedByEmail === 'string' ? data.grantedByEmail : null,
+            reason: typeof data.reason === 'string' ? data.reason : null,
+            createdAt: coerceDateOrNull(data.createdAt),
+          };
+        });
+        setEntitlements(rows);
+      },
+      () => {
+        setEntitlements([]);
+      }
+    );
+
     return () => {
       unsubWs();
       unsubMembers();
+      unsubEntitlements();
     };
   }, [authReady, user, activeWorkspaceId, readyWorkspaceId]);
 
@@ -2355,8 +2436,23 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     if (!workspace || workspace.id !== activeWorkspaceId) return false;
     if (workspace.suspended === true) return false;
     if (canOperateMasterConsole(platformOperatorRole)) return true;
-    return computeWorkspaceBillingSummary(workspace, activeStaffCount, 0).isPlanActive;
-  }, [isDemoMode, user, workspace, activeWorkspaceId, platformOperatorRole, activeStaffCount]);
+    return computeWorkspaceBillingSummary(
+      workspace,
+      activeStaffCount,
+      0,
+      new Date(),
+      undefined,
+      entitlements
+    ).isPlanActive;
+  }, [
+    isDemoMode,
+    user,
+    workspace,
+    activeWorkspaceId,
+    platformOperatorRole,
+    activeStaffCount,
+    entitlements,
+  ]);
 
   // Attach paid CRM subcollection listeners ONLY when workspace pass is active; purge memory/IDB when locked
   useEffect(() => {
@@ -2958,6 +3054,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                   : typeof data.providerPaymentId === 'string'
                     ? data.providerPaymentId
                     : d.id,
+              entitlementId:
+                typeof data.entitlementId === 'string' ? data.entitlementId : undefined,
               kind,
               tier,
               planName:
@@ -2966,6 +3064,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                   : typeof data.description === 'string'
                     ? data.description
                     : getPlanDisplayName(normalizeLegacyOrTierPlan(tier)),
+              billingCategory:
+                data.billingCategory === 'monthly' || data.billingCategory === 'multi_year'
+                  ? data.billingCategory
+                  : undefined,
               amountCents,
               currency: typeof data.currency === 'string' ? data.currency : 'USD',
               extraSeatsGranted: Math.max(
@@ -2980,6 +3082,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 typeof data.grantedByEmail === 'string' ? data.grantedByEmail : undefined,
               reason: typeof data.reason === 'string' ? data.reason : undefined,
               status,
+              refundedAt: coerceDateOrNull(data.refundedAt),
               createdAt: toDate(data.createdAt),
             } satisfies PaymentRecord;
           })
@@ -3352,8 +3455,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   }, [inviteCodes]);
 
   const billingSummary: WorkspaceBillingSummary = useMemo(
-    () => computeWorkspaceBillingSummary(workspace, activeStaffCount, pendingInvitesCount),
-    [workspace, activeStaffCount, pendingInvitesCount]
+    () =>
+      computeWorkspaceBillingSummary(
+        workspace,
+        activeStaffCount,
+        pendingInvitesCount,
+        new Date(),
+        undefined,
+        entitlements
+      ),
+    [workspace, activeStaffCount, pendingInvitesCount, entitlements]
   );
 
   const isPassActiveRef = useRef(true);
@@ -6473,17 +6584,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               baseSeats: wsData.baseSeats,
               extraSeats: wsData.extraSeats,
               licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+              licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+              activeEntitlementId: wsData.activeEntitlementId,
               suspended: wsData.suspended,
             },
             activeStaffCount,
-            pendingInvitesNow
+            pendingInvitesNow,
+            new Date(),
+            undefined,
+            entitlements
           );
           if (!summary.isPlanActive) {
             throw new Error('Activate or renew your workspace plan before inviting staff.');
           }
           if (activeStaffCount + pendingInvitesNow >= summary.totalAllowedStaff) {
             throw new Error(
-              `Seat Limit Reached (${activeStaffCount} active + ${pendingInvitesNow} pending / ${summary.totalAllowedStaff} staff invites allowed). Upgrade your plan or add extra staff seats.`
+              summary.excessSeatsCount > 0
+                ? `Seat Limit Reached (${activeStaffCount} active staff exceeds ${summary.totalAllowedStaff} seats allowed on your active pass). Existing members remain active; upgrade or add extra seats to invite new staff.`
+                : `Seat Limit Reached (${activeStaffCount} active + ${pendingInvitesNow} pending / ${summary.totalAllowedStaff} staff invites allowed). Upgrade your plan or add extra staff seats.`
             );
           }
           tx.set(doc(db, 'workspaces', targetWsId, 'inviteCodes', id), {
@@ -6522,7 +6640,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         return inviteRecord;
       }
     },
-    [user, activeWorkspaceId, accessContext, workspace, inviteCodes, activeStaffCount]
+    [user, activeWorkspaceId, accessContext, workspace, inviteCodes, activeStaffCount, entitlements]
   );
 
   const revokeStaffInvite = useCallback<CrmActions['revokeStaffInvite']>(
@@ -7472,6 +7590,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setTeamMembers(fresh.teamMembers);
       setAuditLogs([]);
       setPayments([]);
+      setEntitlements([]);
       return;
     }
 
@@ -7490,6 +7609,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       'teamMembers',
       'inviteCodes',
       'auditLogs',
+      'entitlements',
     ];
     for (const colName of subcollections) {
       const snap = await getDocs(collection(db, 'workspaces', wsId, colName));
@@ -7529,6 +7649,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               baseSeats: Math.max(0, Number(data.baseSeats) || 0),
               extraSeats: Math.max(0, Number(data.extraSeats) || 0),
               licenseExpiresAt: coerceDateOrNull(data.licenseExpiresAt),
+              licenseGraceEndsAt: coerceDateOrNull(data.licenseGraceEndsAt),
+              activeEntitlementId:
+                typeof data.activeEntitlementId === 'string' && data.activeEntitlementId
+                  ? data.activeEntitlementId
+                  : null,
               activatedAt: coerceDateOrNull(data.activatedAt),
               lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : undefined,
               dodoSubscriptionId:
@@ -7543,8 +7668,77 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }
   }, [user, activeWorkspaceId, workspace?.id]);
 
+  const syncEntitlements = useCallback<CrmActions['syncEntitlements']>(async () => {
+    if (!user) return;
+    const wsId = activeWorkspaceId || workspace?.id || user.uid;
+    if (!wsId) return;
+    try {
+      const idToken = await user.getIdToken();
+      await fetch('/api/billing/sync-entitlements', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ workspaceId: wsId }),
+      });
+      await refreshWorkspaceBilling();
+    } catch {
+      // Non-fatal: client summary already recalculates entitlements cleanly
+    }
+  }, [user, activeWorkspaceId, workspace?.id, refreshWorkspaceBilling]);
+
+  const lastEntitlementSyncKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (isDemoMode || !authReady || !user || !workspace || workspace.id !== activeWorkspaceId) {
+      return;
+    }
+    const nowMs = Date.now();
+    const docPassExpiredWithQueue = Boolean(
+      workspace.licenseExpiresAt &&
+        workspace.licenseExpiresAt.getTime() <= nowMs &&
+        (billingSummary.hasQueuedPasses || workspace.licenseStatus === 'active')
+    );
+    const docGraceEnded = Boolean(
+      workspace.licenseStatus === 'active' &&
+        workspace.licenseGraceEndsAt &&
+        workspace.licenseGraceEndsAt.getTime() <= nowMs
+    );
+    const entitlementIdDiffers = Boolean(
+      billingSummary.activeEntitlementId &&
+        workspace.activeEntitlementId &&
+        billingSummary.activeEntitlementId !== workspace.activeEntitlementId
+    );
+    if (!docPassExpiredWithQueue && !docGraceEnded && !entitlementIdDiffers) {
+      return;
+    }
+    const syncKey = `${workspace.id}:${workspace.activeEntitlementId || 'none'}:${billingSummary.activeEntitlementId || 'none'}:${billingSummary.scheduledQueue.length}`;
+    if (lastEntitlementSyncKeyRef.current === syncKey) return;
+    lastEntitlementSyncKeyRef.current = syncKey;
+    void syncEntitlements();
+  }, [
+    isDemoMode,
+    authReady,
+    user,
+    workspace,
+    activeWorkspaceId,
+    billingSummary.hasQueuedPasses,
+    billingSummary.activeEntitlementId,
+    billingSummary.scheduledQueue.length,
+    syncEntitlements,
+  ]);
+
   const startDodoCheckout = useCallback<CrmActions['startDodoCheckout']>(
-    async ({ tier, addonType = 'plan', extraSeats, extraSeatPackCount, billingCycle }) => {
+    async ({
+      tier,
+      addonType = 'plan',
+      extraSeats,
+      extraSeatPackCount,
+      billingCycle,
+      billingCategory,
+      overrideCurrentPass,
+      targetEntitlementId,
+    }) => {
       if (!user) {
         throw new Error('Sign in with a verified account to purchase a plan.');
       }
@@ -7553,6 +7747,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       const wsId = activeWorkspaceId || workspace?.id || user.uid;
       const idToken = await user.getIdToken();
+      const resolvedCycle: ExtraSeatBillingCycle | undefined =
+        billingCycle ??
+        (billingCategory === 'monthly'
+          ? '30d'
+          : billingCategory === 'multi_year'
+            ? 'multi-year'
+            : undefined);
       const idempotencyKey =
         typeof window !== 'undefined' && typeof window.crypto?.randomUUID === 'function'
           ? window.crypto.randomUUID()
@@ -7570,7 +7771,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           addonType,
           ...(extraSeats !== undefined ? { extraSeats } : {}),
           ...(extraSeatPackCount !== undefined ? { extraSeatPackCount } : {}),
-          ...(billingCycle ? { billingCycle } : {}),
+          ...(resolvedCycle ? { billingCycle: resolvedCycle } : {}),
+          ...(billingCategory ? { billingCategory } : {}),
+          ...(overrideCurrentPass !== undefined ? { overrideCurrentPass } : {}),
+          ...(targetEntitlementId ? { targetEntitlementId } : {}),
         }),
       });
       const body = (await resp.json().catch(() => ({}))) as {
@@ -7587,38 +7791,109 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [user, accessContext, activeWorkspaceId, workspace?.id]
   );
 
-  const requestSelfServeRefund = useCallback<CrmActions['requestSelfServeRefund']>(async () => {
-    if (!user) {
-      throw new Error('Sign in with a verified Company Admin account to request a refund.');
-    }
-    if (!canManageTeam(accessContext)) {
-      throw new Error('Only Company Admins can request a refund.');
-    }
-    const wsId = activeWorkspaceId || workspace?.id || user.uid;
-    const idToken = await user.getIdToken();
-    const resp = await fetch('/api/billing/dodo/refund', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ workspaceId: wsId }),
-    });
-    const body = (await resp.json().catch(() => ({}))) as {
-      ok?: boolean;
-      refundId?: string | null;
-      paymentId?: string;
-      error?: string;
-    };
-    if (!resp.ok || !body.ok) {
-      throw new Error(body.error || 'Unable to process instant refund right now.');
-    }
-    await refreshWorkspaceBilling();
-    return {
-      refundId: body.refundId ?? null,
-      paymentId: body.paymentId || '',
-    };
-  }, [user, accessContext, activeWorkspaceId, workspace?.id, refreshWorkspaceBilling]);
+  const requestSelfServeRefund = useCallback<CrmActions['requestSelfServeRefund']>(
+    async (params) => {
+      if (!user) {
+        throw new Error('Sign in with a verified Company Admin account to request a refund.');
+      }
+      if (!canManageTeam(accessContext)) {
+        throw new Error('Only Company Admins can request a refund.');
+      }
+      const wsId = activeWorkspaceId || workspace?.id || user.uid;
+      const idToken = await user.getIdToken();
+      const resp = await fetch('/api/billing/dodo/refund', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          workspaceId: wsId,
+          ...(params?.paymentId ? { paymentId: params.paymentId } : {}),
+          ...(params?.entitlementId ? { entitlementId: params.entitlementId } : {}),
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        refundId?: string | null;
+        paymentId?: string;
+        entitlementId?: string | null;
+        licenseStatus?: string;
+        planName?: string;
+        restoredPlanName?: string | null;
+        queuedCount?: number;
+        queueRecalculated?: boolean;
+        error?: string;
+      };
+      if (!resp.ok || !body.ok) {
+        throw new Error(body.error || 'Unable to process instant refund right now.');
+      }
+      await refreshWorkspaceBilling();
+      return {
+        refundId: body.refundId ?? null,
+        paymentId: body.paymentId || '',
+        entitlementId: body.entitlementId ?? null,
+        licenseStatus: body.licenseStatus,
+        planName: body.planName,
+        restoredPlanName: body.restoredPlanName ?? null,
+        queuedCount: body.queuedCount ?? 0,
+        queueRecalculated: Boolean(body.queueRecalculated),
+      };
+    },
+    [user, accessContext, activeWorkspaceId, workspace?.id, refreshWorkspaceBilling]
+  );
+
+  const overrideScheduledPass = useCallback<CrmActions['overrideScheduledPass']>(
+    async (entitlementId) => {
+      if (!user) {
+        throw new Error('Sign in with a verified Company Admin account to override passes.');
+      }
+      if (!canManageTeam(accessContext)) {
+        throw new Error('Only Company Admins can override scheduled passes.');
+      }
+      const wsId = activeWorkspaceId || workspace?.id || user.uid;
+      const idToken = await user.getIdToken();
+      const resp = await fetch('/api/billing/override-pass', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          workspaceId: wsId,
+          entitlementId,
+        }),
+      });
+      const body = (await resp.json().catch(() => ({}))) as {
+        ok?: true;
+        activatedEntitlementId?: string;
+        overriddenEntitlementId?: string | null;
+        planId?: string;
+        planName?: string;
+        baseSeats?: number;
+        extraSeats?: number;
+        licenseExpiresAt?: string | null;
+        graceEndsAt?: string | null;
+        error?: string;
+      };
+      if (!resp.ok || !body.ok || !body.activatedEntitlementId) {
+        throw new Error(body.error || 'Unable to activate scheduled pass right now.');
+      }
+      await refreshWorkspaceBilling();
+      return {
+        ok: true as const,
+        activatedEntitlementId: body.activatedEntitlementId,
+        overriddenEntitlementId: body.overriddenEntitlementId ?? null,
+        planId: body.planId || 'starter',
+        planName: body.planName || 'Workspace Pass',
+        baseSeats: Number(body.baseSeats) || 0,
+        extraSeats: Number(body.extraSeats) || 0,
+        licenseExpiresAt: body.licenseExpiresAt ?? null,
+        graceEndsAt: body.graceEndsAt ?? null,
+      };
+    },
+    [user, accessContext, activeWorkspaceId, workspace?.id, refreshWorkspaceBilling]
+  );
 
   const transferOwnership = useCallback<CrmActions['transferOwnership']>(
     async (newOwnerUid) => {
@@ -7732,6 +8007,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setEmailProvider,
       startDodoCheckout,
       requestSelfServeRefund,
+      overrideScheduledPass,
+      syncEntitlements,
       refreshWorkspaceBilling,
       transferOwnership,
       deleteWorkspace,
@@ -7814,6 +8091,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setEmailProvider,
       startDodoCheckout,
       requestSelfServeRefund,
+      overrideScheduledPass,
+      syncEntitlements,
       refreshWorkspaceBilling,
       transferOwnership,
       deleteWorkspace,

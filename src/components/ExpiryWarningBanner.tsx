@@ -38,16 +38,21 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
     !billingSummary.isPlanActive ||
     billingSummary.effectiveStatus === 'expired' ||
     !billingSummary.expiresAt ||
-    billingSummary.daysRemaining === null ||
-    billingSummary.daysRemaining > 7 ||
+    (!billingSummary.inGracePeriod &&
+      (billingSummary.daysRemaining === null || billingSummary.daysRemaining > 7)) ||
     dismissed
   ) {
     return null;
   }
 
-  const days = Math.max(0, billingSummary.daysRemaining);
-  const isUrgent24h = days <= 1;
-  const formattedDate = billingSummary.expiresAt.toLocaleDateString(undefined, {
+  const inGrace = Boolean(billingSummary.inGracePeriod);
+  const graceDays = Math.max(1, billingSummary.graceDaysRemaining ?? 1);
+  const days = Math.max(0, billingSummary.daysRemaining ?? 0);
+  const isUrgent24h = inGrace || days <= 1;
+  const formattedDate = (inGrace && billingSummary.graceEndsAt
+    ? billingSummary.graceEndsAt
+    : billingSummary.expiresAt
+  ).toLocaleDateString(undefined, {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
@@ -68,7 +73,7 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
 
   return (
     <div
-      data-testid="seven-day-renewal-banner"
+      data-testid={inGrace ? 'grace-period-banner' : 'seven-day-renewal-banner'}
       role="alert"
       className={`p-3.5 sm:px-4 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
         isUrgent24h
@@ -83,15 +88,32 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
           }`}
         />
         <p className="min-w-0 leading-relaxed">
-          <strong className="font-semibold">
-            Reminder: Your {billingSummary.planName} expires in {countdownText} on{' '}
-            <span className="font-mono tabular-nums">{formattedDate}</span>.
-          </strong>{' '}
-          <span>
-            {isCompanyAdmin
-              ? 'Extend or upgrade your pass now to avoid workspace interruption.'
-              : 'Ask your Company Admin to extend or upgrade your workspace pass to avoid interruption.'}
-          </span>
+          {inGrace ? (
+            <>
+              <strong className="font-semibold">
+                5-Day Grace Period Active ({graceDays} {graceDays === 1 ? 'day' : 'days'} left until{' '}
+                <span className="font-mono tabular-nums">{formattedDate}</span>):
+              </strong>{' '}
+              <span>
+                Your {billingSummary.planName} has passed its nominal expiry, but full CRM access and team seats remain active during grace.{' '}
+                {isCompanyAdmin
+                  ? 'Renew or activate a queued pass now to prevent interruption.'
+                  : 'Ask your Company Admin to renew your workspace pass.'}
+              </span>
+            </>
+          ) : (
+            <>
+              <strong className="font-semibold">
+                Reminder: Your {billingSummary.planName} expires in {countdownText} on{' '}
+                <span className="font-mono tabular-nums">{formattedDate}</span>.
+              </strong>{' '}
+              <span>
+                {isCompanyAdmin
+                  ? 'Extend or upgrade your pass now to avoid workspace interruption.'
+                  : 'Ask your Company Admin to extend or upgrade your workspace pass to avoid interruption.'}
+              </span>
+            </>
+          )}
         </p>
       </div>
       <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">

@@ -3,6 +3,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getFirebaseAdminApp } from './firebaseAdmin.ts';
 import {
   BillingTierId,
+  PASS_GRACE_PERIOD_MS,
   WorkspaceLicenseStatus,
   WorkspacePlanId,
   coerceDateOrNull,
@@ -10,10 +11,14 @@ import {
   getPlanDisplayName,
   getServerPlanConfig,
   normalizeLegacyOrTierPlan,
+  recalculateEntitlementsPure,
+  resolveEntitlementBillingCategory,
 } from './billingPlans.ts';
 import {
   BillingHttpError,
   getAdminFirestore,
+  loadEntitlementInputsFromSnap,
+  syncEntitlementsInTransaction,
 } from './dodoBilling.ts';
 import { sanitizeAuditMetadata } from './sanitization.ts';
 import type { StorageProviderId } from '../types/crm.ts';
@@ -647,6 +652,11 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             suspended: prevSuspended,
           };
 
+          const [membersSnap, entitlementsSnap] = await Promise.all([
+            tx.get(wsRef.collection('members')),
+            tx.get(wsRef.collection('entitlements')),
+          ]);
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
           const existingSummary = computeWorkspaceBillingSummary(
             {
               plan: prevPlan,
@@ -654,12 +664,15 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               baseSeats: prevBaseSeats,
               extraSeats: prevExtraSeats,
               licenseExpiresAt: prevExpiresAt,
+              licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
               activatedAt: coerceDateOrNull(wsData.activatedAt),
               suspended: prevSuspended,
             },
             0,
             0,
-            now
+            now,
+            undefined,
+            rawEntitlements.length > 0 ? rawEntitlements : undefined
           );
 
           let nextPlan: WorkspacePlanId = prevPlan;
@@ -670,25 +683,80 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           let nextActivatedAt: Date | null = coerceDateOrNull(wsData.activatedAt);
           let nextSuspended = prevSuspended;
           let auditAction = 'MASTER_PLAN_GRANTED';
-
-          const membersSnap = await tx.get(wsRef.collection('members'));
-
           let grantedDaysForLedger = 0;
+          const reasonStr = (payload.reason || '').trim().slice(0, 300);
+          const grantId = `admin_grant_${now.getTime()}`;
 
           if (payload.action === 'add_days') {
             const days = Math.max(1, Math.min(3650, Math.floor(payload.durationDays ?? 30)));
             grantedDaysForLedger = days;
-            const baseStart =
-              existingSummary.isPlanActive && prevExpiresAt && prevExpiresAt.getTime() > now.getTime()
-                ? prevExpiresAt.getTime()
-                : now.getTime();
-            nextExpiresAt = new Date(baseStart + days * 86_400_000);
-            nextPlan = existingSummary.isPlanActive && prevPlan !== 'unactivated' ? prevPlan : 'custom';
-            nextBaseSeats = prevBaseSeats > 0 ? prevBaseSeats : 5;
-            nextExtraSeats = prevExtraSeats;
+            const tail =
+              existingSummary.scheduledQueue[existingSummary.scheduledQueue.length - 1] ||
+              existingSummary.activePass;
+            const startsAt = tail
+              ? new Date(
+                  Math.max(
+                    now.getTime(),
+                    tail.expiresAt ? tail.expiresAt.getTime() : now.getTime()
+                  )
+                )
+              : now;
+            const grantExpiresAt = new Date(startsAt.getTime() + days * 86_400_000);
+            const grantGraceEndsAt = new Date(grantExpiresAt.getTime() + PASS_GRACE_PERIOD_MS);
+            const grantPlanKey: WorkspacePlanId =
+              existingSummary.isPlanActive && existingSummary.planId !== 'unactivated'
+                ? existingSummary.planId
+                : prevPlan !== 'unactivated'
+                  ? prevPlan
+                  : 'custom';
+            const grantSeats =
+              existingSummary.baseSeats > 0
+                ? existingSummary.baseSeats
+                : prevBaseSeats > 0
+                  ? prevBaseSeats
+                  : 5;
+            const grantCategory = resolveEntitlementBillingCategory({
+              planKey: grantPlanKey,
+              durationDays: days,
+            });
+            const entId = `ent_grant_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
+            rawEntitlements.push({
+              id: entId,
+              entitlementId: entId,
+              paymentId: grantId,
+              kind: 'admin_grant',
+              planKey: grantPlanKey,
+              planName: `Admin Grant · ${getPlanDisplayName(grantPlanKey)} (+${days}d)`,
+              billingCategory: grantCategory,
+              seats: grantSeats,
+              durationDays: days,
+              startsAt,
+              expiresAt: grantExpiresAt,
+              graceEndsAt: grantGraceEndsAt,
+              status: existingSummary.isPlanActive ? 'scheduled' : 'active',
+              amountCents: 0,
+              grantedByEmail: actorEmail.slice(0, 200),
+              reason: reasonStr || null,
+              createdAt: now,
+            });
+
+            const recalc = syncEntitlementsInTransaction({
+              tx,
+              db,
+              wsRef,
+              wsData: { ...wsData, suspended: false },
+              rawEntitlements,
+              membersSnap,
+              now,
+              explicitLicenseStatus: 'active',
+            });
+            nextPlan = recalc.planId;
             nextStatus = 'active';
+            nextBaseSeats = recalc.baseSeats;
+            nextExtraSeats = recalc.extraSeats;
+            nextExpiresAt = recalc.expiresAt;
+            nextActivatedAt = recalc.activatedAt || now;
             nextSuspended = false;
-            if (!nextActivatedAt) nextActivatedAt = now;
             auditAction = 'MASTER_PLAN_EXTENDED';
           } else if (payload.action === 'grant_plan') {
             const tier: BillingTierId = payload.tier || 'team';
@@ -709,20 +777,101 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                 ? Math.max(0, Math.min(3650, Math.floor(payload.durationDays)))
                 : fallbackDays;
             grantedDaysForLedger = days;
-            nextPlan = tier;
-            nextBaseSeats = Math.max(1, Math.min(10000, Math.floor(payload.baseSeats ?? tierCfg?.seats ?? 5)));
-            nextExtraSeats = Math.max(
-              0,
-              Math.min(10000, Math.floor(payload.extraSeats ?? prevExtraSeats))
+            const grantSeats = Math.max(
+              1,
+              Math.min(10000, Math.floor(payload.baseSeats ?? tierCfg?.seats ?? 5))
             );
-            nextExpiresAt = days === 0 ? null : new Date(now.getTime() + days * 86_400_000);
+            const grantCategory = resolveEntitlementBillingCategory({
+              planKey: tier,
+              durationDays: days,
+            });
+            const grantExpiresAt =
+              days === 0 ? null : new Date(now.getTime() + days * 86_400_000);
+            const grantGraceEndsAt = grantExpiresAt
+              ? new Date(grantExpiresAt.getTime() + PASS_GRACE_PERIOD_MS)
+              : null;
+            const entId = `ent_grant_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
+
+            // Supersede any existing active pass so the newly granted plan takes immediate effect
+            const beforeState = recalculateEntitlementsPure(rawEntitlements, now);
+            if (beforeState.activePass) {
+              for (const item of rawEntitlements) {
+                if ((item.entitlementId || item.id) === beforeState.activePass.entitlementId) {
+                  item.status = 'overridden';
+                  item.overriddenAt = now;
+                  item.overriddenByEntitlementId = entId;
+                }
+              }
+            }
+
+            rawEntitlements.push({
+              id: entId,
+              entitlementId: entId,
+              paymentId: grantId,
+              kind: 'admin_grant',
+              planKey: tier,
+              planName: getPlanDisplayName(tier),
+              billingCategory: grantCategory,
+              seats: grantSeats,
+              durationDays: days,
+              startsAt: now,
+              expiresAt: grantExpiresAt,
+              graceEndsAt: grantGraceEndsAt,
+              status: 'active',
+              amountCents: 0,
+              grantedByEmail: actorEmail.slice(0, 200),
+              reason: reasonStr || null,
+              createdAt: now,
+            });
+
+            if (payload.extraSeats !== undefined && payload.extraSeats > 0) {
+              const seatEntId = `ent_grant_seats_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`;
+              rawEntitlements.push({
+                id: seatEntId,
+                entitlementId: seatEntId,
+                paymentId: grantId,
+                kind: 'extra_seats',
+                planKey: tier,
+                billingCategory: grantCategory,
+                seats: Math.min(10000, Math.floor(payload.extraSeats)),
+                durationDays: days,
+                startsAt: now,
+                expiresAt: grantExpiresAt,
+                graceEndsAt: grantGraceEndsAt,
+                status: 'active',
+                linkedPassEntitlementId: entId,
+                amountCents: 0,
+                grantedByEmail: actorEmail.slice(0, 200),
+                reason: reasonStr || null,
+                createdAt: now,
+              });
+            }
+
+            const recalc = syncEntitlementsInTransaction({
+              tx,
+              db,
+              wsRef,
+              wsData: { ...wsData, suspended: false },
+              rawEntitlements,
+              membersSnap,
+              now,
+              explicitLicenseStatus: 'active',
+            });
+            nextPlan = recalc.planId;
             nextStatus = 'active';
+            nextBaseSeats = recalc.baseSeats;
+            nextExtraSeats = recalc.extraSeats;
+            nextExpiresAt = recalc.expiresAt;
+            nextActivatedAt = recalc.activatedAt || now;
             nextSuspended = false;
-            nextActivatedAt = now;
             auditAction = 'MASTER_PLAN_GRANTED';
           } else if (payload.action === 'revoke_plan') {
             nextStatus = 'suspended';
             auditAction = 'MASTER_PLAN_SUSPENDED';
+            tx.update(wsRef, {
+              licenseStatus: 'suspended',
+              updatedAt: FieldValue.serverTimestamp(),
+            });
           } else if (payload.action === 'reactivate_plan') {
             nextStatus = 'active';
             nextSuspended = false;
@@ -730,57 +879,43 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             if (nextBaseSeats <= 0) nextBaseSeats = 5;
             if (!nextActivatedAt) nextActivatedAt = now;
             auditAction = 'MASTER_PLAN_GRANTED';
+            tx.update(wsRef, {
+              plan: nextPlan,
+              licenseStatus: 'active',
+              baseSeats: nextBaseSeats,
+              extraSeats: nextExtraSeats,
+              activatedAt: Timestamp.fromDate(nextActivatedAt),
+              suspended: false,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
           } else if (payload.action === 'suspend_auth') {
             nextSuspended = true;
             auditAction = 'MASTER_ACCOUNT_SUSPENDED';
+            tx.update(wsRef, {
+              suspended: true,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
           } else if (payload.action === 'reactivate_auth') {
             nextSuspended = false;
             auditAction = 'MASTER_ACCOUNT_REACTIVATED';
+            tx.update(wsRef, {
+              suspended: false,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
           }
 
-          const expiresTs = nextExpiresAt ? Timestamp.fromDate(nextExpiresAt) : null;
-          const activatedTs = nextActivatedAt ? Timestamp.fromDate(nextActivatedAt) : null;
-
-          tx.update(wsRef, {
-            plan: nextPlan,
-            licenseStatus: nextStatus,
-            baseSeats: nextBaseSeats,
-            extraSeats: nextExtraSeats,
-            licenseExpiresAt: expiresTs,
-            activatedAt: activatedTs,
-            suspended: nextSuspended,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-
-          // Align non-revoked member seats cleanly on grant/extend/reactivate
-          if (
-            payload.action === 'add_days' ||
-            payload.action === 'grant_plan' ||
-            payload.action === 'reactivate_plan'
-          ) {
-            const totalAllowed = nextBaseSeats + nextExtraSeats;
-            const nonRevokedStaff = membersSnap.docs
-              .filter((d) => {
-                const m = d.data() || {};
-                return (
-                  m.role === 'company_staff' &&
-                  d.id !== ownerId &&
-                  m.uid !== ownerId &&
-                  m.status !== 'revoked'
-                );
-              })
-              .sort(
-                (a, b) =>
-                  (a.data().status === 'active' ? -1 : 1) - (b.data().status === 'active' ? -1 : 1)
-              );
-            let unlocked = 0;
-            for (const mDoc of nonRevokedStaff) {
-              if (unlocked < totalAllowed) {
-                unlocked += 1;
+          if (payload.action === 'reactivate_plan') {
+            for (const mDoc of membersSnap.docs) {
+              const m = mDoc.data() || {};
+              if (
+                m.role === 'company_staff' &&
+                mDoc.id !== ownerId &&
+                m.uid !== ownerId &&
+                m.status !== 'revoked'
+              ) {
                 tx.update(mDoc.ref, {
                   status: 'active',
                   seatAccessState: 'active',
-                  expiresAt: expiresTs,
                   updatedAt: FieldValue.serverTimestamp(),
                 });
                 tx.set(
@@ -788,12 +923,6 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                   { status: 'active', updatedAt: FieldValue.serverTimestamp() },
                   { merge: true }
                 );
-              } else {
-                tx.update(mDoc.ref, {
-                  seatAccessState: 'seat_locked',
-                  expiresAt: expiresTs,
-                  updatedAt: FieldValue.serverTimestamp(),
-                });
               }
             }
           }
@@ -807,8 +936,6 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             suspended: nextSuspended,
             authDisabled: updatedAuthDisabled,
           };
-
-          const reasonStr = (payload.reason || '').trim().slice(0, 300);
 
           if (
             payload.action === 'add_days' ||

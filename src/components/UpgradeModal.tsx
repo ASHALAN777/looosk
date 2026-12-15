@@ -2,9 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, Check, X } from 'lucide-react';
 import {
   BillingTierId,
+  EntitlementBillingCategory,
   ExtraSeatBillingCycle,
   PlanConfig,
   WorkspaceBillingSummary,
+  billingCategoryToSeatCycle,
   calculateExtraSeatsBreakdown,
   evaluateDowngradeSeatRequirement,
   formatCombinedPlanAndSeatsTotal,
@@ -31,6 +33,9 @@ interface UpgradeModalProps {
     extraSeats?: number;
     extraSeatPackCount?: 0 | 1 | 5 | 10;
     billingCycle?: ExtraSeatBillingCycle;
+    billingCategory?: EntitlementBillingCategory;
+    overrideCurrentPass?: boolean;
+    targetEntitlementId?: string;
   }) => Promise<void>;
 }
 
@@ -51,7 +56,10 @@ export function UpgradeModal({
   const { plans } = getClientPlanCatalog();
   const [selectedPlan, setSelectedPlan] = useState<PlanConfig | null>(null);
   const [step2ExtraSeats, setStep2ExtraSeats] = useState<number>(0);
+  const [overrideCurrentPass, setOverrideCurrentPass] = useState(false);
   const [standaloneExtraSeats, setStandaloneExtraSeats] = useState<number>(1);
+  const [selectedSeatCategory, setSelectedSeatCategory] =
+    useState<EntitlementBillingCategory | null>(null);
   const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [checkoutMessage, setCheckoutMessage] = useState<string | null>(null);
 
@@ -60,7 +68,9 @@ export function UpgradeModal({
       setCheckoutMessage(null);
       setSelectedPlan(null);
       setStep2ExtraSeats(0);
+      setOverrideCurrentPass(false);
       setStandaloneExtraSeats(1);
+      setSelectedSeatCategory(null);
     }
   }, [open]);
 
@@ -75,10 +85,20 @@ export function UpgradeModal({
 
   if (!open) return null;
 
-  const activeWorkspaceCycle = resolvePlanSeatBillingCycle({
-    id: billingSummary.planId,
-    expiresAt: billingSummary.expiresAt,
-  });
+  const availableCategories = billingSummary.availableExtraSeatCategories;
+  const effectiveSeatCategory: EntitlementBillingCategory =
+    selectedSeatCategory && availableCategories.includes(selectedSeatCategory)
+      ? selectedSeatCategory
+      : billingSummary.activeBillingCategory ??
+        availableCategories[0] ??
+        (billingSummary.planId === 'custom' ? 'monthly' : 'multi_year');
+  const activeWorkspaceCycle = billingCategoryToSeatCycle(effectiveSeatCategory);
+  const targetSeatPass =
+    billingSummary.activePass?.billingCategory === effectiveSeatCategory
+      ? billingSummary.activePass
+      : billingSummary.scheduledQueue.find((q) => q.billingCategory === effectiveSeatCategory) ??
+        null;
+
   const standaloneBreakdown = calculateExtraSeatsBreakdown(
     standaloneExtraSeats,
     activeWorkspaceCycle
@@ -94,6 +114,7 @@ export function UpgradeModal({
     setCheckoutMessage(null);
     setSelectedPlan(plan);
     setStep2ExtraSeats(0);
+    setOverrideCurrentPass(false);
   };
 
   const handleProceedStep2 = async () => {
@@ -107,6 +128,7 @@ export function UpgradeModal({
         addonType: 'plan',
         extraSeats: step2ExtraSeats,
         billingCycle: cycle,
+        overrideCurrentPass: billingSummary.isPlanActive ? overrideCurrentPass : false,
       });
     } catch (err) {
       setCheckoutMessage(
@@ -130,10 +152,19 @@ export function UpgradeModal({
     setLoadingTarget('extra_seats');
     try {
       await onStartCheckout({
-        tier: billingSummary.planId === 'unactivated' ? 'starter' : billingSummary.planId,
+        tier:
+          targetSeatPass?.planKey && targetSeatPass.planKey !== 'unactivated'
+            ? targetSeatPass.planKey
+            : billingSummary.planId === 'unactivated'
+              ? 'starter'
+              : billingSummary.planId,
         addonType: 'extra_seats',
         extraSeats: standaloneExtraSeats,
         billingCycle: activeWorkspaceCycle,
+        billingCategory: effectiveSeatCategory,
+        ...(targetSeatPass?.entitlementId
+          ? { targetEntitlementId: targetSeatPass.entitlementId }
+          : {}),
       });
     } catch (err) {
       setCheckoutMessage(
@@ -420,7 +451,13 @@ export function UpgradeModal({
                         Buy Extra Staff Seats ({activeWorkspaceCycle === '30d' ? '30-Day Pass Rate' : 'Multi-Year Rate'})
                       </p>
                       <p className="text-xs text-slate-600 mt-0.5">
-                        Add any number of extra staff invites on top of your current plan while preserving your plan validity date.
+                        Seats bind strictly to your{' '}
+                        <strong>
+                          {effectiveSeatCategory === 'monthly'
+                            ? '30-Day Monthly'
+                            : '1–2 Year Multi-Year'}
+                        </strong>{' '}
+                        pass window with zero cross-category carryover.
                       </p>
                     </div>
                     <button
@@ -435,6 +472,36 @@ export function UpgradeModal({
                         : `Buy ${standaloneBreakdown.grantedSeats} Extra ${standaloneBreakdown.grantedSeats === 1 ? 'Seat' : 'Seats'} ($${standaloneBreakdown.formattedTotal}) via Dodo`}
                     </button>
                   </div>
+
+                  {availableCategories.length > 1 && (
+                    <div className="p-2.5 bg-white border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-slate-700">Apply seats to:</span>
+                      <div className="inline-flex border border-slate-200 rounded-md overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSeatCategory('monthly')}
+                          className={`h-8 px-2.5 font-semibold cursor-pointer ${
+                            effectiveSeatCategory === 'monthly'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          30-Day Pass
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSeatCategory('multi_year')}
+                          className={`h-8 px-2.5 font-semibold border-l border-slate-200 cursor-pointer ${
+                            effectiveSeatCategory === 'multi_year'
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          Multi-Year Pass
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <ExtraSeatStepper
                     value={standaloneExtraSeats}
@@ -529,6 +596,29 @@ export function UpgradeModal({
                 testIdPrefix="upgrade-seat"
                 onChange={setStep2ExtraSeats}
               />
+
+              {billingSummary.isPlanActive && (
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={overrideCurrentPass}
+                      onChange={(e) => setOverrideCurrentPass(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span>
+                      <strong className="font-semibold text-slate-900">
+                        Activate immediately (Override current {billingSummary.planName})
+                      </strong>
+                      <span className="block text-slate-600 mt-0.5">
+                        {overrideCurrentPass
+                          ? 'Replaces your current active pass immediately and unlocks these seats now.'
+                          : 'Default: Queue this pass after your current pass finishes (no early seat changes).'}
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -3013,7 +3013,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </span>
                 <span className="font-mono tabular-nums text-slate-600">
                   {pendingInvitesCount} pending · Pass: {billingSummary.planName}
+                  {billingSummary.inGracePeriod
+                    ? ` (Grace: ${billingSummary.graceDaysRemaining ?? 1}d left)`
+                    : ''}
                 </span>
+              </div>
+            )}
+
+            {billingSummary && billingSummary.excessSeatsCount > 0 && (
+              <div
+                data-testid="settings-excess-seats-banner"
+                className="p-4 bg-amber-50 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950"
+              >
+                <div className="space-y-0.5">
+                  <p className="font-semibold font-mono tabular-nums">
+                    Excess Staff Alert: {activeStaffCount} active members on a{' '}
+                    {billingSummary.totalAllowedStaff}-seat pass ({billingSummary.excessSeatsCount}{' '}
+                    over limit)
+                  </p>
+                  <p className="text-amber-900">
+                    All existing team members, roles, and historical CRM records remain intact. New invitations are paused until you purchase Extra Seats or remove {billingSummary.excessSeatsCount}{' '}
+                    {billingSummary.excessSeatsCount === 1 ? 'member' : 'members'}.
+                  </p>
+                </div>
+                {goBilling && (
+                  <button
+                    type="button"
+                    onClick={() => goBilling()}
+                    className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Add Extra Seats
+                  </button>
+                )}
               </div>
             )}
 
@@ -3079,6 +3110,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
 
                 {/* Team Invite Links & Codes */}
+                {(() => {
+                  const hasExcessSeats = Boolean(
+                    billingSummary && billingSummary.excessSeatsCount > 0
+                  );
+                  const inviteInputDisabled = workspaceLocked || hasExcessSeats;
+                  return (
                 <div className="border border-slate-200 rounded-lg p-4 space-y-3">
                   <div>
                     <p className="text-xs font-semibold text-slate-900">
@@ -3087,14 +3124,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <p className="text-xs text-slate-500 mt-0.5">
                       {workspaceLocked
                         ? 'Activate a pass to generate new invites. You can still revoke pending invites below.'
-                        : 'Generate single-use 10-character invite codes for Company Staff members.'}
+                        : hasExcessSeats
+                          ? 'New invites are paused while active staff exceed your current pass seat limit. Existing staff keep full access.'
+                          : 'Generate single-use 10-character invite codes for Company Staff members.'}
                     </p>
                   </div>
                   <form onSubmit={handleCreateInvite} className="flex flex-col sm:flex-row gap-2">
                     <input
                       type="email"
                       required
-                      disabled={workspaceLocked}
+                      disabled={inviteInputDisabled}
                       placeholder="staff.member@company.com"
                       value={inviteEmailDraft}
                       onChange={(e) => setInviteEmailDraft(e.target.value)}
@@ -3102,7 +3141,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     />
                     <button
                       type="submit"
-                      disabled={workspaceLocked || invitingMember}
+                      disabled={inviteInputDisabled || invitingMember}
                       data-testid="settings-generate-invite-btn"
                       className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                     >
@@ -3166,6 +3205,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                   )}
                 </div>
+                  );
+                })()}
 
                 {/* Add Rep Directory Entry */}
                 <form

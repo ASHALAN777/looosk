@@ -86,6 +86,7 @@ import {
   MAX_EXTRA_SEATS,
   normalizeSeatBillingCycle,
   resolvePlanSeatBillingCycle,
+  seatCycleToBillingCategory,
 } from './src/lib/billingPlans.ts';
 import {
   BillingHttpError,
@@ -394,11 +395,50 @@ const dodoCheckoutSchema = z
     extraSeatPackCount: z
       .union([z.literal(0), z.literal(1), z.literal(5), z.literal(10)])
       .optional(),
-    billingCycle: z.enum(['30d', 'multi-year', 'monthly', 'lifetime']).optional(),
+    billingCycle: z
+      .enum(['30d', 'multi-year', 'multi_year', 'monthly', 'lifetime'])
+      .optional(),
+    billingCategory: z
+      .enum(['monthly', 'multi_year', '30d', 'multi-year', 'lifetime'])
+      .optional(),
+    overrideCurrentPass: z.boolean().optional(),
+    targetEntitlementId: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid targetEntitlementId format.')
+      .optional(),
   })
   .strict();
 
 const dodoRefundSchema = z
+  .object({
+    workspaceId: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid workspaceId format.'),
+    paymentId: z.string().trim().min(1).max(160).optional(),
+    entitlementId: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid entitlementId format.')
+      .optional(),
+  })
+  .strict();
+
+const overridePassSchema = z
+  .object({
+    workspaceId: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid workspaceId format.'),
+    entitlementId: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid entitlementId format.'),
+  })
+  .strict();
+
+const syncEntitlementsSchema = z
   .object({
     workspaceId: z
       .string()
@@ -2925,14 +2965,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     let seatsToAdd = 0;
     let durationDays = 0;
 
+    let resolvedBillingCycle: ExtraSeatBillingCycle | undefined;
+    const overrideCurrentPass = Boolean(parsed.data.overrideCurrentPass);
+    const targetEntitlementId = parsed.data.targetEntitlementId;
+
     if (addonType === 'extra_seats') {
       const requestedTier = parsed.data.tier ?? parsed.data.planTier;
       const cycle: ExtraSeatBillingCycle =
-        normalizeSeatBillingCycle(parsed.data.billingCycle) ??
+        normalizeSeatBillingCycle(parsed.data.billingCycle ?? parsed.data.billingCategory) ??
         resolvePlanSeatBillingCycle({
           id: verifiedWorkspace?.plan ?? requestedTier,
           expiresAt: verifiedWorkspace?.licenseExpiresAt ?? null,
         });
+      resolvedBillingCycle = cycle;
       const legacyCfg = getServerExtraSeatsConfig(envMap);
       const packs = getPlanAwareExtraSeatPacks(cycle, envMap);
 
@@ -3078,6 +3123,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             seatsToAdd: String(seatsToAdd),
             durationDays: String(durationDays),
             purchaserUid: caller.uid,
+            ...(resolvedBillingCycle
+              ? {
+                  billingCycle: resolvedBillingCycle,
+                  billingCategory: seatCycleToBillingCategory(resolvedBillingCycle),
+                }
+              : {}),
+            ...(targetEntitlementId ? { targetEntitlementId } : {}),
+            ...(addonType === 'plan'
+              ? { overrideCurrentPass: overrideCurrentPass ? 'true' : 'false' }
+              : {}),
           },
           return_url: returnUrl,
         }),
@@ -3204,6 +3259,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         dodoApiKey,
         dodoBaseUrl,
         dodoFetch: billingFetch,
+        ...(parsed.data.paymentId ? { paymentId: parsed.data.paymentId } : {}),
+        ...(parsed.data.entitlementId ? { entitlementId: parsed.data.entitlementId } : {}),
       });
       res.status(200).json(result);
     } catch (err) {
@@ -3221,6 +3278,95 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.post('/api/billing/dodo/refund', checkoutRouteLimiter, handleDodoRefund);
   app.post('/api/billing/refund', checkoutRouteLimiter, handleDodoRefund);
+
+  // Immediately promote a scheduled pass in the queue to active (Company Admin only)
+  app.post('/api/billing/override-pass', checkoutRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: 'Verify your email address before modifying passes.' });
+      return;
+    }
+    if (caller.role === 'company_staff') {
+      res.status(403).json({ error: 'Forbidden: only Company Admins can override passes.' });
+      return;
+    }
+    const parsed = overridePassSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid override request.' });
+      return;
+    }
+    if (!billingStore.overrideWorkspacePass) {
+      res.status(501).json({ error: 'Pass override handler is not configured.' });
+      return;
+    }
+    try {
+      const result = await billingStore.overrideWorkspacePass({
+        workspaceId: parsed.data.workspaceId,
+        entitlementId: parsed.data.entitlementId,
+        callerUid: caller.uid,
+        callerEmail: caller.email,
+        callerName: caller.email.split('@')[0] || 'Company Admin',
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      if (err instanceof BillingHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.error(
+        'Pass override failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to activate scheduled pass right now.' });
+    }
+  });
+
+  // Deterministic time-advance & entitlement queue synchronization
+  app.post('/api/billing/sync-entitlements', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    const parsed = syncEntitlementsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid sync payload.' });
+      return;
+    }
+    if (!billingStore.recalculateWorkspaceEntitlements) {
+      res.status(200).json({ ok: true, workspaceId: parsed.data.workspaceId, skipped: true });
+      return;
+    }
+    try {
+      const result = await billingStore.recalculateWorkspaceEntitlements({
+        workspaceId: parsed.data.workspaceId,
+        callerUid: caller.uid,
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      if (err instanceof BillingHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to synchronize workspace entitlements.' });
+    }
+  });
 
   // Atomic owner-excluded staff invite creation ((activeStaff + pendingInvites) < totalAllowedStaff)
   app.post('/api/invites/create', authInviteRouteLimiter, async (req, res) => {
