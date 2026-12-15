@@ -538,6 +538,8 @@ export interface Workspace {
   baseSeats?: number;
   extraSeats?: number;
   licenseExpiresAt?: Date | null;
+  licenseGraceEndsAt?: Date | null;
+  activeEntitlementId?: string | null;
   activatedAt?: Date | null;
   lastPaymentId?: string;
   dodoSubscriptionId?: string;
@@ -607,9 +609,11 @@ export interface PaymentRecord {
   workspaceId: string;
   companyId: string;
   paymentId: string;
+  entitlementId?: string;
   kind: 'plan' | 'extra_seats' | 'license' | 'refund' | 'admin_grant';
   tier: string;
   planName: string;
+  billingCategory?: 'monthly' | 'multi_year';
   amountCents: number;
   currency: string;
   extraSeatsGranted: number;
@@ -617,7 +621,43 @@ export interface PaymentRecord {
   grantedByEmail?: string;
   reason?: string;
   status: 'succeeded' | 'refunded' | 'failed' | 'granted';
+  refundedAt?: Date | null;
   createdAt: Date;
+}
+
+export type EntitlementKind = 'pass' | 'extra_seats' | 'admin_grant';
+export type EntitlementBillingCategory = 'monthly' | 'multi_year';
+export type EntitlementStatus =
+  | 'active'
+  | 'scheduled'
+  | 'expired'
+  | 'refunded'
+  | 'overridden';
+
+export interface WorkspaceEntitlement {
+  id: string;
+  entitlementId: string;
+  paymentId: string;
+  kind: EntitlementKind;
+  planKey: WorkspacePlanId;
+  planName?: string;
+  billingCategory: EntitlementBillingCategory;
+  seats: number;
+  durationDays: number;
+  startsAt: Date;
+  expiresAt: Date | null;
+  graceEndsAt: Date | null;
+  status: EntitlementStatus;
+  linkedPassEntitlementId?: string | null;
+  overriddenAt?: Date | null;
+  overriddenByEntitlementId?: string | null;
+  refundedAt?: Date | null;
+  refundId?: string | null;
+  amountCents?: number;
+  grantedByEmail?: string | null;
+  reason?: string | null;
+  createdAt: Date;
+  updatedAt?: Date;
 }
 
 export type FeedbackStatus = 'under_review' | 'verified_gifted' | 'closed';
@@ -862,6 +902,7 @@ export type AuditLogAction =
   | 'TEAM_MEMBER_REVOKED'
   | 'TEAM_MEMBER_REMOVED'
   | 'PASS_ACTIVATED'
+  | 'PASS_OVERRIDDEN'
   | 'PASS_EXPIRED'
   | 'BYOS_UPDATED'
   | 'BYOK_UPDATED'

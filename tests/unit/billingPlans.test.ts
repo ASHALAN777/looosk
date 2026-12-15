@@ -9,6 +9,9 @@ import {
   getPlanAwareExtraSeatPacks,
   getServerPlanConfig,
   normalizeLegacyOrTierPlan,
+  PASS_GRACE_PERIOD_MS,
+  RawEntitlementInput,
+  recalculateEntitlementsPure,
   resolvePlanSeatBillingCycle,
 } from '../../src/lib/billingPlans';
 import {
@@ -554,6 +557,324 @@ describe('billingPlans catalog and owner-excluded billing summaries', () => {
     });
   });
 });
+
+describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Seats & 5-Day Grace Engine', () => {
+  const DAY_MS = 86_400_000;
+  const baseNow = new Date('2026-06-01T00:00:00Z');
+  const addDays = (d: Date, days: number) => new Date(d.getTime() + days * DAY_MS);
+
+  it('stacks pass days sequentially without ever doubling base seats and strictly isolates scheduled pass seats', () => {
+    // 1) Active 30-Day Pass (5 seats, days 0..30) + Scheduled 30-Day Pass (5 seats, days 30..60)
+    //    + Scheduled Small Team Pass (10 seats, days 60..790)
+    const entitlements: RawEntitlementInput[] = [
+      {
+        entitlementId: 'ent_m1',
+        paymentId: 'pay_m1',
+        kind: 'pass',
+        planKey: 'custom',
+        billingCategory: 'monthly',
+        seats: 5,
+        durationDays: 30,
+        startsAt: baseNow,
+        expiresAt: addDays(baseNow, 30),
+        status: 'active',
+        createdAt: baseNow,
+      },
+      {
+        entitlementId: 'ent_m2',
+        paymentId: 'pay_m2',
+        kind: 'pass',
+        planKey: 'custom',
+        billingCategory: 'monthly',
+        seats: 5,
+        durationDays: 30,
+        startsAt: addDays(baseNow, 30),
+        expiresAt: addDays(baseNow, 60),
+        status: 'scheduled',
+        createdAt: addDays(baseNow, 1),
+      },
+      {
+        entitlementId: 'ent_team',
+        paymentId: 'pay_team',
+        kind: 'pass',
+        planKey: 'team',
+        billingCategory: 'multi_year',
+        seats: 10,
+        durationDays: 730,
+        startsAt: addDays(baseNow, 60),
+        expiresAt: addDays(baseNow, 790),
+        status: 'scheduled',
+        createdAt: addDays(baseNow, 2),
+      },
+    ];
+
+    // Day 5: Only ent_m1 is active -> strictly 5 base seats (not 5+5=10, not 10 from scheduled team pass)
+    const day5Summary = computeWorkspaceBillingSummary(
+      { plan: 'custom', licenseStatus: 'active' },
+      2,
+      0,
+      addDays(baseNow, 5),
+      undefined,
+      entitlements
+    );
+    expect(day5Summary).toMatchObject({
+      planId: 'custom',
+      isPlanActive: true,
+      baseSeats: 5,
+      extraSeats: 0,
+      totalAllowedStaff: 5,
+      activeEntitlementId: 'ent_m1',
+      hasQueuedPasses: true,
+    });
+    expect(day5Summary.scheduledQueue.map((q) => q.entitlementId)).toEqual(['ent_m2', 'ent_team']);
+    expect(day5Summary.scheduledQueue[1].baseSeats).toBe(10);
+
+    // Day 35: ent_m1 expired cleanly (no grace wait since ent_m2 was queued), ent_m2 active -> still 5 seats
+    const day35Summary = computeWorkspaceBillingSummary(
+      { plan: 'custom', licenseStatus: 'active' },
+      2,
+      0,
+      addDays(baseNow, 35),
+      undefined,
+      entitlements
+    );
+    expect(day35Summary.activeEntitlementId).toBe('ent_m2');
+    expect(day35Summary.baseSeats).toBe(5);
+    expect(day35Summary.scheduledQueue.map((q) => q.entitlementId)).toEqual(['ent_team']);
+
+    // Day 65: ent_m2 finished, ent_team auto-promoted -> unlocks 10 base seats
+    const day65Summary = computeWorkspaceBillingSummary(
+      { plan: 'custom', licenseStatus: 'active' },
+      2,
+      0,
+      addDays(baseNow, 65),
+      undefined,
+      entitlements
+    );
+    expect(day65Summary.activeEntitlementId).toBe('ent_team');
+    expect(day65Summary.planId).toBe('team');
+    expect(day65Summary.baseSeats).toBe(10);
+    expect(day65Summary.totalAllowedStaff).toBe(10);
+    expect(day65Summary.scheduledQueue).toHaveLength(0);
+  });
+
+  it('scopes extra seats strictly by billingCategory, enforces monthly zero-carryover, and supports dual-category pools', () => {
+    const entitlements: RawEntitlementInput[] = [
+      {
+        entitlementId: 'ent_m1',
+        paymentId: 'pay_m1',
+        kind: 'pass',
+        planKey: 'custom',
+        billingCategory: 'monthly',
+        seats: 5,
+        durationDays: 30,
+        startsAt: baseNow,
+        expiresAt: addDays(baseNow, 30),
+        status: 'active',
+        createdAt: baseNow,
+      },
+      {
+        entitlementId: 'ent_seat_monthly',
+        paymentId: 'pay_seat_m',
+        kind: 'extra_seats',
+        planKey: 'custom',
+        billingCategory: 'monthly',
+        seats: 5,
+        durationDays: 30,
+        startsAt: baseNow,
+        expiresAt: addDays(baseNow, 30),
+        linkedPassEntitlementId: 'ent_m1',
+        status: 'active',
+        createdAt: addDays(baseNow, 1),
+      },
+      {
+        entitlementId: 'ent_team',
+        paymentId: 'pay_team',
+        kind: 'pass',
+        planKey: 'team',
+        billingCategory: 'multi_year',
+        seats: 10,
+        durationDays: 730,
+        startsAt: addDays(baseNow, 30),
+        expiresAt: addDays(baseNow, 760),
+        status: 'scheduled',
+        createdAt: addDays(baseNow, 2),
+      },
+      {
+        entitlementId: 'ent_seat_multi',
+        paymentId: 'pay_seat_my',
+        kind: 'extra_seats',
+        planKey: 'team',
+        billingCategory: 'multi_year',
+        seats: 3,
+        durationDays: 730,
+        startsAt: addDays(baseNow, 30),
+        expiresAt: addDays(baseNow, 760),
+        linkedPassEntitlementId: 'ent_team',
+        status: 'scheduled',
+        createdAt: addDays(baseNow, 3),
+      },
+    ];
+
+    // During 30-Day Pass: ONLY the 5 monthly extra seats apply (5 base + 5 monthly = 10; 3 multi-year stay locked)
+    const duringMonthly = computeWorkspaceBillingSummary(
+      { plan: 'custom', licenseStatus: 'active' },
+      0,
+      0,
+      addDays(baseNow, 10),
+      undefined,
+      entitlements
+    );
+    expect(duringMonthly).toMatchObject({
+      activeEntitlementId: 'ent_m1',
+      baseSeats: 5,
+      extraSeats: 5,
+      totalAllowedStaff: 10,
+      activeBillingCategory: 'monthly',
+      availableExtraSeatCategories: ['monthly', 'multi_year'],
+    });
+    expect(duringMonthly.scheduledQueue[0]).toMatchObject({
+      entitlementId: 'ent_team',
+      baseSeats: 10,
+      extraSeats: 3,
+      totalSeats: 13,
+    });
+
+    // After Day 30 when Team Pass activates: monthly 5 extra seats are EXPIRED with zero carryover!
+    // Team Pass gets 10 base + 3 multi_year = 13 seats (NOT 10 + 5 + 3 = 18).
+    const duringTeam = computeWorkspaceBillingSummary(
+      { plan: 'custom', licenseStatus: 'active' },
+      0,
+      0,
+      addDays(baseNow, 31),
+      undefined,
+      entitlements
+    );
+    expect(duringTeam).toMatchObject({
+      activeEntitlementId: 'ent_team',
+      planId: 'team',
+      baseSeats: 10,
+      extraSeats: 3,
+      totalAllowedStaff: 13,
+      activeBillingCategory: 'multi_year',
+    });
+    const expiredMonthlySeat = duringTeam.allEntitlements.find(
+      (e) => e.entitlementId === 'ent_seat_monthly'
+    );
+    expect(expiredMonthlySeat?.status).toBe('expired');
+  });
+
+  it('surgically refunds one pass while stitching the queue and preserving standalone extra seats, and supports immediate 5-day grace vs post-grace expiration + excess seats', () => {
+    const teamQueuedStart = addDays(baseNow, 1);
+    const entitlements: RawEntitlementInput[] = [
+      {
+        entitlementId: 'ent_starter',
+        paymentId: 'pay_starter_1',
+        kind: 'pass',
+        planKey: 'starter',
+        billingCategory: 'multi_year',
+        seats: 3,
+        durationDays: 365,
+        startsAt: baseNow,
+        expiresAt: addDays(baseNow, 365),
+        status: 'refunded',
+        refundedAt: addDays(baseNow, 2),
+        createdAt: baseNow,
+      },
+      // Separate standalone multi_year extra seats originally linked to ent_starter
+      {
+        entitlementId: 'ent_extra_standalone',
+        paymentId: 'pay_extra_standalone',
+        kind: 'extra_seats',
+        planKey: 'starter',
+        billingCategory: 'multi_year',
+        seats: 5,
+        durationDays: 365,
+        startsAt: baseNow,
+        expiresAt: addDays(baseNow, 365),
+        linkedPassEntitlementId: 'ent_starter',
+        status: 'active',
+        createdAt: addDays(baseNow, 1),
+      },
+      // Second multi-year pass that shifts forward seamlessly when starter is refunded
+      {
+        entitlementId: 'ent_team_next',
+        paymentId: 'pay_team_2',
+        kind: 'pass',
+        planKey: 'team',
+        billingCategory: 'multi_year',
+        seats: 10,
+        durationDays: 730,
+        startsAt: addDays(baseNow, 365),
+        expiresAt: addDays(baseNow, 1095),
+        status: 'scheduled',
+        createdAt: teamQueuedStart,
+      },
+    ];
+
+    const stitched = recalculateEntitlementsPure(entitlements, addDays(baseNow, 2));
+    expect(stitched.activePass?.entitlementId).toBe('ent_team_next');
+    expect(stitched.activePass?.startsAt.getTime()).toBe(addDays(baseNow, 2).getTime());
+    expect(stitched.baseSeats).toBe(10);
+    // Preserved standalone multi_year extra seats attach to remaining multi_year pass
+    expect(stitched.extraSeats).toBe(5);
+    expect(stitched.scheduledQueue).toHaveLength(0);
+
+    // 5-Day Grace Period & Excess Seat continuity check
+    const singleMonthly: RawEntitlementInput[] = [
+      {
+        entitlementId: 'ent_m_only',
+        paymentId: 'pay_m_only',
+        kind: 'pass',
+        planKey: 'custom',
+        billingCategory: 'monthly',
+        seats: 5,
+        durationDays: 30,
+        startsAt: baseNow,
+        expiresAt: addDays(baseNow, 30),
+        graceEndsAt: new Date(addDays(baseNow, 30).getTime() + PASS_GRACE_PERIOD_MS),
+        status: 'active',
+        createdAt: baseNow,
+      },
+    ];
+
+    // Day 32 (2 days past nominal expiry, within 5-day grace): full operational access & 8 active staff preserved -> excessSeatsCount = 3
+    const day32Grace = computeWorkspaceBillingSummary(
+      { plan: 'custom', licenseStatus: 'active' },
+      8,
+      0,
+      addDays(baseNow, 32),
+      undefined,
+      singleMonthly
+    );
+    expect(day32Grace).toMatchObject({
+      isPlanActive: true,
+      effectiveStatus: 'active',
+      inGracePeriod: true,
+      graceDaysRemaining: 3,
+      totalAllowedStaff: 5,
+      excessSeatsCount: 3,
+      remainingInviteSlots: 0,
+    });
+
+    // Day 35 (exact grace end): transitions to expired, isPlanActive = false
+    const day35Locked = computeWorkspaceBillingSummary(
+      { plan: 'custom', licenseStatus: 'active' },
+      8,
+      0,
+      addDays(baseNow, 35),
+      undefined,
+      singleMonthly
+    );
+    expect(day35Locked).toMatchObject({
+      isPlanActive: false,
+      effectiveStatus: 'expired',
+      inGracePeriod: false,
+      totalAllowedStaff: 0,
+    });
+  });
+});
+
 
 
 

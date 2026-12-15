@@ -1203,6 +1203,7 @@ export function CrmWorkspace() {
                   onOpenSettingsTab={handleOpenSettingsTab}
                   onStartCheckout={actions.startDodoCheckout}
                   onRequestRefund={actions.requestSelfServeRefund}
+                  onOverridePass={actions.overrideScheduledPass}
                 />
               )}
 

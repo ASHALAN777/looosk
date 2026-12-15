@@ -80,4 +80,63 @@ describe('Master Console Revenue & Growth Analytics', () => {
     const total7dSignups = analytics.timelines.daily7d.reduce((sum, p) => sum + p.signups, 0);
     expect(total7dSignups).toBe(2);
   });
+
+  it('skips customer refund ledger mirror rows (kind: refund) so surgical refunds never double-deduct and normalizes pack USD prices', () => {
+    const analytics = computeMasterRevenueAnalytics({
+      now,
+      payments: [
+        // Legacy INR-inflated custom pass should normalize to $9.00 (900 cents)
+        {
+          amountCents: 936794,
+          currency: 'INR',
+          planKey: 'custom',
+          status: 'succeeded',
+          kind: 'plan',
+          createdAt: daysAgo(2),
+        },
+        // Active Starter ($39) + Refunded Team ($79) with customer-visible mirror refund record
+        {
+          amountCents: 3900,
+          planKey: 'starter',
+          status: 'succeeded',
+          kind: 'plan',
+          createdAt: daysAgo(2),
+        },
+        {
+          amountCents: 7900,
+          planKey: 'team',
+          status: 'refunded',
+          kind: 'plan',
+          createdAt: daysAgo(2),
+          refundedAt: daysAgo(1),
+        },
+        {
+          amountCents: 7900,
+          planKey: 'team',
+          status: 'refunded',
+          kind: 'refund',
+          createdAt: daysAgo(1),
+          refundedAt: daysAgo(1),
+        },
+        // Standalone multi-year extra seats ($14.99) preserved after surgical refund
+        {
+          amountCents: 1499,
+          status: 'succeeded',
+          kind: 'extra_seats',
+          createdAt: daysAgo(1),
+        },
+      ],
+      signupDates: [daysAgo(2)],
+    });
+
+    // Gross: $9 + $39 + $79 + $14.99 = $141.99 (14199 cents)
+    // Refunded: $79.00 (7900 cents, NOT 15800)
+    // Net: $62.99 (6299 cents)
+    expect(analytics.last7d.grossCents).toBe(14199);
+    expect(analytics.last7d.refundedCents).toBe(7900);
+    expect(analytics.last7d.netCents).toBe(6299);
+    expect(analytics.last7d.refundCount).toBe(1);
+    expect(analytics.allTime.netCents).toBe(6299);
+  });
 });
+

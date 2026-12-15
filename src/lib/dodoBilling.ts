@@ -2,13 +2,21 @@ import crypto from 'node:crypto';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getFirebaseAdminFirestore } from './firebaseAdmin.ts';
 import {
+  billingCategoryToSeatCycle,
   BillingTierId,
+  calculateExtraSeatsBreakdown,
   coerceDateOrNull,
   computeWorkspaceBillingSummary,
+  EntitlementBillingCategory,
   getAllExtraSeatPackConfigs,
   getClientPlanCatalog,
   getServerPlanConfig,
+  NormalizedEntitlement,
   normalizeLegacyOrTierPlan,
+  PASS_GRACE_PERIOD_MS,
+  RawEntitlementInput,
+  recalculateEntitlementsPure,
+  resolveEntitlementBillingCategory,
   SELF_SERVE_REFUND_WINDOW_MS,
   WorkspaceLicenseStatus,
   WorkspacePlanId,
@@ -223,6 +231,9 @@ export interface DodoWebhookMetadata {
   durationDays?: string | number;
   purchaserUid?: string;
   billingCycle?: string;
+  billingCategory?: string;
+  overrideCurrentPass?: string | boolean;
+  targetEntitlementId?: string;
 }
 
 export interface DodoWebhookPayload {
@@ -246,6 +257,8 @@ export interface BillingWorkspaceRecord {
   baseSeats?: number;
   extraSeats?: number;
   licenseExpiresAt?: Date | null;
+  licenseGraceEndsAt?: Date | null;
+  activeEntitlementId?: string | null;
   activatedAt?: Date | null;
   lastPaymentId?: string;
   suspended?: boolean;
@@ -256,7 +269,40 @@ export interface RefundWorkspaceResult {
   workspaceId: string;
   refundId: string | null;
   paymentId: string;
-  licenseStatus: 'refunded';
+  entitlementId?: string | null;
+  licenseStatus: WorkspaceLicenseStatus;
+  planId?: WorkspacePlanId;
+  planName?: string;
+  baseSeats?: number;
+  extraSeats?: number;
+  activeEntitlementId?: string | null;
+  queueRecalculated?: boolean;
+  restoredPlanName?: string | null;
+  queuedCount?: number;
+}
+
+export interface OverrideWorkspacePassResult {
+  ok: true;
+  workspaceId: string;
+  activatedEntitlementId: string;
+  overriddenEntitlementId: string | null;
+  planId: WorkspacePlanId;
+  planName: string;
+  baseSeats: number;
+  extraSeats: number;
+  licenseExpiresAt: string | null;
+  graceEndsAt: string | null;
+}
+
+export interface SyncWorkspaceEntitlementsResult {
+  ok: true;
+  workspaceId: string;
+  licenseStatus: WorkspaceLicenseStatus;
+  planId: WorkspacePlanId;
+  baseSeats: number;
+  extraSeats: number;
+  activeEntitlementId: string | null;
+  scheduledCount: number;
 }
 
 export interface CreatedStaffInviteResult {
@@ -326,8 +372,23 @@ export interface BillingPersistenceStore {
     dodoApiKey: string;
     dodoBaseUrl: string;
     dodoFetch: typeof fetch;
+    paymentId?: string;
+    entitlementId?: string;
     now?: Date;
   }) => Promise<RefundWorkspaceResult>;
+  overrideWorkspacePass?: (params: {
+    workspaceId: string;
+    entitlementId: string;
+    callerUid: string;
+    callerEmail: string;
+    callerName: string;
+    now?: Date;
+  }) => Promise<OverrideWorkspacePassResult>;
+  recalculateWorkspaceEntitlements?: (params: {
+    workspaceId: string;
+    callerUid?: string;
+    now?: Date;
+  }) => Promise<SyncWorkspaceEntitlementsResult>;
   createStaffInvite: (params: {
     workspaceId: string;
     email: string;
@@ -511,19 +572,15 @@ function resolvePackUsdCents(
   const cleanAddon = String(addonType || '').trim().toLowerCase();
 
   if (cleanAddon === 'extra_seats') {
-    const seats = Math.max(1, Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 1));
-    const cycle = String(metadata.billingCycle || 'multi-year').trim().toLowerCase();
-    if (cycle === '30d' || cycle === 'monthly') {
-      if (seats === 1) return 100;
-      if (seats === 5) return 350;
-      if (seats === 10) return 600;
-      return seats * 100;
-    } else {
-      if (seats === 1) return 399;
-      if (seats === 5) return 1499;
-      if (seats === 10) return 2699;
-      return seats * 399;
-    }
+    const seats = Math.max(
+      1,
+      Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 1)
+    );
+    const cat = resolveEntitlementBillingCategory({
+      billingCategory: metadata.billingCycle,
+      planKey: cleanTier,
+    });
+    return calculateExtraSeatsBreakdown(seats, billingCategoryToSeatCycle(cat)).totalCents;
   }
 
   switch (cleanTier) {
@@ -542,6 +599,199 @@ function resolvePackUsdCents(
       return parsed > 0 ? parsed : 100;
     }
   }
+}
+
+export function bootstrapLegacyEntitlements(
+  wsData: Record<string, unknown>,
+  now: Date
+): RawEntitlementInput[] {
+  const planKey = normalizeLegacyOrTierPlan(wsData.plan);
+  if (planKey === 'unactivated' || wsData.licenseStatus !== 'active') {
+    return [];
+  }
+  const startsAt = coerceDateOrNull(wsData.activatedAt) || now;
+  const expiresAt = coerceDateOrNull(wsData.licenseExpiresAt);
+  const graceEndsAt =
+    coerceDateOrNull(wsData.licenseGraceEndsAt) ??
+    (expiresAt ? new Date(expiresAt.getTime() + PASS_GRACE_PERIOD_MS) : null);
+  const billingCategory = resolveEntitlementBillingCategory({
+    planKey,
+    expiresAt,
+  });
+  const durationDays = expiresAt
+    ? Math.max(1, Math.round((expiresAt.getTime() - startsAt.getTime()) / 86_400_000))
+    : planKey === 'starter'
+      ? 365
+      : planKey === 'team' || planKey === 'growth' || planKey === 'enterprise'
+        ? 730
+        : 30;
+  const baseSeats = Math.max(0, Math.floor(Number(wsData.baseSeats) || 0));
+  const extraSeats = Math.max(0, Math.floor(Number(wsData.extraSeats) || 0));
+  const paymentId =
+    typeof wsData.lastPaymentId === 'string' && wsData.lastPaymentId.trim()
+      ? wsData.lastPaymentId.trim()
+      : 'legacy_active';
+  const legacyPassId =
+    typeof wsData.activeEntitlementId === 'string' && wsData.activeEntitlementId.trim()
+      ? wsData.activeEntitlementId.trim()
+      : 'ent_legacy_pass';
+
+  const result: RawEntitlementInput[] = [
+    {
+      id: legacyPassId,
+      entitlementId: legacyPassId,
+      paymentId,
+      kind: 'pass',
+      planKey,
+      billingCategory,
+      seats: baseSeats,
+      durationDays,
+      startsAt,
+      expiresAt,
+      graceEndsAt,
+      status: 'active',
+      createdAt: startsAt,
+    },
+  ];
+  if (extraSeats > 0) {
+    result.push({
+      id: 'ent_legacy_extra_seats',
+      entitlementId: 'ent_legacy_extra_seats',
+      paymentId: 'legacy_extra_seats',
+      kind: 'extra_seats',
+      planKey,
+      billingCategory,
+      seats: extraSeats,
+      durationDays,
+      startsAt,
+      expiresAt,
+      graceEndsAt,
+      status: 'active',
+      linkedPassEntitlementId: legacyPassId,
+      createdAt: startsAt,
+    });
+  }
+  return result;
+}
+
+export function serializeEntitlementForFirestore(
+  ent: NormalizedEntitlement
+): Record<string, unknown> {
+  return {
+    id: ent.entitlementId,
+    entitlementId: ent.entitlementId,
+    paymentId: ent.paymentId,
+    kind: ent.kind,
+    planKey: ent.planKey,
+    planName: ent.planName,
+    billingCategory: ent.billingCategory,
+    seats: ent.seats,
+    durationDays: ent.durationDays,
+    startsAt: Timestamp.fromDate(ent.startsAt),
+    expiresAt: ent.expiresAt ? Timestamp.fromDate(ent.expiresAt) : null,
+    graceEndsAt: ent.graceEndsAt ? Timestamp.fromDate(ent.graceEndsAt) : null,
+    status: ent.status,
+    linkedPassEntitlementId: ent.linkedPassEntitlementId ?? null,
+    overriddenAt: ent.overriddenAt ? Timestamp.fromDate(ent.overriddenAt) : null,
+    overriddenByEntitlementId: ent.overriddenByEntitlementId ?? null,
+    refundedAt: ent.refundedAt ? Timestamp.fromDate(ent.refundedAt) : null,
+    refundId: ent.refundId ?? null,
+    amountCents: ent.amountCents,
+    grantedByEmail: ent.grantedByEmail ?? null,
+    reason: ent.reason ?? null,
+    createdAt: Timestamp.fromDate(ent.createdAt),
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+}
+
+export function loadEntitlementInputsFromSnap(
+  entitlementsSnap: FirebaseFirestore.QuerySnapshot,
+  wsData: Record<string, unknown>,
+  now: Date
+): RawEntitlementInput[] {
+  if (!entitlementsSnap.empty) {
+    return entitlementsSnap.docs.map((docSnap) => ({
+      id: docSnap.id,
+      ...(docSnap.data() || {}),
+    })) as RawEntitlementInput[];
+  }
+  return bootstrapLegacyEntitlements(wsData, now);
+}
+
+export function syncEntitlementsInTransaction(params: {
+  tx: FirebaseFirestore.Transaction;
+  db: FirebaseFirestore.Firestore;
+  wsRef: FirebaseFirestore.DocumentReference;
+  wsData: Record<string, unknown>;
+  rawEntitlements: RawEntitlementInput[];
+  membersSnap?: FirebaseFirestore.QuerySnapshot | null;
+  now: Date;
+  explicitLicenseStatus?: WorkspaceLicenseStatus;
+}) {
+  const { tx, db, wsRef, wsData, rawEntitlements, membersSnap, now, explicitLicenseStatus } = params;
+  const recalc = recalculateEntitlementsPure(rawEntitlements, now);
+
+  for (const ent of recalc.entitlements) {
+    tx.set(
+      wsRef.collection('entitlements').doc(ent.entitlementId),
+      serializeEntitlementForFirestore(ent)
+    );
+  }
+
+  const nextStatus: WorkspaceLicenseStatus =
+    explicitLicenseStatus ??
+    (wsData.suspended === true ? 'suspended' : recalc.effectiveStatus);
+  const isActive = nextStatus === 'active' && recalc.activePass !== null;
+  const expiresTs = recalc.expiresAt ? Timestamp.fromDate(recalc.expiresAt) : null;
+  const graceTs = recalc.graceEndsAt ? Timestamp.fromDate(recalc.graceEndsAt) : null;
+  const activatedTs = recalc.activatedAt ? Timestamp.fromDate(recalc.activatedAt) : null;
+
+  const wsUpdates: Record<string, unknown> = {
+    plan: isActive ? recalc.planId : recalc.activePass?.planKey ?? normalizeLegacyOrTierPlan(wsData.plan),
+    licenseStatus: nextStatus,
+    suspended: nextStatus === 'suspended' ? Boolean(wsData.suspended) : false,
+    baseSeats: isActive ? recalc.baseSeats : 0,
+    extraSeats: isActive ? recalc.extraSeats : 0,
+    licenseExpiresAt: expiresTs,
+    licenseGraceEndsAt: graceTs,
+    activeEntitlementId: recalc.activeEntitlementId ?? null,
+    updatedAt: FieldValue.serverTimestamp(),
+  };
+  if (activatedTs) {
+    wsUpdates.activatedAt = activatedTs;
+  }
+  if (recalc.lastPaymentId) {
+    wsUpdates.lastPaymentId = recalc.lastPaymentId.slice(0, 160);
+  }
+  tx.update(wsRef, wsUpdates);
+
+  // Team continuity guarantee: NEVER demote, revoke, or seat-lock existing active members on pass transitions
+  if (membersSnap && isActive) {
+    const ownerId = String(wsData.ownerId || '');
+    for (const mDoc of membersSnap.docs) {
+      const m = mDoc.data() || {};
+      if (
+        m.role === 'company_staff' &&
+        mDoc.id !== ownerId &&
+        m.uid !== ownerId &&
+        m.status !== 'revoked'
+      ) {
+        tx.update(mDoc.ref, {
+          status: 'active',
+          seatAccessState: 'active',
+          expiresAt: expiresTs,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        tx.set(
+          db.collection('user_memberships').doc(mDoc.id),
+          { status: 'active', updatedAt: FieldValue.serverTimestamp() },
+          { merge: true }
+        );
+      }
+    }
+  }
+
+  return recalc;
 }
 
 function generateSecureInviteCode(): string {
@@ -589,6 +839,9 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             baseSeats: Number(wsData.baseSeats) || 0,
             extraSeats: Number(wsData.extraSeats) || 0,
             licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+            licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+            activeEntitlementId:
+              typeof wsData.activeEntitlementId === 'string' ? wsData.activeEntitlementId : null,
             activatedAt: coerceDateOrNull(wsData.activatedAt),
             lastPaymentId: typeof wsData.lastPaymentId === 'string' ? wsData.lastPaymentId : undefined,
             suspended: Boolean(wsData.suspended),
@@ -650,11 +903,38 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
 
           let wsSnap: FirebaseFirestore.DocumentSnapshot | null = null;
           let membersSnap: FirebaseFirestore.QuerySnapshot | null = null;
+          let entitlementsSnap: FirebaseFirestore.QuerySnapshot | null = null;
+          let preloadedPaysSnap: FirebaseFirestore.QuerySnapshot | null = null;
           const wsRef = workspaceId ? db.collection('workspaces').doc(workspaceId) : null;
+          const normalizedEvent = eventType.trim().toLowerCase();
           if (wsRef) {
             wsSnap = await tx.get(wsRef);
             if (wsSnap.exists) {
-              membersSnap = await tx.get(wsRef.collection('members'));
+              const reads: Array<Promise<FirebaseFirestore.QuerySnapshot>> = [
+                tx.get(wsRef.collection('members')),
+                tx.get(wsRef.collection('entitlements')),
+              ];
+              if (
+                normalizedEvent === 'refund.succeeded' ||
+                normalizedEvent === 'subscription.cancelled'
+              ) {
+                const wsPreData = wsSnap.data() || {};
+                const prePayId =
+                  typeof payload.data?.payment_id === 'string' && payload.data.payment_id.trim()
+                    ? payload.data.payment_id.trim().slice(0, 160)
+                    : typeof wsPreData.lastPaymentId === 'string'
+                      ? wsPreData.lastPaymentId.trim().slice(0, 160)
+                      : '';
+                if (prePayId) {
+                  reads.push(
+                    tx.get(wsRef.collection('payments').where('paymentId', '==', prePayId).limit(10))
+                  );
+                }
+              }
+              const resSnaps = await Promise.all(reads);
+              membersSnap = resSnaps[0] || null;
+              entitlementsSnap = resSnaps[1] || null;
+              preloadedPaysSnap = resSnaps[2] || null;
             }
           }
 
@@ -665,78 +945,104 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             processedAt: Timestamp.fromDate(now),
           });
 
-          if (!wsRef || !wsSnap || !wsSnap.exists) {
+          if (!wsRef || !wsSnap || !wsSnap.exists || !entitlementsSnap) {
             return { duplicate: false, workspaceId: workspaceId || undefined };
           }
 
           const wsData = wsSnap.data() || {};
           const ownerId = String(wsData.ownerId || workspaceId);
           const companyId = String(wsData.companyId || workspaceId);
-          const normalizedEvent = eventType.trim().toLowerCase();
           const addonType = String(metadata.addonType || 'plan').trim().toLowerCase();
+          const paymentIdStr = String(payload.data?.payment_id || webhookId).slice(0, 160);
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
 
           if (normalizedEvent === 'payment.succeeded' || normalizedEvent === 'subscription.active') {
+            const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
+
             if (addonType === 'extra_seats') {
               const seatsToAdd = Math.max(
                 1,
                 Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 5)
               );
-              const existingExtraSeats = Math.max(0, Number(wsData.extraSeats) || 0);
-              const nextExtraSeats = existingExtraSeats + seatsToAdd;
-              const paidCents = resolvePackUsdCents('custom', addonType, metadata, Number(payload.data?.total_amount) || 0);
-              const updates: Record<string, unknown> = {
-                extraSeats: nextExtraSeats,
-                updatedAt: FieldValue.serverTimestamp(),
-              };
-              if (payload.data?.payment_id) {
-                updates.lastPaymentId = String(payload.data.payment_id).slice(0, 160);
-              }
-              tx.update(wsRef, updates);
+              const billingCategory = resolveEntitlementBillingCategory({
+                billingCategory: metadata.billingCycle,
+                planKey: metadata.tier || wsData.plan,
+                durationDays: metadata.durationDays,
+              });
+              const paidCents = resolvePackUsdCents(
+                'custom',
+                addonType,
+                { ...metadata, billingCycle: billingCategoryToSeatCycle(billingCategory) },
+                Number(payload.data?.total_amount) || 0
+              );
 
-              if (membersSnap && wsData.licenseStatus === 'active') {
-                const totalAllowedStaff = Math.max(0, Number(wsData.baseSeats) || 0) + nextExtraSeats;
-                let activeStaffRunning = 0;
-                const nonRevokedStaff = membersSnap.docs
-                  .filter((d) => {
-                    const m = d.data();
-                    return m.role === 'company_staff' && d.id !== ownerId && m.uid !== ownerId && m.status !== 'revoked';
-                  })
-                  .sort((a, b) => (a.data().status === 'active' ? -1 : 1) - (b.data().status === 'active' ? -1 : 1));
-                for (const mDoc of nonRevokedStaff) {
-                  if (activeStaffRunning < totalAllowedStaff) {
-                    activeStaffRunning += 1;
-                    tx.update(mDoc.ref, {
-                      status: 'active',
-                      seatAccessState: 'active',
-                      updatedAt: FieldValue.serverTimestamp(),
-                    });
-                    tx.set(
-                      db.collection('user_memberships').doc(mDoc.id),
-                      { status: 'active', updatedAt: FieldValue.serverTimestamp() },
-                      { merge: true }
-                    );
-                  }
-                }
-              }
+              const livePasses = [
+                ...(stateBefore.activePass ? [stateBefore.activePass] : []),
+                ...stateBefore.scheduledQueue,
+              ];
+              const explicitTarget =
+                typeof metadata.targetEntitlementId === 'string' && metadata.targetEntitlementId.trim()
+                  ? livePasses.find((p) => p.entitlementId === metadata.targetEntitlementId!.trim())
+                  : null;
+              const matchingCategoryPass =
+                explicitTarget ||
+                livePasses.find((p) => p.billingCategory === billingCategory) ||
+                livePasses[0] ||
+                null;
+
+              const seatEntitlementId = `ent_seats_${now.getTime()}_${crypto.randomBytes(3).toString('hex')}`;
+              rawEntitlements.push({
+                id: seatEntitlementId,
+                entitlementId: seatEntitlementId,
+                paymentId: paymentIdStr,
+                kind: 'extra_seats',
+                planKey: matchingCategoryPass?.planKey || normalizeLegacyOrTierPlan(wsData.plan),
+                billingCategory,
+                seats: seatsToAdd,
+                durationDays: matchingCategoryPass?.durationDays ?? 0,
+                startsAt: matchingCategoryPass ? matchingCategoryPass.startsAt : now,
+                expiresAt: matchingCategoryPass
+                  ? matchingCategoryPass.expiresAt
+                  : coerceDateOrNull(wsData.licenseExpiresAt),
+                graceEndsAt: matchingCategoryPass ? matchingCategoryPass.graceEndsAt : null,
+                status: matchingCategoryPass ? matchingCategoryPass.status : 'active',
+                linkedPassEntitlementId: matchingCategoryPass?.entitlementId ?? null,
+                amountCents: paidCents,
+                createdAt: now,
+              });
+
+              const recalc = syncEntitlementsInTransaction({
+                tx,
+                db,
+                wsRef,
+                wsData,
+                rawEntitlements,
+                membersSnap,
+                now,
+              });
 
               const paymentDocId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
               tx.set(wsRef.collection('payments').doc(paymentDocId), {
                 id: paymentDocId,
                 workspaceId,
                 companyId,
-                paymentId: String(payload.data?.payment_id || webhookId).slice(0, 160),
+                paymentId: paymentIdStr,
+                entitlementId: seatEntitlementId,
                 webhookId,
                 kind: 'extra_seats',
                 addonType: 'extra_seats',
-                tier: normalizeLegacyOrTierPlan(wsData.plan),
-                planName: `Extra Staff Seats Add-On (+${seatsToAdd})`,
+                billingCategory,
+                tier: matchingCategoryPass?.planKey || normalizeLegacyOrTierPlan(wsData.plan),
+                planName: `${billingCategory === 'monthly' ? '30-Day' : 'Multi-Year'} Extra Staff Seats (+${seatsToAdd})`,
                 amountCents: paidCents,
                 currency: 'USD',
                 status: 'succeeded',
                 seatsGranted: seatsToAdd,
                 extraSeatsGranted: seatsToAdd,
                 daysGranted: 0,
-                expiresAt: wsData.licenseExpiresAt ?? null,
+                expiresAt: matchingCategoryPass?.expiresAt
+                  ? Timestamp.fromDate(matchingCategoryPass.expiresAt)
+                  : wsData.licenseExpiresAt ?? null,
                 createdAt: FieldValue.serverTimestamp(),
               });
 
@@ -747,11 +1053,13 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 action: 'PASS_ACTIVATED',
                 entityType: 'billing',
                 entityId: workspaceId,
-                entityName: `Added +${seatsToAdd} Extra Staff Seats`,
+                entityName: `Added +${seatsToAdd} ${billingCategory === 'monthly' ? '30-Day' : 'Multi-Year'} Extra Staff Seats`,
                 metadata: sanitizeAuditMetadata({
                   addonType: 'extra_seats',
+                  billingCategory,
                   seatsAdded: seatsToAdd,
-                  totalExtraSeats: nextExtraSeats,
+                  totalExtraSeats: recalc.extraSeats,
+                  linkedPassEntitlementId: matchingCategoryPass?.entitlementId || 'none',
                 }),
                 createdAt: FieldValue.serverTimestamp(),
               });
@@ -759,107 +1067,146 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               const tier = normalizeLegacyOrTierPlan(metadata.tier);
               const targetTier: BillingTierId = tier === 'unactivated' ? 'starter' : tier;
               const serverPlan = getServerPlanConfig(targetTier);
-              const existingBaseSeats = Math.max(0, Number(wsData.baseSeats) || 0);
-              const incomingBaseSeats = Math.floor(Number(metadata.baseSeats) || serverPlan?.seats || 3);
-              const baseSeats = Math.max(existingBaseSeats, incomingBaseSeats); // NEVER double seats across passes
-
+              const baseSeats = Math.max(
+                1,
+                Math.floor(Number(metadata.baseSeats) || serverPlan?.seats || 3)
+              );
               const extraSeatsToAdd = Math.max(
                 0,
                 Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 0)
               );
-              const defaultDays = serverPlan?.durationDays ?? 365;
-              const durationDays = Math.max(
-                0,
-                Number(metadata.durationDays ?? defaultDays) || defaultDays
-              );
+              const durationDays =
+                metadata.durationDays !== undefined && metadata.durationDays !== ''
+                  ? Math.max(0, Math.floor(Number(metadata.durationDays) || 0))
+                  : serverPlan?.durationDays ?? 365;
+              const billingCategory: EntitlementBillingCategory = resolveEntitlementBillingCategory({
+                planKey: targetTier,
+                durationDays,
+              });
+              const overrideCurrentPass =
+                metadata.overrideCurrentPass === true ||
+                String(metadata.overrideCurrentPass || '').trim().toLowerCase() === 'true';
 
-              const existingExpiresAt = coerceDateOrNull(wsData.licenseExpiresAt);
-              const baseStart =
-                wsData.licenseStatus === 'active' && existingExpiresAt && existingExpiresAt.getTime() > now.getTime()
-                  ? existingExpiresAt.getTime()
-                  : now.getTime();
-              const expiresAt =
-                durationDays === 0
-                  ? null
-                  : Timestamp.fromDate(new Date(baseStart + durationDays * 86_400_000)); // Stack days (30 + 30 = 60d)
+              const newPassEntitlementId = `ent_pass_${now.getTime()}_${crypto.randomBytes(3).toString('hex')}`;
+              let overriddenPassId: string | null = null;
+              let startsAt = now;
 
-              const existingExtraSeats = Math.max(0, Number(wsData.extraSeats) || 0);
-              const nextExtraSeats =
-                extraSeatsToAdd > 0 ? existingExtraSeats + extraSeatsToAdd : existingExtraSeats;
-
-              const paidCents = resolvePackUsdCents(targetTier, addonType, metadata, Number(payload.data?.total_amount) || 0);
-
-              const updates: Record<string, unknown> = {
-                licenseStatus: 'active',
-                suspended: false,
-                plan: targetTier,
-                baseSeats,
-                licenseExpiresAt: expiresAt,
-                activatedAt: Timestamp.fromDate(now),
-                updatedAt: FieldValue.serverTimestamp(),
-              };
-              if (extraSeatsToAdd > 0) {
-                updates.extraSeats = nextExtraSeats;
-              }
-              if (payload.data?.payment_id) {
-                updates.lastPaymentId = String(payload.data.payment_id).slice(0, 160);
-              }
-              if (payload.data?.subscription_id) {
-                updates.dodoSubscriptionId = String(payload.data.subscription_id).slice(0, 160);
-              }
-              tx.update(wsRef, updates);
-
-              if (membersSnap) {
-                const totalAllowedStaff = baseSeats + nextExtraSeats;
-                const nonRevokedStaff = membersSnap.docs
-                  .filter((d) => {
-                    const m = d.data();
-                    return m.role === 'company_staff' && d.id !== ownerId && m.uid !== ownerId && m.status !== 'revoked';
-                  })
-                  .sort((a, b) => (a.data().status === 'active' ? -1 : 1) - (b.data().status === 'active' ? -1 : 1));
-                let restoredCount = 0;
-                for (const mDoc of nonRevokedStaff) {
-                  if (restoredCount < totalAllowedStaff) {
-                    restoredCount += 1;
-                    tx.update(mDoc.ref, {
-                      status: 'active',
-                      seatAccessState: 'active',
-                      expiresAt,
-                      updatedAt: FieldValue.serverTimestamp(),
-                    });
-                    tx.set(
-                      db.collection('user_memberships').doc(mDoc.id),
-                      { status: 'active', updatedAt: FieldValue.serverTimestamp() },
-                      { merge: true }
-                    );
-                  } else {
-                    tx.update(mDoc.ref, {
-                      seatAccessState: 'seat_locked',
-                      expiresAt,
-                      updatedAt: FieldValue.serverTimestamp(),
-                    });
+              if (overrideCurrentPass && stateBefore.activePass) {
+                overriddenPassId = stateBefore.activePass.entitlementId;
+                for (const item of rawEntitlements) {
+                  if ((item.entitlementId || item.id) === overriddenPassId) {
+                    item.status = 'overridden';
+                    item.overriddenAt = now;
+                    item.overriddenByEntitlementId = newPassEntitlementId;
                   }
                 }
+                startsAt = now;
+              } else if (stateBefore.activePass || stateBefore.scheduledQueue.length > 0) {
+                const tail =
+                  stateBefore.scheduledQueue[stateBefore.scheduledQueue.length - 1] ||
+                  stateBefore.activePass!;
+                const tailExpMs = tail.expiresAt ? tail.expiresAt.getTime() : now.getTime();
+                startsAt = new Date(Math.max(now.getTime(), tailExpMs));
               }
 
+              const expiresDate =
+                durationDays === 0 ? null : new Date(startsAt.getTime() + durationDays * 86_400_000);
+              const graceEndsDate = expiresDate
+                ? new Date(expiresDate.getTime() + PASS_GRACE_PERIOD_MS)
+                : null;
+              const initialStatus =
+                !stateBefore.activePass || overrideCurrentPass ? 'active' : 'scheduled';
+
+              const planPaidCents = resolvePackUsdCents(
+                targetTier,
+                'plan',
+                metadata,
+                Number(payload.data?.total_amount) || 0
+              );
+              const bundledSeatsCents =
+                extraSeatsToAdd > 0
+                  ? calculateExtraSeatsBreakdown(
+                      extraSeatsToAdd,
+                      billingCategoryToSeatCycle(billingCategory)
+                    ).totalCents
+                  : 0;
+
+              rawEntitlements.push({
+                id: newPassEntitlementId,
+                entitlementId: newPassEntitlementId,
+                paymentId: paymentIdStr,
+                kind: 'pass',
+                planKey: targetTier,
+                planName: serverPlan?.name || targetTier,
+                billingCategory,
+                seats: baseSeats,
+                durationDays,
+                startsAt,
+                expiresAt: expiresDate,
+                graceEndsAt: graceEndsDate,
+                status: initialStatus,
+                amountCents: planPaidCents,
+                createdAt: now,
+              });
+
+              if (extraSeatsToAdd > 0) {
+                const bundledSeatId = `ent_seats_${now.getTime()}_${crypto.randomBytes(3).toString('hex')}`;
+                rawEntitlements.push({
+                  id: bundledSeatId,
+                  entitlementId: bundledSeatId,
+                  paymentId: paymentIdStr,
+                  kind: 'extra_seats',
+                  planKey: targetTier,
+                  billingCategory,
+                  seats: extraSeatsToAdd,
+                  durationDays,
+                  startsAt,
+                  expiresAt: expiresDate,
+                  graceEndsAt: graceEndsDate,
+                  status: initialStatus,
+                  linkedPassEntitlementId: newPassEntitlementId,
+                  amountCents: bundledSeatsCents,
+                  createdAt: now,
+                });
+              }
+
+              syncEntitlementsInTransaction({
+                tx,
+                db,
+                wsRef,
+                wsData,
+                rawEntitlements,
+                membersSnap,
+                now,
+              });
+
+              if (payload.data?.subscription_id) {
+                tx.update(wsRef, {
+                  dodoSubscriptionId: String(payload.data.subscription_id).slice(0, 160),
+                });
+              }
+
+              const expiresTs = expiresDate ? Timestamp.fromDate(expiresDate) : null;
               const paymentDocId = `pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
               tx.set(wsRef.collection('payments').doc(paymentDocId), {
                 id: paymentDocId,
                 workspaceId,
                 companyId,
-                paymentId: String(payload.data?.payment_id || webhookId).slice(0, 160),
+                paymentId: paymentIdStr,
+                entitlementId: newPassEntitlementId,
                 webhookId,
                 kind: 'plan',
                 addonType: 'plan',
+                billingCategory,
                 tier: targetTier,
                 planName: serverPlan?.name || targetTier,
-                amountCents: paidCents,
+                amountCents: planPaidCents + bundledSeatsCents,
                 currency: 'USD',
                 status: 'succeeded',
                 seatsGranted: baseSeats + extraSeatsToAdd,
                 extraSeatsGranted: extraSeatsToAdd,
                 daysGranted: durationDays,
-                expiresAt,
+                expiresAt: expiresTs,
                 createdAt: FieldValue.serverTimestamp(),
               });
 
@@ -867,16 +1214,23 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 ownerId,
                 actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
                 actorName: String(wsData.ownerName || 'Company Admin').slice(0, 120),
-                action: 'PASS_ACTIVATED',
+                action: overriddenPassId ? 'PASS_OVERRIDDEN' : 'PASS_ACTIVATED',
                 entityType: 'billing',
                 entityId: workspaceId,
-                entityName: `${serverPlan?.name || targetTier} Activated`,
+                entityName: overriddenPassId
+                  ? `${serverPlan?.name || targetTier} Activated Immediately (Override)`
+                  : initialStatus === 'scheduled'
+                    ? `${serverPlan?.name || targetTier} Queued`
+                    : `${serverPlan?.name || targetTier} Activated`,
                 metadata: sanitizeAuditMetadata({
                   addonType: 'plan',
                   tier: targetTier,
+                  entitlementId: newPassEntitlementId,
+                  status: initialStatus,
                   baseSeats,
                   extraSeatsAdded: extraSeatsToAdd,
                   durationDays,
+                  ...(overriddenPassId ? { overriddenEntitlementId: overriddenPassId } : {}),
                 }),
                 createdAt: FieldValue.serverTimestamp(),
               });
@@ -885,46 +1239,105 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             normalizedEvent === 'refund.succeeded' ||
             normalizedEvent === 'subscription.cancelled'
           ) {
-            const refundPaymentId = String(payload.data?.payment_id || wsData.lastPaymentId || webhookId).slice(0, 160);
+            const explicitPaymentId =
+              typeof payload.data?.payment_id === 'string' && payload.data.payment_id.trim()
+                ? payload.data.payment_id.trim().slice(0, 160)
+                : '';
+            const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
+            const targetPaymentId = explicitPaymentId || stateBefore.lastPaymentId || '';
+            const targetStatus =
+              normalizedEvent === 'refund.succeeded' ? 'refunded' : 'expired';
+
+            let matchedPassTier: WorkspacePlanId = normalizeLegacyOrTierPlan(wsData.plan);
+            let matchedPassExpiresAt: Date | null = coerceDateOrNull(wsData.licenseExpiresAt);
+
+            let anyMatched = false;
+            for (const item of rawEntitlements) {
+              const itemPaymentId = String(item.paymentId || '').trim();
+              if (explicitPaymentId && itemPaymentId === explicitPaymentId) {
+                item.status = targetStatus;
+                item.refundedAt = now;
+                anyMatched = true;
+                if (item.kind === 'pass') {
+                  matchedPassTier = normalizeLegacyOrTierPlan(item.planKey);
+                  matchedPassExpiresAt = coerceDateOrNull(item.expiresAt);
+                }
+              } else if (
+                !explicitPaymentId &&
+                stateBefore.activePass &&
+                (item.entitlementId || item.id) === stateBefore.activePass.entitlementId
+              ) {
+                item.status = targetStatus;
+                item.refundedAt = now;
+                anyMatched = true;
+                matchedPassTier = stateBefore.activePass.planKey;
+                matchedPassExpiresAt = stateBefore.activePass.expiresAt;
+              }
+            }
+
+            if (normalizedEvent === 'subscription.cancelled' && !explicitPaymentId && !anyMatched) {
+              tx.update(wsRef, {
+                licenseStatus: 'suspended',
+                extraSeats: 0,
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+            } else {
+              const recalcAfter = syncEntitlementsInTransaction({
+                tx,
+                db,
+                wsRef,
+                wsData,
+                rawEntitlements,
+                membersSnap,
+                now,
+                explicitLicenseStatus:
+                  normalizedEvent === 'subscription.cancelled' && !recalculateEntitlementsPure(rawEntitlements, now).activePass
+                    ? 'suspended'
+                    : undefined,
+              });
+              if (normalizedEvent === 'subscription.cancelled' && !recalcAfter.activePass) {
+                tx.update(wsRef, { licenseStatus: 'suspended', extraSeats: 0 });
+              }
+            }
+
             let resolvedRefundCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
-            if (normalizedEvent === 'refund.succeeded' && resolvedRefundCents === 0 && refundPaymentId) {
-              const matchingPays = await tx.get(
-                wsRef.collection('payments').where('paymentId', '==', refundPaymentId).limit(5)
-              );
-              for (const pDoc of matchingPays.docs) {
+            if (targetPaymentId && preloadedPaysSnap) {
+              for (const pDoc of preloadedPaysSnap.docs) {
                 const pData = pDoc.data() || {};
-                const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
-                if (amt > 0 && pData.status === 'succeeded') {
-                  resolvedRefundCents = amt;
-                  break;
+                if (pData.kind !== 'refund' && pData.status === 'succeeded') {
+                  const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
+                  if (amt > 0 && resolvedRefundCents === 0) {
+                    resolvedRefundCents = amt;
+                  }
+                  tx.update(pDoc.ref, {
+                    status: 'refunded',
+                    refundedAt: Timestamp.fromDate(now),
+                  });
                 }
               }
             }
-            const refundedTier = normalizeLegacyOrTierPlan(wsData.plan);
-            const refundedPlanCfg = refundedTier !== 'unactivated' ? getServerPlanConfig(refundedTier) : null;
-            tx.update(wsRef, {
-              licenseStatus: normalizedEvent === 'refund.succeeded' ? 'refunded' : 'suspended',
-              extraSeats: 0,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
+
+            const refundedPlanCfg =
+              matchedPassTier !== 'unactivated' ? getServerPlanConfig(matchedPassTier) : null;
             const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
             tx.set(wsRef.collection('payments').doc(paymentDocId), {
               id: paymentDocId,
               workspaceId,
               companyId,
-              paymentId: refundPaymentId,
+              paymentId: targetPaymentId || webhookId,
               webhookId,
               kind: 'refund',
               addonType: 'plan',
-              tier: refundedTier,
-              planName: `${refundedPlanCfg?.name || refundedTier} (Refunded)`,
+              tier: matchedPassTier,
+              planName: `${refundedPlanCfg?.name || matchedPassTier} (Refunded)`,
               amountCents: resolvedRefundCents,
               currency: String(payload.data?.currency || 'USD').slice(0, 10),
               status: normalizedEvent === 'refund.succeeded' ? 'refunded' : 'cancelled',
               seatsGranted: 0,
               extraSeatsGranted: 0,
               daysGranted: 0,
-              expiresAt: wsData.licenseExpiresAt ?? null,
+              expiresAt: matchedPassExpiresAt ? Timestamp.fromDate(matchedPassExpiresAt) : null,
+              refundedAt: Timestamp.fromDate(now),
               createdAt: FieldValue.serverTimestamp(),
             });
           }
@@ -946,12 +1359,17 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
       dodoApiKey,
       dodoBaseUrl,
       dodoFetch,
+      paymentId: requestedPaymentId,
+      entitlementId: requestedEntitlementId,
       now = new Date(),
     }) {
       try {
         const db = getAdminFirestore();
         const wsRef = db.collection('workspaces').doc(workspaceId);
-        const wsSnap = await wsRef.get();
+        const [wsSnap, entitlementsSnap] = await Promise.all([
+          wsRef.get(),
+          wsRef.collection('entitlements').get(),
+        ]);
         if (!wsSnap.exists) {
           throw new BillingHttpError(404, 'Workspace not found.');
         }
@@ -968,35 +1386,77 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           throw new BillingHttpError(403, 'Forbidden: only the Company Admin can request a refund.');
         }
 
-        const plan = normalizeLegacyOrTierPlan(wsData.plan);
-        const activatedAt = coerceDateOrNull(wsData.activatedAt);
-        const lastPaymentId =
-          typeof wsData.lastPaymentId === 'string' ? wsData.lastPaymentId.trim() : '';
+        const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
+        const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
 
-        if (wsData.licenseStatus !== 'active' || wsData.suspended === true) {
+        const cleanEntId = requestedEntitlementId?.trim() || '';
+        const cleanPayId = requestedPaymentId?.trim() || '';
+
+        let targetEnt: NormalizedEntitlement | undefined;
+        if (cleanEntId || cleanPayId) {
+          const matching = stateBefore.entitlements.filter(
+            (e) =>
+              (cleanEntId && e.entitlementId === cleanEntId) ||
+              (cleanPayId && e.paymentId === cleanPayId)
+          );
+          if (matching.length === 0) {
+            throw new BillingHttpError(404, 'Target purchase entitlement was not found.');
+          }
+          targetEnt = matching.find((e) => e.kind === 'pass') || matching[0];
+        } else {
+          if (wsData.licenseStatus !== 'active' || wsData.suspended === true) {
+            throw new BillingHttpError(400, 'Workspace does not have an active refundable plan.');
+          }
+          if (stateBefore.activePass) {
+            targetEnt = stateBefore.entitlements.find(
+              (e) => e.entitlementId === stateBefore.activePass!.entitlementId
+            );
+          }
+        }
+
+        if (!targetEnt) {
           throw new BillingHttpError(400, 'Workspace does not have an active refundable plan.');
         }
-        if (plan === 'custom' || plan === 'unactivated') {
+        if (targetEnt.kind === 'extra_seats' || targetEnt.kind === 'admin_grant') {
+          throw new BillingHttpError(
+            403,
+            '14-day self-serve refunds are only available for purchased Multi-Year (1–2 Year) passes.'
+          );
+        }
+        if (targetEnt.status === 'refunded') {
+          throw new BillingHttpError(409, 'This pass purchase has already been refunded.');
+        }
+        if (targetEnt.status !== 'active' && targetEnt.status !== 'scheduled') {
+          throw new BillingHttpError(409, 'Only active or queued passes are eligible for a refund.');
+        }
+        if (
+          targetEnt.billingCategory === 'monthly' ||
+          targetEnt.planKey === 'custom' ||
+          targetEnt.planKey === 'unactivated'
+        ) {
           throw new BillingHttpError(
             403,
             '14-day self-serve refunds are only available for Multi-Year (1–2 Year) passes. The 30-Day Pass is non-refundable.'
           );
         }
-        if (!lastPaymentId) {
+        if (!targetEnt.paymentId || targetEnt.paymentId.startsWith('legacy_')) {
           throw new BillingHttpError(
             400,
-            'No refundable Dodo payment ID is recorded on this workspace.'
+            'No refundable Dodo payment ID is recorded for this pass.'
           );
         }
-        if (
-          !activatedAt ||
-          now.getTime() - activatedAt.getTime() > SELF_SERVE_REFUND_WINDOW_MS
-        ) {
+
+        const purchaseAnchor =
+          targetEnt.createdAt.getTime() > 0 ? targetEnt.createdAt : targetEnt.startsAt;
+        if (now.getTime() - purchaseAnchor.getTime() > SELF_SERVE_REFUND_WINDOW_MS) {
           throw new BillingHttpError(
             403,
             'The 14-day self-serve refund window for this Multi-Year pass has expired.'
           );
         }
+
+        const targetPaymentId = targetEnt.paymentId;
+        const targetEntitlementId = targetEnt.entitlementId;
 
         const resp = await dodoFetch(`${dodoBaseUrl}/refunds`, {
           method: 'POST',
@@ -1005,7 +1465,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            payment_id: lastPaymentId,
+            payment_id: targetPaymentId,
             reason: '14-day customer self-serve refund',
           }),
         });
@@ -1032,49 +1492,83 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               ? refundJson.id
               : null;
 
-        await db.runTransaction(async (tx) => {
-          let refundedAmountCents = 0;
-          const matchedPays = await tx.get(
-            wsRef.collection('payments').where('paymentId', '==', lastPaymentId).limit(5)
-          );
-          for (const pDoc of matchedPays.docs) {
-            const pData = pDoc.data() || {};
-            const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
-            if (amt > 0 && pData.status === 'succeeded') {
-              refundedAmountCents = amt;
-              break;
+        const txResult = await db.runTransaction(async (tx) => {
+          const [txWsSnap, txEntSnap, txMembersSnap, matchedPays] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(wsRef.collection('entitlements')),
+            tx.get(wsRef.collection('members')),
+            tx.get(wsRef.collection('payments').where('paymentId', '==', targetPaymentId).limit(10)),
+          ]);
+
+          const txWsData = txWsSnap.data() || {};
+          const txEntitlements = loadEntitlementInputsFromSnap(txEntSnap, txWsData, now);
+
+          // Surgical reversal: ONLY target pass + any bundled extra_seats from the SAME paymentId
+          for (const item of txEntitlements) {
+            const id = String(item.entitlementId || item.id || '');
+            const pId = String(item.paymentId || '').trim();
+            if (id === targetEntitlementId || (pId && pId === targetPaymentId)) {
+              item.status = 'refunded';
+              item.refundedAt = now;
+              item.refundId = refundId || '';
             }
           }
-          const planCfg = getServerPlanConfig(plan);
+
+          const recalcAfter = syncEntitlementsInTransaction({
+            tx,
+            db,
+            wsRef,
+            wsData: txWsData,
+            rawEntitlements: txEntitlements,
+            membersSnap: txMembersSnap,
+            now,
+          });
+
+          let refundedAmountCents = targetEnt.amountCents || 0;
+          for (const pDoc of matchedPays.docs) {
+            const pData = pDoc.data() || {};
+            if (pData.kind !== 'refund' && pData.status === 'succeeded') {
+              const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
+              if (amt > 0) refundedAmountCents = amt;
+              tx.update(pDoc.ref, {
+                status: 'refunded',
+                refundedAt: Timestamp.fromDate(now),
+                refundId: refundId || '',
+              });
+            }
+          }
+          const planCfg =
+            targetEnt.planKey !== 'unactivated'
+              ? getServerPlanConfig(targetEnt.planKey)
+              : null;
           if (refundedAmountCents === 0 && planCfg?.price) {
             refundedAmountCents = Math.max(0, Math.round(Number(planCfg.price) * 100));
           }
 
-          tx.update(wsRef, {
-            licenseStatus: 'refunded',
-            extraSeats: 0,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
           const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
           tx.set(wsRef.collection('payments').doc(paymentDocId), {
             id: paymentDocId,
             workspaceId,
-            companyId: String(wsData.companyId || workspaceId),
-            paymentId: lastPaymentId,
+            companyId: String(txWsData.companyId || workspaceId),
+            paymentId: targetPaymentId,
+            entitlementId: targetEntitlementId,
             refundId: refundId || '',
             kind: 'refund',
             addonType: 'plan',
-            tier: plan,
-            planName: `${planCfg?.name || plan} (Self-Serve Refund)`,
+            billingCategory: targetEnt.billingCategory,
+            tier: targetEnt.planKey,
+            planName: `${planCfg?.name || targetEnt.planKey} (Self-Serve Refund)`,
             amountCents: refundedAmountCents,
             currency: 'USD',
             status: 'refunded',
             seatsGranted: 0,
             extraSeatsGranted: 0,
             daysGranted: 0,
-            expiresAt: wsData.licenseExpiresAt ?? null,
+            expiresAt: targetEnt.expiresAt ? Timestamp.fromDate(targetEnt.expiresAt) : null,
+            refundedAt: Timestamp.fromDate(now),
             createdAt: FieldValue.serverTimestamp(),
           });
+
           const auditRef = wsRef.collection('auditLogs').doc();
           tx.set(auditRef, {
             ownerId: callerUid,
@@ -1083,23 +1577,229 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             action: 'PLAN_REFUNDED',
             entityType: 'billing',
             entityId: workspaceId,
-            entityName: String(wsData.name || workspaceId).slice(0, 200),
+            entityName: String(txWsData.name || workspaceId).slice(0, 200),
             metadata: sanitizeAuditMetadata({
-              plan,
-              paymentId: lastPaymentId,
+              plan: targetEnt.planKey,
+              entitlementId: targetEntitlementId,
+              paymentId: targetPaymentId,
               refundId: refundId || '',
+              remainingStatus: recalcAfter.effectiveStatus,
+              restoredPlan: recalcAfter.activePass?.planName || 'none',
             }),
             createdAt: FieldValue.serverTimestamp(),
           });
+
+          return recalcAfter;
         });
 
         return {
           ok: true,
           workspaceId,
           refundId,
-          paymentId: lastPaymentId,
-          licenseStatus: 'refunded',
+          paymentId: targetPaymentId,
+          entitlementId: targetEntitlementId,
+          licenseStatus: txResult.effectiveStatus,
+          planId: txResult.planId,
+          planName: txResult.planName,
+          baseSeats: txResult.baseSeats,
+          extraSeats: txResult.extraSeats,
+          activeEntitlementId: txResult.activeEntitlementId,
+          queueRecalculated: true,
+          restoredPlanName: txResult.activePass?.planName ?? null,
+          queuedCount: txResult.scheduledQueue.length,
         };
+      } catch (err) {
+        mapAdminSdkError(err);
+      }
+    },
+
+    async overrideWorkspacePass({
+      workspaceId,
+      entitlementId,
+      callerUid,
+      callerEmail,
+      callerName,
+      now = new Date(),
+    }) {
+      try {
+        const db = getAdminFirestore();
+        const wsRef = db.collection('workspaces').doc(workspaceId);
+
+        return await db.runTransaction(async (tx) => {
+          const [wsSnap, entitlementsSnap, membersSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(wsRef.collection('entitlements')),
+            tx.get(wsRef.collection('members')),
+          ]);
+          if (!wsSnap.exists) {
+            throw new BillingHttpError(404, 'Workspace not found.');
+          }
+          const wsData = wsSnap.data() || {};
+          const ownerId = String(wsData.ownerId || '');
+          const callerMemberSnap = await tx.get(wsRef.collection('members').doc(callerUid));
+          const callerMember = callerMemberSnap.exists ? callerMemberSnap.data() : null;
+          if (callerMember?.role === 'company_staff') {
+            throw new BillingHttpError(403, 'Forbidden: only Company Admins can override passes.');
+          }
+          const isAdminMember =
+            callerMember?.status === 'active' && callerMember?.role === 'company_admin';
+          if (ownerId !== callerUid && !isAdminMember) {
+            throw new BillingHttpError(403, 'Forbidden: only Company Admins can override passes.');
+          }
+
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
+          const beforeState = recalculateEntitlementsPure(rawEntitlements, now);
+          const targetItem = rawEntitlements.find(
+            (e) =>
+              (e.entitlementId || e.id) === entitlementId &&
+              (e.kind === 'pass' || e.kind === 'admin_grant')
+          );
+          if (!targetItem) {
+            throw new BillingHttpError(404, 'Queued pass entitlement was not found.');
+          }
+
+          const targetNorm = beforeState.entitlements.find(
+            (e) => e.entitlementId === entitlementId
+          );
+          if (!targetNorm || targetNorm.status !== 'scheduled') {
+            throw new BillingHttpError(
+              409,
+              'Only a scheduled pass in your queue can be promoted immediately.'
+            );
+          }
+
+          const overriddenEntitlementId = beforeState.activePass?.entitlementId ?? null;
+          if (overriddenEntitlementId) {
+            for (const item of rawEntitlements) {
+              if ((item.entitlementId || item.id) === overriddenEntitlementId) {
+                item.status = 'overridden';
+                item.overriddenAt = now;
+                item.overriddenByEntitlementId = entitlementId;
+              }
+            }
+          }
+
+          const durationDays = Math.max(0, targetNorm.durationDays);
+          const nextExpires =
+            durationDays === 0 ? null : new Date(now.getTime() + durationDays * 86_400_000);
+          const nextGrace = nextExpires
+            ? new Date(nextExpires.getTime() + PASS_GRACE_PERIOD_MS)
+            : null;
+
+          targetItem.startsAt = now;
+          targetItem.expiresAt = nextExpires;
+          targetItem.graceEndsAt = nextGrace;
+          targetItem.status = 'active';
+
+          const recalcAfter = syncEntitlementsInTransaction({
+            tx,
+            db,
+            wsRef,
+            wsData,
+            rawEntitlements,
+            membersSnap,
+            now,
+          });
+
+          tx.set(wsRef.collection('auditLogs').doc(), {
+            ownerId: callerUid,
+            actorEmail: callerEmail.trim().slice(0, 200) || 'admin@veylocrm.com',
+            actorName: callerName.trim().slice(0, 120) || 'Company Admin',
+            action: 'PASS_OVERRIDDEN',
+            entityType: 'billing',
+            entityId: workspaceId,
+            entityName: `Promoted ${recalcAfter.planName} immediately`,
+            metadata: sanitizeAuditMetadata({
+              activatedEntitlementId: entitlementId,
+              overriddenEntitlementId: overriddenEntitlementId || 'none',
+              planId: recalcAfter.planId,
+              baseSeats: recalcAfter.baseSeats,
+              extraSeats: recalcAfter.extraSeats,
+            }),
+            createdAt: FieldValue.serverTimestamp(),
+          });
+
+          return {
+            ok: true,
+            workspaceId,
+            activatedEntitlementId: entitlementId,
+            overriddenEntitlementId,
+            planId: recalcAfter.planId,
+            planName: recalcAfter.planName,
+            baseSeats: recalcAfter.baseSeats,
+            extraSeats: recalcAfter.extraSeats,
+            licenseExpiresAt: recalcAfter.expiresAt ? recalcAfter.expiresAt.toISOString() : null,
+            graceEndsAt: recalcAfter.graceEndsAt ? recalcAfter.graceEndsAt.toISOString() : null,
+          };
+        });
+      } catch (err) {
+        mapAdminSdkError(err);
+      }
+    },
+
+    async recalculateWorkspaceEntitlements({ workspaceId, callerUid, now = new Date() }) {
+      try {
+        const db = getAdminFirestore();
+        const wsRef = db.collection('workspaces').doc(workspaceId);
+        return await db.runTransaction(async (tx) => {
+          const [wsSnap, entitlementsSnap, membersSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(wsRef.collection('entitlements')),
+            tx.get(wsRef.collection('members')),
+          ]);
+          if (!wsSnap.exists) {
+            throw new BillingHttpError(404, 'Workspace not found.');
+          }
+          const wsData = wsSnap.data() || {};
+          if (callerUid) {
+            const ownerId = String(wsData.ownerId || '');
+            const memberSnap = await tx.get(wsRef.collection('members').doc(callerUid));
+            if (ownerId !== callerUid && !memberSnap.exists) {
+              throw new BillingHttpError(403, 'Forbidden: not a member of this workspace.');
+            }
+          }
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
+          if (rawEntitlements.length === 0) {
+            return {
+              ok: true,
+              workspaceId,
+              licenseStatus:
+                wsData.suspended === true
+                  ? 'suspended'
+                  : wsData.licenseStatus === 'refunded'
+                    ? 'refunded'
+                    : wsData.licenseStatus === 'expired'
+                      ? 'expired'
+                      : 'unactivated',
+              planId: normalizeLegacyOrTierPlan(wsData.plan),
+              baseSeats: Math.max(0, Number(wsData.baseSeats) || 0),
+              extraSeats: Math.max(0, Number(wsData.extraSeats) || 0),
+              activeEntitlementId: null,
+              scheduledCount: 0,
+            };
+          }
+
+          const recalc = syncEntitlementsInTransaction({
+            tx,
+            db,
+            wsRef,
+            wsData,
+            rawEntitlements,
+            membersSnap,
+            now,
+          });
+
+          return {
+            ok: true,
+            workspaceId,
+            licenseStatus: recalc.effectiveStatus,
+            planId: recalc.planId,
+            baseSeats: recalc.baseSeats,
+            extraSeats: recalc.extraSeats,
+            activeEntitlementId: recalc.activeEntitlementId,
+            scheduledCount: recalc.scheduledQueue.length,
+          };
+        });
       } catch (err) {
         mapAdminSdkError(err);
       }
@@ -1115,7 +1815,10 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
         const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
         return await db.runTransaction(async (tx) => {
-          const wsSnap = await tx.get(wsRef);
+          const [wsSnap, entitlementsSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(wsRef.collection('entitlements')),
+          ]);
           if (!wsSnap.exists) {
             throw new BillingHttpError(404, 'Workspace not found.');
           }
@@ -1158,6 +1861,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             }
           }
 
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
           const summary = computeWorkspaceBillingSummary(
             {
               plan: wsData.plan,
@@ -1165,11 +1869,14 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               baseSeats: wsData.baseSeats,
               extraSeats: wsData.extraSeats,
               licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+              licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
               suspended: wsData.suspended,
             },
             activeStaffCount,
             unredeemedInvitesCount,
-            now
+            now,
+            undefined,
+            rawEntitlements.length > 0 ? rawEntitlements : undefined
           );
 
           if (!summary.isPlanActive) {
@@ -1180,9 +1887,13 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           }
 
           if (activeStaffCount + unredeemedInvitesCount >= summary.totalAllowedStaff) {
+            const excessSuffix =
+              summary.excessSeatsCount > 0
+                ? ` You currently have ${summary.excessSeatsCount} excess seat${summary.excessSeatsCount === 1 ? '' : 's'} above the active plan limit.`
+                : '';
             throw new BillingHttpError(
               403,
-              `Seat Limit Reached (${activeStaffCount} active + ${unredeemedInvitesCount} pending / ${summary.totalAllowedStaff} staff invites allowed). Upgrade your plan or add extra staff seats.`
+              `Seat Limit Reached (${activeStaffCount} active + ${unredeemedInvitesCount} pending / ${summary.totalAllowedStaff} staff invites allowed).${excessSuffix} Upgrade your plan or add extra staff seats.`
             );
           }
 
@@ -1250,7 +1961,10 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
         const dirRef = db.collection('invite_directory').doc(normalizedCode);
 
         return await db.runTransaction(async (tx) => {
-          const wsSnap = await tx.get(wsRef);
+          const [wsSnap, entitlementsSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(wsRef.collection('entitlements')),
+          ]);
           if (!wsSnap.exists) {
             throw new BillingHttpError(404, 'Target workspace not found.');
           }
@@ -1310,6 +2024,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             }
           }
 
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
           const summary = computeWorkspaceBillingSummary(
             {
               plan: wsData.plan,
@@ -1317,11 +2032,14 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               baseSeats: wsData.baseSeats,
               extraSeats: wsData.extraSeats,
               licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+              licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
               suspended: wsData.suspended,
             },
             activeStaffCount,
             0,
-            now
+            now,
+            undefined,
+            rawEntitlements.length > 0 ? rawEntitlements : undefined
           );
 
           if (!summary.isPlanActive) {
@@ -1331,7 +2049,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             );
           }
 
-          // Owner-excluded active staff enforcement (does not double-count reserved pending invites)
           if (activeStaffCount >= summary.totalAllowedStaff) {
             throw new BillingHttpError(
               403,
@@ -1363,7 +2080,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             role: 'company_staff',
             status: 'active',
             seatAccessState: 'active',
-            expiresAt: wsData.licenseExpiresAt ?? null,
+            expiresAt: summary.expiresAt ? Timestamp.fromDate(summary.expiresAt) : null,
             revokedAt: null,
             inviteCode: normalizedCode,
             createdAt: existingMemberSnap.exists ? existingMember?.createdAt || FieldValue.serverTimestamp() : FieldValue.serverTimestamp(),
@@ -1427,9 +2144,10 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             .collection('licenses')
             .where('licenseKey', '==', normalizedKey)
             .limit(1);
-          const [licSnap, membersSnap] = await Promise.all([
+          const [licSnap, membersSnap, entitlementsSnap] = await Promise.all([
             tx.get(licenseQuery),
             tx.get(wsRef.collection('members')),
+            tx.get(wsRef.collection('entitlements')),
           ]);
           if (licSnap.empty) {
             throw new BillingHttpError(404, 'Invalid license key. Check the key and try again.');
@@ -1459,66 +2177,77 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             0,
             Number(licData.durationDays ?? planCfg?.durationDays ?? 0) || 0
           );
-          const expiresDate =
-            durationDays === 0 ? null : new Date(now.getTime() + durationDays * 86_400_000);
-          const expiresTs = expiresDate ? Timestamp.fromDate(expiresDate) : null;
-          const existingExtraSeats = Math.max(0, Number(wsData.extraSeats) || 0);
-          const totalAllowedStaff = baseSeats + existingExtraSeats;
 
-          tx.update(wsRef, {
-            plan: mappedPlan,
-            licenseStatus: 'active',
-            suspended: false,
-            baseSeats,
-            activatedAt: Timestamp.fromDate(now),
-            licenseExpiresAt: expiresTs,
-            activatedLicenseKey: normalizedKey.slice(0, 64),
-            updatedAt: FieldValue.serverTimestamp(),
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
+          const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
+          const tail =
+            stateBefore.scheduledQueue[stateBefore.scheduledQueue.length - 1] ||
+            stateBefore.activePass;
+          const startsAt = tail
+            ? new Date(Math.max(now.getTime(), tail.expiresAt ? tail.expiresAt.getTime() : now.getTime()))
+            : now;
+          const expiresDate =
+            durationDays === 0 ? null : new Date(startsAt.getTime() + durationDays * 86_400_000);
+          const graceEndsDate = expiresDate
+            ? new Date(expiresDate.getTime() + PASS_GRACE_PERIOD_MS)
+            : null;
+          const billingCategory = resolveEntitlementBillingCategory({
+            planKey: mappedPlan,
+            durationDays,
+          });
+          const licEntitlementId = `ent_lic_${now.getTime()}_${crypto.randomBytes(3).toString('hex')}`;
+
+          rawEntitlements.push({
+            id: licEntitlementId,
+            entitlementId: licEntitlementId,
+            paymentId: normalizedKey.slice(0, 64),
+            kind: 'pass',
+            planKey: mappedPlan,
+            planName: planCfg?.name || mappedPlan,
+            billingCategory,
+            seats: baseSeats,
+            durationDays,
+            startsAt,
+            expiresAt: expiresDate,
+            graceEndsAt: graceEndsDate,
+            status: stateBefore.activePass ? 'scheduled' : 'active',
+            amountCents: 0,
+            createdAt: now,
           });
 
-          // Restore eligible non-revoked company_staff and align expiry; never restore revoked members
-          const nonRevokedStaff = membersSnap.docs
-            .filter((d) => {
-              const m = d.data();
-              return m.role === 'company_staff' && d.id !== ownerId && m.uid !== ownerId && m.status !== 'revoked';
-            })
-            .sort((a, b) => (a.data().status === 'active' ? -1 : 1) - (b.data().status === 'active' ? -1 : 1));
-          let restoredCount = 0;
-          for (const mDoc of nonRevokedStaff) {
-            if (restoredCount < totalAllowedStaff) {
-              restoredCount += 1;
-              tx.update(mDoc.ref, {
-                status: 'active',
-                seatAccessState: 'active',
-                expiresAt: expiresTs,
-                updatedAt: FieldValue.serverTimestamp(),
-              });
-              tx.set(
-                db.collection('user_memberships').doc(mDoc.id),
-                { status: 'active', updatedAt: FieldValue.serverTimestamp() },
-                { merge: true }
-              );
-            } else {
-              tx.update(mDoc.ref, {
-                seatAccessState: 'seat_locked',
-                expiresAt: expiresTs,
-                updatedAt: FieldValue.serverTimestamp(),
-              });
-            }
-          }
+          const recalcAfter = syncEntitlementsInTransaction({
+            tx,
+            db,
+            wsRef,
+            wsData,
+            rawEntitlements,
+            membersSnap,
+            now,
+          });
 
+          tx.update(wsRef, {
+            activatedLicenseKey: normalizedKey.slice(0, 64),
+          });
+
+          const expiresTs = expiresDate ? Timestamp.fromDate(expiresDate) : null;
           const paymentDocId = `pay_lic_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
           tx.set(wsRef.collection('payments').doc(paymentDocId), {
             id: paymentDocId,
             workspaceId,
             companyId: String(wsData.companyId || workspaceId),
             paymentId: normalizedKey.slice(0, 64),
+            entitlementId: licEntitlementId,
+            kind: 'license',
             addonType: 'license_key',
+            billingCategory,
             tier: mappedPlan,
+            planName: `${planCfg?.name || mappedPlan} (License Key)`,
             amountCents: 0,
             currency: 'USD',
             status: 'succeeded',
             seatsGranted: baseSeats,
+            extraSeatsGranted: 0,
+            daysGranted: durationDays,
             expiresAt: expiresTs,
             createdAt: FieldValue.serverTimestamp(),
           });
@@ -1536,6 +2265,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               tier: mappedPlan,
               baseSeats,
               durationDays,
+              entitlementId: licEntitlementId,
             }),
             createdAt: FieldValue.serverTimestamp(),
           });
@@ -1549,10 +2279,10 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           return {
             ok: true,
             workspaceId,
-            plan: mappedPlan,
+            plan: recalcAfter.planId,
             licenseStatus: 'active',
-            baseSeats,
-            licenseExpiresAt: expiresDate ? expiresDate.toISOString() : null,
+            baseSeats: recalcAfter.baseSeats,
+            licenseExpiresAt: recalcAfter.expiresAt ? recalcAfter.expiresAt.toISOString() : null,
           };
         });
       } catch (err) {

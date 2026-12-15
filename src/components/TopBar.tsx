@@ -469,15 +469,20 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           if (!isDemo) {
             if (billingSummary.effectiveStatus === 'active') {
-              pillLabel =
-                billingSummary.daysRemaining !== null
-                  ? `${billingSummary.planName} · ${Math.max(0, billingSummary.daysRemaining)}d`
-                  : `${billingSummary.planName} · Active`;
-              pillTone =
-                billingSummary.daysRemaining !== null &&
-                billingSummary.daysRemaining <= 7
-                  ? 'bg-amber-50 border-amber-300 text-amber-900'
-                  : 'bg-emerald-50 border-emerald-200 text-emerald-800';
+              if (billingSummary.inGracePeriod) {
+                pillLabel = `${billingSummary.planName} · Grace ${billingSummary.graceDaysRemaining ?? 1}d`;
+                pillTone = 'bg-amber-50 border-amber-300 text-amber-900';
+              } else {
+                pillLabel =
+                  billingSummary.daysRemaining !== null
+                    ? `${billingSummary.planName} · ${Math.max(0, billingSummary.daysRemaining)}d`
+                    : `${billingSummary.planName} · Active`;
+                pillTone =
+                  billingSummary.daysRemaining !== null &&
+                  billingSummary.daysRemaining <= 7
+                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800';
+              }
             } else if (billingSummary.effectiveStatus === 'expired') {
               pillLabel = 'Pass Expired';
               pillTone = 'bg-red-50 border-red-200 text-red-800';
