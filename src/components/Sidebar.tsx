@@ -11,7 +11,6 @@ import {
   HelpCircle,
   Kanban,
   LayoutDashboard,
-  Lock,
   LogIn,
   LogOut,
   Mail,
@@ -248,11 +247,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   const Icon = item.icon;
                   const isActive = activeSection === item.id;
                   const count = getCount(item.id);
-                  const isLockedItem =
+                  const isReadOnlyItem =
                     isAuthenticated &&
                     !isDemoMode &&
                     !isPlanActive &&
-                    item.id !== 'dashboard' &&
                     item.id !== 'billing' &&
                     item.id !== 'feedback' &&
                     item.id !== 'settings';
@@ -263,11 +261,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       type="button"
                       title={
                         isRail
-                          ? `${item.label}${count !== null ? ` (${count})` : ''}`
+                          ? `${item.label}${count !== null ? ` (${count})` : ''}${isReadOnlyItem ? ' · Read-only' : ''}`
                           : undefined
                       }
                       onClick={() => {
-                        onSelectSection(isLockedItem ? 'billing' : item.id);
+                        onSelectSection(item.id);
                         onCloseMobile();
                       }}
                       className={`w-full flex items-center ${
@@ -275,9 +273,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       } rounded-r-md rounded-l-xs text-[13px] font-medium transition-colors cursor-pointer ${
                         isActive
                           ? 'bg-blue-600/15 text-blue-400 border-l-2 border-blue-500'
-                          : isLockedItem
-                            ? 'text-slate-500 hover:bg-slate-800/60 hover:text-slate-300 border-l-2 border-transparent'
-                            : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border-l-2 border-transparent'
+                          : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border-l-2 border-transparent'
                       }`}
                     >
                       <span className="flex items-center gap-2.5 min-w-0">
@@ -290,25 +286,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <span className="whitespace-nowrap truncate">{item.label}</span>
                         )}
                       </span>
-                      {!isRail && (
-                        <>
-                          {isLockedItem ? (
-                            <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                          ) : (
-                            count !== null && (
-                              <span
-                                className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
-                                  isActive
-                                    ? 'bg-blue-500/20 text-blue-300'
-                                    : 'bg-slate-800/80 text-slate-400'
-                                }`}
-                              >
-                                {count}
-                              </span>
-                            )
-                          )}
-                        </>
-                      )}
+                      {!isRail &&
+                        count !== null && (
+                          <span
+                            className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
+                              isActive
+                                ? 'bg-blue-500/20 text-blue-300'
+                                : 'bg-slate-800/80 text-slate-400'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        )}
                     </button>
                   );
                 })}

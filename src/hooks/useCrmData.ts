@@ -241,14 +241,77 @@ function formatAuthError(err: unknown, providerLabel?: string): string {
   }
 }
 
-function isTransientOfflineError(err: unknown): boolean {
+export function isTransientOfflineError(err: unknown): boolean {
   const code =
     err && typeof err === 'object' && 'code' in err ? String((err as { code?: string }).code) : '';
   const msg = err instanceof Error ? err.message : String(err || '');
   return (
     code === 'unavailable' ||
-    /client is offline|unavailable|network-request-failed|timed out/i.test(msg)
+    code === 'resource-exhausted' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    /client is offline|unavailable|resource-exhausted|resource exhausted|quota exceeded|deadline-exceeded|deadline exceeded|network-request-failed|timed out/i.test(
+      msg
+    )
   );
+}
+
+const ONBOARDING_CACHE_PREFIX = 'kestrel_onboarding_state_';
+
+export interface CachedOnboardingState {
+  workspaceId: string;
+  onboardingCompleted: boolean;
+  onboardingSetupCompleted: boolean;
+}
+
+export function readCachedOnboardingState(
+  uid: string | undefined | null,
+  workspaceId: string | undefined | null
+): CachedOnboardingState | null {
+  if (!uid || !workspaceId || typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(`${ONBOARDING_CACHE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedOnboardingState>;
+    if (parsed.workspaceId !== workspaceId) return null;
+    return {
+      workspaceId,
+      onboardingCompleted: Boolean(parsed.onboardingCompleted),
+      onboardingSetupCompleted: Boolean(parsed.onboardingSetupCompleted),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeCachedOnboardingState(
+  uid: string | undefined | null,
+  workspaceId: string | undefined | null,
+  partial: { onboardingCompleted?: boolean; onboardingSetupCompleted?: boolean }
+): void {
+  if (!uid || !workspaceId || typeof window === 'undefined') return;
+  try {
+    const prev = readCachedOnboardingState(uid, workspaceId);
+    const next: CachedOnboardingState = {
+      workspaceId,
+      onboardingCompleted:
+        Boolean(prev?.onboardingCompleted) || Boolean(partial.onboardingCompleted),
+      onboardingSetupCompleted:
+        Boolean(prev?.onboardingSetupCompleted) || Boolean(partial.onboardingSetupCompleted),
+    };
+    window.localStorage.setItem(`${ONBOARDING_CACHE_PREFIX}${uid}`, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function clearCachedOnboardingState(uid: string | undefined | null): void {
+  if (!uid || typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(`${ONBOARDING_CACHE_PREFIX}${uid}`);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function toDate(val: unknown): Date {
@@ -2152,7 +2215,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 createdAt: serverTimestamp(),
               });
             } catch (err) {
-              handleFirestoreError(err, OperationType.CREATE, logPath);
+              if (!isTransientOfflineError(err)) {
+                handleFirestoreError(err, OperationType.CREATE, logPath);
+              }
             }
           }
         }
@@ -2257,6 +2322,23 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                   ? 'none'
                   : rawStorageProvider
               : 'none';
+          const cachedOnboarding = readCachedOnboardingState(user.uid, snap.id);
+          const rawOnboardingCompleted =
+            data.onboardingCompleted === undefined ? true : Boolean(data.onboardingCompleted);
+          const rawOnboardingSetupCompleted =
+            data.onboardingSetupCompleted === undefined
+              ? true
+              : Boolean(data.onboardingSetupCompleted);
+          const effectiveOnboardingCompleted =
+            rawOnboardingCompleted || Boolean(cachedOnboarding?.onboardingCompleted);
+          const effectiveOnboardingSetupCompleted =
+            rawOnboardingSetupCompleted || Boolean(cachedOnboarding?.onboardingSetupCompleted);
+          if (effectiveOnboardingCompleted || effectiveOnboardingSetupCompleted) {
+            writeCachedOnboardingState(user.uid, snap.id, {
+              onboardingCompleted: effectiveOnboardingCompleted,
+              onboardingSetupCompleted: effectiveOnboardingSetupCompleted,
+            });
+          }
           setWorkspace({
             id: snap.id,
             ownerId: data.ownerId,
@@ -2284,12 +2366,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               typeof data.defaultCountryCode === 'string' && data.defaultCountryCode
                 ? data.defaultCountryCode
                 : '+1',
-            onboardingCompleted:
-              data.onboardingCompleted === undefined ? true : Boolean(data.onboardingCompleted),
-            onboardingSetupCompleted:
-              data.onboardingSetupCompleted === undefined
-                ? true
-                : Boolean(data.onboardingSetupCompleted),
+            onboardingCompleted: effectiveOnboardingCompleted,
+            onboardingSetupCompleted: effectiveOnboardingSetupCompleted,
             teamSizeBand:
               data.teamSizeBand === 'just-me' ||
               data.teamSizeBand === '2-5' ||
@@ -2334,6 +2412,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       (err) => {
         setLoadingData(false);
         setHydrating(false);
+        if (isTransientOfflineError(err)) {
+          setSyncStatus('offline-queued');
+          return;
+        }
         handleFirestoreError(err, OperationType.GET, wsPath);
       }
     );
@@ -2454,26 +2536,20 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     entitlements,
   ]);
 
-  // Attach paid CRM subcollection listeners ONLY when workspace pass is active; purge memory/IDB when locked
+  // Attach CRM read listeners for authenticated workspaces (writes remain blocked while unpaid)
   useEffect(() => {
     if (isDemoMode || !authReady || !user || !activeWorkspaceId || readyWorkspaceId !== activeWorkspaceId) {
       return;
     }
-    if (!workspaceHasPaidAccess) {
-      setCompanies([]);
-      setContacts([]);
-      setDeals([]);
-      setActivities([]);
-      setCampaigns([]);
-      setQuotes([]);
-      setBookingLinks([]);
-      setTeamMembers([]);
-      setPendingQueueItems([]);
-      void clearCachedWorkspace(activeWorkspaceId);
-      return;
-    }
 
     const wsId = activeWorkspaceId;
+    const handleCrmSnapshotError = (err: unknown, op: OperationType, targetPath: string) => {
+      if (isTransientOfflineError(err)) {
+        setSyncStatus('offline-queued');
+        return;
+      }
+      handleFirestoreError(err, op, targetPath);
+    };
 
     const companiesPath = `workspaces/${wsId}/companies`;
     const unsubCompanies = onSnapshot(
@@ -2508,7 +2584,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => a.name.localeCompare(b.name));
         setCompanies(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, companiesPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, companiesPath)
     );
 
     const contactsPath = `workspaces/${wsId}/contacts`;
@@ -2548,7 +2624,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
         setContacts(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, contactsPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, contactsPath)
     );
 
     const dealsPath = `workspaces/${wsId}/deals`;
@@ -2596,7 +2672,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
         setDeals(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, dealsPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, dealsPath)
     );
 
     const activitiesPath = `workspaces/${wsId}/activities`;
@@ -2634,7 +2710,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
         setActivities(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, activitiesPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, activitiesPath)
     );
 
     const campaignsPath = `workspaces/${wsId}/campaigns`;
@@ -2669,7 +2745,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
         setCampaigns(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, campaignsPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, campaignsPath)
     );
 
     const quotesPath = `workspaces/${wsId}/quotes`;
@@ -2717,7 +2793,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime());
         setQuotes(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, quotesPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, quotesPath)
     );
 
     const bookingsPath = `workspaces/${wsId}/bookingLinks`;
@@ -2760,7 +2836,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
         setBookingLinks(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, bookingsPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, bookingsPath)
     );
 
     const teamPath = `workspaces/${wsId}/teamMembers`;
@@ -2785,7 +2861,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           .sort((a, b) => b.monthlyQuota - a.monthlyQuota);
         setTeamMembers(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, teamPath)
+      (err) => handleCrmSnapshotError(err, OperationType.LIST, teamPath)
     );
 
     return () => {
@@ -2798,7 +2874,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       unsubBookings();
       unsubTeam();
     };
-  }, [authReady, user, activeWorkspaceId, readyWorkspaceId, workspaceHasPaidAccess, pageLimits, isDemoMode]);
+  }, [authReady, user, activeWorkspaceId, readyWorkspaceId, pageLimits, isDemoMode]);
 
   // Automatic cleanup check: wipe any legacy seeded/mock records or demo-vault links from real cloud accounts
   useEffect(() => {
@@ -3103,8 +3179,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       !authReady ||
       !user ||
       !activeWorkspaceId ||
-      readyWorkspaceId !== activeWorkspaceId ||
-      !workspaceHasPaidAccess
+      readyWorkspaceId !== activeWorkspaceId
     ) {
       setPendingQueueItems([]);
       return;
@@ -3141,7 +3216,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
     );
     return () => unsubQueue();
-  }, [isDemoMode, authReady, user, activeWorkspaceId, readyWorkspaceId, workspaceHasPaidAccess]);
+  }, [isDemoMode, authReady, user, activeWorkspaceId, readyWorkspaceId]);
 
   const ownerName = clampString(
     user?.displayName || user?.email?.split('@')[0] || 'Workspace Owner',
@@ -3510,6 +3585,20 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           assertActivePaidPlan('update files');
           staffPatch.fileLinks = sanitizeFileLinks(patch.fileLinks);
         }
+        if (staffPatch.onboardingCompleted !== undefined) {
+          writeCachedOnboardingState(user?.uid, wsId, {
+            onboardingCompleted: staffPatch.onboardingCompleted,
+          });
+          setWorkspace((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  onboardingCompleted:
+                    Boolean(prev.onboardingCompleted) || Boolean(staffPatch.onboardingCompleted),
+                }
+              : prev
+          );
+        }
         if (!user || !wsId) {
           setWorkspace({ ...workspace, ...staffPatch, updatedAt: new Date() });
           return;
@@ -3521,6 +3610,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             updatedAt: serverTimestamp(),
           });
         } catch (err) {
+          if (isTransientOfflineError(err)) {
+            setSyncStatus('offline-queued');
+            setWorkspace((prev) =>
+              prev ? { ...prev, ...staffPatch, updatedAt: new Date() } : prev
+            );
+            return;
+          }
           handleFirestoreError(err, OperationType.UPDATE, path);
         }
         return;
@@ -3632,6 +3728,31 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         return;
       }
 
+      if (
+        updatePayload.onboardingCompleted !== undefined ||
+        updatePayload.onboardingSetupCompleted !== undefined
+      ) {
+        writeCachedOnboardingState(user?.uid, wsId, {
+          onboardingCompleted:
+            typeof updatePayload.onboardingCompleted === 'boolean'
+              ? updatePayload.onboardingCompleted
+              : undefined,
+          onboardingSetupCompleted:
+            typeof updatePayload.onboardingSetupCompleted === 'boolean'
+              ? updatePayload.onboardingSetupCompleted
+              : undefined,
+        });
+        setWorkspace((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(updatePayload as Partial<Workspace>),
+                updatedAt: new Date(),
+              }
+            : prev
+        );
+      }
+
       if (!user || !wsId) {
         if (updatePayload.dashboardLayout && typeof window !== 'undefined') {
           try {
@@ -3689,6 +3810,19 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           });
         }
       } catch (err) {
+        if (isTransientOfflineError(err)) {
+          setSyncStatus('offline-queued');
+          setWorkspace((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  ...(updatePayload as Partial<Workspace>),
+                  updatedAt: new Date(),
+                }
+              : prev
+          );
+          return;
+        }
         handleFirestoreError(err, OperationType.UPDATE, path);
       }
     },
@@ -7623,6 +7757,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
     }
     await deleteDoc(doc(db, 'workspaces', wsId));
+    clearCachedOnboardingState(user.uid);
     await firebaseSignOut(auth);
   }, [accessContext, workspaceKey, activeWorkspaceId, user]);
 

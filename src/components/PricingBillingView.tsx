@@ -134,6 +134,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     paymentId?: string;
     entitlementId?: string;
     planName: string;
+    source: 'summary' | 'queue' | 'panel' | 'ledger';
   } | null>(null);
   const [refundProcessing, setRefundProcessing] = useState(false);
   const [overrideConfirmId, setOverrideConfirmId] = useState<string | null>(null);
@@ -547,65 +548,75 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             </div>
           </div>
 
-          {/* 14-Day Self-Serve Instant Refund (Multi-Year passes only) */}
-          {!isDemoPreview && isCompanyAdmin && billingSummary.refundEligible && (
-            <div className="pt-3 border-t border-slate-100 space-y-2.5">
-              {!refundConfirmTarget ||
-              (refundConfirmTarget.entitlementId &&
-                refundConfirmTarget.entitlementId !== billingSummary.activeEntitlementId) ? (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <p className="text-xs text-slate-600 font-mono tabular-nums">
-                    {SELF_SERVE_REFUND_WINDOW_DAYS}-Day Instant Refund eligible ·{' '}
-                    {billingSummary.refundDaysRemaining ?? 0}d window remaining
-                  </p>
-                  <button
-                    type="button"
-                    data-testid="billing-open-refund-confirm"
-                    onClick={() =>
-                      setRefundConfirmTarget({
-                        paymentId: billingSummary.lastPaymentId || undefined,
-                        entitlementId:
-                          billingSummary.activePass?.entitlementId &&
-                          !billingSummary.activePass.entitlementId.startsWith('legacy_')
-                            ? billingSummary.activePass.entitlementId
-                            : undefined,
-                        planName: billingSummary.planName,
-                      })
-                    }
-                    className="h-9 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          {/* 14-Day Self-Serve Instant Refund (Multi-Year passes only, Top-of-Queue enforced) */}
+          {!isDemoPreview &&
+            isCompanyAdmin &&
+            (billingSummary.refundEligible || billingSummary.activePass?.refundBlockedReason) && (
+              <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                {billingSummary.refundEligible ? (
+                  refundConfirmTarget?.source !== 'summary' ? (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <p className="text-xs text-slate-600 font-mono tabular-nums">
+                        {SELF_SERVE_REFUND_WINDOW_DAYS}-Day Instant Refund eligible ·{' '}
+                        {billingSummary.refundDaysRemaining ?? 0}d window remaining
+                      </p>
+                      <button
+                        type="button"
+                        data-testid="billing-open-refund-confirm"
+                        onClick={() =>
+                          setRefundConfirmTarget({
+                            paymentId: billingSummary.lastPaymentId || undefined,
+                            entitlementId:
+                              billingSummary.activePass?.entitlementId &&
+                              !billingSummary.activePass.entitlementId.startsWith('legacy_')
+                                ? billingSummary.activePass.entitlementId
+                                : undefined,
+                            planName: billingSummary.planName,
+                            source: 'summary',
+                          })
+                        }
+                        className="h-9 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                        <span>Instant Refund</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2.5">
+                      <p className="text-xs text-red-900">
+                        Confirm instant full refund for <strong>{refundConfirmTarget.planName}</strong>? Only this pass is refunded—any other queued passes are recalculated automatically and separate Multi-Year extra seats stay preserved.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={refundProcessing}
+                          data-testid="billing-confirm-refund"
+                          onClick={() => void handleConfirmRefund()}
+                          className="h-9 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {refundProcessing ? 'Issuing Refund...' : 'Confirm Instant Refund'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={refundProcessing}
+                          onClick={() => setRefundConfirmTarget(null)}
+                          className="h-9 px-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )
+                ) : (
+                  <p
+                    data-testid="active-pass-refund-blocked"
+                    className="text-xs text-slate-500 font-mono tabular-nums"
                   >
-                    <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                    <span>Instant Refund</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2.5">
-                  <p className="text-xs text-red-900">
-                    Confirm instant full refund for <strong>{refundConfirmTarget.planName}</strong>? Only this pass is refunded—any other queued passes are recalculated automatically and separate Multi-Year extra seats stay preserved.
+                    {billingSummary.activePass?.refundBlockedReason}
                   </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={refundProcessing}
-                      data-testid="billing-confirm-refund"
-                      onClick={() => void handleConfirmRefund()}
-                      className="h-9 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {refundProcessing ? 'Issuing Refund...' : 'Confirm Instant Refund'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={refundProcessing}
-                      onClick={() => setRefundConfirmTarget(null)}
-                      className="h-9 px-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+              </div>
+            )}
         </div>
 
         {/* Card 2: Seat & Invite Allocation */}
@@ -665,159 +676,6 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         </div>
       </div>
 
-      {/* Scheduled Subscription Queue */}
-      {!isDemoPreview && isAuthenticated && billingSummary.scheduledQueue.length > 0 && (
-        <section
-          data-testid="scheduled-pass-queue-card"
-          className="bg-white border border-slate-200 rounded-xl overflow-hidden"
-        >
-          <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
-                Queued &amp; Upcoming Passes
-              </h3>
-              <p className="text-xs text-slate-600 mt-0.5">
-                Queued passes start automatically when the previous pass ends. Their base seats unlock on start unless you activate a pass now.
-              </p>
-            </div>
-            <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
-              {billingSummary.scheduledQueue.length} queued
-            </span>
-          </div>
-
-          <div className="divide-y divide-slate-100">
-            {billingSummary.scheduledQueue.map((item) => {
-              const isOverrideConfirming = overrideConfirmId === item.entitlementId;
-              const isRefundConfirming =
-                refundConfirmTarget?.entitlementId === item.entitlementId;
-              return (
-                <div
-                  key={item.entitlementId}
-                  data-testid={`queued-pass-row-${item.entitlementId}`}
-                  className="p-4 sm:px-5 space-y-3"
-                >
-                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-slate-900 font-display">
-                          {item.planName}
-                        </span>
-                        <span className="text-xs font-mono tabular-nums text-slate-500">
-                          {item.billingCategory === 'monthly'
-                            ? '30-Day Monthly'
-                            : '1–2 Year Multi-Year'}
-                        </span>
-                        <span className="text-xs font-semibold text-blue-700">Scheduled</span>
-                      </div>
-                      <p className="text-xs text-slate-600 font-mono tabular-nums">
-                        Starts {formatDateDisplay(item.startsAt)} &rarr; Ends{' '}
-                        {formatDateDisplay(item.expiresAt)} · {item.baseSeats} base seats
-                        {item.extraSeats > 0 ? ` + ${item.extraSeats} extra` : ''} (Locked until start)
-                      </p>
-                    </div>
-
-                    {isCompanyAdmin && (
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {onOverridePass && !isOverrideConfirming && (
-                          <button
-                            type="button"
-                            data-testid={`override-pass-btn-${item.entitlementId}`}
-                            disabled={overrideProcessingId !== null || refundProcessing}
-                            onClick={() => {
-                              setRefundConfirmTarget(null);
-                              setOverrideConfirmId(item.entitlementId);
-                            }}
-                            className="h-9 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
-                          >
-                            Activate Now (Override)
-                          </button>
-                        )}
-                        {item.refundEligible && !isRefundConfirming && (
-                          <button
-                            type="button"
-                            data-testid={`refund-queued-pass-btn-${item.entitlementId}`}
-                            disabled={refundProcessing || overrideProcessingId !== null}
-                            onClick={() => {
-                              setOverrideConfirmId(null);
-                              setRefundConfirmTarget({
-                                paymentId: item.paymentId,
-                                entitlementId: item.entitlementId,
-                                planName: item.planName,
-                              });
-                            }}
-                            className="h-9 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
-                          >
-                            Refund ({item.refundDaysRemaining ?? 0}d left)
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {isOverrideConfirming && (
-                    <div
-                      data-testid={`override-confirm-${item.entitlementId}`}
-                      className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2"
-                    >
-                      <p className="text-xs text-slate-800">
-                        Activating <strong>{item.planName}</strong> immediately unlocks its{' '}
-                        <span className="font-mono tabular-nums">{item.baseSeats}</span> base seats now and marks your current active pass as <strong>Overridden</strong>. Remaining queued passes stay scheduled right after it.
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={overrideProcessingId !== null}
-                          data-testid={`confirm-override-pass-${item.entitlementId}`}
-                          onClick={() => void handleConfirmOverride(item.entitlementId)}
-                          className="h-8 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
-                        >
-                          {overrideProcessingId === item.entitlementId
-                            ? 'Activating...'
-                            : 'Confirm Immediate Activation'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={overrideProcessingId !== null}
-                          onClick={() => setOverrideConfirmId(null)}
-                          className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {isRefundConfirming && refundConfirmTarget && (
-                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2">
-                      <p className="text-xs text-red-900">
-                        Confirm instant full refund for queued <strong>{item.planName}</strong>? Your current active pass and separately purchased Multi-Year seats remain untouched.
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={refundProcessing}
-                          onClick={() => void handleConfirmRefund()}
-                          className="h-8 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
-                        >
-                          {refundProcessing ? 'Issuing Refund...' : 'Confirm Refund'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={refundProcessing}
-                          onClick={() => setRefundConfirmTarget(null)}
-                          className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      )}
 
       {/* Company Staff Read-Only Notice */}
       {isAuthenticated && !isDemoPreview && !isCompanyAdmin && (
@@ -1254,6 +1112,292 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         </section>
       )}
 
+      {/* Compact Current & Queued Passes Panel (Directly Below Extra Seats) */}
+      {!isDemoPreview && isAuthenticated && (
+        <section
+          id="current-and-queued-passes-panel"
+          data-testid="current-and-queued-passes-panel"
+          className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+        >
+          <div className="px-5 py-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900 font-display">
+                Current &amp; Queued Passes
+              </h3>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Active pass sits at the top. Queued passes start sequentially in order; only the top pass in your queue can be refunded while newer passes sit ahead of it.
+              </p>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
+              {billingSummary.activePass ? '1 active' : '0 active'} ·{' '}
+              {billingSummary.scheduledQueue.length} queued
+            </span>
+          </div>
+
+          {!billingSummary.activePass && billingSummary.scheduledQueue.length === 0 ? (
+            <div className="p-5 text-xs text-slate-600">
+              No active or queued passes on this workspace. Select any 30-Day or Multi-Year pass above to activate CRM editing, BYOS sync, and team seats.
+            </div>
+          ) : (
+            <div data-testid="scheduled-pass-queue-card" className="divide-y divide-slate-100">
+              {billingSummary.activePass && (() => {
+                const active = billingSummary.activePass;
+                const isGiveaway = active.kind === 'admin_grant';
+                const isPanelRefundConfirming =
+                  refundConfirmTarget?.source === 'panel' &&
+                  (!refundConfirmTarget.entitlementId ||
+                    refundConfirmTarget.entitlementId === active.entitlementId);
+                return (
+                  <div
+                    key={active.entitlementId}
+                    data-testid={`active-pass-row-${active.entitlementId}`}
+                    className="p-4 sm:px-5 space-y-2.5 bg-emerald-50/20"
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`text-[11px] font-semibold uppercase tracking-wide ${
+                              active.inGracePeriod ? 'text-amber-700' : 'text-emerald-700'
+                            }`}
+                          >
+                            {active.inGracePeriod ? 'Grace Window' : 'Active'}
+                          </span>
+                          <span className="text-sm font-semibold text-slate-900 font-display">
+                            {active.planName}
+                          </span>
+                          {isGiveaway && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800">
+                              <Gift className="w-3 h-3 shrink-0" />
+                              Free Giveaway
+                            </span>
+                          )}
+                          <span className="text-xs font-mono tabular-nums text-slate-500">
+                            · {active.billingCategory === 'monthly' ? '30-Day Monthly' : 'Multi-Year'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 font-mono tabular-nums">
+                          Valid Until {formatDateDisplay(active.expiresAt)} · {active.baseSeats} base
+                          {active.extraSeats > 0 ? ` + ${active.extraSeats} extra` : ''} seats (
+                          {active.totalSeats} total)
+                        </p>
+                      </div>
+
+                      {isCompanyAdmin && (
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {active.refundEligible && !isPanelRefundConfirming ? (
+                            <button
+                              type="button"
+                              data-testid="panel-refund-active-pass-btn"
+                              disabled={refundProcessing || overrideProcessingId !== null}
+                              onClick={() => {
+                                setOverrideConfirmId(null);
+                                setRefundConfirmTarget({
+                                  paymentId: active.paymentId || undefined,
+                                  entitlementId: active.entitlementId.startsWith('legacy_')
+                                    ? undefined
+                                    : active.entitlementId,
+                                  planName: active.planName,
+                                  source: 'panel',
+                                });
+                              }}
+                              className="h-8 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                            >
+                              14-Day Refund ({active.refundDaysRemaining ?? 0}d left)
+                            </button>
+                          ) : active.refundBlockedReason ? (
+                            <span
+                              data-testid="panel-active-refund-blocked"
+                              className="text-[11px] font-mono tabular-nums text-slate-500"
+                            >
+                              {active.refundBlockedReason}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+
+                    {isPanelRefundConfirming && refundConfirmTarget && (
+                      <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2">
+                        <p className="text-xs text-red-900">
+                          Confirm instant full refund for <strong>{active.planName}</strong>?
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={refundProcessing}
+                            data-testid="billing-confirm-refund"
+                            onClick={() => void handleConfirmRefund()}
+                            className="h-8 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
+                          >
+                            {refundProcessing ? 'Issuing Refund...' : 'Confirm Refund'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={refundProcessing}
+                            onClick={() => setRefundConfirmTarget(null)}
+                            className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {billingSummary.scheduledQueue.map((item) => {
+                const isGiveaway = item.kind === 'admin_grant';
+                const isOverrideConfirming = overrideConfirmId === item.entitlementId;
+                const isRefundConfirming =
+                  refundConfirmTarget?.source === 'queue' &&
+                  refundConfirmTarget.entitlementId === item.entitlementId;
+                return (
+                  <div
+                    key={item.entitlementId}
+                    data-testid={`queued-pass-row-${item.entitlementId}`}
+                    className="p-4 sm:px-5 space-y-2.5"
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wide text-blue-700">
+                            Queued
+                          </span>
+                          <span className="text-sm font-semibold text-slate-900 font-display">
+                            {item.planName}
+                          </span>
+                          {isGiveaway && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800">
+                              <Gift className="w-3 h-3 shrink-0" />
+                              Free Giveaway
+                            </span>
+                          )}
+                          <span className="text-xs font-mono tabular-nums text-slate-500">
+                            · {item.billingCategory === 'monthly' ? '30-Day Monthly' : 'Multi-Year'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 font-mono tabular-nums">
+                          Starts {formatDateDisplay(item.startsAt)} &rarr; Ends{' '}
+                          {formatDateDisplay(item.expiresAt)} · {item.baseSeats} base
+                          {item.extraSeats > 0 ? ` + ${item.extraSeats} extra` : ''} seats (Locked until start)
+                        </p>
+                      </div>
+
+                      {isCompanyAdmin && (
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {onOverridePass && !isOverrideConfirming && (
+                            <button
+                              type="button"
+                              data-testid={`override-pass-btn-${item.entitlementId}`}
+                              disabled={overrideProcessingId !== null || refundProcessing}
+                              onClick={() => {
+                                setRefundConfirmTarget(null);
+                                setOverrideConfirmId(item.entitlementId);
+                              }}
+                              className="h-8 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                            >
+                              Activate Now (Override)
+                            </button>
+                          )}
+                          {item.refundEligible && !isRefundConfirming ? (
+                            <button
+                              type="button"
+                              data-testid={`refund-queued-pass-btn-${item.entitlementId}`}
+                              disabled={refundProcessing || overrideProcessingId !== null}
+                              onClick={() => {
+                                setOverrideConfirmId(null);
+                                setRefundConfirmTarget({
+                                  paymentId: item.paymentId,
+                                  entitlementId: item.entitlementId,
+                                  planName: item.planName,
+                                  source: 'queue',
+                                });
+                              }}
+                              className="h-8 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                            >
+                              14-Day Refund ({item.refundDaysRemaining ?? 0}d left)
+                            </button>
+                          ) : item.refundBlockedReason ? (
+                            <span
+                              data-testid={`queued-refund-blocked-${item.entitlementId}`}
+                              className="text-[11px] font-mono tabular-nums text-slate-500"
+                            >
+                              {item.refundBlockedReason}
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+
+                    {isOverrideConfirming && (
+                      <div
+                        data-testid={`override-confirm-${item.entitlementId}`}
+                        className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2"
+                      >
+                        <p className="text-xs text-slate-800">
+                          Activating <strong>{item.planName}</strong> immediately unlocks its{' '}
+                          <span className="font-mono tabular-nums">{item.baseSeats}</span> base seats now and marks your current active pass as <strong>Overridden</strong>. Remaining queued passes stay scheduled right after it.
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={overrideProcessingId !== null}
+                            data-testid={`confirm-override-pass-${item.entitlementId}`}
+                            onClick={() => void handleConfirmOverride(item.entitlementId)}
+                            className="h-8 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
+                          >
+                            {overrideProcessingId === item.entitlementId
+                              ? 'Activating...'
+                              : 'Confirm Immediate Activation'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={overrideProcessingId !== null}
+                            onClick={() => setOverrideConfirmId(null)}
+                            className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isRefundConfirming && refundConfirmTarget && (
+                      <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2">
+                        <p className="text-xs text-red-900">
+                          Confirm instant full refund for queued <strong>{item.planName}</strong>? Your current active pass and separately purchased Multi-Year seats remain untouched.
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={refundProcessing}
+                            data-testid="billing-confirm-refund"
+                            onClick={() => void handleConfirmRefund()}
+                            className="h-8 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
+                          >
+                            {refundProcessing ? 'Issuing Refund...' : 'Confirm Refund'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={refundProcessing}
+                            onClick={() => setRefundConfirmTarget(null)}
+                            className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Payment & Pass History Ledger */}
       {!isDemoPreview && isAuthenticated && (
         <section
@@ -1281,116 +1425,154 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               No completed pass purchases, gifted passes, or add-on transactions recorded yet.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 font-medium">
-                    <th className="py-2.5 px-4 whitespace-nowrap">Date</th>
-                    <th className="py-2.5 px-4">Description</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Status</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap text-right">Amount</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Reference</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {payments.map((pay) => {
-                    const isGranted = pay.kind === 'admin_grant' || pay.status === 'granted';
-                    const matchedPass =
-                      [billingSummary.activePass, ...billingSummary.scheduledQueue]
-                        .filter((x): x is NonNullable<typeof x> => Boolean(x))
-                        .find(
-                          (p) =>
-                            (pay.entitlementId && p.entitlementId === pay.entitlementId) ||
-                            (pay.paymentId && p.paymentId === pay.paymentId)
-                        ) ?? null;
-                    const rowRefundEligible = Boolean(
-                      !isGranted &&
-                        pay.kind === 'plan' &&
-                        pay.status === 'succeeded' &&
-                        matchedPass?.refundEligible
-                    );
-                    return (
-                      <tr key={pay.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                          {formatDateDisplay(pay.createdAt)}
-                        </td>
-                        <td className="py-3 px-4 text-slate-900 font-medium">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {isGranted && (
-                              <Gift className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+            <>
+              {refundConfirmTarget?.source === 'ledger' && (
+                <div className="px-5 py-3 bg-red-50 border-b border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <p className="text-xs text-red-900">
+                    Confirm instant full refund for <strong>{refundConfirmTarget.planName}</strong>? Only this pass is refunded and any prior eligible passes remain intact.
+                  </p>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={refundProcessing}
+                      data-testid="billing-confirm-refund"
+                      onClick={() => void handleConfirmRefund()}
+                      className="h-8 px-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
+                    >
+                      {refundProcessing ? 'Issuing Refund...' : 'Confirm Instant Refund'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={refundProcessing}
+                      onClick={() => setRefundConfirmTarget(null)}
+                      className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-slate-500 font-medium">
+                      <th className="py-2.5 px-4 whitespace-nowrap">Date</th>
+                      <th className="py-2.5 px-4">Description</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">Status</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap text-right">Amount</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">Reference</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {payments.map((pay) => {
+                      const isGranted = pay.kind === 'admin_grant' || pay.status === 'granted';
+                      const matchedPass =
+                        [billingSummary.activePass, ...billingSummary.scheduledQueue]
+                          .filter((x): x is NonNullable<typeof x> => Boolean(x))
+                          .find(
+                            (p) =>
+                              (pay.entitlementId && p.entitlementId === pay.entitlementId) ||
+                              (pay.paymentId && p.paymentId === pay.paymentId)
+                          ) ?? null;
+                      const rowRefundEligible = Boolean(
+                        !isGranted &&
+                          pay.kind === 'plan' &&
+                          pay.status === 'succeeded' &&
+                          matchedPass?.refundEligible
+                      );
+                      return (
+                        <tr key={pay.id} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                            {formatDateDisplay(pay.createdAt)}
+                          </td>
+                          <td className="py-3 px-4 text-slate-900 font-medium">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              {isGranted && (
+                                <Gift className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                              )}
+                              <span>
+                                {pay.planName || pay.tier}
+                                {pay.extraSeatsGranted ? ` (+${pay.extraSeatsGranted} seats)` : ''}
+                              </span>
+                            </div>
+                            {pay.reason && (
+                              <p className="text-[11px] text-slate-500 mt-0.5 font-normal">
+                                Note: {pay.reason}
+                              </p>
                             )}
-                            <span>
-                              {pay.planName || pay.tier}
-                              {pay.extraSeatsGranted ? ` (+${pay.extraSeatsGranted} seats)` : ''}
-                            </span>
-                          </div>
-                          {pay.reason && (
-                            <p className="text-[11px] text-slate-500 mt-0.5 font-normal">
-                              Note: {pay.reason}
-                            </p>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          {isGranted ? (
-                            <span
-                              data-testid="payment-status-granted"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold"
-                            >
-                              <CheckCircle2 className="w-3 h-3 shrink-0" />
-                              <span>Granted</span>
-                            </span>
-                          ) : (
-                            <span
-                              className={`font-semibold capitalize ${
-                                pay.status === 'refunded'
-                                  ? 'text-red-700'
-                                  : pay.status === 'failed'
-                                    ? 'text-amber-700'
-                                    : 'text-emerald-700'
-                              }`}
-                            >
-                              {pay.status}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-3 px-4 font-mono tabular-nums font-semibold text-slate-900 text-right whitespace-nowrap">
-                          {isGranted
-                            ? '$0.00 (Gifted)'
-                            : formatPaymentAmount(pay.amountCents, pay.currency)}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
-                          {pay.paymentId || pay.id}
-                        </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
-                          {rowRefundEligible && matchedPass ? (
-                            <button
-                              type="button"
-                              data-testid={`ledger-refund-btn-${pay.paymentId || pay.id}`}
-                              disabled={refundProcessing}
-                              onClick={() => {
-                                setOverrideConfirmId(null);
-                                setRefundConfirmTarget({
-                                  paymentId: pay.paymentId || pay.id,
-                                  entitlementId: matchedPass.entitlementId,
-                                  planName: pay.planName || pay.tier,
-                                });
-                                window.scrollTo({ top: 0, behavior: 'smooth' });
-                              }}
-                              className="h-7 px-2.5 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-[11px] font-semibold rounded-md cursor-pointer"
-                            >
-                              Refund
-                            </button>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {isGranted ? (
+                              <span
+                                data-testid="payment-status-granted"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold"
+                              >
+                                <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                <span>Granted</span>
+                              </span>
+                            ) : (
+                              <span
+                                className={`font-semibold capitalize ${
+                                  pay.status === 'refunded'
+                                    ? 'text-red-700'
+                                    : pay.status === 'failed'
+                                      ? 'text-amber-700'
+                                      : 'text-emerald-700'
+                                }`}
+                              >
+                                {pay.status}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 font-mono tabular-nums font-semibold text-slate-900 text-right whitespace-nowrap">
+                            {isGranted
+                              ? '$0.00 (Gifted)'
+                              : formatPaymentAmount(pay.amountCents, pay.currency)}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
+                            {pay.paymentId || pay.id}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {rowRefundEligible && matchedPass ? (
+                              <button
+                                type="button"
+                                data-testid={`ledger-refund-btn-${pay.paymentId || pay.id}`}
+                                disabled={refundProcessing}
+                                onClick={() => {
+                                  setOverrideConfirmId(null);
+                                  setRefundConfirmTarget({
+                                    paymentId: pay.paymentId || pay.id,
+                                    entitlementId: matchedPass.entitlementId,
+                                    planName: pay.planName || pay.tier,
+                                    source: 'ledger',
+                                  });
+                                }}
+                                className="h-7 px-2.5 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-[11px] font-semibold rounded-md cursor-pointer"
+                              >
+                                Refund
+                              </button>
+                            ) : !isGranted &&
+                              pay.kind === 'plan' &&
+                              pay.status === 'succeeded' &&
+                              matchedPass?.refundBlockedReason ? (
+                              <span
+                                title={matchedPass.refundBlockedReason}
+                                className="text-[11px] font-mono text-slate-400"
+                              >
+                                Blocked · newer queued
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </section>
       )}

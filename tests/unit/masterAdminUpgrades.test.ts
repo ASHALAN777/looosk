@@ -1,9 +1,10 @@
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../../server';
-import { getClientPlanCatalog } from '../../src/lib/billingPlans';
+import { getClientPlanCatalog, RawEntitlementInput } from '../../src/lib/billingPlans';
 import {
   MasterUserDirectoryRow,
+  buildMasterWorkspaceCategoryAndLines,
   computeMasterDirectorySummary,
 } from '../../src/lib/masterAdminUsers';
 import {
@@ -120,6 +121,94 @@ describe('Veylo 7-Upgrade Guarantees', () => {
     const customTier = plans.find((p) => p.id === 'custom');
     expect(customTier?.name).toBe('30-Day Pass');
     expect(customTier?.durationDays).toBe(30);
+  });
+
+  it('builds workspace category filter flags and orders active/queued entitlements ahead of historical ones', () => {
+    const now = new Date('2026-12-10T00:00:00.000Z');
+    const rawEntitlements: RawEntitlementInput[] = [
+      {
+        entitlementId: 'ent_hist_refunded',
+        paymentId: 'pay_refunded',
+        kind: 'pass',
+        planKey: 'starter',
+        billingCategory: 'multi_year',
+        seats: 3,
+        durationDays: 365,
+        startsAt: new Date('2026-12-01T00:00:00.000Z'),
+        expiresAt: new Date('2027-12-01T00:00:00.000Z'),
+        status: 'refunded',
+        refundedAt: new Date('2026-12-02T00:00:00.000Z'),
+        amountCents: 3900,
+        createdAt: new Date('2026-12-01T00:00:00.000Z'),
+      },
+      {
+        entitlementId: 'ent_active_monthly',
+        paymentId: 'pay_m1',
+        kind: 'pass',
+        planKey: 'custom',
+        billingCategory: 'monthly',
+        seats: 5,
+        durationDays: 30,
+        startsAt: new Date('2026-12-05T00:00:00.000Z'),
+        expiresAt: new Date('2027-01-04T00:00:00.000Z'),
+        status: 'active',
+        amountCents: 900,
+        createdAt: new Date('2026-12-05T00:00:00.000Z'),
+      },
+      {
+        entitlementId: 'ent_extra_monthly',
+        paymentId: 'pay_seat_1',
+        kind: 'extra_seats',
+        planKey: 'custom',
+        billingCategory: 'monthly',
+        seats: 5,
+        durationDays: 30,
+        startsAt: new Date('2026-12-05T00:00:00.000Z'),
+        expiresAt: new Date('2027-01-04T00:00:00.000Z'),
+        linkedPassEntitlementId: 'ent_active_monthly',
+        status: 'active',
+        amountCents: 350,
+        createdAt: new Date('2026-12-06T00:00:00.000Z'),
+      },
+      {
+        entitlementId: 'ent_queued_giveaway',
+        paymentId: 'admin_grant_123',
+        kind: 'admin_grant',
+        planKey: 'team',
+        billingCategory: 'multi_year',
+        seats: 10,
+        durationDays: 730,
+        startsAt: new Date('2027-01-04T00:00:00.000Z'),
+        expiresAt: new Date('2029-01-03T00:00:00.000Z'),
+        status: 'scheduled',
+        amountCents: 0,
+        reason: 'VIP courtesy pass',
+        createdAt: new Date('2026-12-07T00:00:00.000Z'),
+      },
+    ];
+
+    const built = buildMasterWorkspaceCategoryAndLines({
+      rawEntitlements,
+      now,
+    });
+
+    expect(built.categoryFlags).toEqual({
+      hasMonthlyPass: true,
+      hasMultiYearPass: true,
+      hasExtraSeats: true,
+      hasFreeGiveaway: true,
+    });
+    expect(built.entitlementLines.map((l) => [l.entitlementId, l.status])).toEqual([
+      ['ent_extra_monthly', 'active'],
+      ['ent_active_monthly', 'active'],
+      ['ent_queued_giveaway', 'scheduled'],
+      ['ent_hist_refunded', 'refunded'],
+    ]);
+    expect(built.entitlementLines[2]).toMatchObject({
+      origin: 'giveaway',
+      amountCents: 0,
+      reason: 'VIP courtesy pass',
+    });
   });
 
   it('publishes and serves active Master Console announcements to /api/system/announcements', async () => {

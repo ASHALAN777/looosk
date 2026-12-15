@@ -102,6 +102,8 @@ interface RecordDetailDrawerProps {
   fileLinks?: CrmFileLink[];
   aiLocked?: boolean;
   isDemoMode?: boolean;
+  readOnly?: boolean;
+  onOpenUpgrade?: () => void;
   onRequireAuth?: (featureName: string) => void;
 }
 
@@ -129,6 +131,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   fileLinks = [],
   aiLocked = false,
   isDemoMode = false,
+  readOnly = false,
+  onOpenUpgrade,
   onRequireAuth,
 }) => {
   const { hasKey: hasByokKey } = useByokApiKey();
@@ -704,7 +708,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {((contact) || (company) || (deal && deal.status === 'Open')) && (
+            {!readOnly && ((contact) || (company) || (deal && deal.status === 'Open')) && (
               <button
                 type="button"
                 onClick={() => {
@@ -718,24 +722,25 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <span>Edit</span>
               </button>
             )}
-            {!confirmDelete ? (
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(true)}
-                aria-label="Delete record"
-                className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg cursor-pointer"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleDeleteRecord}
-                className="px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer"
-              >
-                Confirm delete
-              </button>
-            )}
+            {!readOnly &&
+              (!confirmDelete ? (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  aria-label="Delete record"
+                  className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleDeleteRecord}
+                  className="px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer"
+                >
+                  Confirm delete
+                </button>
+              ))}
             <button
               type="button"
               onClick={onClose}
@@ -797,27 +802,29 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       Uploads go to your active BYOS folder or Local Demo Vault.
                     </p>
                   </div>
-                  <div>
-                    <input
-                      ref={drawerFileInputRef}
-                      type="file"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => void handleUploadDrawerFile(e.target.files)}
-                    />
-                    <button
-                      type="button"
-                      disabled={uploadingFile}
-                      onClick={() => drawerFileInputRef.current?.click()}
-                      className="h-8 px-3 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>{uploadingFile ? 'Uploading...' : 'Upload File'}</span>
-                    </button>
-                  </div>
+                  {!readOnly && (
+                    <div>
+                      <input
+                        ref={drawerFileInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => void handleUploadDrawerFile(e.target.files)}
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingFile}
+                        onClick={() => drawerFileInputRef.current?.click()}
+                        className="h-8 px-3 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{uploadingFile ? 'Uploading...' : 'Upload File'}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {unlinkedFiles.length > 0 && (
+                {!readOnly && unlinkedFiles.length > 0 && (
                   <div className="pt-2 border-t border-slate-200/80 flex items-center gap-2">
                     <select
                       aria-label="Attach existing workspace file"
@@ -893,30 +900,34 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         >
                           <Download className="w-4 h-4" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleUnlinkFile(item.id)}
-                          className="px-2 py-1 text-[11px] font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded cursor-pointer"
-                        >
-                          Unlink
-                        </button>
-                        {confirmDeleteFileId === item.id ? (
-                          <button
-                            type="button"
-                            onClick={() => void handleConfirmDeleteDrawerFile(item)}
-                            className="px-2 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
-                          >
-                            Confirm
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteFileId(item.id)}
-                            title="Delete file"
-                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                        {!readOnly && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleUnlinkFile(item.id)}
+                              className="px-2 py-1 text-[11px] font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded cursor-pointer"
+                            >
+                              Unlink
+                            </button>
+                            {confirmDeleteFileId === item.id ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleConfirmDeleteDrawerFile(item)}
+                                className="px-2 py-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded cursor-pointer"
+                              >
+                                Confirm
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteFileId(item.id)}
+                                title="Delete file"
+                                className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-md cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </div>
@@ -941,27 +952,31 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       <Lock className="w-3.5 h-3.5" />
                       <span>Locked outcome ({deal.status})</span>
                     </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const newId = await actions.cloneDeal(deal);
-                        onSelectRecord({ kind: 'deal', id: newId });
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-white border border-slate-200 hover:bg-blue-50 rounded-md cursor-pointer"
-                    >
-                      <Copy className="w-3 h-3" />
-                      <span>Clone as Renewal</span>
-                    </button>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const newId = await actions.cloneDeal(deal);
+                          onSelectRecord({ kind: 'deal', id: newId });
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-white border border-slate-200 hover:bg-blue-50 rounded-md cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Clone as Renewal</span>
+                      </button>
+                    )}
                   </div>
                 ) : (
-                  <span className="text-xs text-slate-500">Click any stage to advance deal</span>
+                  <span className="text-xs text-slate-500">
+                    {readOnly ? 'Read-only preview' : 'Click any stage to advance deal'}
+                  </span>
                 )}
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
                 {dealStages.map((s) => {
                   const isCurrent = deal.stage === s.stage;
-                  const disabled = deal.status !== 'Open';
+                  const disabled = readOnly || deal.status !== 'Open';
                   return (
                     <button
                       key={s.id}
@@ -1050,13 +1065,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <div>
                   <label className="block text-xs text-slate-500 mb-1">Lifecycle Stage</label>
                   <select
+                    disabled={readOnly}
                     value={contact.lifecycleStage}
                     onChange={(e) =>
                       actions.updateContact(contact.id, {
                         lifecycleStage: e.target.value as Contact['lifecycleStage'],
                       })
                     }
-                    className="w-full h-8 px-2.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-600"
+                    className="w-full h-8 px-2.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-600 disabled:bg-slate-50 disabled:text-slate-600"
                   >
                     {LIFECYCLE_STAGES.map((s) => (
                       <option key={s} value={s}>
@@ -1068,13 +1084,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <div>
                   <label className="block text-xs text-slate-500 mb-1">Lead Status</label>
                   <select
+                    disabled={readOnly}
                     value={contact.leadStatus}
                     onChange={(e) =>
                       actions.updateContact(contact.id, {
                         leadStatus: e.target.value as Contact['leadStatus'],
                       })
                     }
-                    className="w-full h-8 px-2.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-600"
+                    className="w-full h-8 px-2.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-none focus:border-blue-600 disabled:bg-slate-50 disabled:text-slate-600"
                   >
                     {LEAD_STATUSES.map((s) => (
                       <option key={s} value={s}>
@@ -1089,6 +1106,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </label>
                   <input
                     type="range"
+                    disabled={readOnly}
                     min={0}
                     max={100}
                     value={contact.leadScore}
@@ -1097,7 +1115,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         leadScore: Number(e.target.value),
                       })
                     }
-                    className="w-full accent-blue-600 cursor-pointer"
+                    className="w-full accent-blue-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
                   />
                 </div>
                 <div>
@@ -1309,7 +1327,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
                   {entityFields.map((field) => {
                     const val = currentCustomValues[field.id] || '';
-                    const isReadOnly = Boolean(deal && deal.status !== 'Open');
+                    const isReadOnly = readOnly || Boolean(deal && deal.status !== 'Open');
                     return (
                       <div key={field.id}>
                         <label className="block text-xs text-slate-500 mb-1">{field.label}</label>
@@ -1421,19 +1439,21 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <h3 className="text-xs font-semibold text-slate-700">
                   Associated Deals ({relatedDeals.length})
                 </h3>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onNewDealForContext({
-                      contactId: contact?.id,
-                      companyId: company?.id || contact?.companyId,
-                    })
-                  }
-                  className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Deal</span>
-                </button>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onNewDealForContext({
+                        contactId: contact?.id,
+                        companyId: company?.id || contact?.companyId,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Deal</span>
+                  </button>
+                )}
               </div>
               {relatedDeals.length === 0 ? (
                 <p className="text-xs text-slate-500">No deals linked yet.</p>
@@ -1486,7 +1506,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <FileText className="w-3.5 h-3.5 text-slate-500" />
                 <span>Quotes &amp; Invoices ({relatedQuotes.length})</span>
               </h3>
-              {deal && onCreateQuoteForDeal && (
+              {!readOnly && deal && onCreateQuoteForDeal && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1546,7 +1566,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           </span>
                         )}
                       </div>
-                      {q.kind === 'Quote' && q.status !== 'Paid' && (
+                      {!readOnly && q.kind === 'Quote' && q.status !== 'Paid' && (
                         <button
                           type="button"
                           onClick={() => actions.convertQuoteToInvoice(q.id)}
@@ -1555,7 +1575,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           To Invoice
                         </button>
                       )}
-                      {q.status !== 'Paid' && (
+                      {!readOnly && q.status !== 'Paid' && (
                         <button
                           type="button"
                           onClick={() => actions.updateQuoteStatus(q.id, 'Paid')}
@@ -1573,6 +1593,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           </section>
 
           {/* AI Deal Coach & Quick Outreach Drafter */}
+          {!readOnly && (
           <section className="border border-slate-200 rounded-xl p-5 space-y-4 bg-slate-50/60">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
@@ -1806,9 +1827,10 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               )}
             </div>
           </section>
+          )}
 
           {/* Live Email Sync & Confirmed Send */}
-          {targetContactForOutreach?.email && (
+          {!readOnly && targetContactForOutreach?.email && (
             <section className="border border-slate-200 rounded-xl p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
@@ -1946,7 +1968,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               <h3 className="text-xs font-semibold text-slate-700">
                 Activity Timeline &amp; Quick Logger
               </h3>
-              {targetContactForOutreach?.phone && (() => {
+              {!readOnly && targetContactForOutreach?.phone && (() => {
                 const waQuickUrl = buildWhatsAppLaunchUrl({
                   phone: targetContactForOutreach.phone,
                   message: `Hi ${targetContactForOutreach.firstName || 'there'}, following up from Veylo CRM.`,
@@ -1991,6 +2013,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               })()}
             </div>
 
+            {!readOnly && (
             <form onSubmit={handleLogSubmit} className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-lg">
@@ -2052,6 +2075,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 </button>
               </div>
             </form>
+            )}
 
             <div className="mt-4 divide-y divide-slate-100">
               {relatedActivities.length === 0 ? (
@@ -2101,7 +2125,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           )}
                         </div>
                       </div>
-                      {act.status === 'Open' && (
+                      {!readOnly && act.status === 'Open' && (
                         <button
                           type="button"
                           onClick={() => actions.completeActivity(act.id, 'Completed')}
@@ -2127,7 +2151,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
         {/* Sticky Drawer Footer */}
         <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            {(contact || company) && (
+            {!readOnly && (contact || company) && (
               <button
                 type="button"
                 onClick={() =>
@@ -2142,7 +2166,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <span>New Deal</span>
               </button>
             )}
-            {deal && onCreateQuoteForDeal && (
+            {!readOnly && deal && onCreateQuoteForDeal && (
               <button
                 type="button"
                 onClick={() => {
@@ -2155,10 +2179,22 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <span>Create Quote</span>
               </button>
             )}
+            {readOnly && onOpenUpgrade && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenUpgrade();
+                }}
+                className="h-9 px-3.5 text-xs font-semibold text-amber-950 bg-amber-100 border border-amber-300 hover:bg-amber-200 rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                Activate Pass to Edit
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 ml-auto">
-            {((contact) || (company) || (deal && deal.status === 'Open')) && (
+            {!readOnly && ((contact) || (company) || (deal && deal.status === 'Open')) && (
               <button
                 type="button"
                 onClick={() => {
