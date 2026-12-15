@@ -5,6 +5,7 @@ import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import { Type } from '@google/genai';
+import { FieldValue } from 'firebase-admin/firestore';
 import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -118,6 +119,13 @@ import {
   MasterAdminDirectoryService,
 } from './src/lib/masterAdminUsers.ts';
 import { computeMasterRevenueAnalytics } from './src/lib/masterRevenue.ts';
+import {
+  DEFAULT_CUSTOM_FIELDS,
+  DEFAULT_DASHBOARD_LAYOUT,
+  DEFAULT_PIPELINE_STAGES,
+  DEFAULT_PIPELINES,
+  DEFAULT_SERVICE_CATALOG,
+} from './src/types/crm.ts';
 import {
   createFeedbackService,
   FeedbackService,
@@ -241,7 +249,19 @@ export interface CreateAppOptions {
   publicFormFetcher?: (workspaceId: string, formId: string) => Promise<PublicFormFetchResult>;
   outboundWebhookFetch?: typeof fetch;
   feedbackService?: FeedbackService;
+  workspaceBootstrap?: (params: {
+    uid: string;
+    email: string;
+    displayName?: string;
+    name?: string;
+  }) => Promise<{ workspaceId: string; created: boolean }>;
 }
+
+const workspaceBootstrapSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+  })
+  .strict();
 
 const aiRoutingSchema = z
   .object({
@@ -3492,6 +3512,156 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: 'Unable to redeem workspace invite.' });
+    }
+  });
+
+  // Idempotent server-side initial workspace bootstrap using Firebase Admin SDK
+  app.post('/api/workspaces/bootstrap', authInviteRouteLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: 'Verify your email address before setting up a workspace.' });
+      return;
+    }
+    if (caller.status && caller.status !== 'active' && !(caller.emailVerified && caller.admin === true)) {
+      res.status(403).json({ error: 'Account is suspended or inactive.' });
+      return;
+    }
+    if (!isValidFirestoreId(caller.uid)) {
+      res.status(400).json({ error: 'Invalid caller uid.' });
+      return;
+    }
+
+    const parsed = workspaceBootstrapSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid workspace bootstrap payload.',
+      });
+      return;
+    }
+
+    try {
+      if (options.workspaceBootstrap) {
+        const result = await options.workspaceBootstrap({
+          uid: caller.uid,
+          email: caller.email,
+          displayName: caller.displayName,
+          name: parsed.data.name,
+        });
+        res.status(result.created ? 201 : 200).json({
+          ok: true,
+          workspaceId: result.workspaceId,
+          created: result.created,
+        });
+        return;
+      }
+
+      const db = getAdminFirestore();
+      const uid = caller.uid;
+      const cleanEmail = (caller.email || 'owner@example.com').trim().toLowerCase().slice(0, 200);
+      const ownerName = (
+        (caller.displayName || cleanEmail.split('@')[0] || 'Workspace Owner')
+          .trim()
+          .slice(0, 120) || 'Workspace Owner'
+      );
+      const workspaceName = (
+        parsed.data.name ||
+        `${ownerName.split(' ')[0]}'s Workspace`
+      )
+        .trim()
+        .slice(0, 120);
+
+      const userRef = db.collection('users').doc(uid);
+      const wsRef = db.collection('workspaces').doc(uid);
+
+      const created = await db.runTransaction(async (tx) => {
+        const [userSnap, wsSnap] = await Promise.all([tx.get(userRef), tx.get(wsRef)]);
+
+        if (!userSnap.exists) {
+          tx.set(userRef, {
+            uid,
+            email: cleanEmail,
+            displayName: ownerName,
+            emailVerified: true,
+            defaultWorkspaceId: uid,
+            createdAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+            lastLoginAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        if (wsSnap.exists) {
+          return false;
+        }
+
+        tx.set(wsRef, {
+          ownerId: uid,
+          ownerEmail: cleanEmail,
+          ownerName,
+          name: workspaceName,
+          industry: 'B2B & Local Services',
+          currency: 'USD',
+          baseCurrency: 'USD',
+          monthlyGoal: 35000,
+          interfaceMode: 'complete',
+          customStages: DEFAULT_PIPELINE_STAGES,
+          pipelines: DEFAULT_PIPELINES,
+          customFields: DEFAULT_CUSTOM_FIELDS,
+          serviceCatalog: DEFAULT_SERVICE_CATALOG,
+          savedViews: [],
+          fileLinks: [],
+          dashboardLayout: DEFAULT_DASHBOARD_LAYOUT,
+          seeded: false,
+          companyId: uid,
+          defaultCountryCode: '+1',
+          onboardingCompleted: false,
+          onboardingSetupCompleted: false,
+          storageProvider: 'none',
+          storageConnected: false,
+          staffVisibilityMode: 'all',
+          plan: 'unactivated',
+          licenseStatus: 'unactivated',
+          baseSeats: 0,
+          extraSeats: 0,
+          seatLimit: 0,
+          licenseExpiresAt: null,
+          activatedAt: null,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return true;
+      });
+
+      res.status(created ? 201 : 200).json({
+        ok: true,
+        workspaceId: uid,
+        created,
+      });
+    } catch (err) {
+      if (err instanceof BillingHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const isMissingAdminCredentials =
+        /could not load the default credentials|default credentials|service account|FIREBASE_SERVICE_ACCOUNT/i.test(
+          message
+        );
+      console.error('Workspace bootstrap failed:', redactSecretsForLog(message));
+      res.status(isMissingAdminCredentials ? 503 : 500).json({
+        error: isMissingAdminCredentials
+          ? 'Workspace bootstrap service is temporarily unavailable.'
+          : 'Unable to initialize workspace.',
+      });
     }
   });
 

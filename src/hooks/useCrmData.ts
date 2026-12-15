@@ -2063,7 +2063,27 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           };
 
           try {
-            await setDoc(wsRef, wsPayload);
+            const idToken = await currentUser.getIdToken();
+            const bootstrapRes = await fetch('/api/workspaces/bootstrap', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+              body: JSON.stringify({
+                name: wsPayload.name,
+              }),
+            });
+            if (bootstrapRes.status === 503) {
+              await setDoc(wsRef, wsPayload);
+            } else if (!bootstrapRes.ok) {
+              const errBody = (await bootstrapRes.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errBody.error || `Workspace bootstrap failed (${bootstrapRes.status}).`);
+            }
+            existingSnap = await getDoc(wsRef);
+            if (!existingSnap.exists()) {
+              throw new Error('Workspace document was not found after bootstrap.');
+            }
           } catch (err) {
             setSeeding(false);
             setLoadingData(false);
