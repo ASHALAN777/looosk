@@ -713,6 +713,143 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     expect(xssErrRes.text).not.toContain('</script><script>alert(1)</script>');
   });
 
+  it('supports server-side Google Drive BYOS OAuth (offline refresh_token), silent token refresh, revocation, and disconnect', async () => {
+    const unconfiguredApp = await createApp({
+      enableVite: false,
+      appBaseUrl: 'https://crm.kestrel.example.com',
+      oauthCredentials: {
+        googleClientId: '',
+        googleClientSecret: '',
+      },
+    });
+    const setupRes = await request(unconfiguredApp).get('/api/byos/google/auth-url').expect(503);
+    expect(setupRes.body).toMatchObject({
+      setupRequired: true,
+      provider: 'google',
+      redirectUri: 'https://crm.kestrel.example.com/api/byos/google/callback',
+      requiredSecrets: ['GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET'],
+    });
+
+    let refreshCallCount = 0;
+    let simulateRevoked = false;
+    const app = await createApp({
+      enableVite: false,
+      appBaseUrl: 'https://crm.kestrel.example.com',
+      verifyMasterToken: async (token) =>
+        token === 'user-token'
+          ? {
+              uid: 'gd_user_1',
+              email: 'owner@acme.test',
+              emailVerified: true,
+            }
+          : null,
+      oauthCredentials: {
+        googleClientId: 'google-client-id',
+        googleClientSecret: 'google-client-secret',
+      },
+      oauthFetch: async (input, init) => {
+        const url = String(input);
+        const body = String(init?.body || '');
+        if (url === 'https://oauth2.googleapis.com/token' && body.includes('grant_type=authorization_code')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'gd-initial-access-1',
+              refresh_token: 'gd-refresh-secret-1',
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('googleapis.com/drive/v3/about')) {
+          return new Response(
+            JSON.stringify({ user: { emailAddress: 'drive-owner@acme.test' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url === 'https://oauth2.googleapis.com/token' && body.includes('grant_type=refresh_token')) {
+          refreshCallCount += 1;
+          if (simulateRevoked) {
+            return new Response(JSON.stringify({ error: 'invalid_grant' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              access_token: `gd-refreshed-access-${refreshCallCount}`,
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      },
+    });
+
+    const authUrlRes = await request(app)
+      .get('/api/byos/google/auth-url')
+      .set('Authorization', 'Bearer user-token')
+      .query({ origin: 'https://crm.kestrel.example.com' })
+      .expect(200);
+    const parsedUrl = new URL(authUrlRes.body.url);
+    expect(parsedUrl.hostname).toBe('accounts.google.com');
+    expect(parsedUrl.searchParams.get('access_type')).toBe('offline');
+    expect(parsedUrl.searchParams.get('prompt')).toBe('consent');
+    expect(parsedUrl.searchParams.get('scope')).toBe('https://www.googleapis.com/auth/drive.file');
+    const state = parsedUrl.searchParams.get('state')!;
+
+    const cbRes = await request(app)
+      .get('/api/byos/google/callback')
+      .query({ code: 'gd-auth-code', state })
+      .expect(200);
+    expect(cbRes.text).toContain('KESTREL_OAUTH_SUCCESS');
+    expect(cbRes.text).toContain('gd-initial-access-1');
+    expect(cbRes.text).toContain('drive-owner@acme.test');
+
+    // Silent token refresh succeeds without popup
+    const refreshRes = await request(app)
+      .post('/api/byos/google/token')
+      .set('Authorization', 'Bearer user-token')
+      .send({})
+      .expect(200);
+    expect(refreshRes.body).toMatchObject({
+      ok: true,
+      accessToken: 'gd-refreshed-access-1',
+      expiresIn: 3600,
+      email: 'drive-owner@acme.test',
+    });
+
+    // Disconnect clears stored refresh token
+    await request(app)
+      .post('/api/byos/google/disconnect')
+      .set('Authorization', 'Bearer user-token')
+      .send({})
+      .expect(200);
+    await request(app)
+      .post('/api/byos/google/token')
+      .set('Authorization', 'Bearer user-token')
+      .send({})
+      .expect(404);
+
+    // Re-connect then simulate invalid_grant revocation -> returns 401 and clears stored token
+    const authUrlRes2 = await request(app)
+      .get('/api/byos/google/auth-url')
+      .set('Authorization', 'Bearer user-token')
+      .expect(200);
+    const state2 = new URL(authUrlRes2.body.url).searchParams.get('state')!;
+    await request(app)
+      .get('/api/byos/google/callback')
+      .query({ code: 'gd-auth-code-2', state: state2 })
+      .expect(200);
+
+    simulateRevoked = true;
+    await request(app)
+      .post('/api/byos/google/token')
+      .set('Authorization', 'Bearer user-token')
+      .send({})
+      .expect(401);
+  });
+
   it('validates, sanitizes, and rate-limits POST /api/contact inquiries', async () => {
     const app = await createApp({ enableVite: false });
 

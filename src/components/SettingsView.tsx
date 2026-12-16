@@ -352,7 +352,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [oauthAvailability, setOauthAvailability] = useState<OAuthAvailabilityConfig | null>(null);
   const [oauthSetupGuide, setOauthSetupGuide] = useState<{
-    provider: 'microsoft' | 'dropbox';
+    provider: 'microsoft' | 'dropbox' | 'google';
     redirectUri: string;
     requiredSecrets: string[];
   } | null>(null);
@@ -1875,7 +1875,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2 text-xs text-amber-950">
                 <p className="font-semibold">
                   One-Time{' '}
-                  {oauthSetupGuide.provider === 'microsoft' ? 'Microsoft Entra ID' : 'Dropbox App'}{' '}
+                  {oauthSetupGuide.provider === 'microsoft'
+                    ? 'Microsoft Entra ID'
+                    : oauthSetupGuide.provider === 'google'
+                      ? 'Google Cloud Console'
+                      : 'Dropbox App'}{' '}
                   OAuth Setup Required
                 </p>
                 <p className="text-amber-900">
@@ -2072,16 +2076,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       className="h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {connectingStorage === 'google-drive'
-                        ? 'Connecting...'
+                        ? workspace?.storageConnected && activeStorageProvider === 'google-drive'
+                          ? 'Syncing...'
+                          : 'Connecting...'
                         : workspace?.storageConnected &&
-                            activeStorageProvider === 'google-drive' &&
-                            googleInfo.connected
+                            activeStorageProvider === 'google-drive'
                           ? 'Sync Google Drive Now'
                           : 'Connect Google Drive'}
                     </button>
                     {workspace?.storageConnected &&
-                      activeStorageProvider === 'google-drive' &&
-                      googleInfo.connected && (
+                      activeStorageProvider === 'google-drive' && (
                         <button
                           type="button"
                           onClick={() => void handleStorageAction('google-drive', 'disconnect')}

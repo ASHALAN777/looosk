@@ -1,6 +1,6 @@
 import { getAuthRequestHeaders } from './authHeaders';
 
-export type PopupOAuthProvider = 'onedrive' | 'outlook' | 'dropbox';
+export type PopupOAuthProvider = 'onedrive' | 'outlook' | 'dropbox' | 'google-drive';
 
 export interface OAuthPopupSuccess {
   provider: PopupOAuthProvider;
@@ -20,13 +20,13 @@ export interface OAuthAvailabilityConfig {
 }
 
 export class OAuthSetupRequiredError extends Error {
-  readonly provider: 'microsoft' | 'dropbox';
+  readonly provider: 'microsoft' | 'dropbox' | 'google';
   readonly redirectUri: string;
   readonly requiredSecrets: string[];
 
   constructor(params: {
     message: string;
-    provider: 'microsoft' | 'dropbox';
+    provider: 'microsoft' | 'dropbox' | 'google';
     redirectUri: string;
     requiredSecrets: string[];
   }) {
@@ -92,14 +92,18 @@ export async function launchOAuthPopup(
   try {
     const originQuery = encodeURIComponent(window.location.origin);
     const headers = await getAuthRequestHeaders();
-    const resp = await fetch(`/api/oauth/${provider}/url?origin=${originQuery}`, {
+    const authUrlEndpoint =
+      provider === 'google-drive'
+        ? `/api/byos/google/auth-url?origin=${originQuery}`
+        : `/api/oauth/${provider}/url?origin=${originQuery}`;
+    const resp = await fetch(authUrlEndpoint, {
       headers,
     });
     const data = (await resp.json().catch(() => ({}))) as {
       url?: string;
       error?: string;
       setupRequired?: boolean;
-      provider?: 'microsoft' | 'dropbox';
+      provider?: 'microsoft' | 'dropbox' | 'google';
       redirectUri?: string;
       requiredSecrets?: string[];
     };

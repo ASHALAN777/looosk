@@ -5,9 +5,11 @@ import type {
 } from '../types/crm';
 import {
   clearInMemoryGoogleToken,
-  connectGoogleWorkspace,
+  disconnectGoogleDriveServerSession,
   getValidGoogleToken,
-  revokeGoogleWorkspaceAccess,
+  launchGoogleDriveOAuthPopup,
+  refreshGoogleDriveAccessToken,
+  setInMemoryGoogleToken,
 } from './googleWorkspaceAuth';
 import {
   CachedWorkspaceRecord,
@@ -120,13 +122,40 @@ export function createGoogleDriveStorageProvider(
   let cachedFolderId: string | null = null;
   let cachedFileId: string | null = null;
 
-  const requireToken = (): string => {
-    const token = getValidGoogleToken();
-    if (!token) {
-      syncStatus = 'needs-reconnect';
-      throw new StorageAuthExpiredError('Google Drive session expired. Please reconnect.');
+  const ensureToken = async (forceRefresh = false): Promise<string> => {
+    if (!forceRefresh) {
+      const existing = getValidGoogleToken();
+      if (existing) return existing;
     }
-    return token;
+    try {
+      const refreshed = await refreshGoogleDriveAccessToken(fetchImpl);
+      if (syncStatus === 'needs-reconnect') {
+        syncStatus = 'idle';
+      }
+      return refreshed.accessToken;
+    } catch (err) {
+      clearInMemoryGoogleToken();
+      syncStatus = 'needs-reconnect';
+      throw new StorageAuthExpiredError(
+        err instanceof Error ? err.message : 'Google Drive session expired. Please reconnect.'
+      );
+    }
+  };
+
+  const withDriveTokenRetry = async <T>(
+    operation: (token: string) => Promise<T>
+  ): Promise<T> => {
+    const hadInMemoryToken = Boolean(getValidGoogleToken());
+    const token = await ensureToken(false);
+    try {
+      return await operation(token);
+    } catch (err) {
+      if (err instanceof StorageAuthExpiredError && hadInMemoryToken) {
+        const freshToken = await ensureToken(true);
+        return await operation(freshToken);
+      }
+      throw err;
+    }
   };
 
   const findOrCreateDriveFolder = async (token: string): Promise<string> => {
@@ -226,129 +255,145 @@ export function createGoogleDriveStorageProvider(
       return Boolean(getValidGoogleToken());
     },
     async connect(options?: StorageConnectOptions) {
-      if (options?.confirmDriveSetup) {
-        const confirmed = await options.confirmDriveSetup();
-        if (!confirmed) {
-          throw new Error('Google Drive connection cancelled.');
+      if (options?.accessToken) {
+        setInMemoryGoogleToken(options.accessToken, 3500);
+      } else if (!getValidGoogleToken()) {
+        let silentlyRefreshed = false;
+        try {
+          await refreshGoogleDriveAccessToken(fetchImpl);
+          silentlyRefreshed = true;
+        } catch {
+          silentlyRefreshed = false;
+        }
+        if (!silentlyRefreshed) {
+          if (options?.confirmDriveSetup) {
+            const confirmed = await options.confirmDriveSetup();
+            if (!confirmed) {
+              throw new Error('Google Drive connection cancelled.');
+            }
+          }
+          await launchGoogleDriveOAuthPopup();
         }
       }
-      await connectGoogleWorkspace();
-      const token = requireToken();
-      const folderId = await findOrCreateDriveFolder(token);
-      await findWorkspaceFile(token, folderId);
+      await withDriveTokenRetry(async (token) => {
+        const folderId = await findOrCreateDriveFolder(token);
+        await findWorkspaceFile(token, folderId);
+      });
       syncStatus = 'saved';
     },
     async disconnect() {
       cachedFolderId = null;
       cachedFileId = null;
-      await revokeGoogleWorkspaceAccess(fetchImpl);
+      await disconnectGoogleDriveServerSession(fetchImpl);
       syncStatus = 'needs-reconnect';
     },
     async loadWorkspace(): Promise<StorageLoadResult> {
-      const token = requireToken();
-      const folderId = await findOrCreateDriveFolder(token);
-      const file = await findWorkspaceFile(token, folderId);
-      if (!file) {
-        return { snapshot: null };
-      }
-      const mediaResp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
-      if (mediaResp.status === 401) {
-        clearInMemoryGoogleToken();
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Google Drive authorization expired.');
-      }
-      if (mediaResp.status === 404) {
-        return { snapshot: null };
-      }
-      if (!mediaResp.ok) {
-        throw new Error(`Failed to download ${DRIVE_WORKSPACE_FILE_NAME} (${mediaResp.status}).`);
-      }
-      const snapshot = (await mediaResp.json()) as WorkspaceBackupSnapshot;
-      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || !snapshot.workspace) {
-        throw new Error(`Remote ${DRIVE_WORKSPACE_FILE_NAME} is malformed.`);
-      }
-      syncStatus = 'saved';
-      return {
-        snapshot,
-        remoteFileId: file.id,
-        remoteUpdatedAt: file.modifiedTime ?? snapshot.exportedAt,
-      };
-    },
-    async saveWorkspace(snapshot: WorkspaceBackupSnapshot): Promise<StorageSaveResult> {
-      syncStatus = 'syncing';
-      try {
-        const token = requireToken();
+      return withDriveTokenRetry(async (token) => {
         const folderId = await findOrCreateDriveFolder(token);
-        const existingFile = cachedFileId
-          ? { id: cachedFileId }
-          : await findWorkspaceFile(token, folderId, false);
-
-        const bodyJson = JSON.stringify(snapshot);
-        let resp: Response;
-        if (existingFile?.id) {
-          resp = await fetchImpl(
-            `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFile.id)}?uploadType=media&fields=id,modifiedTime`,
-            {
-              method: 'PATCH',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': 'application/json',
-              },
-              body: bodyJson,
-            }
-          );
-        } else {
-          const boundary = 'veylo_drive_boundary_9x4';
-          const metadata = JSON.stringify({
-            name: DRIVE_WORKSPACE_FILE_NAME,
-            parents: [folderId],
-            mimeType: 'application/json',
-          });
-          const multipartBody =
-            `--${boundary}\r\n` +
-            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-            `${metadata}\r\n` +
-            `--${boundary}\r\n` +
-            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-            `${bodyJson}\r\n` +
-            `--${boundary}--`;
-          resp = await fetchImpl(
-            'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime',
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': `multipart/related; boundary=${boundary}`,
-              },
-              body: multipartBody,
-            }
-          );
+        const file = await findWorkspaceFile(token, folderId);
+        if (!file) {
+          return { snapshot: null };
         }
-
-        if (resp.status === 401) {
+        const mediaResp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        if (mediaResp.status === 401) {
           clearInMemoryGoogleToken();
           syncStatus = 'needs-reconnect';
           throw new StorageAuthExpiredError('Google Drive authorization expired.');
         }
-        if (!resp.ok) {
-          syncStatus = 'error';
-          throw new Error(`Google Drive sync failed (${resp.status}).`);
+        if (mediaResp.status === 404) {
+          return { snapshot: null };
         }
-
-        const savedMeta = (await resp.json()) as { id?: string; modifiedTime?: string };
-        if (savedMeta.id) {
-          cachedFileId = savedMeta.id;
+        if (!mediaResp.ok) {
+          throw new Error(`Failed to download ${DRIVE_WORKSPACE_FILE_NAME} (${mediaResp.status}).`);
+        }
+        const snapshot = (await mediaResp.json()) as WorkspaceBackupSnapshot;
+        if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || !snapshot.workspace) {
+          throw new Error(`Remote ${DRIVE_WORKSPACE_FILE_NAME} is malformed.`);
         }
         syncStatus = 'saved';
         return {
-          remoteFileId: savedMeta.id ?? existingFile?.id,
-          remoteUpdatedAt: savedMeta.modifiedTime ?? new Date().toISOString(),
+          snapshot,
+          remoteFileId: file.id,
+          remoteUpdatedAt: file.modifiedTime ?? snapshot.exportedAt,
         };
+      });
+    },
+    async saveWorkspace(snapshot: WorkspaceBackupSnapshot): Promise<StorageSaveResult> {
+      syncStatus = 'syncing';
+      try {
+        return await withDriveTokenRetry(async (token) => {
+          const folderId = await findOrCreateDriveFolder(token);
+          const existingFile = cachedFileId
+            ? { id: cachedFileId }
+            : await findWorkspaceFile(token, folderId, false);
+
+          const bodyJson = JSON.stringify(snapshot);
+          let resp: Response;
+          if (existingFile?.id) {
+            resp = await fetchImpl(
+              `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFile.id)}?uploadType=media&fields=id,modifiedTime`,
+              {
+                method: 'PATCH',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': 'application/json',
+                },
+                body: bodyJson,
+              }
+            );
+          } else {
+            const boundary = 'veylo_drive_boundary_9x4';
+            const metadata = JSON.stringify({
+              name: DRIVE_WORKSPACE_FILE_NAME,
+              parents: [folderId],
+              mimeType: 'application/json',
+            });
+            const multipartBody =
+              `--${boundary}\r\n` +
+              'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+              `${metadata}\r\n` +
+              `--${boundary}\r\n` +
+              'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+              `${bodyJson}\r\n` +
+              `--${boundary}--`;
+            resp = await fetchImpl(
+              'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime',
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': `multipart/related; boundary=${boundary}`,
+                },
+                body: multipartBody,
+              }
+            );
+          }
+
+          if (resp.status === 401) {
+            clearInMemoryGoogleToken();
+            syncStatus = 'needs-reconnect';
+            throw new StorageAuthExpiredError('Google Drive authorization expired.');
+          }
+          if (!resp.ok) {
+            syncStatus = 'error';
+            throw new Error(`Google Drive sync failed (${resp.status}).`);
+          }
+
+          const savedMeta = (await resp.json()) as { id?: string; modifiedTime?: string };
+          if (savedMeta.id) {
+            cachedFileId = savedMeta.id;
+          }
+          syncStatus = 'saved';
+          return {
+            remoteFileId: savedMeta.id ?? existingFile?.id,
+            remoteUpdatedAt: savedMeta.modifiedTime ?? new Date().toISOString(),
+          };
+        });
       } catch (err) {
         if (!(err instanceof StorageAuthExpiredError)) {
           syncStatus = 'error';
@@ -360,133 +405,137 @@ export function createGoogleDriveStorageProvider(
       return syncStatus;
     },
     async listFiles(): Promise<ByosFileEntry[]> {
-      const token = requireToken();
-      const folderId = await findOrCreateDriveFolder(token);
-      const query = encodeURIComponent(
-        `'${folderId}' in parents and name != '${DRIVE_WORKSPACE_FILE_NAME}' and name != '${LEGACY_WORKSPACE_FILE_NAME}' and mimeType != 'application/vnd.google-apps.folder' and trashed=false`
-      );
-      const resp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files?q=${query}&spaces=drive&fields=files(id,name,mimeType,size,modifiedTime,webViewLink)&orderBy=modifiedTime%20desc&pageSize=100`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (resp.status === 401) {
-        clearInMemoryGoogleToken();
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Google Drive authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`Google Drive file listing failed (${resp.status}).`);
-      }
-      const json = (await resp.json()) as {
-        files?: Array<{
-          id?: string;
+      return withDriveTokenRetry(async (token) => {
+        const folderId = await findOrCreateDriveFolder(token);
+        const query = encodeURIComponent(
+          `'${folderId}' in parents and name != '${DRIVE_WORKSPACE_FILE_NAME}' and name != '${LEGACY_WORKSPACE_FILE_NAME}' and mimeType != 'application/vnd.google-apps.folder' and trashed=false`
+        );
+        const resp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files?q=${query}&spaces=drive&fields=files(id,name,mimeType,size,modifiedTime,webViewLink)&orderBy=modifiedTime%20desc&pageSize=100`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (resp.status === 401) {
+          clearInMemoryGoogleToken();
+          syncStatus = 'needs-reconnect';
+          throw new StorageAuthExpiredError('Google Drive authorization expired.');
+        }
+        if (!resp.ok) {
+          throw new Error(`Google Drive file listing failed (${resp.status}).`);
+        }
+        const json = (await resp.json()) as {
+          files?: Array<{
+            id?: string;
+            name?: string;
+            mimeType?: string;
+            size?: string | number;
+            modifiedTime?: string;
+            webViewLink?: string;
+          }>;
+        };
+        return (json.files || [])
+          .filter((f) => Boolean(f.id && f.name && !isWorkspaceSnapshotFilename(f.name)))
+          .map((f) => ({
+            id: String(f.id),
+            name: String(f.name),
+            mimeType: String(f.mimeType || 'application/octet-stream'),
+            sizeBytes: Number(f.size) || 0,
+            modifiedAt: f.modifiedTime || new Date().toISOString(),
+            provider: 'google-drive' as const,
+            webViewUrl: f.webViewLink,
+          }));
+      });
+    },
+    async uploadFile(file: File): Promise<ByosFileEntry> {
+      return withDriveTokenRetry(async (token) => {
+        const folderId = await findOrCreateDriveFolder(token);
+        const safeName = isWorkspaceSnapshotFilename(file.name) ? `upload_${file.name}` : file.name;
+        const mimeType = file.type || 'application/octet-stream';
+        const boundary = 'veylo_file_upload_7m2';
+        const metadataPart =
+          `--${boundary}\r\n` +
+          'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+          JSON.stringify({ name: safeName, parents: [folderId], mimeType }) +
+          '\r\n';
+        const fileHeader = `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`;
+        const closing = `\r\n--${boundary}--`;
+        const payload = new Blob([metadataPart, fileHeader, file, closing]);
+
+        const resp = await fetchImpl(
+          'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,webViewLink',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': `multipart/related; boundary=${boundary}`,
+            },
+            body: payload,
+          }
+        );
+        if (resp.status === 401) {
+          clearInMemoryGoogleToken();
+          syncStatus = 'needs-reconnect';
+          throw new StorageAuthExpiredError('Google Drive authorization expired.');
+        }
+        if (!resp.ok) {
+          throw new Error(`Google Drive file upload failed (${resp.status}).`);
+        }
+        const meta = (await resp.json()) as {
+          id: string;
           name?: string;
           mimeType?: string;
           size?: string | number;
           modifiedTime?: string;
           webViewLink?: string;
-        }>;
-      };
-      return (json.files || [])
-        .filter((f) => Boolean(f.id && f.name && !isWorkspaceSnapshotFilename(f.name)))
-        .map((f) => ({
-          id: String(f.id),
-          name: String(f.name),
-          mimeType: String(f.mimeType || 'application/octet-stream'),
-          sizeBytes: Number(f.size) || 0,
-          modifiedAt: f.modifiedTime || new Date().toISOString(),
-          provider: 'google-drive' as const,
-          webViewUrl: f.webViewLink,
-        }));
-    },
-    async uploadFile(file: File): Promise<ByosFileEntry> {
-      const token = requireToken();
-      const folderId = await findOrCreateDriveFolder(token);
-      const safeName = isWorkspaceSnapshotFilename(file.name) ? `upload_${file.name}` : file.name;
-      const mimeType = file.type || 'application/octet-stream';
-      const boundary = 'veylo_file_upload_7m2';
-      const metadataPart =
-        `--${boundary}\r\n` +
-        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-        JSON.stringify({ name: safeName, parents: [folderId], mimeType }) +
-        '\r\n';
-      const fileHeader = `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`;
-      const closing = `\r\n--${boundary}--`;
-      const payload = new Blob([metadataPart, fileHeader, file, closing]);
-
-      const resp = await fetchImpl(
-        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,webViewLink',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': `multipart/related; boundary=${boundary}`,
-          },
-          body: payload,
-        }
-      );
-      if (resp.status === 401) {
-        clearInMemoryGoogleToken();
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Google Drive authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`Google Drive file upload failed (${resp.status}).`);
-      }
-      const meta = (await resp.json()) as {
-        id: string;
-        name?: string;
-        mimeType?: string;
-        size?: string | number;
-        modifiedTime?: string;
-        webViewLink?: string;
-      };
-      return {
-        id: meta.id,
-        name: meta.name || safeName,
-        mimeType: meta.mimeType || mimeType,
-        sizeBytes: Number(meta.size) || file.size,
-        modifiedAt: meta.modifiedTime || new Date().toISOString(),
-        provider: 'google-drive',
-        webViewUrl: meta.webViewLink,
-      };
+        };
+        return {
+          id: meta.id,
+          name: meta.name || safeName,
+          mimeType: meta.mimeType || mimeType,
+          sizeBytes: Number(meta.size) || file.size,
+          modifiedAt: meta.modifiedTime || new Date().toISOString(),
+          provider: 'google-drive',
+          webViewUrl: meta.webViewLink,
+        };
+      });
     },
     async downloadFileBlob(externalId: string): Promise<Blob> {
-      const token = requireToken();
-      const resp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(externalId)}?alt=media`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (resp.status === 401) {
-        clearInMemoryGoogleToken();
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Google Drive authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`Google Drive file download failed (${resp.status}).`);
-      }
-      return resp.blob();
+      return withDriveTokenRetry(async (token) => {
+        const resp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(externalId)}?alt=media`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (resp.status === 401) {
+          clearInMemoryGoogleToken();
+          syncStatus = 'needs-reconnect';
+          throw new StorageAuthExpiredError('Google Drive authorization expired.');
+        }
+        if (!resp.ok) {
+          throw new Error(`Google Drive file download failed (${resp.status}).`);
+        }
+        return resp.blob();
+      });
     },
     async deleteFile(externalId: string): Promise<void> {
       if (cachedFileId && externalId === cachedFileId) {
         throw new Error('Cannot delete CRM workspace snapshot file.');
       }
-      const token = requireToken();
-      const resp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(externalId)}`,
-        {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${token}` },
+      await withDriveTokenRetry(async (token) => {
+        const resp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(externalId)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        if (resp.status === 401) {
+          clearInMemoryGoogleToken();
+          syncStatus = 'needs-reconnect';
+          throw new StorageAuthExpiredError('Google Drive authorization expired.');
         }
-      );
-      if (resp.status === 401) {
-        clearInMemoryGoogleToken();
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Google Drive authorization expired.');
-      }
-      if (!resp.ok && resp.status !== 404) {
-        throw new Error(`Google Drive file deletion failed (${resp.status}).`);
-      }
+        if (!resp.ok && resp.status !== 404) {
+          throw new Error(`Google Drive file deletion failed (${resp.status}).`);
+        }
+      });
     },
   };
 }

@@ -59,6 +59,8 @@ import {
 import {
   bindGoogleAuthToFirebaseUser,
   clearInMemoryGoogleToken,
+  getValidGoogleToken,
+  refreshGoogleDriveAccessToken,
 } from '../lib/googleWorkspaceAuth';
 import {
   clearCachedWorkspace,
@@ -7561,6 +7563,39 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       );
     }
   }, [user, activeStorageProvider, workspace?.storageConnected, workspaceKey]);
+
+  // Silently hydrate Google Drive access_token from server-side encrypted refresh_token on page reload
+  const googleSilentRefreshKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      isDemoMode ||
+      !authReady ||
+      !user ||
+      !workspace?.storageConnected ||
+      activeStorageProvider !== 'google-drive' ||
+      getValidGoogleToken()
+    ) {
+      return;
+    }
+    const key = `${user.uid}:${workspace.id}`;
+    if (googleSilentRefreshKeyRef.current === key) return;
+    googleSilentRefreshKeyRef.current = key;
+
+    let cancelled = false;
+    void refreshGoogleDriveAccessToken()
+      .then(() => {
+        if (cancelled) return;
+        hadConnectedByosRef.current = true;
+        setSyncTarget('byos');
+        setSyncStatus('saved');
+      })
+      .catch(() => {
+        // Non-fatal: user has not completed server-side offline consent yet or revoked access
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemoMode, authReady, user, workspace?.id, workspace?.storageConnected, activeStorageProvider]);
 
   // Initialize active BYOS StorageProvider + 5s debounced IndexedDB AutoSyncController (disabled in Demo Mode)
   useEffect(() => {

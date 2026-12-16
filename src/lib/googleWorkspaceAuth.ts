@@ -6,6 +6,8 @@ import {
   signInWithPopup,
 } from 'firebase/auth';
 import { auth, createGoogleWorkspaceProvider, isFirebaseConfigured } from './firebase';
+import { getAuthRequestHeaders } from './authHeaders';
+import { launchOAuthPopup } from './oauthPopup';
 
 interface InMemoryGoogleTokenState {
   accessToken: string;
@@ -134,6 +136,116 @@ export async function connectGoogleWorkspace(): Promise<{
   const email = result.user.email ?? currentUser?.email ?? null;
   setInMemoryGoogleToken(accessToken, 3500, email);
   return { accessToken, email };
+}
+
+let googleRefreshInFlight: Promise<{
+  accessToken: string;
+  expiresIn: number;
+  email: string | null;
+}> | null = null;
+
+/**
+ * Silently obtains a fresh short-lived Google Drive access_token from the server-side
+ * encrypted refresh_token store without opening any browser popup.
+ */
+export async function refreshGoogleDriveAccessToken(
+  fetchImpl: typeof fetch = fetch
+): Promise<{ accessToken: string; expiresIn: number; email: string | null }> {
+  if (googleRefreshInFlight) {
+    return googleRefreshInFlight;
+  }
+
+  const run = (async () => {
+    const authHeaders = await getAuthRequestHeaders();
+    const hasBearer = Boolean(authHeaders.Authorization || authHeaders.authorization);
+    if (!hasBearer) {
+      clearInMemoryGoogleToken();
+      throw new Error('Sign in with a verified account to sync Google Drive.');
+    }
+
+    const resp = await fetchImpl('/api/byos/google/token', {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({}),
+    });
+    const data = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      accessToken?: string;
+      expiresIn?: number;
+      email?: string | null;
+      error?: string;
+      code?: string;
+    };
+
+    if (!resp.ok || !data.accessToken) {
+      clearInMemoryGoogleToken();
+      throw new Error(
+        data.error || `Google Drive token refresh failed (${resp.status}).`
+      );
+    }
+
+    const email = data.email ?? auth?.currentUser?.email ?? null;
+    const expiresIn = Number(data.expiresIn) || 3500;
+    setInMemoryGoogleToken(data.accessToken, expiresIn, email);
+    return {
+      accessToken: data.accessToken,
+      expiresIn,
+      email,
+    };
+  })();
+
+  googleRefreshInFlight = run;
+  try {
+    return await run;
+  } finally {
+    googleRefreshInFlight = null;
+  }
+}
+
+/**
+ * Launches the server-side PKCE Google Drive OAuth popup (access_type=offline, prompt=consent)
+ * when connecting for the first time or after disconnecting/revoking access.
+ */
+export async function launchGoogleDriveOAuthPopup(): Promise<{
+  accessToken: string;
+  expiresIn: number;
+  email: string | null;
+}> {
+  const res = await launchOAuthPopup('google-drive');
+  const email = res.accountEmail ?? auth?.currentUser?.email ?? null;
+  setInMemoryGoogleToken(res.accessToken, res.expiresIn, email);
+  return {
+    accessToken: res.accessToken,
+    expiresIn: res.expiresIn,
+    email,
+  };
+}
+
+/**
+ * Clears the server-side encrypted Google Drive refresh_token and revokes the in-memory token.
+ */
+export async function disconnectGoogleDriveServerSession(
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  try {
+    const authHeaders = await getAuthRequestHeaders();
+    if (authHeaders.Authorization || authHeaders.authorization) {
+      await fetchImpl('/api/byos/google/disconnect', {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      }).catch(() => undefined);
+    }
+  } catch {
+    // Best-effort server token cleanup
+  }
+  await revokeGoogleWorkspaceAccess(fetchImpl);
 }
 
 /**
