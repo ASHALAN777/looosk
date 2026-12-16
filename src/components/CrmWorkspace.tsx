@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Lock, Megaphone, X } from 'lucide-react';
+import { AlertTriangle, Lock, Megaphone, RefreshCw, X } from 'lucide-react';
 import {
   AuthViewMode,
   buildAuthUrl,
@@ -237,6 +237,9 @@ export function CrmWorkspace() {
     syncStatus,
     syncTarget,
     hasUnsyncedChanges,
+    byosSyncPaused,
+    byosSyncPausedReason,
+    retryingByosSync,
     actions,
   } = useCrmData({ isDemoMode: demoEntryActive });
 
@@ -631,6 +634,13 @@ export function CrmWorkspace() {
       setActiveSection('billing');
       return;
     }
+    if (byosSyncPaused) {
+      void actions.retryByosSync().catch(() => {
+        setSettingsTab('byos');
+        setActiveSection('settings');
+      });
+      return;
+    }
     if (
       activeStorageProvider === 'google-drive' ||
       activeStorageProvider === 'onedrive' ||
@@ -645,8 +655,10 @@ export function CrmWorkspace() {
       setActiveSection('settings');
     }
   }, [
+    actions,
     activeStorageProvider,
     billingSummary.isPlanActive,
+    byosSyncPaused,
     demoEntryActive,
     handleConnectStorage,
     platformOperatorRole,
@@ -742,6 +754,7 @@ export function CrmWorkspace() {
       },
       connectStorageProvider: promptUpgradeVoid,
       disconnectStorageProvider: promptUpgradeVoid,
+      retryByosSync: promptUpgradeVoid,
     };
   }, [actions, isPassLocked]);
 
@@ -1081,6 +1094,39 @@ export function CrmWorkspace() {
           </div>
         )}
 
+        {!demoEntryActive && byosSyncPaused && (
+          <div
+            role="status"
+            data-testid="byos-sync-paused-banner"
+            className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+              <div className="min-w-0">
+                <p className="font-semibold text-amber-950">
+                  Cloud sync paused — click Retry Sync to load your existing{' '}
+                  <span className="font-mono">{DRIVE_FOLDER_NAME}</span>
+                </p>
+                {byosSyncPausedReason && (
+                  <p className="text-amber-900 mt-0.5 leading-relaxed">
+                    {byosSyncPausedReason} · Local edits remain cached in this browser until cloud data is verified.
+                  </p>
+                )}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={retryingByosSync}
+              data-testid="global-retry-byos-sync-btn"
+              onClick={() => void actions.retryByosSync()}
+              className="h-8 px-3.5 bg-amber-900 hover:bg-amber-950 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${retryingByosSync ? 'animate-spin' : ''}`} />
+              <span>{retryingByosSync ? 'Retrying Sync...' : 'Retry Sync'}</span>
+            </button>
+          </div>
+        )}
+
         {inviteError && (
           <div className="mx-4 lg:mx-6 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center justify-between gap-2">
             <span>{inviteError}</span>
@@ -1226,6 +1272,10 @@ export function CrmWorkspace() {
                   actions={actions}
                   accessContext={accessContext}
                   syncStatus={syncStatus}
+                  byosSyncPaused={byosSyncPaused}
+                  byosSyncPausedReason={byosSyncPausedReason}
+                  retryingByosSync={retryingByosSync}
+                  onRetryByosSync={actions.retryByosSync}
                   activeStorageProvider={activeStorageProvider}
                   activeEmailProvider={activeEmailProvider}
                   onChangeStorageProvider={actions.setStorageProvider}

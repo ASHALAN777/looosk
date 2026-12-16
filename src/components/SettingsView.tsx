@@ -151,6 +151,10 @@ interface SettingsViewProps {
   actions: CrmActions;
   accessContext?: UserAccessContext;
   syncStatus?: SyncStatus;
+  byosSyncPaused?: boolean;
+  byosSyncPausedReason?: string | null;
+  retryingByosSync?: boolean;
+  onRetryByosSync?: () => Promise<void>;
   activeStorageProvider?: StorageProviderId;
   activeEmailProvider?: EmailProviderId;
   onChangeStorageProvider?: (id: StorageProviderId) => void;
@@ -221,6 +225,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   actions,
   accessContext = DEFAULT_SETTINGS_ACCESS,
   syncStatus = 'idle',
+  byosSyncPaused = false,
+  byosSyncPausedReason = null,
+  retryingByosSync = false,
+  onRetryByosSync,
   activeStorageProvider = 'none',
   activeEmailProvider = 'gmail',
   onChangeStorageProvider,
@@ -1830,6 +1838,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             )}
 
+            {!isDemoMode && byosSyncPaused && (
+              <div
+                role="status"
+                data-testid="settings-byos-sync-paused"
+                className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-amber-950">
+                      Cloud sync paused — click Retry Sync to load your existing{' '}
+                      <span className="font-mono">{DRIVE_FOLDER_NAME}</span>
+                    </p>
+                    {byosSyncPausedReason && (
+                      <p className="text-amber-900 mt-0.5 leading-relaxed">
+                        {byosSyncPausedReason} · Existing cloud data stays protected until verified.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={retryingByosSync || workspaceLocked}
+                  data-testid="settings-retry-byos-sync-btn"
+                  onClick={() => void (onRetryByosSync ? onRetryByosSync() : actions.retryByosSync())}
+                  className="h-9 px-3.5 bg-amber-900 hover:bg-amber-950 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${retryingByosSync ? 'animate-spin' : ''}`} />
+                  <span>{retryingByosSync ? 'Retrying Sync...' : 'Retry Sync'}</span>
+                </button>
+              </div>
+            )}
+
             {oauthSetupGuide && (
               <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2 text-xs text-amber-950">
                 <p className="font-semibold">
@@ -2079,7 +2120,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Save workspace snapshots inside your sandboxed Microsoft OneDrive App Folder.
+                  Saves inside your sandboxed Microsoft OneDrive App Folder at{' '}
+                  <code className="font-mono text-slate-800">
+                    {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
+                  </code>
+                  .
                 </p>
                 {allowStorageManagement && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -2135,7 +2180,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
-                  Sync strictly inside your isolated Dropbox App Folder without broad file access.
+                  Syncs strictly inside your isolated Dropbox App Folder at{' '}
+                  <code className="font-mono text-slate-800">
+                    {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
+                  </code>
+                  .
                 </p>
                 {allowStorageManagement && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -2194,6 +2243,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Pick any local folder synced by iCloud Drive, Proton Drive, or Zoho WorkDrive.
+                  Veylo automatically saves into{' '}
+                  <code className="font-mono text-slate-800">
+                    {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
+                  </code>
+                  .
                 </p>
                 {allowStorageManagement && (
                   <div className="flex flex-wrap items-center gap-2">

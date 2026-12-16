@@ -85,7 +85,9 @@ import {
 } from '../lib/seededCleanup';
 import {
   AutoSyncController,
+  StorageAuthExpiredError,
   StorageConnectOptions,
+  StorageLoadResult,
   StorageProvider,
   attachUnsavedChangesGuard,
   createAutoSyncController,
@@ -844,6 +846,7 @@ export interface CrmActions {
   setStorageProvider: (id: StorageProviderId) => void;
   connectStorageProvider: (id: StorageProviderId, options?: StorageConnectOptions) => Promise<void>;
   disconnectStorageProvider: (id: StorageProviderId) => Promise<void>;
+  retryByosSync: () => Promise<void>;
   setEmailProvider: (id: EmailProviderId) => void;
   startDodoCheckout: (params: {
     tier?: BillingTierId;
@@ -1127,6 +1130,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [hasByosUnsyncedChanges, setHasByosUnsyncedChanges] = useState(false);
   const [hasFirestoreUnsyncedChanges, setHasFirestoreUnsyncedChanges] = useState(false);
   const [syncTarget, setSyncTarget] = useState<'byos' | 'firestore'>('byos');
+  const [byosSyncPaused, setByosSyncPaused] = useState(false);
+  const [byosSyncPausedReason, setByosSyncPausedReason] = useState<string | null>(null);
+  const [retryingByosSync, setRetryingByosSync] = useState(false);
   const [pageLimits, setPageLimits] = useState({
     companies: 200,
     contacts: 200,
@@ -1142,6 +1148,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const storageProviderRef = useRef<StorageProvider | null>(null);
   const autoSyncRef = useRef<AutoSyncController | null>(null);
   const hadConnectedByosRef = useRef(false);
+  const byosSyncPausedRef = useRef(false);
   const baselineSnapshotRef = useRef<{ workspaceKey: string; fingerprint: string } | null>(null);
   const autoPurgedKeyRef = useRef<string | null>(null);
   const processingQueueIdsRef = useRef<Set<string>>(new Set());
@@ -7588,6 +7595,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       workspaceKey,
       provider,
       debounceMs: 5000,
+      initialPaused: byosSyncPausedRef.current,
       onStatusChange: (nextStatus) => {
         if (nextStatus === 'saved') {
           setSyncTarget('byos');
@@ -7717,11 +7725,37 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         await updateWorkspace({ storageProvider: id, storageConnected: true });
       }
 
+      let remote: StorageLoadResult;
+      try {
+        remote = await provider.loadWorkspace();
+      } catch (err) {
+        const reason =
+          err instanceof Error ? err.message : 'Unable to reach remote Veylo_CRM_Data.';
+        byosSyncPausedRef.current = true;
+        setByosSyncPaused(true);
+        setByosSyncPausedReason(reason);
+        autoSyncRef.current?.setPaused(true);
+        setSyncStatus(err instanceof StorageAuthExpiredError ? 'needs-reconnect' : 'error');
+        return;
+      }
+
+      byosSyncPausedRef.current = false;
+      setByosSyncPaused(false);
+      setByosSyncPausedReason(null);
+      autoSyncRef.current?.setPaused(false);
+
       try {
         const cached = await loadCachedWorkspace(workspaceKey);
-        const remote = await provider.loadWorkspace();
         if (remote.snapshot && (!cached || !cached.dirty)) {
+          baselineSnapshotRef.current = null;
           await restoreWorkspaceBackup(remote.snapshot);
+          await markWorkspaceSynced({
+            workspaceKey,
+            syncedRevision: cached?.localRevision || 1,
+            activeProviderId: id,
+            remoteFileId: remote.remoteFileId,
+            remoteUpdatedAt: remote.remoteUpdatedAt,
+          });
           setHasByosUnsyncedChanges(false);
           setSyncStatus('saved');
         } else if (cached?.dirty || hasByosUnsyncedChanges) {
@@ -7740,12 +7774,20 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             setSyncStatus('saved');
           }
         } else {
-          await provider.saveWorkspace(buildSnapshotPure());
+          // Remote snapshot is strictly null (no existing file in Veylo_CRM_Data) -> safe to initialize
+          const saved = await provider.saveWorkspace(buildSnapshotPure());
+          await markWorkspaceSynced({
+            workspaceKey,
+            syncedRevision: cached?.localRevision || 1,
+            activeProviderId: id,
+            remoteFileId: saved.remoteFileId,
+            remoteUpdatedAt: saved.remoteUpdatedAt,
+          });
           setHasByosUnsyncedChanges(false);
           setSyncStatus('saved');
         }
       } catch {
-        // Keep connection active even if initial remote sync awaits next 5s tick
+        setSyncStatus('error');
       }
     },
     [
@@ -7761,6 +7803,73 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     ]
   );
 
+  const retryByosSync = useCallback<CrmActions['retryByosSync']>(async () => {
+    assertActivePaidPlan('retry BYOS cloud sync');
+    if (!canManageStorageConnections(accessContext)) {
+      throw new Error('Only Company Admins can retry primary storage sync.');
+    }
+    if (activeStorageProvider === 'none') return;
+    setRetryingByosSync(true);
+    try {
+      const provider =
+        storageProviderRef.current?.id === activeStorageProvider
+          ? storageProviderRef.current
+          : createStorageProvider(activeStorageProvider);
+      storageProviderRef.current = provider;
+      if (!provider.isConnected()) {
+        await provider.connect();
+      }
+      const remote = await provider.loadWorkspace();
+      byosSyncPausedRef.current = false;
+      setByosSyncPaused(false);
+      setByosSyncPausedReason(null);
+      autoSyncRef.current?.setPaused(false);
+
+      const cached = await loadCachedWorkspace(workspaceKey);
+      if (remote.snapshot) {
+        baselineSnapshotRef.current = null;
+        await restoreWorkspaceBackup(remote.snapshot);
+        await markWorkspaceSynced({
+          workspaceKey,
+          syncedRevision: cached?.localRevision || 1,
+          activeProviderId: activeStorageProvider,
+          remoteFileId: remote.remoteFileId,
+          remoteUpdatedAt: remote.remoteUpdatedAt,
+        });
+        setHasByosUnsyncedChanges(false);
+        setSyncStatus('saved');
+      } else {
+        const saved = await provider.saveWorkspace(buildSnapshotPure());
+        await markWorkspaceSynced({
+          workspaceKey,
+          syncedRevision: cached?.localRevision || 1,
+          activeProviderId: activeStorageProvider,
+          remoteFileId: saved.remoteFileId,
+          remoteUpdatedAt: saved.remoteUpdatedAt,
+        });
+        setHasByosUnsyncedChanges(false);
+        setSyncStatus('saved');
+      }
+    } catch (err) {
+      const reason =
+        err instanceof Error ? err.message : 'Unable to reach remote Veylo_CRM_Data.';
+      byosSyncPausedRef.current = true;
+      setByosSyncPaused(true);
+      setByosSyncPausedReason(reason);
+      autoSyncRef.current?.setPaused(true);
+      setSyncStatus(err instanceof StorageAuthExpiredError ? 'needs-reconnect' : 'error');
+    } finally {
+      setRetryingByosSync(false);
+    }
+  }, [
+    accessContext,
+    activeStorageProvider,
+    assertActivePaidPlan,
+    buildSnapshotPure,
+    restoreWorkspaceBackup,
+    workspaceKey,
+  ]);
+
   const disconnectStorageProvider = useCallback<CrmActions['disconnectStorageProvider']>(
     async (id) => {
       if (!canManageStorageConnections(accessContext)) {
@@ -7772,6 +7881,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           : createStorageProvider(id);
       await provider.disconnect();
       hadConnectedByosRef.current = false;
+      byosSyncPausedRef.current = false;
+      setByosSyncPaused(false);
+      setByosSyncPausedReason(null);
+      autoSyncRef.current?.setPaused(false);
       setActiveStorageProvider('none');
       if (workspace) {
         await updateWorkspace({ storageProvider: 'none', storageConnected: false });
@@ -8243,6 +8356,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setStorageProvider,
       connectStorageProvider,
       disconnectStorageProvider,
+      retryByosSync,
       setEmailProvider,
       startDodoCheckout,
       requestSelfServeRefund,
@@ -8327,6 +8441,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setStorageProvider,
       connectStorageProvider,
       disconnectStorageProvider,
+      retryByosSync,
       setEmailProvider,
       startDodoCheckout,
       requestSelfServeRefund,
@@ -8430,6 +8545,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     syncStatus,
     syncTarget,
     hasUnsyncedChanges,
+    byosSyncPaused,
+    byosSyncPausedReason,
+    retryingByosSync,
     actions,
   };
 }
