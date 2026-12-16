@@ -1500,14 +1500,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                         <p className="text-xs text-slate-800">
                           Activating this pass now will immediately close{' '}
                           <strong className="font-mono tabular-nums">{closedAheadCount}</strong>{' '}
-                          active/queued pass(es) ahead of it and any extra seats attached to them.{' '}
+                          active/queued pass(es) ahead of it. Category extra seats remain pooled for matching passes, and{' '}
                           <strong>{item.planName}</strong> will activate now with{' '}
                           <span className="font-mono tabular-nums">{item.baseSeats}</span> base seats
                           {item.extraSeats > 0 ? (
                             <>
                               {' '}
                               and <span className="font-mono tabular-nums">{item.extraSeats}</span>{' '}
-                              linked extra seats
+                              pooled extra seats
                             </>
                           ) : null}
                           .
@@ -1639,6 +1639,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {displayPayments.map((pay) => {
                       const isGranted = pay.kind === 'admin_grant' || pay.status === 'granted';
+                      const isOverridden = pay.kind === 'override' || pay.status === 'overridden';
                       const matchedPass =
                         [billingSummary.activePass, ...billingSummary.scheduledQueue]
                           .filter((x): x is NonNullable<typeof x> => Boolean(x))
@@ -1649,6 +1650,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                           ) ?? null;
                       const rowRefundEligible = Boolean(
                         !isGranted &&
+                          !isOverridden &&
                           pay.kind === 'plan' &&
                           pay.status === 'succeeded' &&
                           matchedPass?.refundEligible
@@ -1675,7 +1677,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             )}
                           </td>
                           <td className="py-3 px-4 whitespace-nowrap">
-                            {isGranted ? (
+                            {isOverridden ? (
+                              <span
+                                data-testid="payment-status-overridden"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700 font-semibold"
+                              >
+                                Overridden
+                              </span>
+                            ) : isGranted ? (
                               <span
                                 data-testid="payment-status-granted"
                                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-semibold"
@@ -1702,9 +1711,11 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             )}
                           </td>
                           <td className="py-3 px-4 font-mono tabular-nums font-semibold text-slate-900 text-right whitespace-nowrap">
-                            {isGranted
-                              ? '$0.00 (Gifted)'
-                              : formatPaymentAmount(pay.amountCents, pay.currency)}
+                            {isOverridden
+                              ? '$0.00 (Overridden)'
+                              : isGranted
+                                ? '$0.00 (Gifted)'
+                                : formatPaymentAmount(pay.amountCents, pay.currency)}
                           </td>
                           <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
                             {pay.paymentId || pay.id}
@@ -1729,6 +1740,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                 Refund
                               </button>
                             ) : !isGranted &&
+                              !isOverridden &&
                               pay.kind === 'plan' &&
                               pay.status === 'succeeded' &&
                               matchedPass?.refundBlockedReason ? (
@@ -1736,7 +1748,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                 title={matchedPass.refundBlockedReason}
                                 className="text-[11px] font-mono text-slate-400"
                               >
-                                Blocked · newer queued
+                                {matchedPass.refundSuperseded
+                                  ? 'Blocked · superseded'
+                                  : 'Blocked · newer queued'}
                               </span>
                             ) : (
                               <span className="text-slate-400">—</span>

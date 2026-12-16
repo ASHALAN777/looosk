@@ -2518,6 +2518,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             typeof data.overriddenByEntitlementId === 'string'
               ? data.overriddenByEntitlementId
               : null,
+          refundSuperseded: data.refundSuperseded === true,
+          refundSupersededAt: coerceDateOrNull(data.refundSupersededAt),
           refundedAt: coerceDateOrNull(data.refundedAt),
           refundId: typeof data.refundId === 'string' ? data.refundId : null,
           amountCents: data.amountCents,
@@ -3130,15 +3132,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           const data = d.data();
           const tier = typeof data.tier === 'string' ? data.tier : 'starter';
           const kind: PaymentRecord['kind'] =
-            data.kind === 'admin_grant'
-              ? 'admin_grant'
-              : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
-                ? 'extra_seats'
-                : data.kind === 'refund' || data.type === 'refund'
-                  ? 'refund'
-                  : data.kind === 'license' || data.type === 'license_redemption'
-                    ? 'license'
-                    : 'plan';
+            data.kind === 'override'
+              ? 'override'
+              : data.kind === 'admin_grant'
+                ? 'admin_grant'
+                : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
+                  ? 'extra_seats'
+                  : data.kind === 'refund' || data.type === 'refund'
+                    ? 'refund'
+                    : data.kind === 'license' || data.type === 'license_redemption'
+                      ? 'license'
+                      : 'plan';
           const amountCents =
             typeof data.amountCents === 'number'
               ? data.amountCents
@@ -3146,13 +3150,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 ? Math.round(data.amount)
                 : 0;
           const status: PaymentRecord['status'] =
-            data.status === 'granted'
-              ? 'granted'
-              : data.status === 'refunded'
-                ? 'refunded'
-                : data.status === 'failed' || data.status === 'cancelled'
-                  ? 'failed'
-                  : 'succeeded';
+            data.status === 'overridden'
+              ? 'overridden'
+              : data.status === 'granted'
+                ? 'granted'
+                : data.status === 'refunded'
+                  ? 'refunded'
+                  : data.status === 'failed' || data.status === 'cancelled'
+                    ? 'failed'
+                    : 'succeeded';
           return {
             id: d.id,
             companyId: typeof data.companyId === 'string' ? data.companyId : wsId,
@@ -3189,6 +3195,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 : undefined,
             grantedByEmail:
               typeof data.grantedByEmail === 'string' ? data.grantedByEmail : undefined,
+            overriddenByEntitlementId:
+              typeof data.overriddenByEntitlementId === 'string'
+                ? data.overriddenByEntitlementId
+                : undefined,
             reason: typeof data.reason === 'string' ? data.reason : undefined,
             status,
             refundedAt: coerceDateOrNull(data.refundedAt),

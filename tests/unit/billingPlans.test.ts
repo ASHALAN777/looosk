@@ -12,6 +12,7 @@ import {
   PASS_GRACE_PERIOD_MS,
   RawEntitlementInput,
   recalculateEntitlementsPure,
+  resolveEntitlementBillingCategory,
   resolvePlanSeatBillingCycle,
 } from '../../src/lib/billingPlans';
 import {
@@ -1041,7 +1042,7 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
       afterRefund79.entitlements.find((e) => e.entitlementId === 'ent_seat_20')?.expiresAt?.getTime()
     ).toBe(addDays(baseNow, 365).getTime());
 
-    // 3) Override $79 with queued $39 -> $79 overridden AND its linked bundledSeat20 closes immediately; only entSeat10 (10 seats) stays on $39
+    // 3) Override $79 with queued $39 -> $79 overridden, while BOTH multi_year extra seat packs (10 + 20 = 30) pool onto remaining $39 pass
     const bundledSeat20: RawEntitlementInput = {
       ...entSeat20,
       paymentId: 'pay_79_active',
@@ -1070,10 +1071,10 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
       addDays(baseNow, 7)
     );
     expect(afterOverride.activePass?.entitlementId).toBe('ent_39');
-    expect(afterOverride.extraSeats).toBe(10);
+    expect(afterOverride.extraSeats).toBe(30);
     expect(
       afterOverride.entitlements.find((e) => e.entitlementId === 'ent_seat_20')?.status
-    ).toBe('overridden');
+    ).toBe('active');
     expect(
       afterOverride.entitlements.find((e) => e.entitlementId === 'ent_seat_10')?.expiresAt?.getTime()
     ).toBe(addDays(baseNow, 372).getTime());
@@ -1105,28 +1106,41 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
     expect(zeroMultiYear.extraSeats).toBe(0);
     expect(
       zeroMultiYear.entitlements.find((e) => e.entitlementId === 'ent_seat_10')?.status
-    ).toBe('overridden');
+    ).toBe('expired');
     expect(
       zeroMultiYear.entitlements.find((e) => e.entitlementId === 'ent_seat_20')?.status
     ).toBe('expired');
 
-    // 5) Monthly pooling + re-anchoring strictly within monthly category
+    // 5) Monthly pooling + re-anchoring strictly within monthly category (Monthly #1 + Starter $39 in middle + Monthly #2 -> Monthly #2 gets all 10 Monthly seats)
     const monthlyPool = recalculateEntitlementsPure(
       [
         monthlyFallback,
         {
-          entitlementId: 'ent_m_seat_3',
-          paymentId: 'pay_m_seat_3',
+          entitlementId: 'ent_m_seat_5a',
+          paymentId: 'pay_m_seat_5a',
           kind: 'extra_seats',
           planKey: 'custom',
           billingCategory: 'monthly',
-          seats: 3,
+          seats: 5,
           durationDays: 30,
           startsAt: addDays(baseNow, 8),
           expiresAt: addDays(baseNow, 38),
           linkedPassEntitlementId: 'ent_m_only',
           status: 'active',
           createdAt: addDays(baseNow, 9),
+        },
+        {
+          entitlementId: 'ent_mid_starter',
+          paymentId: 'pay_mid_starter',
+          kind: 'pass',
+          planKey: 'starter',
+          billingCategory: 'multi_year',
+          seats: 3,
+          durationDays: 365,
+          startsAt: addDays(baseNow, 38),
+          expiresAt: addDays(baseNow, 403),
+          status: 'scheduled',
+          createdAt: addDays(baseNow, 10),
         },
         {
           entitlementId: 'ent_m_2',
@@ -1136,35 +1150,111 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
           billingCategory: 'monthly',
           seats: 5,
           durationDays: 30,
-          startsAt: addDays(baseNow, 38),
-          expiresAt: addDays(baseNow, 68),
+          startsAt: addDays(baseNow, 403),
+          expiresAt: addDays(baseNow, 433),
           status: 'scheduled',
-          createdAt: addDays(baseNow, 10),
+          createdAt: addDays(baseNow, 11),
         },
         {
-          entitlementId: 'ent_m_seat_2',
-          paymentId: 'pay_m_seat_2',
+          entitlementId: 'ent_m_seat_5b',
+          paymentId: 'pay_m_seat_5b',
           kind: 'extra_seats',
           planKey: 'custom',
           billingCategory: 'monthly',
-          seats: 2,
+          seats: 5,
           durationDays: 30,
-          startsAt: addDays(baseNow, 38),
-          expiresAt: addDays(baseNow, 68),
+          startsAt: addDays(baseNow, 403),
+          expiresAt: addDays(baseNow, 433),
           linkedPassEntitlementId: 'ent_m_2',
           status: 'scheduled',
-          createdAt: addDays(baseNow, 11),
+          createdAt: addDays(baseNow, 12),
         },
       ],
       addDays(baseNow, 12)
     );
-    expect(monthlyPool.extraSeats).toBe(5);
+    expect(monthlyPool.activePass?.entitlementId).toBe('ent_m_only');
+    expect(monthlyPool.extraSeats).toBe(10);
     expect(
-      monthlyPool.entitlements.find((e) => e.entitlementId === 'ent_m_seat_3')?.expiresAt?.getTime()
-    ).toBe(addDays(baseNow, 68).getTime());
+      monthlyPool.entitlements.find((e) => e.entitlementId === 'ent_m_seat_5a')?.expiresAt?.getTime()
+    ).toBe(addDays(baseNow, 433).getTime());
+
+    // When Starter $39 is active in the middle, active Monthly pool pauses (0 extraSeats on Starter)
+    const duringMiddleStarter = recalculateEntitlementsPure(
+      [
+        { ...monthlyFallback, status: 'expired' },
+        {
+          entitlementId: 'ent_m_seat_5a',
+          paymentId: 'pay_m_seat_5a',
+          kind: 'extra_seats',
+          planKey: 'custom',
+          billingCategory: 'monthly',
+          seats: 5,
+          durationDays: 30,
+          startsAt: addDays(baseNow, 8),
+          expiresAt: addDays(baseNow, 38),
+          linkedPassEntitlementId: 'ent_m_only',
+          status: 'active',
+          createdAt: addDays(baseNow, 9),
+        },
+        {
+          entitlementId: 'ent_mid_starter',
+          paymentId: 'pay_mid_starter',
+          kind: 'pass',
+          planKey: 'starter',
+          billingCategory: 'multi_year',
+          seats: 3,
+          durationDays: 365,
+          startsAt: addDays(baseNow, 38),
+          expiresAt: addDays(baseNow, 403),
+          status: 'scheduled',
+          createdAt: addDays(baseNow, 10),
+        },
+        {
+          entitlementId: 'ent_m_2',
+          paymentId: 'pay_m_2',
+          kind: 'pass',
+          planKey: 'custom',
+          billingCategory: 'monthly',
+          seats: 5,
+          durationDays: 30,
+          startsAt: addDays(baseNow, 403),
+          expiresAt: addDays(baseNow, 433),
+          status: 'scheduled',
+          createdAt: addDays(baseNow, 11),
+        },
+        {
+          entitlementId: 'ent_m_seat_5b',
+          paymentId: 'pay_m_seat_5b',
+          kind: 'extra_seats',
+          planKey: 'custom',
+          billingCategory: 'monthly',
+          seats: 5,
+          durationDays: 30,
+          startsAt: addDays(baseNow, 403),
+          expiresAt: addDays(baseNow, 433),
+          linkedPassEntitlementId: 'ent_m_2',
+          status: 'scheduled',
+          createdAt: addDays(baseNow, 12),
+        },
+      ],
+      addDays(baseNow, 100)
+    );
+    expect(duringMiddleStarter.activePass?.entitlementId).toBe('ent_mid_starter');
+    expect(duringMiddleStarter.extraSeats).toBe(0);
+
+    // When Monthly #2 activates at Day 403+, Monthly #2 gets all 10 pooled Monthly extra seats!
+    const whenMonthly2Active = recalculateEntitlementsPure(
+      duringMiddleStarter.entitlements.map((e) => ({
+        ...e,
+        status: e.entitlementId === 'ent_mid_starter' ? 'expired' : e.status,
+      })),
+      addDays(baseNow, 410)
+    );
+    expect(whenMonthly2Active.activePass?.entitlementId).toBe('ent_m_2');
+    expect(whenMonthly2Active.extraSeats).toBe(10);
   });
 
-  it('excludes cancelled and overridden queued packs from active/queued totals and preserves active pass', () => {
+  it('excludes cancelled and overridden queued packs from queue and preserves category-pooled extra seats on remaining live passes', () => {
     const pass1: RawEntitlementInput = {
       entitlementId: 'ent_p1',
       paymentId: 'pay_p1',
@@ -1191,8 +1281,8 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
       status: 'cancelled',
       createdAt: addDays(baseNow, 1),
     };
-    const seat2Linked: RawEntitlementInput = {
-      entitlementId: 'ent_s2_cancel',
+    const seat2Pooled: RawEntitlementInput = {
+      entitlementId: 'ent_s2_pooled',
       paymentId: 'pay_s2',
       kind: 'extra_seats',
       planKey: 'team',
@@ -1220,17 +1310,88 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
     };
 
     const res = recalculateEntitlementsPure(
-      [pass1, pass2Cancelled, seat2Linked, pass3Queued],
+      [pass1, pass2Cancelled, seat2Pooled, pass3Queued],
       addDays(baseNow, 5)
     );
     expect(res.activePass?.entitlementId).toBe('ent_p1');
-    expect(res.extraSeats).toBe(0);
+    expect(res.extraSeats).toBe(16);
     expect(res.baseSeats).toBe(3);
     expect(res.scheduledQueue.map((q) => q.entitlementId)).toEqual(['ent_p3']);
     // Queued pass 3 restitches cleanly behind pass 1 (starts Day 365 -> ends Day 1095)
     expect(res.scheduledQueue[0]?.startsAt.getTime()).toBe(addDays(baseNow, 365).getTime());
     expect(res.scheduledQueue[0]?.expiresAt?.getTime()).toBe(addDays(baseNow, 1095).getTime());
-    expect(res.entitlements.find((e) => e.entitlementId === 'ent_s2_cancel')?.status).toBe('cancelled');
+    expect(res.entitlements.find((e) => e.entitlementId === 'ent_s2_pooled')?.status).toBe('active');
+  });
+
+  it('enforces permanent backward refundSuperseded lock and classifies +30d/+365d/+730d Admin Giveaways by duration', () => {
+    const passA: RawEntitlementInput = {
+      entitlementId: 'ent_pass_a',
+      paymentId: 'pay_pass_a',
+      kind: 'pass',
+      planKey: 'starter',
+      billingCategory: 'multi_year',
+      seats: 3,
+      durationDays: 365,
+      startsAt: baseNow,
+      expiresAt: addDays(baseNow, 365),
+      status: 'active',
+      refundSuperseded: true,
+      refundSupersededAt: addDays(baseNow, 2),
+      createdAt: baseNow,
+    };
+    const passBRefunded: RawEntitlementInput = {
+      entitlementId: 'ent_pass_b',
+      paymentId: 'pay_pass_b',
+      kind: 'pass',
+      planKey: 'team',
+      billingCategory: 'multi_year',
+      seats: 10,
+      durationDays: 730,
+      startsAt: addDays(baseNow, 365),
+      expiresAt: addDays(baseNow, 1095),
+      status: 'refunded',
+      refundedAt: addDays(baseNow, 4),
+      createdAt: addDays(baseNow, 2),
+    };
+
+    // Even after Pass B is refunded and Pass A is the only live pass, Pass A stays permanently un-refundable
+    const afterBRefunded = recalculateEntitlementsPure([passA, passBRefunded], addDays(baseNow, 5));
+    expect(afterBRefunded.activePass?.entitlementId).toBe('ent_pass_a');
+    expect(afterBRefunded.activePass?.refundEligible).toBe(false);
+    expect(afterBRefunded.activePass?.refundSuperseded).toBe(true);
+    expect(afterBRefunded.activePass?.refundBlockedReason).toBe(
+      'Refund unavailable — superseded by newer pass'
+    );
+
+    // Admin Giveaways classify strictly by duration: +30d => monthly (even on team/starter planKey), +365d/+730d => multi_year
+    expect(
+      resolveEntitlementBillingCategory({
+        kind: 'admin_grant',
+        planKey: 'team',
+        durationDays: 30,
+      })
+    ).toBe('monthly');
+    expect(
+      resolveEntitlementBillingCategory({
+        kind: 'admin_grant',
+        planKey: 'starter',
+        durationDays: 30,
+      })
+    ).toBe('monthly');
+    expect(
+      resolveEntitlementBillingCategory({
+        kind: 'admin_grant',
+        planKey: 'custom',
+        durationDays: 365,
+      })
+    ).toBe('multi_year');
+    expect(
+      resolveEntitlementBillingCategory({
+        kind: 'admin_grant',
+        planKey: 'team',
+        durationDays: 730,
+      })
+    ).toBe('multi_year');
   });
 });
 

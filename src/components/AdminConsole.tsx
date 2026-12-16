@@ -37,10 +37,14 @@ import {
   Copy,
   Gift,
   HardDrive,
+  History,
   KeyRound,
+  LayoutDashboard,
   Lock,
   LogOut,
   Megaphone,
+  Menu,
+  MessageSquare,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -108,12 +112,13 @@ import { MasterRevenueSection } from './MasterRevenueSection';
 import { VirtualizedTable } from './VirtualizedTable';
 
 type AdminTab =
-  | 'users'
+  | 'overview'
   | 'accounts'
-  | 'licenses'
+  | 'users'
   | 'feedback'
   | 'announcements'
   | 'activity'
+  | 'licenses'
   | 'team'
   | 'performance';
 type ActivityCategory = 'all' | 'auth' | 'exports' | 'imports' | 'deletions';
@@ -170,6 +175,19 @@ function toDate(val: unknown): Date {
     return (val as { toDate: () => Date }).toDate();
   }
   return new Date();
+}
+
+function formatExactTimestamp(isoOrDate: string | Date): string {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return '—';
+  const day = String(d.getDate()).padStart(2, '0');
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const mon = months[d.getMonth()];
+  const year = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${day} ${mon} ${year}, ${hh}:${mm}:${ss}`;
 }
 
 function getActionDisplay(action: string): {
@@ -344,7 +362,8 @@ export const AdminConsole: React.FC = () => {
   const [twoFactorError, setTwoFactorError] = useState<string | null>(null);
   const [copiedTotpSecret, setCopiedTotpSecret] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<AdminTab>('users');
+  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   // All Users & Plans Control Center state
   const [usersDirectory, setUsersDirectory] = useState<MasterUserDirectoryRow[]>([]);
@@ -1951,454 +1970,629 @@ export const AdminConsole: React.FC = () => {
     );
   }
 
-  return (
-    <div className="min-h-screen w-full overflow-x-clip bg-slate-50 flex flex-col text-slate-900">
-      {/* Crisp Dark Slate Top Navigation Bar */}
-      <header className="sticky top-0 z-30 bg-slate-950 text-white border-b border-slate-800/90 px-4 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-3 shrink-0 shadow-xs">
-        <BrandLogo
-          theme="dark"
-          size="md"
-          wordmarkText="Veylo Master Console"
-          subtitle="Executive Operations"
-          className="shrink-0"
-        />
+  const packBreakdownItems = useMemo(() => {
+    const packCounts = usersSummary?.subscriberPackCounts ?? {
+      monthly30d: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'custom').length,
+      starter: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'starter').length,
+      team: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'team').length,
+      growth: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'growth').length,
+      enterprise: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'enterprise').length,
+      freeGiveaways: usersDirectory.filter((u) => u.workspaceCategoryFlags?.hasFreeGiveaway).length,
+    };
+    return [
+      { id: 'monthly30d', label: '30-Day Pass', value: packCounts.monthly30d, tone: 'text-blue-600' },
+      { id: 'starter', label: 'Starter (1-Yr)', value: packCounts.starter, tone: 'text-slate-900' },
+      { id: 'team', label: 'Small Team (2-Yr)', value: packCounts.team, tone: 'text-slate-900' },
+      { id: 'growth', label: 'Growing Co. (2-Yr)', value: packCounts.growth, tone: 'text-slate-900' },
+      { id: 'enterprise', label: 'Enterprise (2-Yr)', value: packCounts.enterprise, tone: 'text-blue-700' },
+      { id: 'freeGiveaways', label: 'Free Giveaways', value: packCounts.freeGiveaways, tone: 'text-emerald-700' },
+    ];
+  }, [usersSummary, usersDirectory]);
 
-        <nav className="hidden lg:flex items-center gap-1 bg-slate-900/90 border border-slate-800 p-1 rounded-xl">
-          {(
-            [
-              { id: 'users', label: 'Users & Plans', count: filteredDirectoryUsers.length },
-              { id: 'accounts', label: 'Workspaces', count: filteredWorkspaces.length },
-              { id: 'licenses', label: 'Licenses', count: licenses.length },
-              { id: 'feedback', label: 'Feedback', count: unreadFeedbackCount },
-              { id: 'announcements', label: 'Notices', count: kpis.activeNoticesCount },
-              { id: 'activity', label: 'Audit Feed', count: filteredEvents.length },
-              { id: 'team', label: 'Admin Staff', count: platformAdmins.length },
-              { id: 'performance', label: 'Perf', count: perfEntries.length },
-            ] as { id: AdminTab; label: string; count: number }[]
-          ).map((navItem) => {
-            const isActive = activeTab === navItem.id;
-            return (
-              <button
-                key={navItem.id}
-                type="button"
-                onClick={() => setActiveTab(navItem.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isActive
-                    ? 'bg-slate-800 text-white shadow-xs border border-slate-700'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-900 border border-transparent'
-                }`}
-              >
-                <span>{navItem.label}</span>
-                <span
-                  className={`text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-md ${
-                    navItem.id === 'feedback' && navItem.count > 0
-                      ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : isActive
-                        ? 'bg-slate-950 text-blue-300'
-                        : 'bg-slate-800/80 text-slate-400'
+  const primarySidebarItems: Array<{
+    id: AdminTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }> = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'accounts', label: 'Workspaces & Plans', icon: Building2 },
+    {
+      id: 'feedback',
+      label: 'Feedback',
+      icon: MessageSquare,
+      badge: unreadFeedbackCount > 0 ? unreadFeedbackCount : undefined,
+    },
+    { id: 'announcements', label: 'Announcements', icon: Megaphone },
+    { id: 'activity', label: 'Audit Logs', icon: History },
+  ];
+
+  const secondaryToolItems: Array<{
+    id: AdminTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: 'users', label: 'User Accounts', icon: Users },
+    { id: 'licenses', label: 'Licenses', icon: KeyRound },
+    { id: 'team', label: 'Admin Team', icon: UserPlus },
+    { id: 'performance', label: 'Performance', icon: ActivityIcon },
+  ];
+
+  const tabHeaderMeta: Record<AdminTab, { title: string; subtitle: string }> = {
+    overview: {
+      title: 'Executive Overview',
+      subtitle: 'Net revenue health, subscriber packs, and active customer workspaces',
+    },
+    accounts: {
+      title: 'Workspaces & Plans',
+      subtitle: 'Filter by billing category, audit BYOS storage, and inspect full pass queues',
+    },
+    users: {
+      title: 'User Accounts Directory',
+      subtitle: 'Manage Firebase Auth verification, seat allocations, and 1-click giveaways',
+    },
+    feedback: {
+      title: 'Customer Feedback & Bug Bounty',
+      subtitle: 'Triage bug reports and grant verified 30-day rewards',
+    },
+    announcements: {
+      title: 'System Announcements',
+      subtitle: 'Publish live operational banners across customer CRM workspaces',
+    },
+    activity: {
+      title: 'Platform Audit Logs',
+      subtitle: 'Immutable log of auth, workspace, export, and admin lifecycle events',
+    },
+    licenses: {
+      title: 'Company Licenses',
+      subtitle: 'Issue and monitor enterprise seat allocations and license keys',
+    },
+    team: {
+      title: 'Admin Team & 2FA Access',
+      subtitle: 'Restricted Master Console operator directory and legacy invitations',
+    },
+    performance: {
+      title: 'Runtime Performance',
+      subtitle: 'Component mount telemetry, lazy chunk counts, and virtual DOM savings',
+    },
+  };
+
+  const renderSidebarRail = (isMobile: boolean) => (
+    <div className="h-full w-64 bg-white border-r border-slate-200 flex flex-col select-none">
+      <div className="h-16 px-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+        <BrandLogo
+          theme="light"
+          size="md"
+          wordmarkText="Veylo"
+          subtitle="Master Console"
+          className="min-w-0"
+        />
+        {isMobile && (
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            aria-label="Close sidebar"
+            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      <nav className="flex-1 min-h-0 overflow-y-auto px-3 py-4 space-y-5">
+        <div>
+          <p className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Executive
+          </p>
+          <div className="space-y-0.5">
+            {primarySidebarItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`master-nav-${item.id}`}
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    if (isMobile) setMobileNavOpen(false);
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-blue-50 text-blue-600 font-semibold'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
                   }`}
                 >
-                  {navItem.count}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        isActive ? 'text-blue-600' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge !== undefined && (
+                    <span className="px-1.5 py-0.5 rounded-md text-[11px] font-mono tabular-nums font-semibold bg-amber-100 text-amber-800 shrink-0">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
-        <div className="flex items-center gap-2.5 flex-1 lg:flex-initial justify-end min-w-[220px]">
-          <div className="relative flex-1 sm:flex-initial sm:w-64">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={
-                activeTab === 'users'
-                  ? 'Search email, name, UID...'
-                  : activeTab === 'accounts'
-                    ? 'Search workspace, owner...'
+        <div className="pt-4 border-t border-slate-200">
+          <p className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Admin Tools
+          </p>
+          <div className="space-y-0.5">
+            {secondaryToolItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`master-nav-${item.id}`}
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    if (isMobile) setMobileNavOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-blue-50 text-blue-600 font-semibold'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isActive ? 'text-blue-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </nav>
+
+      {/* Master Admin Profile Footer */}
+      <div className="p-3 border-t border-slate-200 bg-slate-50/70 shrink-0 space-y-2">
+        <div className="flex items-center gap-2.5 px-1">
+          <div className="w-8 h-8 rounded-lg bg-blue-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
+            {(authUser?.displayName || authUser?.email || 'MA').slice(0, 2).toUpperCase()}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-slate-900 truncate">
+              {authUser?.displayName || 'Master Admin'}
+            </p>
+            <p className="text-[11px] text-slate-500 truncate font-mono">
+              {authUser?.email || 'Verified 2FA'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={handleSignOut}
+          className="w-full h-8 px-3 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+        >
+          <LogOut className="w-3.5 h-3.5 text-slate-500" />
+          <span>Sign Out</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  const renderWorkspacesTableSection = () => (
+    <div className="space-y-4">
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div
+          data-testid="workspaces-category-filters"
+          className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg"
+        >
+          {(
+            [
+              { id: 'all', label: 'All' },
+              { id: 'monthly', label: 'Monthly (30-Day)' },
+              { id: 'multi_year', label: 'Multi-Year (1–2 Year)' },
+              { id: 'extra_seats', label: 'Extra Seats' },
+              { id: 'free_giveaways', label: 'Free Giveaways' },
+            ] as { id: WorkspaceCategoryFilter; label: string }[]
+          ).map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              data-testid={`workspace-filter-${cat.id}`}
+              onClick={() => setWorkspaceCategoryFilter(cat.id)}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                workspaceCategoryFilter === cat.id
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {cat.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-3">
+          <span className="text-xs font-mono tabular-nums text-slate-500">
+            Showing {filteredWorkspaces.length} of {workspaces.length} workspaces
+          </span>
+          <button
+            type="button"
+            onClick={() => setActiveTab('users')}
+            className="text-xs font-semibold text-blue-600 hover:text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            All User Accounts &rarr;
+          </button>
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <VirtualizedTable
+          items={filteredWorkspaces}
+          getRowKey={(w) => w.id}
+          estimateSize={66}
+          colSpan={6}
+          resetScrollKey={`${workspaceCategoryFilter}:${debouncedQuery}`}
+          dataTestId="admin-workspaces-table"
+          header={
+            <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+              <th className="py-3 px-4">Owner</th>
+              <th className="py-3 px-4">Workspace &amp; Category</th>
+              <th className="py-3 px-4">BYOS Storage</th>
+              <th className="py-3 px-4">Pass Status</th>
+              <th className="py-3 px-4">Last Updated</th>
+              <th className="py-3 px-4 text-right">Audit &amp; Inspect</th>
+            </tr>
+          }
+          emptyState={
+            <>
+              <p className="text-sm font-medium text-slate-900">
+                {loadingWorkspaces ? 'Loading customer workspaces...' : 'No workspaces found'}
+              </p>
+              <p className="text-xs text-slate-500 mt-1">
+                {debouncedQuery || workspaceCategoryFilter !== 'all'
+                  ? 'Try clearing your search or category filter.'
+                  : 'Verified customer workspaces will appear here as users sign up.'}
+              </p>
+              {(debouncedQuery || workspaceCategoryFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setWorkspaceCategoryFilter('all');
+                  }}
+                  className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                >
+                  Clear Filter
+                </button>
+              )}
+            </>
+          }
+          renderRow={(w) => {
+            const storageMeta = getByosBadgeMeta(w.storageProvider, w.storageConnected);
+            const isExpiredByDate =
+              w.licenseExpiresAt ? w.licenseExpiresAt.getTime() < Date.now() : false;
+            const effectiveStatus = w.suspended
+              ? 'suspended'
+              : w.licenseStatus === 'active' && isExpiredByDate
+                ? 'expired'
+                : w.licenseStatus || 'unactivated';
+            const statusMeta = getPassStatusMeta({
+              effectiveStatus,
+              isPlanActive: effectiveStatus === 'active',
+              suspended: w.suspended,
+            });
+            const dirRow = directoryByWorkspaceId.get(w.id);
+            const flags = dirRow?.workspaceCategoryFlags;
+            const categoryTokens: string[] = [];
+            if (flags?.hasMonthlyPass) categoryTokens.push('30-Day');
+            if (flags?.hasMultiYearPass) categoryTokens.push('Multi-Year');
+            if (flags?.hasExtraSeats) categoryTokens.push('Extra Seats');
+            if (flags?.hasFreeGiveaway) categoryTokens.push('Free Giveaway');
+            return (
+              <tr
+                onClick={() => setSelectedWorkspace(w)}
+                className="h-[66px] hover:bg-blue-50/40 cursor-pointer transition-colors"
+              >
+                <td className="py-2.5 px-4">
+                  <p className="font-medium text-slate-900 truncate max-w-[220px]">
+                    {w.ownerName}
+                  </p>
+                  <p className="text-xs text-slate-500 truncate max-w-[220px]">
+                    {w.ownerEmail}
+                  </p>
+                </td>
+                <td className="py-2.5 px-4">
+                  <p className="font-medium text-slate-900 truncate max-w-[220px]">
+                    {w.name}
+                  </p>
+                  <p className="text-xs text-slate-500 truncate max-w-[260px]">
+                    {w.industry} · {w.currency}
+                    {categoryTokens.length > 0 ? ` · ${categoryTokens.join(' · ')}` : ''}
+                  </p>
+                </td>
+                <td className="py-2.5 px-4">
+                  <span
+                    className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border ${storageMeta.badgeClass}`}
+                  >
+                    {storageMeta.isConnected ? (
+                      <HardDrive className="w-3 h-3 shrink-0" />
+                    ) : (
+                      <CloudOff className="w-3 h-3 shrink-0" />
+                    )}
+                    <span>{storageMeta.label}</span>
+                  </span>
+                </td>
+                <td className="py-2.5 px-4">
+                  <span
+                    className={`inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded border ${statusMeta.badgeClass}`}
+                  >
+                    {statusMeta.label}
+                  </span>
+                </td>
+                <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                  {formatExactTimestamp(w.updatedAt)}
+                </td>
+                <td className="py-2.5 px-4 text-right">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg">
+                    <span>Inspect</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </span>
+                </td>
+              </tr>
+            );
+          }}
+        />
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen w-full overflow-x-clip bg-[#F8FAFC] flex text-slate-900">
+      {/* Crisp Light Desktop Left Navigation Rail */}
+      <aside className="hidden lg:block shrink-0 h-screen sticky top-0 self-start">
+        {renderSidebarRail(false)}
+      </aside>
+
+      {/* Responsive Mobile Navigation Drawer */}
+      {mobileNavOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Master Console Navigation"
+          className="fixed inset-0 z-50 lg:hidden flex"
+        >
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs"
+            onClick={() => setMobileNavOpen(false)}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 h-full shadow-2xl">{renderSidebarRail(true)}</div>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation"
+              className="lg:hidden p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[11px] font-medium text-slate-500">
+                <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>2FA Session</span>
+                </span>
+                <span>/</span>
+                <span className="truncate">{tabHeaderMeta[activeTab].title}</span>
+              </div>
+              <h1 className="text-lg font-bold text-slate-900 font-display tracking-tight truncate">
+                {tabHeaderMeta[activeTab].title}
+              </h1>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 flex-1 sm:flex-initial justify-end min-w-[200px]">
+            <div className="relative flex-1 sm:flex-initial sm:w-72">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={
+                  activeTab === 'users'
+                    ? 'Search user email, name, UID...'
                     : activeTab === 'feedback'
                       ? 'Search bug reporter, module...'
-                      : 'Search actor, action, entity...'
-              }
-              className="w-full h-8.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-400 bg-slate-900 border border-slate-700/80 rounded-lg focus:outline-none focus:bg-slate-900 focus:border-blue-400"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={() => void refreshAllConsoleData()}
-            disabled={loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback}
-            title="Refresh directory, workspaces, and alerts"
-            className="h-8.5 px-2.5 text-xs font-medium text-slate-200 bg-slate-900 hover:bg-slate-800 border border-slate-700/80 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${
-                loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback
-                  ? 'animate-spin'
-                  : ''
-              }`}
-            />
-            <span className="hidden sm:inline">Refresh</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleSignOut}
-            className="h-8.5 px-3 text-xs font-medium text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>Sign Out</span>
-          </button>
-        </div>
-      </header>
-
-      <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto p-4 sm:p-6 space-y-5">
-        {/* Executive Page Heading & Mobile Tabs */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div>
-            <div className="inline-flex items-center gap-2 text-xs text-slate-600">
-              <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>2FA Active Session</span>
-              </span>
-              <span className="text-slate-300">/</span>
-              <span className="font-mono text-slate-500">{authUser?.email}</span>
-            </div>
-            <h1 className="text-xl font-bold text-slate-900 font-display tracking-tight mt-0.5">
-              Users, Pass Lifecycle &amp; Workspace Oversight
-            </h1>
-          </div>
-
-          <div className="flex lg:hidden items-center gap-1 p-1 bg-slate-200/70 rounded-lg self-start overflow-x-auto max-w-full">
-            {(
-              [
-                { id: 'users', label: `Users (${filteredDirectoryUsers.length})` },
-                { id: 'accounts', label: `Workspaces (${filteredWorkspaces.length})` },
-                { id: 'licenses', label: `Licenses (${licenses.length})` },
-                { id: 'feedback', label: `Feedback (${unreadFeedbackCount})` },
-                { id: 'announcements', label: `Notices (${kpis.activeNoticesCount})` },
-                { id: 'activity', label: `Audit (${filteredEvents.length})` },
-                { id: 'team', label: `Staff (${platformAdmins.length})` },
-                { id: 'performance', label: 'Perf' },
-              ] as { id: AdminTab; label: string }[]
-            ).map((t) => (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setActiveTab(t.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
-                  activeTab === t.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                {t.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {actionFeedback && (
-          <div
-            data-testid="master-action-feedback"
-            className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 shadow-xs ${
-              actionFeedback.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
-                : 'bg-red-50 border-red-200 text-red-950'
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              {actionFeedback.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
-              )}
-              <span className="font-medium">{actionFeedback.message}</span>
+                      : activeTab === 'activity'
+                        ? 'Search actor, action, target...'
+                        : 'Search workspace, owner, email...'
+                }
+                className="w-full h-9 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+              />
             </div>
             <button
               type="button"
-              onClick={() => setActionFeedback(null)}
-              className="text-xs font-semibold underline cursor-pointer shrink-0"
+              onClick={() => void refreshAllConsoleData()}
+              disabled={loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback}
+              title="Refresh directory, workspaces, and alerts"
+              className="h-9 px-3 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Dismiss
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-blue-600 ${
+                  loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback
+                    ? 'animate-spin'
+                    : ''
+                }`}
+              />
+              <span className="hidden sm:inline">Refresh</span>
             </button>
           </div>
-        )}
+        </header>
 
-        {/* Elevated Executive KPI Cards (Top Semantic Accent Indicator + Domain Icon + 2-Line Subtitle) */}
-        {activeTab === 'users' ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-emerald-600 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">Verified Accounts</p>
-                <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
-                  <CheckCircle2 className="w-4 h-4" />
-                </span>
+        <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto p-4 sm:p-6 space-y-5">
+          {actionFeedback && (
+            <div
+              data-testid="master-action-feedback"
+              className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                actionFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  : 'bg-red-50 border-red-200 text-red-950'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {actionFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-red-700 shrink-0" />
+                )}
+                <span className="font-medium">{actionFeedback.message}</span>
               </div>
-              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingUsers && !usersSummary && usersDirectory.length === 0
-                  ? '—'
-                  : kpis.verifiedTotal}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600 font-medium">
-                {kpis.verifiedTotal} verified total · {kpis.verified7d} in last 7d
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                Total auth directory: {usersSummary?.totalUsers ?? usersDirectory.length} users
-              </p>
+              <button
+                type="button"
+                onClick={() => setActionFeedback(null)}
+                className="text-xs font-semibold underline cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
             </div>
+          )}
 
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-blue-600 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">Active Paid Passes</p>
-                <span className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
-                  <Building2 className="w-4 h-4" />
-                </span>
-              </div>
-              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingUsers && !usersSummary ? '—' : usersSummary?.activePaidWorkspaces ?? 0}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600">
-                Unexpired customer workspaces
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-400 font-mono tabular-nums">
-                {usersSummary?.totalSeatsAllocated ?? 0} total seats allocated
-              </p>
-            </div>
-
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-amber-500 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">Expiring Soon (&le; 7d)</p>
-                <span className="w-8 h-8 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
-                  <Clock className="w-4 h-4" />
-                </span>
-              </div>
-              <p className="mt-2 text-2xl font-bold text-amber-700 font-mono tabular-nums">
-                {loadingUsers && !usersSummary ? '—' : usersSummary?.expiringSoonWorkspaces ?? 0}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600">
-                Passes nearing renewal
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                Use 1-click pass extend below
-              </p>
-            </div>
-
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-slate-900 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">BYOS Cloud Connected</p>
-                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
-                  <Cloud className="w-4 h-4" />
-                </span>
-              </div>
-              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingWorkspaces && usersDirectory.length === 0 ? '—' : kpis.byosConnectedTotal}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600">
-                {kpis.storageBreakdown.notConnected} workspaces Not Connected
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                Excludes Auth / Gmail OAuth logins
-              </p>
-            </div>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-slate-900 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">Customer Workspaces</p>
-                <span className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
-                  <Building2 className="w-4 h-4" />
-                </span>
-              </div>
-              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingWorkspaces ? '—' : kpis.totalWorkspaces}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600">Total provisioned tenants</p>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                {kpis.storageBreakdown.notConnected} on Local Cache only
-              </p>
-            </div>
-
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-blue-600 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">Active (Last 24h)</p>
-                <span className="w-8 h-8 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
-                  <ActivityIcon className="w-4 h-4" />
-                </span>
-              </div>
-              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingWorkspaces ? '—' : kpis.active24h}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600">Workspaces updated today</p>
-              <p className="mt-0.5 text-[11px] text-slate-400">Live Firestore tenant writes</p>
-            </div>
-
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-emerald-600 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">Verified Accounts</p>
-                <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
-                  <CheckCircle2 className="w-4 h-4" />
-                </span>
-              </div>
-              <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono tabular-nums">
-                {loadingUsers && loadingEvents ? '—' : kpis.verifiedTotal}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600 font-medium">
-                {kpis.verifiedTotal} verified total · {kpis.verified7d} in last 7d
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                Across Email, Google &amp; Microsoft
-              </p>
-            </div>
-
-            <div className="bg-white border border-slate-200/90 border-t-2 border-t-indigo-600 rounded-xl p-5 shadow-xs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-semibold text-slate-600">Tracked Events</p>
-                <span className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-700 flex items-center justify-center shrink-0">
-                  <ShieldCheck className="w-4 h-4" />
-                </span>
-              </div>
-              <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
-                {loadingEvents ? '—' : kpis.totalEvents}
-              </p>
-              <p className="mt-1.5 text-xs text-slate-600">Auth &amp; security audit trail</p>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                {kpis.activeNoticesCount} active system notices
-              </p>
-            </div>
-          </div>
-        )}
-
-        {activeTab === 'users' && (
-          <div className="space-y-4">
-            <MasterRevenueSection revenue={revenueAnalytics} loading={loadingUsers} />
-            {(() => {
-              const packCounts = usersSummary?.subscriberPackCounts ?? {
-                monthly30d: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'custom').length,
-                starter: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'starter').length,
-                team: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'team').length,
-                growth: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'growth').length,
-                enterprise: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'enterprise').length,
-                freeGiveaways: usersDirectory.filter((u) => u.workspaceCategoryFlags?.hasFreeGiveaway).length,
-              };
-              const breakdownCards = [
-                { id: 'monthly30d', label: '30-Day Pass', value: packCounts.monthly30d, tone: 'text-blue-700' },
-                { id: 'starter', label: 'Starter (1-Yr)', value: packCounts.starter, tone: 'text-slate-900' },
-                { id: 'team', label: 'Small Team (2-Yr)', value: packCounts.team, tone: 'text-slate-900' },
-                { id: 'growth', label: 'Growing Co. (2-Yr)', value: packCounts.growth, tone: 'text-slate-900' },
-                { id: 'enterprise', label: 'Enterprise (2-Yr)', value: packCounts.enterprise, tone: 'text-indigo-700' },
-                { id: 'freeGiveaways', label: 'Free Giveaways', value: packCounts.freeGiveaways, tone: 'text-emerald-700' },
-              ];
-              return (
-                <section
-                  data-testid="subscribers-by-pack-card"
-                  className="bg-white border border-slate-200/90 rounded-xl p-4 shadow-xs space-y-2.5"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
-                      Subscribers by Pack
-                    </h3>
-                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
-                      Active paid &amp; gifted workspaces
-                    </span>
+          {/* Contextual Secondary Filter Strip for Users or Audit Logs */}
+          {(activeTab === 'users' || activeTab === 'activity') && (
+            <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              {activeTab === 'users' && (
+                <>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="text-xs font-medium text-slate-500">Filter Directory:</span>
+                    <select
+                      aria-label="Filter users by plan"
+                      value={userPlanFilter}
+                      onChange={(e) => setUserPlanFilter(e.target.value)}
+                      className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    >
+                      <option value="all">All Plans</option>
+                      <option value="starter">Starter Pass</option>
+                      <option value="team">Small Team Pass</option>
+                      <option value="growth">Growing Company Pass</option>
+                      <option value="enterprise">Enterprise Pass</option>
+                      <option value="custom">30-Day Pass</option>
+                      <option value="unactivated">Unactivated</option>
+                    </select>
+                    <select
+                      aria-label="Filter users by status or expiry"
+                      value={userStatusFilter}
+                      onChange={(e) => setUserStatusFilter(e.target.value as UserStatusFilter)}
+                      className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="active">Active Pass</option>
+                      <option value="expiring_7d">Expiring &le; 7d</option>
+                      <option value="expiring_30d">Expiring &le; 30d</option>
+                      <option value="expired">Unactivated / Expired</option>
+                      <option value="suspended">Suspended / Revoked</option>
+                      <option value="refunded">Refunded</option>
+                      <option value="auth_disabled">Auth Disabled</option>
+                    </select>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-                    {breakdownCards.map((card) => (
-                      <div
-                        key={card.id}
-                        data-testid={`pack-count-${card.id}`}
-                        className="px-3 py-2.5 bg-slate-50/80 border border-slate-200/80 rounded-lg"
+                  <span className="text-xs font-mono tabular-nums text-slate-500">
+                    Showing {filteredDirectoryUsers.length} of {usersDirectory.length} accounts
+                  </span>
+                </>
+              )}
+
+              {activeTab === 'activity' && (
+                <div className="flex flex-wrap items-center justify-between gap-3 w-full">
+                  <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                    {(
+                      [
+                        { id: 'all', label: 'All Events' },
+                        { id: 'auth', label: 'Accounts & Auth' },
+                        { id: 'exports', label: 'Exports & Backups' },
+                        { id: 'imports', label: 'Imports & Merges' },
+                        { id: 'deletions', label: 'Deletions' },
+                      ] as { id: ActivityCategory; label: string }[]
+                    ).map((cat) => (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setCategoryFilter(cat.id)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          categoryFilter === cat.id
+                            ? 'bg-blue-600 text-white shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
                       >
-                        <p className="text-[11px] font-medium text-slate-500 truncate">{card.label}</p>
-                        <p className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${card.tone}`}>
-                          {loadingUsers && !usersSummary ? '—' : card.value}
-                        </p>
-                      </div>
+                        {cat.label}
+                      </button>
                     ))}
                   </div>
-                </section>
-              );
-            })()}
-          </div>
-        )}
-
-        {/* Contextual Secondary Filter Strip (when needed) */}
-        {(activeTab === 'users' || activeTab === 'activity') && (
-          <div className="bg-white border border-slate-200/90 rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
-            {activeTab === 'users' && (
-              <>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="text-xs font-medium text-slate-500">Filter Directory:</span>
-                  <select
-                    aria-label="Filter users by plan"
-                    value={userPlanFilter}
-                    onChange={(e) => setUserPlanFilter(e.target.value)}
-                    className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                  >
-                    <option value="all">All Plans</option>
-                    <option value="starter">Starter Pass</option>
-                    <option value="team">Small Team Pass</option>
-                    <option value="growth">Growing Company Pass</option>
-                    <option value="enterprise">Enterprise Pass</option>
-                    <option value="custom">30-Day Pass</option>
-                    <option value="unactivated">Unactivated</option>
-                  </select>
-                  <select
-                    aria-label="Filter users by status or expiry"
-                    value={userStatusFilter}
-                    onChange={(e) => setUserStatusFilter(e.target.value as UserStatusFilter)}
-                    className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                  >
-                    <option value="all">All Statuses</option>
-                    <option value="active">Active Pass</option>
-                    <option value="expiring_7d">Expiring &le; 7d</option>
-                    <option value="expiring_30d">Expiring &le; 30d</option>
-                    <option value="expired">Unactivated / Expired</option>
-                    <option value="suspended">Suspended / Revoked</option>
-                    <option value="refunded">Refunded</option>
-                    <option value="auth_disabled">Auth Disabled</option>
-                  </select>
+                  <span className="text-xs font-mono tabular-nums text-slate-500">
+                    {filteredEvents.length} events
+                  </span>
                 </div>
-                <span className="text-xs font-mono tabular-nums text-slate-500">
-                  Showing {filteredDirectoryUsers.length} of {usersDirectory.length} accounts
-                </span>
-              </>
-            )}
+              )}
+            </div>
+          )}
 
-            {activeTab === 'activity' && (
-              <div className="flex flex-wrap items-center justify-between gap-3 w-full">
-                <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                  {(
-                    [
-                      { id: 'all', label: 'All Events' },
-                      { id: 'auth', label: 'Accounts & Auth' },
-                      { id: 'exports', label: 'Exports & Backups' },
-                      { id: 'imports', label: 'Imports & Merges' },
-                      { id: 'deletions', label: 'Deletions' },
-                    ] as { id: ActivityCategory; label: string }[]
-                  ).map((cat) => (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => setCategoryFilter(cat.id)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        categoryFilter === cat.id
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
+          {/* Active View Content */}
+          {activeTab === 'overview' ? (
+            <div className="space-y-5">
+              {/* Top Hero Analytics Row (2-Column Split: Bar Chart Left + 2x2 KPIs Right) */}
+              <MasterRevenueSection
+                revenue={revenueAnalytics}
+                loading={loadingUsers}
+                activePaidWorkspaces={usersSummary?.activePaidWorkspaces ?? 0}
+                totalSeatsAllocated={usersSummary?.totalSeatsAllocated ?? 0}
+                verifiedTotal={kpis.verifiedTotal}
+                verified7d={kpis.verified7d}
+                byosConnectedTotal={kpis.byosConnectedTotal}
+                totalUsers={usersSummary?.totalUsers ?? usersDirectory.length}
+              />
+
+              {/* Subscribers by Pack Strip */}
+              <section
+                data-testid="subscribers-by-pack-card"
+                className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                    Subscribers by Pack
+                  </h2>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                    Active &amp; queued customer workspaces
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                  {packBreakdownItems.map((card) => (
+                    <div
+                      key={card.id}
+                      data-testid={`pack-count-${card.id}`}
+                      className="px-3.5 py-2.5 bg-slate-50 border border-slate-200/80 rounded-lg"
                     >
-                      {cat.label}
-                    </button>
+                      <p className="text-[11px] font-medium text-slate-500 truncate">{card.label}</p>
+                      <p className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${card.tone}`}>
+                        {loadingUsers && !usersSummary ? '—' : card.value}
+                      </p>
+                    </div>
                   ))}
                 </div>
-                <span className="text-xs font-mono tabular-nums text-slate-500">
-                  {filteredEvents.length} events
-                </span>
-              </div>
-            )}
-          </div>
-        )}
+              </section>
 
-        {/* Active View Content */}
-        {activeTab === 'users' ? (
+              {/* Searchable & Filterable Workspaces Table */}
+              {renderWorkspacesTableSection()}
+            </div>
+          ) : activeTab === 'users' ? (
           <div className="space-y-4">
             {usersError && (
               <div className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800 flex items-center justify-between gap-3">
@@ -2572,7 +2766,7 @@ export const AdminConsole: React.FC = () => {
           </div>
         ) : activeTab === 'accounts' ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-white border border-slate-200/90 rounded-xl p-4 shadow-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-white border border-slate-200 rounded-xl p-4">
               <div className="sm:border-r border-slate-100 sm:pr-3">
                 <p className="text-[11px] font-medium text-slate-500">Not Connected</p>
                 <p className="text-lg font-mono tabular-nums font-bold text-slate-700 mt-0.5">
@@ -2604,157 +2798,7 @@ export const AdminConsole: React.FC = () => {
                 </p>
               </div>
             </div>
-            <div className="bg-white border border-slate-200/90 rounded-xl px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
-              <div
-                data-testid="workspaces-category-filters"
-                className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg"
-              >
-                {(
-                  [
-                    { id: 'all', label: 'All' },
-                    { id: 'monthly', label: 'Monthly (30-Day)' },
-                    { id: 'multi_year', label: 'Multi-Year (1–2 Year)' },
-                    { id: 'extra_seats', label: 'Extra Seats' },
-                    { id: 'free_giveaways', label: 'Free Giveaways' },
-                  ] as { id: WorkspaceCategoryFilter; label: string }[]
-                ).map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    data-testid={`workspace-filter-${cat.id}`}
-                    onClick={() => setWorkspaceCategoryFilter(cat.id)}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      workspaceCategoryFilter === cat.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
-              <span className="text-xs font-mono tabular-nums text-slate-500">
-                Showing {filteredWorkspaces.length} of {workspaces.length} workspaces
-              </span>
-            </div>
-            <div className="bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-xs">
-              <VirtualizedTable
-                items={filteredWorkspaces}
-                getRowKey={(w) => w.id}
-                estimateSize={66}
-                colSpan={6}
-                resetScrollKey={`${workspaceCategoryFilter}:${debouncedQuery}`}
-                dataTestId="admin-workspaces-table"
-                header={
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wide font-semibold text-slate-500">
-                    <th className="py-3 px-4">Owner</th>
-                    <th className="py-3 px-4">Workspace &amp; Industry</th>
-                    <th className="py-3 px-4">BYOS Storage</th>
-                    <th className="py-3 px-4">Pass Status</th>
-                    <th className="py-3 px-4">Last Updated</th>
-                    <th className="py-3 px-4 text-right">Audit &amp; Inspect</th>
-                  </tr>
-                }
-                emptyState={
-                  <>
-                    <p className="text-sm font-medium text-slate-900">
-                      {loadingWorkspaces ? 'Loading customer workspaces...' : 'No workspaces found'}
-                    </p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      {debouncedQuery || workspaceCategoryFilter !== 'all'
-                        ? 'Try clearing your search or category filter.'
-                        : 'Verified customer workspaces will appear here as users sign up.'}
-                    </p>
-                    {(debouncedQuery || workspaceCategoryFilter !== 'all') && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSearchQuery('');
-                          setWorkspaceCategoryFilter('all');
-                        }}
-                        className="mt-3 px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
-                      >
-                        Clear Filter
-                      </button>
-                    )}
-                  </>
-                }
-                renderRow={(w) => {
-                  const storageMeta = getByosBadgeMeta(w.storageProvider, w.storageConnected);
-                  const isExpiredByDate =
-                    w.licenseExpiresAt ? w.licenseExpiresAt.getTime() < Date.now() : false;
-                  const effectiveStatus = w.suspended
-                    ? 'suspended'
-                    : w.licenseStatus === 'active' && isExpiredByDate
-                      ? 'expired'
-                      : w.licenseStatus || 'unactivated';
-                  const statusMeta = getPassStatusMeta({
-                    effectiveStatus,
-                    isPlanActive: effectiveStatus === 'active',
-                    suspended: w.suspended,
-                  });
-                  const dirRow = directoryByWorkspaceId.get(w.id);
-                  const flags = dirRow?.workspaceCategoryFlags;
-                  const categoryTokens: string[] = [];
-                  if (flags?.hasMonthlyPass) categoryTokens.push('30-Day');
-                  if (flags?.hasMultiYearPass) categoryTokens.push('Multi-Year');
-                  if (flags?.hasExtraSeats) categoryTokens.push('Extra Seats');
-                  if (flags?.hasFreeGiveaway) categoryTokens.push('Free Giveaway');
-                  return (
-                    <tr
-                      onClick={() => setSelectedWorkspace(w)}
-                      className="h-[66px] hover:bg-slate-50/90 cursor-pointer"
-                    >
-                      <td className="py-2.5 px-4">
-                        <p className="font-medium text-slate-900 truncate max-w-[220px]">
-                          {w.ownerName}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate max-w-[220px]">
-                          {w.ownerEmail}
-                        </p>
-                      </td>
-                      <td className="py-2.5 px-4">
-                        <p className="font-medium text-slate-900 truncate max-w-[220px]">
-                          {w.name}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate max-w-[260px]">
-                          {w.industry} · {w.currency}
-                          {categoryTokens.length > 0 ? ` · ${categoryTokens.join(' · ')}` : ''}
-                        </p>
-                      </td>
-                      <td className="py-2.5 px-4">
-                        <span
-                          className={`inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border ${storageMeta.badgeClass}`}
-                        >
-                          {storageMeta.isConnected ? (
-                            <HardDrive className="w-3 h-3 shrink-0" />
-                          ) : (
-                            <CloudOff className="w-3 h-3 shrink-0" />
-                          )}
-                          <span>{storageMeta.label}</span>
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-4">
-                        <span
-                          className={`inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded border ${statusMeta.badgeClass}`}
-                        >
-                          {statusMeta.label}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
-                        {w.updatedAt.toLocaleString()}
-                      </td>
-                      <td className="py-2.5 px-4 text-right">
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg">
-                          <span>Inspect</span>
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                }}
-              />
-            </div>
+            {renderWorkspacesTableSection()}
           </div>
         ) : activeTab === 'licenses' ? (
           <div className="space-y-4">
@@ -3443,10 +3487,11 @@ export const AdminConsole: React.FC = () => {
           </div>
         )}
 
-        <p className="text-xs text-slate-500">
-          Master Admin operations execute strictly on the isolated Master Admin host with TOTP 2FA session validation, atomic Firestore plan updates, and immutable <code className="font-mono">master_audit_logs</code>.
-        </p>
-      </main>
+          <p className="text-xs text-slate-500">
+            Master Admin operations execute strictly on the isolated Master Admin host with TOTP 2FA session validation, atomic Firestore plan updates, and immutable <code className="font-mono">master_audit_logs</code>.
+          </p>
+        </main>
+      </div>
 
       {/* Manage User & Plan Lifecycle Slide-Over Drawer */}
       {managingUser && (
@@ -4140,11 +4185,43 @@ export const AdminConsole: React.FC = () => {
                   );
                 if (!matchedOwner) return null;
                 const lines = matchedOwner.entitlementLines ?? [];
-                const activeLines = lines.filter((line) => line.status === 'active');
-                const queuedLines = lines.filter((line) => line.status === 'scheduled');
-                const historical = lines.filter(
+                // Consume server-separated subscriptionPasses & extraSeatAddons directly
+                const passLines =
+                  matchedOwner.subscriptionPasses ??
+                  lines.filter((line) => line.kind === 'pass' || line.kind === 'admin_grant');
+                const seatLines =
+                  matchedOwner.extraSeatAddons ??
+                  lines.filter((line) => line.kind === 'extra_seats');
+
+                const activePasses = passLines.filter((line) => line.status === 'active');
+                const queuedPasses = passLines.filter((line) => line.status === 'scheduled');
+                const historicalPasses = passLines.filter(
                   (line) => line.status !== 'active' && line.status !== 'scheduled'
                 );
+
+                const activePassesCount =
+                  typeof matchedOwner.activePassesCount === 'number'
+                    ? matchedOwner.activePassesCount
+                    : activePasses.length;
+                const queuedPassesCount =
+                  typeof matchedOwner.queuedPassesCount === 'number'
+                    ? matchedOwner.queuedPassesCount
+                    : queuedPasses.length;
+                const activeExtraSeatsCount =
+                  typeof matchedOwner.activeExtraSeatsCount === 'number'
+                    ? matchedOwner.activeExtraSeatsCount
+                    : seatLines
+                        .filter((line) => line.status === 'active' || line.status === 'scheduled')
+                        .reduce((sum, l) => sum + Math.max(0, l.seats), 0);
+
+                const liveSeats = seatLines.filter(
+                  (line) => line.status === 'active' || line.status === 'scheduled'
+                );
+                const expiredSeats = seatLines.filter(
+                  (line) => line.status !== 'active' && line.status !== 'scheduled'
+                );
+                const lifecycleTimeline = matchedOwner.lifecycleTimeline ?? [];
+
                 const renderEntitlementRow = (
                   line: (typeof lines)[number],
                   allowCancelPack: boolean
@@ -4213,23 +4290,85 @@ export const AdminConsole: React.FC = () => {
                       </div>
                       <p className="text-[11px] font-mono tabular-nums text-slate-600">
                         {line.billingCategory === 'monthly' ? 'Monthly (30-Day)' : 'Multi-Year'} ·{' '}
-                        {originLabel} · {line.seats} {line.seats === 1 ? 'seat' : 'seats'} ·{' '}
-                        {line.durationDays}d · {amountLabel}
+                        {originLabel} · {line.seats} {line.seats === 1 ? 'seat' : 'seats'}
+                        {line.kind !== 'extra_seats' ? ` · ${line.durationDays}d` : ''} · {amountLabel}
                       </p>
                       <p className="text-[11px] font-mono tabular-nums text-slate-500">
-                        Window: {startLabel} &rarr; {endLabel}
+                        {line.kind === 'extra_seats' ? 'Pool Expiry: ' : 'Window: '}
+                        {startLabel} &rarr; {endLabel}
                         {line.reason ? ` · ${line.reason}` : ''}
                       </p>
                     </div>
                   );
                 };
 
+                const giftPackPresets: Array<{
+                  id: string;
+                  title: string;
+                  subtitle: string;
+                  tier: 'custom' | 'starter' | 'team' | 'growth' | 'enterprise';
+                  baseSeats: number;
+                  durationDays: number;
+                  confirmLabel: string;
+                }> = [
+                  {
+                    id: 'custom',
+                    title: '30-Day Pass',
+                    subtitle: '+30d · 5 seats',
+                    tier: 'custom',
+                    baseSeats: 5,
+                    durationDays: 30,
+                    confirmLabel: '30-Day Pass (+30 Days · 5 seats)',
+                  },
+                  {
+                    id: 'starter',
+                    title: '1-Year Starter',
+                    subtitle: '+365d · 3 seats',
+                    tier: 'starter',
+                    baseSeats: 3,
+                    durationDays: 365,
+                    confirmLabel: '1-Year Starter (+365 Days · 3 seats)',
+                  },
+                  {
+                    id: 'team',
+                    title: '2-Year Small Team',
+                    subtitle: '+730d · 10 seats',
+                    tier: 'team',
+                    baseSeats: 10,
+                    durationDays: 730,
+                    confirmLabel: '2-Year Small Team (+730 Days · 10 seats)',
+                  },
+                  {
+                    id: 'growth',
+                    title: '2-Year Growing Co.',
+                    subtitle: '+730d · 30 seats',
+                    tier: 'growth',
+                    baseSeats: 30,
+                    durationDays: 730,
+                    confirmLabel: '2-Year Growing Company (+730 Days · 30 seats)',
+                  },
+                  {
+                    id: 'enterprise',
+                    title: '2-Year Enterprise',
+                    subtitle: '+730d · 100 seats',
+                    tier: 'enterprise',
+                    baseSeats: 100,
+                    durationDays: 730,
+                    confirmLabel: '2-Year Enterprise (+730 Days · 100 seats)',
+                  },
+                ];
+
                 return (
-                  <div className="space-y-4">
-                    <div className="p-3.5 bg-blue-50/50 border border-blue-200 rounded-xl space-y-2.5">
+                  <div className="space-y-5">
+                    {/* All-5-Pack 1-Click Gift Buttons */}
+                    <div
+                      data-testid="inspector-gift-packs"
+                      className="p-3.5 bg-blue-50/50 border border-blue-200 rounded-xl space-y-2.5"
+                    >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-slate-900">
-                          Quick Pass Actions for {matchedOwner.email || matchedOwner.displayName}
+                        <span className="text-xs font-semibold text-slate-900 inline-flex items-center gap-1.5">
+                          <Gift className="w-3.5 h-3.5 text-blue-600" />
+                          <span>1-Click Free Giveaway Grants</span>
                         </span>
                         <button
                           type="button"
@@ -4237,99 +4376,89 @@ export const AdminConsole: React.FC = () => {
                             setSelectedWorkspace(null);
                             openManagingUser(matchedOwner);
                           }}
-                          className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                          className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
                         >
                           Open Full Plan Drawer
                         </button>
                       </div>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openPlanConfirmation({
-                              user: matchedOwner,
-                              action: 'grant_plan',
-                              label: '30-Day Pass (+30 Days · 5 seats)',
-                              payload: {
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {giftPackPresets.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            data-testid={`inspector-gift-pack-${preset.id}`}
+                            onClick={() =>
+                              openPlanConfirmation({
+                                user: matchedOwner,
                                 action: 'grant_plan',
-                                tier: 'custom',
-                                baseSeats: 5,
-                                extraSeats: 0,
-                                durationDays: 30,
-                              },
-                            })
-                          }
-                          className="px-3 py-1.5 text-xs font-semibold text-blue-900 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg cursor-pointer"
-                        >
-                          +30-Day Pass
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openPlanConfirmation({
-                              user: matchedOwner,
-                              action: 'grant_plan',
-                              label: '1-Year Starter (+365 Days · 3 seats)',
-                              payload: {
-                                action: 'grant_plan',
-                                tier: 'starter',
-                                baseSeats: 3,
-                                extraSeats: 0,
-                                durationDays: 365,
-                              },
-                            })
-                          }
-                          className="px-3 py-1.5 text-xs font-semibold text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
-                        >
-                          +1-Year Starter
-                        </button>
+                                label: preset.confirmLabel,
+                                payload: {
+                                  action: 'grant_plan',
+                                  tier: preset.tier,
+                                  baseSeats: preset.baseSeats,
+                                  extraSeats: 0,
+                                  durationDays: preset.durationDays,
+                                },
+                              })
+                            }
+                            className="p-2 text-left bg-white hover:bg-blue-50 border border-slate-200 hover:border-blue-300 rounded-lg cursor-pointer transition-colors"
+                          >
+                            <p className="text-xs font-semibold text-slate-900 truncate">
+                              {preset.title}
+                            </p>
+                            <p className="text-[11px] font-mono tabular-nums text-blue-700 mt-0.5">
+                              {preset.subtitle}
+                            </p>
+                          </button>
+                        ))}
                       </div>
                     </div>
 
+                    {/* 1. Subscription Passes (Active · Queued · Historical) */}
                     <div
-                      data-testid="inspector-entitlements-breakdown"
+                      data-testid="inspector-subscription-passes"
                       className="space-y-3 border-t border-slate-200 pt-4"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-xs font-semibold text-slate-900">
-                          Passes &amp; Entitlements Breakdown ({activeLines.length} active ·{' '}
-                          {queuedLines.length} queued)
+                          Subscription Passes ({activePassesCount} active · {queuedPassesCount}{' '}
+                          queued)
                         </h3>
                         <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                          {lines.length} total
+                          {passLines.length} total
                         </span>
                       </div>
 
-                      {activeLines.length === 0 && queuedLines.length === 0 ? (
+                      {activePasses.length === 0 && queuedPasses.length === 0 ? (
                         <p className="text-xs text-slate-500">
-                          No active or queued passes/extra-seat entitlements on this workspace.
+                          No active or queued subscription passes on this workspace.
                         </p>
                       ) : (
                         <div className="space-y-3">
-                          {activeLines.length > 0 && (
+                          {activePasses.length > 0 && (
                             <div className="space-y-1.5">
                               <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700">
-                                Active ({activeLines.length})
+                                Active ({activePasses.length})
                               </p>
                               <div className="border border-emerald-200/80 bg-emerald-50/15 rounded-lg divide-y divide-slate-100">
-                                {activeLines.map((line) => renderEntitlementRow(line, false))}
+                                {activePasses.map((line) => renderEntitlementRow(line, false))}
                               </div>
                             </div>
                           )}
-                          {queuedLines.length > 0 && (
+                          {queuedPasses.length > 0 && (
                             <div className="space-y-1.5">
                               <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-700">
-                                Queued ({queuedLines.length})
+                                Queued ({queuedPasses.length})
                               </p>
                               <div className="border border-blue-200/80 rounded-lg divide-y divide-slate-100">
-                                {queuedLines.map((line) => renderEntitlementRow(line, true))}
+                                {queuedPasses.map((line) => renderEntitlementRow(line, true))}
                               </div>
                             </div>
                           )}
                         </div>
                       )}
 
-                      {historical.length > 0 && (
+                      {historicalPasses.length > 0 && (
                         <div className="border border-slate-200 rounded-lg overflow-hidden">
                           <button
                             type="button"
@@ -4338,7 +4467,7 @@ export const AdminConsole: React.FC = () => {
                             className="w-full px-3 py-2 bg-slate-50 hover:bg-slate-100 text-left text-xs font-medium text-slate-700 flex items-center justify-between gap-2 cursor-pointer"
                           >
                             <span>
-                              Historical Entitlements ({historical.length} overridden / cancelled /
+                              Historical Passes ({historicalPasses.length} overridden / cancelled /
                               expired / refunded)
                             </span>
                             <ChevronRight
@@ -4352,9 +4481,128 @@ export const AdminConsole: React.FC = () => {
                               data-testid="inspector-historical-entitlements-list"
                               className="divide-y divide-slate-100 border-t border-slate-200 bg-white"
                             >
-                              {historical.map((line) => renderEntitlementRow(line, false))}
+                              {historicalPasses.map((line) => renderEntitlementRow(line, false))}
                             </div>
                           )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 2. Extra Seat Add-Ons (Monthly & Multi-Year) */}
+                    <div
+                      data-testid="inspector-extra-seats"
+                      className="space-y-3 border-t border-slate-200 pt-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-slate-900">
+                          Extra Seat Add-Ons (Monthly &amp; Multi-Year)
+                        </h3>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                          {activeExtraSeatsCount} active seats · {liveSeats.length} active/pooled ·{' '}
+                          {expiredSeats.length} expired
+                        </span>
+                      </div>
+
+                      {seatLines.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No Monthly or Multi-Year extra-seat add-ons purchased on this workspace.
+                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          {liveSeats.length > 0 && (
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700">
+                                Active &amp; Pooled ({liveSeats.length})
+                              </p>
+                              <div className="border border-emerald-200/80 bg-emerald-50/10 rounded-lg divide-y divide-slate-100">
+                                {liveSeats.map((line) => renderEntitlementRow(line, false))}
+                              </div>
+                            </div>
+                          )}
+                          {expiredSeats.length > 0 && (
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                                Expired / Closed Extra Seats ({expiredSeats.length})
+                              </p>
+                              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 bg-slate-50/40">
+                                {expiredSeats.map((line) => renderEntitlementRow(line, false))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 3. Complete Chronological Activity & Billing Timeline */}
+                    <div
+                      data-testid="inspector-lifecycle-timeline"
+                      className="space-y-3 border-t border-slate-200 pt-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-slate-900">
+                          Complete Activity &amp; Billing Timeline ({lifecycleTimeline.length})
+                        </h3>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                          Chronological Ledger
+                        </span>
+                      </div>
+
+                      {lifecycleTimeline.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No purchase, giveaway, override, cancellation, or refund events recorded yet.
+                        </p>
+                      ) : (
+                        <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 bg-white">
+                          {lifecycleTimeline.map((entry) => {
+                            const statusTone =
+                              entry.eventType === 'pass_refunded' ||
+                              entry.eventType === 'pass_cancelled'
+                                ? 'text-rose-700'
+                                : entry.eventType === 'giveaway_granted'
+                                  ? 'text-blue-700'
+                                  : entry.eventType === 'plan_overridden' ||
+                                      entry.eventType === 'pass_expired'
+                                    ? 'text-slate-600'
+                                    : 'text-emerald-700';
+                            const formattedAmount =
+                              entry.amountCents < 0
+                                ? `-$${(Math.abs(entry.amountCents) / 100).toFixed(2)}`
+                                : `$${(entry.amountCents / 100).toFixed(2)}`;
+                            return (
+                              <div
+                                key={entry.id}
+                                data-testid={`timeline-event-${entry.id}`}
+                                className="p-3 text-xs space-y-1"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="font-semibold text-slate-900 truncate">
+                                      {entry.title}
+                                    </span>
+                                    <span className={`font-semibold text-[11px] ${statusTone}`}>
+                                      {entry.status}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`font-mono tabular-nums font-semibold ${
+                                      entry.amountCents < 0 ? 'text-rose-700' : 'text-slate-900'
+                                    }`}
+                                  >
+                                    {formattedAmount}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500">
+                                  <span>{formatExactTimestamp(entry.timestampIso)}</span>
+                                  <span className="truncate max-w-[220px]">
+                                    ID: {entry.referenceId}
+                                  </span>
+                                </div>
+                                {entry.detail && (
+                                  <p className="text-[11px] text-slate-600">{entry.detail}</p>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -4379,7 +4627,7 @@ export const AdminConsole: React.FC = () => {
                           <div className="flex items-center justify-between gap-2">
                             <span className={display.toneClass}>{display.label}</span>
                             <span className="font-mono tabular-nums text-slate-400">
-                              {ev.createdAt.toLocaleString()}
+                              {formatExactTimestamp(ev.createdAt)}
                             </span>
                           </div>
                           <p className="text-slate-700 truncate">{ev.entityName}</p>

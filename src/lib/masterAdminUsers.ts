@@ -66,6 +66,26 @@ export interface MasterWorkspaceEntitlementLine {
   createdAt: string;
 }
 
+export type MasterLifecycleEventType =
+  | 'pass_purchased'
+  | 'extra_seats_purchased'
+  | 'giveaway_granted'
+  | 'plan_overridden'
+  | 'pass_cancelled'
+  | 'pass_expired'
+  | 'pass_refunded';
+
+export interface MasterWorkspaceLifecycleEvent {
+  id: string;
+  timestampIso: string;
+  eventType: MasterLifecycleEventType;
+  title: string;
+  amountCents: number;
+  status: string;
+  referenceId: string;
+  detail: string;
+}
+
 export interface MasterUserDirectoryRow {
   uid: string;
   email: string;
@@ -98,6 +118,12 @@ export interface MasterUserDirectoryRow {
   storageConnected: boolean;
   workspaceCategoryFlags?: MasterWorkspaceCategoryFlags;
   entitlementLines?: MasterWorkspaceEntitlementLine[];
+  subscriptionPasses?: MasterWorkspaceEntitlementLine[];
+  extraSeatAddons?: MasterWorkspaceEntitlementLine[];
+  activePassesCount?: number;
+  queuedPassesCount?: number;
+  activeExtraSeatsCount?: number;
+  lifecycleTimeline?: MasterWorkspaceLifecycleEvent[];
 }
 
 export interface MasterDirectorySummary {
@@ -266,15 +292,19 @@ export function computeMasterDirectorySummary(
       if (row.daysRemaining !== null && row.daysRemaining <= 7) {
         expiringSoonWorkspaces += 1;
       }
-      if (row.planId === 'custom') subscriberPackCounts.monthly30d += 1;
+      const passList =
+        row.subscriptionPasses ??
+        row.entitlementLines?.filter((l) => l.kind === 'pass' || l.kind === 'admin_grant') ??
+        [];
+      const activePassLine = passList.find((l) => l.status === 'active');
+      if (activePassLine?.kind === 'admin_grant' && activePassLine.billingCategory === 'monthly') {
+        subscriberPackCounts.monthly30d += 1;
+      } else if (row.planId === 'custom') subscriberPackCounts.monthly30d += 1;
       else if (row.planId === 'starter') subscriberPackCounts.starter += 1;
       else if (row.planId === 'team') subscriberPackCounts.team += 1;
       else if (row.planId === 'growth') subscriberPackCounts.growth += 1;
       else if (row.planId === 'enterprise') subscriberPackCounts.enterprise += 1;
 
-      const activePassLine = row.entitlementLines?.find(
-        (l) => l.status === 'active' && (l.kind === 'pass' || l.kind === 'admin_grant')
-      );
       const isActiveGiveaway = activePassLine
         ? activePassLine.kind === 'admin_grant' ||
           activePassLine.origin === 'giveaway' ||
@@ -331,6 +361,12 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
 }): {
   categoryFlags: MasterWorkspaceCategoryFlags;
   entitlementLines: MasterWorkspaceEntitlementLine[];
+  subscriptionPasses: MasterWorkspaceEntitlementLine[];
+  extraSeatAddons: MasterWorkspaceEntitlementLine[];
+  activePassesCount: number;
+  queuedPassesCount: number;
+  activeExtraSeatsCount: number;
+  lifecycleTimeline: MasterWorkspaceLifecycleEvent[];
 } {
   const now = params.now ?? new Date();
   const payments = params.payments ?? [];
@@ -355,6 +391,11 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
 
   const recalc = effectiveRaw.length > 0 ? recalculateEntitlementsPure(effectiveRaw, now) : null;
   const lines: MasterWorkspaceEntitlementLine[] = [];
+  const rawEntById = new Map<string, RawEntitlementInput>();
+  for (const raw of effectiveRaw) {
+    const id = typeof raw.entitlementId === 'string' && raw.entitlementId ? raw.entitlementId : raw.id;
+    if (id) rawEntById.set(id, raw);
+  }
 
   if (recalc) {
     for (const ent of recalc.entitlements) {
@@ -425,6 +466,16 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
     return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
   });
 
+  const subscriptionPasses = lines.filter(
+    (line) => line.kind === 'pass' || line.kind === 'admin_grant'
+  );
+  const extraSeatAddons = lines.filter((line) => line.kind === 'extra_seats');
+  const activePassesCount = subscriptionPasses.filter((line) => line.status === 'active').length;
+  const queuedPassesCount = subscriptionPasses.filter((line) => line.status === 'scheduled').length;
+  const activeExtraSeatsCount = extraSeatAddons
+    .filter((line) => line.status === 'active' || line.status === 'scheduled')
+    .reduce((sum, line) => sum + Math.max(0, Number(line.seats) || 0), 0);
+
   let hasMonthlyPass = false;
   let hasMultiYearPass = false;
   let hasExtraSeats = false;
@@ -456,6 +507,7 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
       const days = Number(pd.daysGranted) || 0;
       const cat = resolveEntitlementBillingCategory({
         billingCategory: pd.billingCategory,
+        kind: 'admin_grant',
         planKey: tier,
         durationDays: days,
       });
@@ -466,6 +518,271 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
     }
   }
 
+  // Build unified chronological Activity & Billing Timeline across payments & entitlement transitions
+  const lifecycleTimeline: MasterWorkspaceLifecycleEvent[] = [];
+  const coveredPurchaseRefIds = new Set<string>();
+  const coveredOverrideEntIds = new Set<string>();
+  const coveredRefundRefIds = new Set<string>();
+
+  for (const p of payments) {
+    const pd = p.data;
+    const pStatus = typeof pd.status === 'string' ? pd.status.trim().toLowerCase() : '';
+    const pKind = typeof pd.kind === 'string' ? pd.kind.trim().toLowerCase() : '';
+    const refId =
+      typeof pd.entitlementId === 'string' && pd.entitlementId.trim()
+        ? pd.entitlementId.trim()
+        : typeof pd.paymentId === 'string' && pd.paymentId.trim()
+          ? pd.paymentId.trim()
+          : p.id;
+    const paymentRefId =
+      typeof pd.paymentId === 'string' && pd.paymentId.trim() ? pd.paymentId.trim() : p.id;
+    const createdDate = coerceDateOrNull(pd.createdAt) || coerceDateOrNull(pd.updatedAt) || now;
+    const timestampIso = createdDate.toISOString();
+    const rawAmount = typeof pd.amountCents === 'number' ? Math.round(pd.amountCents) : 0;
+    const planName =
+      typeof pd.planName === 'string' && pd.planName.trim()
+        ? pd.planName.trim()
+        : typeof pd.tier === 'string' && pd.tier.trim()
+          ? getPlanDisplayName(normalizeLegacyOrTierPlan(pd.tier))
+          : 'Subscription Pass';
+    const reasonStr = typeof pd.reason === 'string' && pd.reason.trim() ? pd.reason.trim() : '';
+
+    if (pKind === 'override' || pStatus === 'overridden') {
+      if (typeof pd.entitlementId === 'string' && pd.entitlementId.trim()) {
+        coveredOverrideEntIds.add(pd.entitlementId.trim());
+      }
+      lifecycleTimeline.push({
+        id: `pay_${p.id}`,
+        timestampIso,
+        eventType: 'plan_overridden',
+        title: `${planName.replace(/\s*—\s*Overridden$/i, '')} — Overridden`,
+        amountCents: 0,
+        status: 'Overridden',
+        referenceId: refId,
+        detail: reasonStr || 'Closed early when promoting a queued pass',
+      });
+      continue;
+    }
+
+    if (pKind === 'refund') {
+      coveredRefundRefIds.add(paymentRefId);
+      if (typeof pd.entitlementId === 'string' && pd.entitlementId.trim()) {
+        coveredRefundRefIds.add(pd.entitlementId.trim());
+      }
+      lifecycleTimeline.push({
+        id: `pay_${p.id}`,
+        timestampIso,
+        eventType: 'pass_refunded',
+        title: `${planName} — Refunded`,
+        amountCents: -Math.abs(rawAmount),
+        status: 'Refunded',
+        referenceId: paymentRefId,
+        detail: reasonStr || '14-day self-serve refund processed',
+      });
+      continue;
+    }
+
+    if (pKind === 'admin_grant' || pStatus === 'granted') {
+      coveredPurchaseRefIds.add(refId);
+      coveredPurchaseRefIds.add(paymentRefId);
+      const days = Number(pd.daysGranted) || 0;
+      const seats = Number(pd.seatsGranted) || 0;
+      const isBugBounty = /bug\s*bounty/i.test(`${reasonStr} ${planName}`);
+      const detailParts = [
+        isBugBounty ? 'Bug Bounty Reward' : 'Free Giveaway',
+        days > 0 ? `+${days}d` : null,
+        seats > 0 ? `${seats} seats` : null,
+        typeof pd.grantedByEmail === 'string' && pd.grantedByEmail ? `by ${pd.grantedByEmail}` : null,
+        reasonStr || null,
+      ].filter(Boolean);
+      lifecycleTimeline.push({
+        id: `pay_${p.id}`,
+        timestampIso,
+        eventType: 'giveaway_granted',
+        title: planName,
+        amountCents: 0,
+        status: 'Granted',
+        referenceId: refId,
+        detail: detailParts.join(' · '),
+      });
+      continue;
+    }
+
+    if (pKind === 'extra_seats' || pd.addonType === 'extra_seats') {
+      coveredPurchaseRefIds.add(refId);
+      coveredPurchaseRefIds.add(paymentRefId);
+      const qty = Math.max(1, Number(pd.extraSeatsCount) || 1);
+      lifecycleTimeline.push({
+        id: `pay_${p.id}`,
+        timestampIso,
+        eventType: 'extra_seats_purchased',
+        title: `Extra Seat Add-On (+${qty} ${qty === 1 ? 'seat' : 'seats'})`,
+        amountCents: Math.max(0, rawAmount),
+        status: pStatus === 'refunded' ? 'Refunded' : 'Paid',
+        referenceId: paymentRefId,
+        detail: `${pd.billingCategory === 'monthly' ? 'Monthly (30-Day)' : 'Multi-Year'} seat pool`,
+      });
+      continue;
+    }
+
+    if (pStatus === 'succeeded' || pStatus === 'refunded') {
+      coveredPurchaseRefIds.add(refId);
+      coveredPurchaseRefIds.add(paymentRefId);
+      lifecycleTimeline.push({
+        id: `pay_${p.id}`,
+        timestampIso,
+        eventType: 'pass_purchased',
+        title: `${planName} Purchased`,
+        amountCents: Math.max(0, rawAmount),
+        status: 'Paid',
+        referenceId: paymentRefId,
+        detail:
+          Number(pd.extraSeatsCount) > 0
+            ? `Includes +${Number(pd.extraSeatsCount)} extra seats`
+            : 'Dodo checkout settled',
+      });
+      if (pStatus === 'refunded') {
+        const refundedAtDate =
+          coerceDateOrNull(pd.refundedAt) || coerceDateOrNull(pd.updatedAt) || createdDate;
+        coveredRefundRefIds.add(paymentRefId);
+        lifecycleTimeline.push({
+          id: `pay_refund_${p.id}`,
+          timestampIso: refundedAtDate.toISOString(),
+          eventType: 'pass_refunded',
+          title: `${planName} Refunded`,
+          amountCents: -Math.abs(rawAmount),
+          status: 'Refunded',
+          referenceId: paymentRefId,
+          detail: reasonStr || 'Self-serve 14-day refund completed',
+        });
+      }
+    }
+  }
+
+  for (const line of lines) {
+    const raw = rawEntById.get(line.entitlementId) as Record<string, unknown> | undefined;
+    const isCoveredPurchase =
+      coveredPurchaseRefIds.has(line.entitlementId) || coveredPurchaseRefIds.has(line.paymentId);
+    if (!isCoveredPurchase && !line.paymentId.startsWith('legacy_')) {
+      if (line.kind === 'admin_grant') {
+        lifecycleTimeline.push({
+          id: `ent_grant_${line.entitlementId}`,
+          timestampIso: line.createdAt,
+          eventType: 'giveaway_granted',
+          title: line.planName,
+          amountCents: 0,
+          status: 'Granted',
+          referenceId: line.entitlementId,
+          detail: [
+            line.origin === 'bug_bounty' ? 'Bug Bounty' : 'Free Giveaway',
+            `${line.seats} seats`,
+            line.durationDays > 0 ? `+${line.durationDays}d` : null,
+            line.grantedByEmail ? `by ${line.grantedByEmail}` : null,
+            line.reason || null,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        });
+      } else if (line.kind === 'extra_seats') {
+        lifecycleTimeline.push({
+          id: `ent_seat_${line.entitlementId}`,
+          timestampIso: line.createdAt,
+          eventType: 'extra_seats_purchased',
+          title: `${line.planName} (+${line.seats} ${line.seats === 1 ? 'seat' : 'seats'})`,
+          amountCents: line.amountCents,
+          status: 'Paid',
+          referenceId: line.paymentId || line.entitlementId,
+          detail: `${line.billingCategory === 'monthly' ? 'Monthly (30-Day)' : 'Multi-Year'} extra seat add-on`,
+        });
+      } else {
+        lifecycleTimeline.push({
+          id: `ent_pass_${line.entitlementId}`,
+          timestampIso: line.createdAt,
+          eventType: 'pass_purchased',
+          title: line.planName,
+          amountCents: line.amountCents,
+          status: line.amountCents > 0 ? 'Paid' : 'Activated',
+          referenceId: line.paymentId || line.entitlementId,
+          detail: `${line.seats} seats · ${line.durationDays}d`,
+        });
+      }
+    }
+
+    if (line.status === 'overridden' && !coveredOverrideEntIds.has(line.entitlementId)) {
+      const overriddenAt =
+        coerceDateOrNull(raw?.overriddenAt) ||
+        coerceDateOrNull(raw?.updatedAt) ||
+        new Date(line.createdAt);
+      lifecycleTimeline.push({
+        id: `ent_overridden_${line.entitlementId}`,
+        timestampIso: overriddenAt.toISOString(),
+        eventType: 'plan_overridden',
+        title: `${line.planName} — Overridden`,
+        amountCents: 0,
+        status: 'Overridden',
+        referenceId: line.entitlementId,
+        detail: 'Replaced by an active override pass',
+      });
+    } else if (line.status === 'cancelled') {
+      const cancelledAt =
+        coerceDateOrNull(raw?.cancelledAt) ||
+        coerceDateOrNull(raw?.updatedAt) ||
+        new Date(line.createdAt);
+      lifecycleTimeline.push({
+        id: `ent_cancelled_${line.entitlementId}`,
+        timestampIso: cancelledAt.toISOString(),
+        eventType: 'pass_cancelled',
+        title: `${line.planName} — Cancelled`,
+        amountCents: 0,
+        status: 'Cancelled',
+        referenceId: line.entitlementId,
+        detail:
+          (typeof raw?.cancelReason === 'string' && raw.cancelReason) ||
+          'Cancelled queued pack by Master Admin',
+      });
+    } else if (line.status === 'expired') {
+      const expiredIso = line.expiresAt || line.createdAt;
+      lifecycleTimeline.push({
+        id: `ent_expired_${line.entitlementId}`,
+        timestampIso: expiredIso,
+        eventType: 'pass_expired',
+        title: `${line.planName} — Expired`,
+        amountCents: 0,
+        status: 'Expired',
+        referenceId: line.entitlementId,
+        detail:
+          line.kind === 'extra_seats'
+            ? 'Expired after category passes ended'
+            : `${line.durationDays}d validity window ended`,
+      });
+    } else if (
+      line.status === 'refunded' &&
+      !coveredRefundRefIds.has(line.entitlementId) &&
+      !coveredRefundRefIds.has(line.paymentId)
+    ) {
+      const refundedAt =
+        coerceDateOrNull(raw?.refundedAt) ||
+        coerceDateOrNull(raw?.updatedAt) ||
+        new Date(line.createdAt);
+      lifecycleTimeline.push({
+        id: `ent_refund_${line.entitlementId}`,
+        timestampIso: refundedAt.toISOString(),
+        eventType: 'pass_refunded',
+        title: `${line.planName} — Refunded`,
+        amountCents: -Math.abs(line.amountCents),
+        status: 'Refunded',
+        referenceId: line.paymentId || line.entitlementId,
+        detail: 'Pass refunded',
+      });
+    }
+  }
+
+  lifecycleTimeline.sort((a, b) => {
+    const diff = new Date(b.timestampIso).getTime() - new Date(a.timestampIso).getTime();
+    if (diff !== 0) return diff;
+    return b.id.localeCompare(a.id);
+  });
+
   return {
     categoryFlags: {
       hasMonthlyPass,
@@ -474,6 +791,12 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
       hasFreeGiveaway,
     },
     entitlementLines: lines,
+    subscriptionPasses,
+    extraSeatAddons,
+    activePassesCount,
+    queuedPassesCount,
+    activeExtraSeatsCount,
+    lifecycleTimeline,
   };
 }
 
@@ -656,7 +979,16 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             wsEntitlements.length > 0 ? wsEntitlements : undefined
           );
 
-          const { categoryFlags, entitlementLines } = buildMasterWorkspaceCategoryAndLines({
+          const {
+            categoryFlags,
+            entitlementLines,
+            subscriptionPasses,
+            extraSeatAddons,
+            activePassesCount,
+            queuedPassesCount,
+            activeExtraSeatsCount,
+            lifecycleTimeline,
+          } = buildMasterWorkspaceCategoryAndLines({
             rawEntitlements: wsEntitlements,
             payments: wsPayments,
             wsData: (wsData as Record<string, unknown> | null) ?? null,
@@ -714,6 +1046,12 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             storageConnected: wsStorageConnected,
             workspaceCategoryFlags: categoryFlags,
             entitlementLines,
+            subscriptionPasses,
+            extraSeatAddons,
+            activePassesCount,
+            queuedPassesCount,
+            activeExtraSeatsCount,
+            lifecycleTimeline,
           });
         };
 
@@ -1035,6 +1373,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                   ? prevBaseSeats
                   : 5;
             const grantCategory = resolveEntitlementBillingCategory({
+              kind: 'admin_grant',
               planKey: grantPlanKey,
               durationDays: days,
             });
@@ -1113,6 +1452,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
                 ? Math.min(10000, Math.floor(payload.extraSeats))
                 : 0;
             const grantCategory = resolveEntitlementBillingCategory({
+              kind: 'admin_grant',
               planKey: tier,
               durationDays: days,
             });

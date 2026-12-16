@@ -721,6 +721,8 @@ export function serializeEntitlementForFirestore(
     linkedPassEntitlementId: ent.linkedPassEntitlementId ?? null,
     overriddenAt: ent.overriddenAt ? Timestamp.fromDate(ent.overriddenAt) : null,
     overriddenByEntitlementId: ent.overriddenByEntitlementId ?? null,
+    refundSuperseded: Boolean(ent.refundSuperseded),
+    refundSupersededAt: ent.refundSupersededAt ? Timestamp.fromDate(ent.refundSupersededAt) : null,
     refundedAt: ent.refundedAt ? Timestamp.fromDate(ent.refundedAt) : null,
     refundId: ent.refundId ?? null,
     amountCents: ent.amountCents,
@@ -1142,39 +1144,62 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               const newPassEntitlementId = `ent_pass_${now.getTime()}_${crypto.randomBytes(3).toString('hex')}`;
               let overriddenPassId: string | null = null;
               let startsAt = now;
+              const liveBefore = [
+                ...(stateBefore.activePass ? [stateBefore.activePass] : []),
+                ...stateBefore.scheduledQueue,
+              ];
 
-              if (
-                overrideCurrentPass &&
-                (stateBefore.activePass || stateBefore.scheduledQueue.length > 0)
-              ) {
-                const liveBefore = [
-                  ...(stateBefore.activePass ? [stateBefore.activePass] : []),
-                  ...stateBefore.scheduledQueue,
-                ];
+              // Permanent backward refund lock: purchasing a newer paid pass marks all prior live passes superseded
+              if (liveBefore.length > 0) {
+                const priorLiveIds = new Set(liveBefore.map((p) => p.entitlementId));
+                for (const item of rawEntitlements) {
+                  const itemId = String(item.entitlementId || item.id || '');
+                  if (item.kind !== 'extra_seats' && priorLiveIds.has(itemId)) {
+                    item.refundSuperseded = true;
+                    item.refundSupersededAt = item.refundSupersededAt ?? now;
+                  }
+                }
+              }
+
+              if (overrideCurrentPass && liveBefore.length > 0) {
                 const closedPassIds = new Set(liveBefore.map((p) => p.entitlementId));
                 overriddenPassId = liveBefore[0]?.entitlementId ?? null;
                 for (const item of rawEntitlements) {
                   const itemId = String(item.entitlementId || item.id || '');
-                  if (closedPassIds.has(itemId)) {
-                    item.status = 'overridden';
-                    item.overriddenAt = now;
-                    item.overriddenByEntitlementId = newPassEntitlementId;
-                  } else if (
-                    item.kind === 'extra_seats' &&
-                    item.status !== 'refunded' &&
-                    item.status !== 'overridden' &&
-                    item.status !== 'cancelled'
-                  ) {
+                  if (item.kind !== 'extra_seats' && closedPassIds.has(itemId)) {
                     item.status = 'overridden';
                     item.overriddenAt = now;
                     item.overriddenByEntitlementId = newPassEntitlementId;
                   }
                 }
+                for (const closedPass of liveBefore) {
+                  const ovDocId = `pay_ov_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+                  tx.set(wsRef.collection('payments').doc(ovDocId), {
+                    id: ovDocId,
+                    workspaceId,
+                    companyId,
+                    paymentId: closedPass.paymentId || closedPass.entitlementId,
+                    entitlementId: closedPass.entitlementId,
+                    overriddenByEntitlementId: newPassEntitlementId,
+                    kind: 'override',
+                    addonType: 'plan',
+                    billingCategory: closedPass.billingCategory,
+                    tier: closedPass.planKey,
+                    planName: `${closedPass.planName} (Overridden)`,
+                    amountCents: 0,
+                    currency: 'USD',
+                    status: 'overridden',
+                    seatsGranted: 0,
+                    extraSeatsGranted: 0,
+                    daysGranted: 0,
+                    reason: 'Replaced early via Activate Now (Override)',
+                    expiresAt: closedPass.expiresAt ? Timestamp.fromDate(closedPass.expiresAt) : null,
+                    createdAt: FieldValue.serverTimestamp(),
+                  });
+                }
                 startsAt = now;
-              } else if (stateBefore.activePass || stateBefore.scheduledQueue.length > 0) {
-                const tail =
-                  stateBefore.scheduledQueue[stateBefore.scheduledQueue.length - 1] ||
-                  stateBefore.activePass!;
+              } else if (liveBefore.length > 0) {
+                const tail = liveBefore[liveBefore.length - 1];
                 const tailExpMs = tail.expiresAt ? tail.expiresAt.getTime() : now.getTime();
                 startsAt = new Date(Math.max(now.getTime(), tailExpMs));
               }
@@ -1323,6 +1348,8 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
 
             let anyMatched = false;
             for (const item of rawEntitlements) {
+              // Extra seats are non-refundable and strictly independent of individual pass refunds
+              if (item.kind === 'extra_seats') continue;
               const itemPaymentId = String(item.paymentId || '').trim();
               if (explicitPaymentId && itemPaymentId === explicitPaymentId) {
                 item.status = targetStatus;
@@ -1529,6 +1556,13 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           );
         }
 
+        if (targetEnt.refundSuperseded) {
+          throw new BillingHttpError(
+            409,
+            'Refund unavailable — superseded by newer pass.'
+          );
+        }
+
         const liveQueueOrder = [
           ...(stateBefore.activePass ? [stateBefore.activePass] : []),
           ...stateBefore.scheduledQueue,
@@ -1601,8 +1635,9 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           const txWsData = txWsSnap.data() || {};
           const txEntitlements = loadEntitlementInputsFromSnap(txEntSnap, txWsData, now);
 
-          // Surgical reversal: ONLY target pass + any bundled extra_seats from the SAME paymentId
+          // Surgical reversal: ONLY target pass; extra_seats are independent & pooled by remaining category passes
           for (const item of txEntitlements) {
+            if (item.kind === 'extra_seats') continue;
             const id = String(item.entitlementId || item.id || '');
             const pId = String(item.paymentId || '').trim();
             if (id === targetEntitlementId || (pId && pId === targetPaymentId)) {
@@ -1777,15 +1812,12 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           const targetIdx = liveQueueOrder.findIndex((p) => p.entitlementId === entitlementId);
           const passesAhead = targetIdx > 0 ? liveQueueOrder.slice(0, targetIdx) : [];
           const closedPassIds = new Set(passesAhead.map((p) => p.entitlementId));
-          const targetAndAfterPassIds = new Set(
-            (targetIdx >= 0 ? liveQueueOrder.slice(targetIdx) : []).map((p) => p.entitlementId)
-          );
-          const livePassIdsSet = new Set(liveQueueOrder.map((p) => p.entitlementId));
           const overriddenEntitlementId =
             passesAhead[0]?.entitlementId ?? beforeState.activePass?.entitlementId ?? null;
           const closedEntitlementIds: string[] = [];
+          const companyId = String(wsData.companyId || workspaceId);
 
-          // 1) Close EVERY active or queued pass scheduled ahead of target pass
+          // 1) Close EVERY active or queued pass scheduled ahead of target pass (preserve category-pooled extra seats)
           for (const item of rawEntitlements) {
             const itemId = String(item.entitlementId || item.id || '');
             if (
@@ -1799,43 +1831,31 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             }
           }
 
-          // 2) Close ALL extra_seats tied to any closed earlier pass so zero old seats carry over
-          const targetCreatedMs = targetNorm.createdAt.getTime();
-          for (const item of rawEntitlements) {
-            if (item.kind !== 'extra_seats') continue;
-            if (
-              item.status === 'refunded' ||
-              item.status === 'overridden' ||
-              item.status === 'cancelled'
-            ) {
-              continue;
-            }
-            const isBundledWithTarget = Boolean(
-              item.paymentId &&
-                targetItem.paymentId &&
-                String(item.paymentId) === String(targetItem.paymentId)
-            );
-            if (isBundledWithTarget) continue;
-
-            const linkedId =
-              typeof item.linkedPassEntitlementId === 'string'
-                ? item.linkedPassEntitlementId.trim()
-                : '';
-            if (linkedId && targetAndAfterPassIds.has(linkedId)) continue;
-
-            const linkedToClosed = Boolean(linkedId) && closedPassIds.has(linkedId);
-            const itemCreatedMs = coerceDateOrNull(item.createdAt)?.getTime() ?? 0;
-            const unlinkedPriorSeat =
-              closedPassIds.size > 0 &&
-              (!linkedId || !livePassIdsSet.has(linkedId)) &&
-              itemCreatedMs <= targetCreatedMs;
-
-            if (linkedToClosed || unlinkedPriorSeat) {
-              item.status = 'overridden';
-              item.overriddenAt = now;
-              item.overriddenByEntitlementId = entitlementId;
-              closedEntitlementIds.push(String(item.entitlementId || item.id || ''));
-            }
+          // 2) Record one 'Overridden' ledger row per closed pass in Payment & Pass History
+          for (const closedPass of passesAhead) {
+            const ovDocId = `pay_ov_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            tx.set(wsRef.collection('payments').doc(ovDocId), {
+              id: ovDocId,
+              workspaceId,
+              companyId,
+              paymentId: closedPass.paymentId || closedPass.entitlementId,
+              entitlementId: closedPass.entitlementId,
+              overriddenByEntitlementId: entitlementId,
+              kind: 'override',
+              addonType: 'plan',
+              billingCategory: closedPass.billingCategory,
+              tier: closedPass.planKey,
+              planName: `${closedPass.planName} (Overridden)`,
+              amountCents: 0,
+              currency: 'USD',
+              status: 'overridden',
+              seatsGranted: 0,
+              extraSeatsGranted: 0,
+              daysGranted: 0,
+              reason: 'Replaced early via Activate Now (Override)',
+              expiresAt: closedPass.expiresAt ? Timestamp.fromDate(closedPass.expiresAt) : null,
+              createdAt: FieldValue.serverTimestamp(),
+            });
           }
 
           const durationDays = Math.max(0, targetNorm.durationDays);
@@ -1845,7 +1865,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             ? new Date(nextExpires.getTime() + PASS_GRACE_PERIOD_MS)
             : null;
 
-          // 3) Promote target pass to Active immediately with its exact base seats
+          // 3) Promote target pass to Active immediately; category extra seats pool onto it cleanly
           targetItem.startsAt = now;
           targetItem.expiresAt = nextExpires;
           targetItem.graceEndsAt = nextGrace;
@@ -1952,28 +1972,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           targetItem.status = 'cancelled';
           targetItem.overriddenAt = now;
           targetItem.reason = cleanReason;
-
-          for (const item of rawEntitlements) {
-            if (item.kind !== 'extra_seats') continue;
-            if (
-              item.status === 'refunded' ||
-              item.status === 'overridden' ||
-              item.status === 'cancelled'
-            ) {
-              continue;
-            }
-            const linkedMatch = String(item.linkedPassEntitlementId || '') === entitlementId;
-            const paymentMatch = Boolean(
-              item.paymentId &&
-                targetItem.paymentId &&
-                String(item.paymentId) === String(targetItem.paymentId)
-            );
-            if (linkedMatch || paymentMatch) {
-              item.status = 'cancelled';
-              item.overriddenAt = now;
-              item.reason = cleanReason;
-            }
-          }
 
           const recalcAfter = syncEntitlementsInTransaction({
             tx,
@@ -2157,6 +2155,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               expiresAt: ent.expiresAt ? ent.expiresAt.toISOString() : null,
               graceEndsAt: ent.graceEndsAt ? ent.graceEndsAt.toISOString() : null,
               status: ent.status,
+              refundSuperseded: ent.refundSuperseded,
               linkedPassEntitlementId: ent.linkedPassEntitlementId,
             })),
           };

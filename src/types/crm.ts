@@ -353,6 +353,7 @@ export type NavSection =
   | 'companies'
   | 'activities'
   | 'quotes'
+  | 'outreach'
   | 'campaigns'
   | 'scheduler'
   | 'files'
@@ -610,7 +611,7 @@ export interface PaymentRecord {
   companyId: string;
   paymentId: string;
   entitlementId?: string;
-  kind: 'plan' | 'extra_seats' | 'license' | 'refund' | 'admin_grant';
+  kind: 'plan' | 'extra_seats' | 'license' | 'refund' | 'admin_grant' | 'override';
   tier: string;
   planName: string;
   billingCategory?: 'monthly' | 'multi_year';
@@ -619,8 +620,9 @@ export interface PaymentRecord {
   extraSeatsGranted: number;
   daysGranted?: number;
   grantedByEmail?: string;
+  overriddenByEntitlementId?: string;
   reason?: string;
-  status: 'succeeded' | 'refunded' | 'failed' | 'granted';
+  status: 'succeeded' | 'refunded' | 'failed' | 'granted' | 'overridden';
   refundedAt?: Date | null;
   createdAt: Date;
 }
@@ -632,7 +634,8 @@ export type EntitlementStatus =
   | 'scheduled'
   | 'expired'
   | 'refunded'
-  | 'overridden';
+  | 'overridden'
+  | 'cancelled';
 
 export interface WorkspaceEntitlement {
   id: string;
@@ -651,6 +654,8 @@ export interface WorkspaceEntitlement {
   linkedPassEntitlementId?: string | null;
   overriddenAt?: Date | null;
   overriddenByEntitlementId?: string | null;
+  refundSuperseded?: boolean;
+  refundSupersededAt?: Date | null;
   refundedAt?: Date | null;
   refundId?: string | null;
   amountCents?: number;
