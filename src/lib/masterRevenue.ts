@@ -113,7 +113,16 @@ function normalizePaidEvents(payments: RawMasterPaymentRecord[], fallbackNowMs: 
     if (!p || typeof p !== 'object') continue;
     const status = typeof p.status === 'string' ? p.status.trim().toLowerCase() : '';
     const kind = typeof p.kind === 'string' ? p.kind.trim().toLowerCase() : '';
-    if (kind === 'admin_grant' || kind === 'license' || kind === 'refund' || status === 'granted') continue;
+    if (
+      kind === 'admin_grant' ||
+      kind === 'license' ||
+      kind === 'refund' ||
+      kind === 'override' ||
+      status === 'granted' ||
+      status === 'overridden'
+    ) {
+      continue;
+    }
     if (status !== 'succeeded' && status !== 'refunded') continue;
 
     let amount = Number(p.amountCents);

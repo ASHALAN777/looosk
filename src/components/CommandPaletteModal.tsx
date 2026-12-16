@@ -236,6 +236,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       { id: 'contacts', title: 'Go to Contacts', subtitle: 'Directory, inline edit, CSV mapper & dedupe' },
       { id: 'quotes', title: 'Go to Quotes & Invoices', subtitle: '1-line AI quotes, PDF view & sign-off' },
       { id: 'activities', title: 'Go to Tasks & Activities', subtitle: 'Open queue, overdue alerts & call logs' },
+      { id: 'outreach', title: 'Go to Outreach Templates', subtitle: 'Cold emails, LinkedIn DMs, follow-ups & proposals' },
       { id: 'companies', title: 'Go to Companies', subtitle: 'Account hierarchy & revenue totals', completeOnly: true },
       { id: 'campaigns', title: 'Go to Outreach & Lead Forms', subtitle: 'Templates, sequences & web forms', completeOnly: true },
       { id: 'scheduler', title: 'Go to Meeting Scheduler', subtitle: 'Booking links & self-serve calendar', completeOnly: true },

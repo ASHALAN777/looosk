@@ -52,6 +52,8 @@ export interface RawEntitlementInput {
   linkedPassEntitlementId?: unknown;
   overriddenAt?: unknown;
   overriddenByEntitlementId?: unknown;
+  refundSuperseded?: unknown;
+  refundSupersededAt?: unknown;
   refundedAt?: unknown;
   refundId?: unknown;
   amountCents?: unknown;
@@ -78,6 +80,8 @@ export interface NormalizedEntitlement {
   linkedPassEntitlementId: string | null;
   overriddenAt: Date | null;
   overriddenByEntitlementId: string | null;
+  refundSuperseded: boolean;
+  refundSupersededAt: Date | null;
   refundedAt: Date | null;
   refundId: string | null;
   amountCents: number;
@@ -104,6 +108,7 @@ export interface QueuedPassSummary {
   createdAt: Date;
   inGracePeriod: boolean;
   graceDaysRemaining: number | null;
+  refundSuperseded: boolean;
   refundEligible: boolean;
   refundDeadline: Date | null;
   refundDaysRemaining: number | null;
@@ -214,10 +219,17 @@ export function billingCategoryToSeatCycle(
 export function resolveEntitlementBillingCategory(input: {
   billingCategory?: unknown;
   billingCycle?: unknown;
+  kind?: unknown;
   planKey?: unknown;
   durationDays?: unknown;
   expiresAt?: unknown;
 }): EntitlementBillingCategory {
+  const dur = Number(input.durationDays);
+  const rawKind = typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : '';
+  // Explicit giveaway duration (+30d = monthly, +365d/+730d = multi_year) overrides inherited planKey
+  if (rawKind === 'admin_grant' && Number.isFinite(dur) && dur > 0) {
+    return dur <= 90 ? 'monthly' : 'multi_year';
+  }
   const explicitCat = normalizeEntitlementBillingCategory(
     input.billingCategory ?? input.billingCycle
   );
@@ -232,7 +244,6 @@ export function resolveEntitlementBillingCategory(input: {
   ) {
     return 'multi_year';
   }
-  const dur = Number(input.durationDays);
   if (Number.isFinite(dur) && dur > 0 && dur <= 90) {
     return 'monthly';
   }
@@ -766,6 +777,7 @@ export function normalizeEntitlementRecord(
   const billingCategory = resolveEntitlementBillingCategory({
     billingCategory: raw.billingCategory,
     billingCycle: raw.billingCycle,
+    kind,
     planKey,
     durationDays,
     expiresAt,
@@ -809,6 +821,8 @@ export function normalizeEntitlementRecord(
       typeof raw.overriddenByEntitlementId === 'string' && raw.overriddenByEntitlementId.trim()
         ? raw.overriddenByEntitlementId.trim()
         : null,
+    refundSuperseded: raw.refundSuperseded === true,
+    refundSupersededAt: coerceDateOrNull(raw.refundSupersededAt),
     refundedAt: coerceDateOrNull(raw.refundedAt),
     refundId:
       typeof raw.refundId === 'string' && raw.refundId.trim() ? raw.refundId.trim() : null,
@@ -869,6 +883,14 @@ function buildPassRefundFields(
   const purchaseAnchor = pass.createdAt.getTime() > 0 ? pass.createdAt : pass.startsAt;
   const refundDeadline = new Date(purchaseAnchor.getTime() + SELF_SERVE_REFUND_WINDOW_MS);
   const withinWindow = now.getTime() <= refundDeadline.getTime();
+  if (pass.refundSuperseded) {
+    return {
+      refundEligible: false,
+      refundDeadline,
+      refundDaysRemaining: null,
+      refundBlockedReason: 'Refund unavailable — superseded by newer pass',
+    };
+  }
   if (!withinWindow) {
     return {
       refundEligible: false,
@@ -913,6 +935,9 @@ export function recalculateEntitlementsPure(
         expiresAt: norm.expiresAt ? new Date(norm.expiresAt.getTime()) : null,
         graceEndsAt: norm.graceEndsAt ? new Date(norm.graceEndsAt.getTime()) : null,
         overriddenAt: norm.overriddenAt ? new Date(norm.overriddenAt.getTime()) : null,
+        refundSupersededAt: norm.refundSupersededAt
+          ? new Date(norm.refundSupersededAt.getTime())
+          : null,
         refundedAt: norm.refundedAt ? new Date(norm.refundedAt.getTime()) : null,
         createdAt: new Date(norm.createdAt.getTime()),
       });
@@ -1054,10 +1079,9 @@ export function recalculateEntitlementsPure(
   const livePassIds = new Set(liveQueueOrder.map((p) => p.entitlementId));
 
   // Reconcile category-pooled extra_seats entitlements against live passes in the SAME billingCategory:
-  // - Extra seats pool across all active + queued passes in that category (expiresAt tracks latest pass)
-  // - Extra seats tied to overridden or cancelled passes close immediately (zero carryover onto override target)
-  // - Refunding a pass re-anchors non-closed extra seats to remaining valid passes in that category
-  // - Zero remaining passes in that category immediately expires those extra seats (zero cross-category carryover)
+  // - Extra seats are strictly non-refundable and NEVER closed by individual pass refunds or overrides
+  // - Monthly extra seats pool across all remaining live Monthly passes; expire only when zero Monthly passes remain
+  // - Multi-Year extra seats pool across all remaining live Multi-Year passes; expire only when zero Multi-Year passes remain
   for (const seat of seatRecords) {
     if (
       seat.status === 'refunded' ||
@@ -1070,31 +1094,6 @@ export function recalculateEntitlementsPure(
     const linked = seat.linkedPassEntitlementId
       ? passById.get(seat.linkedPassEntitlementId) ?? null
       : null;
-
-    if (linked && (linked.status === 'overridden' || linked.status === 'cancelled')) {
-      seat.status = linked.status;
-      seat.overriddenAt =
-        seat.overriddenAt ||
-        (linked.overriddenAt ? new Date(linked.overriddenAt.getTime()) : new Date(nowMs));
-      if (linked.overriddenByEntitlementId) {
-        seat.overriddenByEntitlementId = linked.overriddenByEntitlementId;
-      }
-      continue;
-    }
-
-    const bundledRefunded = Boolean(
-      linked &&
-        linked.status === 'refunded' &&
-        seat.paymentId &&
-        linked.paymentId &&
-        seat.paymentId === linked.paymentId
-    );
-    if (bundledRefunded) {
-      seat.status = 'refunded';
-      seat.refundedAt =
-        seat.refundedAt || (linked?.refundedAt ? new Date(linked.refundedAt.getTime()) : new Date(nowMs));
-      continue;
-    }
 
     const pool = categoryPools.get(seat.billingCategory) ?? null;
     if (pool) {
@@ -1171,6 +1170,7 @@ export function recalculateEntitlementsPure(
       createdAt: pass.createdAt,
       inGracePeriod: inGrace,
       graceDaysRemaining,
+      refundSuperseded: pass.refundSuperseded,
       ...refundInfo,
     };
   };
@@ -1411,6 +1411,7 @@ export function computeWorkspaceBillingSummary(
           inGracePeriod,
           graceDaysRemaining,
           refundEligible,
+          refundSuperseded: false,
           refundDeadline,
           refundDaysRemaining,
           refundBlockedReason: null,

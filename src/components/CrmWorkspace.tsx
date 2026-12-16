@@ -64,6 +64,9 @@ const QuotesView = lazyWithRetry(() =>
 const ActivitiesView = lazyWithRetry(() =>
   import('./ActivitiesView').then((m) => ({ default: m.ActivitiesView }))
 );
+const OutreachView = lazyWithRetry(() =>
+  import('./OutreachView').then((m) => ({ default: m.OutreachView }))
+);
 const CampaignsView = lazyWithRetry(() =>
   import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
 );
@@ -147,6 +150,7 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'contacts',
   'quotes',
   'activities',
+  'outreach',
   'billing',
   'feedback',
   'settings',
@@ -159,6 +163,7 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'companies',
   'quotes',
   'activities',
+  'outreach',
   'campaigns',
   'scheduler',
   'files',
@@ -1417,6 +1422,19 @@ export function CrmWorkspace() {
                           }
                           setActiveModal({ kind: 'activity' });
                         }}
+                      />
+                    )}
+
+                    {effectiveSection === 'outreach' && (
+                      <OutreachView
+                        contacts={contacts}
+                        companies={companies}
+                        defaultSenderName={userName}
+                        defaultBookingUrl={
+                          bookingLinks.find((b) => b.externalUrl)?.externalUrl ||
+                          bookingLinks[0]?.externalUrl ||
+                          ''
+                        }
                       />
                     )}
 

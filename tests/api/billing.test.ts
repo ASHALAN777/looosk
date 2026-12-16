@@ -12,6 +12,7 @@ import {
   recalculateEntitlementsPure,
   resolveEntitlementBillingCategory,
   SELF_SERVE_REFUND_WINDOW_MS,
+  WorkspacePlanId,
 } from '../../src/lib/billingPlans';
 import {
   BillingHttpError,
@@ -139,6 +140,17 @@ function createInMemoryBillingStore() {
   const invites = new Map<string, MockInviteRecord>();
   const processedWebhooks = new Set<string>();
   const auditLogs: MockAuditLog[] = [];
+  const paymentLedger: Array<{
+    workspaceId: string;
+    paymentId: string;
+    kind: string;
+    status: string;
+    amountCents: number;
+    planKey: string;
+    planName: string;
+    entitlementId: string;
+    overriddenByEntitlementId?: string | null;
+  }> = [];
   const licenses = new Map<string, MockLicenseRecord>([
     [
       'KST-TEST-TEAM-1010',
@@ -316,6 +328,21 @@ function createInMemoryBillingStore() {
           entSeq += 1;
           const newPassId = `ent_pass_${entSeq}`;
 
+          // Purchasing a newer paid pass permanently marks prior live passes as refundSuperseded
+          for (const existingItem of working) {
+            if (existingItem.kind !== 'pass' && existingItem.kind !== 'admin_grant') continue;
+            if (
+              existingItem.status === 'refunded' ||
+              existingItem.status === 'overridden' ||
+              existingItem.status === 'cancelled' ||
+              existingItem.status === 'expired'
+            ) {
+              continue;
+            }
+            existingItem.refundSuperseded = true;
+            existingItem.refundSupersededAt = now;
+          }
+
           let startsAt = now;
           if (!overrideFlag && stateBefore.activePass) {
             const tail =
@@ -333,6 +360,17 @@ function createInMemoryBillingStore() {
               prevActive.status = 'overridden';
               prevActive.overriddenAt = now;
               prevActive.overriddenByEntitlementId = newPassId;
+              paymentLedger.push({
+                workspaceId,
+                paymentId: `ovr_${String(prevActive.entitlementId || '')}_${now.getTime()}`,
+                kind: 'override',
+                status: 'overridden',
+                amountCents: 0,
+                planKey: String(prevActive.planKey || 'starter'),
+                planName: `${getPlanDisplayName(prevActive.planKey as WorkspacePlanId)} (Overridden)`,
+                entitlementId: String(prevActive.entitlementId || ''),
+                overriddenByEntitlementId: newPassId,
+              });
             }
           }
 
@@ -423,6 +461,9 @@ function createInMemoryBillingStore() {
       if (ws.suspended || !targetPass) {
         throw new BillingHttpError(409, 'Only active paid workspaces are eligible for a refund.');
       }
+      if (targetPass.refundSuperseded) {
+        throw new BillingHttpError(409, 'Refund unavailable — superseded by newer pass');
+      }
       if (targetPass.refundBlockedReason) {
         throw new BillingHttpError(409, targetPass.refundBlockedReason);
       }
@@ -462,10 +503,7 @@ function createInMemoryBillingStore() {
 
       const hadOtherLivePasses = allPasses.length > 1;
       for (const item of state.entitlements) {
-        if (
-          item.entitlementId === targetPass.entitlementId ||
-          (item.kind === 'extra_seats' && item.paymentId === resolvedPaymentId)
-        ) {
+        if (item.entitlementId === targetPass.entitlementId) {
           item.status = 'refunded';
           item.refundedAt = now;
           item.refundId = dodoJson.refund_id || null;
@@ -537,11 +575,6 @@ function createInMemoryBillingStore() {
         throw new BillingHttpError(404, 'Scheduled pass not found in queue.');
       }
       const passesAhead = liveQueueOrder.slice(0, targetIdx);
-      const closedPassIds = new Set(passesAhead.map((p) => p.entitlementId));
-      const laterPassIds = new Set(liveQueueOrder.slice(targetIdx).map((p) => p.entitlementId));
-      const targetCreatedMs =
-        state.entitlements.find((e) => e.entitlementId === entitlementId)?.createdAt?.getTime() ??
-        now.getTime();
       const prevActiveId = state.activePass?.entitlementId ?? null;
       const closedEntitlementIds: string[] = [];
 
@@ -552,22 +585,17 @@ function createInMemoryBillingStore() {
           doc.overriddenAt = now;
           doc.overriddenByEntitlementId = entitlementId;
           closedEntitlementIds.push(doc.entitlementId);
-        }
-      }
-      for (const e of state.entitlements) {
-        if (e.kind !== 'extra_seats' || e.status === 'refunded' || e.status === 'overridden' || e.status === 'cancelled') {
-          continue;
-        }
-        const linkedId = e.linkedPassEntitlementId || null;
-        if (linkedId && laterPassIds.has(linkedId)) continue;
-        if (
-          (linkedId && closedPassIds.has(linkedId)) ||
-          (!linkedId && (e.createdAt?.getTime() ?? 0) < targetCreatedMs)
-        ) {
-          e.status = 'overridden';
-          e.overriddenAt = now;
-          e.overriddenByEntitlementId = entitlementId;
-          closedEntitlementIds.push(e.entitlementId);
+          paymentLedger.push({
+            workspaceId,
+            paymentId: `ovr_${doc.entitlementId}_${now.getTime()}`,
+            kind: 'override',
+            status: 'overridden',
+            amountCents: 0,
+            planKey: doc.planKey,
+            planName: `${getPlanDisplayName(doc.planKey)} (Overridden)`,
+            entitlementId: doc.entitlementId,
+            overriddenByEntitlementId: entitlementId,
+          });
         }
       }
       const targetDoc = state.entitlements.find((e) => e.entitlementId === entitlementId);
@@ -632,15 +660,6 @@ function createInMemoryBillingStore() {
         );
       }
       target.status = 'cancelled';
-      for (const e of ents) {
-        if (
-          e.kind === 'extra_seats' &&
-          e.linkedPassEntitlementId === entitlementId &&
-          e.status !== 'refunded'
-        ) {
-          e.status = 'cancelled';
-        }
-      }
       entitlementsByWorkspace.set(workspaceId, ents);
       const nextState = syncMockWorkspace(ws, now)!;
       auditLogs.push({
@@ -839,7 +858,15 @@ function createInMemoryBillingStore() {
     },
   };
 
-  return { store, workspaces, activeStaffByWorkspace, entitlementsByWorkspace, invites, auditLogs };
+  return {
+    store,
+    workspaces,
+    activeStaffByWorkspace,
+    entitlementsByWorkspace,
+    invites,
+    auditLogs,
+    paymentLedger,
+  };
 }
 
 function signWebhook(secretKey: Buffer, id: string, timestamp: string, rawBody: string) {
@@ -1866,7 +1893,7 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .send(queueStarterBody)
       .expect(200);
 
-    // Team Pass sits beneath queued Starter Pass -> refund blocked (409)
+    // Team Pass sits beneath queued Starter Pass -> refund blocked (409) because Starter superseded it
     const blockedRefundRes = await request(app)
       .post('/api/billing/refund')
       .set('Authorization', 'Bearer admin-verified')
@@ -1876,9 +1903,9 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         entitlementId: String(queuedPass?.entitlementId),
       })
       .expect(409);
-    expect(blockedRefundRes.body.error).toBe('Refund unavailable while newer pass is queued');
+    expect(blockedRefundRes.body.error).toBe('Refund unavailable — superseded by newer pass');
 
-    // Refunding Top-of-Queue pass (Starter) succeeds cleanly and unlocks Team Pass refund again
+    // Refunding Top-of-Queue pass (Starter) succeeds cleanly and restores Team Pass as active (preserving +5 extra seats)
     const queuedStarterEnt = entitlementsByWorkspace
       .get('ws_monthly_pass')
       ?.find((e) => e.paymentId === 'pay_queued_starter_2');
@@ -1901,8 +1928,8 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       restoredPlanName: 'Small Team Pass',
     });
 
-    // Now that Team Pass is back at top of queue, it can be refunded cleanly
-    await request(app)
+    // Permanent backward refund lock: even after Starter is refunded, Team Pass stays permanently locked against refunds
+    const permLockedRes = await request(app)
       .post('/api/billing/refund')
       .set('Authorization', 'Bearer admin-verified')
       .send({
@@ -1910,7 +1937,8 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         paymentId: 'pay_queued_team_1',
         entitlementId: String(queuedPass?.entitlementId),
       })
-      .expect(200);
+      .expect(409);
+    expect(permLockedRes.body.error).toBe('Refund unavailable — superseded by newer pass');
 
     // 6) Excess-seat protection: 9 active staff on an 8-seat Starter + 5 pass preserved intact, new invite blocked cleanly
     workspaces.set('ws_excess_starter', {
@@ -2024,8 +2052,9 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
     expect(workspaces.get('ws_multiyear_recent')?.licenseStatus).toBe('active');
   });
 
-  it('closes all preceding queued passes and their linked extra seats on override, and allows Master Admin to cancel a queued pack', async () => {
-    const { store, workspaces, entitlementsByWorkspace, auditLogs } = createInMemoryBillingStore();
+  it('closes all preceding passes while preserving category-pooled extra seats onto Pass 101+, logs Overridden ledger rows, keeps extra seats on pass refund, and cancels queued packs cleanly', async () => {
+    const { store, workspaces, entitlementsByWorkspace, auditLogs, paymentLedger } =
+      createInMemoryBillingStore();
     const rawKey = crypto.randomBytes(32);
     const whsecSecret = `whsec_${rawKey.toString('base64')}`;
     const totpSecret = 'JBSWY3DPEHPK3PXP';
@@ -2050,9 +2079,18 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
         DODO_WEBHOOK_SECRET: whsecSecret,
       },
+      dodoFetch: async (url) => {
+        if (String(url).includes('/refunds')) {
+          return new Response(
+            JSON.stringify({ refund_id: 'rfnd_keep_seats_1', status: 'succeeded' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      },
     });
 
-    // Queue Pass 2 (Team + 16 extra seats) and Pass 3 (Enterprise 100 seats) behind active Pass 1 (ws_starter)
+    // Queue Pass 2 (Team + 16 multi_year extra seats), Pass 3 (Enterprise 100 seats), and Pass 4 (Starter) behind Pass 1 (ws_starter)
     const nowSec = String(Math.floor(Date.now() / 1000));
     const webhookEvents = [
       {
@@ -2126,7 +2164,7 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
     const pass3 = entsBefore.find((e) => e.paymentId === 'pay_ov_p3' && e.kind === 'pass')!;
     const pass4 = entsBefore.find((e) => e.paymentId === 'pay_ov_p4' && e.kind === 'pass')!;
 
-    // Override directly to Pass 3 (Enterprise) -> Pass 1 & Pass 2 & Pass 2's 16 extra seats must ALL close (0 leaked extra seats!)
+    // Override directly to Pass 3 (Enterprise) -> Pass 1 & Pass 2 close ('overridden'), ledger logs 2 Overridden entries, and Pass 2's 16 multi_year extra seats pool onto Pass 3!
     const overrideRes = await request(app)
       .post('/api/billing/override-pass')
       .set('Authorization', 'Bearer admin-verified')
@@ -2140,20 +2178,25 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       ok: true,
       planId: 'enterprise',
       baseSeats: 100,
-      extraSeats: 0,
+      extraSeats: 16,
       closedCount: 2,
     });
     expect(workspaces.get('ws_starter')).toMatchObject({
       plan: 'enterprise',
       baseSeats: 100,
-      extraSeats: 0,
+      extraSeats: 16,
     });
     const entsAfterOverride = entitlementsByWorkspace.get('ws_starter') || [];
     expect(entsAfterOverride.find((e) => e.entitlementId === pass2.entitlementId)?.status).toBe('overridden');
-    expect(entsAfterOverride.find((e) => e.entitlementId === seat2.entitlementId)?.status).toBe('overridden');
+    expect(entsAfterOverride.find((e) => e.entitlementId === seat2.entitlementId)?.status).toBe('active');
     expect(entsAfterOverride.find((e) => e.entitlementId === pass4.entitlementId)?.status).toBe('scheduled');
+    const overrideLedgerRows = paymentLedger.filter(
+      (p) => p.workspaceId === 'ws_starter' && p.kind === 'override' && p.status === 'overridden'
+    );
+    expect(overrideLedgerRows).toHaveLength(2);
+    expect(overrideLedgerRows.every((r) => r.amountCents === 0)).toBe(true);
 
-    // Master Admin authenticates 2FA and cancels queued Pass 4 cleanly without disturbing active Enterprise Pass 3
+    // Master Admin authenticates 2FA and cancels queued Pass 4 cleanly without disturbing active Enterprise Pass 3 or pooled extra seats
     const baseNow = Date.now();
     const verifyRes = await request(app)
       .post('/api/master/verify-2fa')
@@ -2169,7 +2212,7 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .send({ totpCode: generateTotpCode(totpSecret, baseNow) })
       .expect(409);
 
-    // Queued Pass 4 cancels cleanly -> status 'cancelled', Enterprise stays active
+    // Queued Pass 4 cancels cleanly -> status 'cancelled', Enterprise stays active with pooled seats
     const cancelRes = await request(app)
       .post(`/api/master/workspaces/ws_starter/entitlements/${encodeURIComponent(String(pass4.entitlementId))}/cancel`)
       .set('Cookie', masterCookie)
@@ -2183,6 +2226,7 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       ok: true,
       cancelledEntitlementId: pass4.entitlementId,
       planId: 'enterprise',
+      extraSeats: 16,
       scheduledCount: 0,
     });
     expect(
@@ -2195,6 +2239,59 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         entityId: String(pass4.entitlementId),
       })
     );
+
+    // Refunding a pass with bundled extra_seats in same paymentId leaves those extra_seats intact on remaining category pass!
+    const teamWithBundledSeatsBody = JSON.stringify({
+      type: 'payment.succeeded',
+      data: {
+        payment_id: 'pay_team_bundled_20',
+        metadata: {
+          workspaceId: 'ws_starter',
+          tier: 'team',
+          addonType: 'plan',
+          baseSeats: '10',
+          extraSeatsToAdd: '20',
+          durationDays: '730',
+          overrideCurrentPass: 'false',
+        },
+      },
+    });
+    await request(app)
+      .post('/api/webhooks/dodo')
+      .set('Content-Type', 'application/json')
+      .set('webhook-id', 'evt_team_bundled_20')
+      .set('webhook-timestamp', nowSec)
+      .set('webhook-signature', signWebhook(rawKey, 'evt_team_bundled_20', nowSec, teamWithBundledSeatsBody))
+      .send(teamWithBundledSeatsBody)
+      .expect(200);
+
+    const bundledTeamPass = entitlementsByWorkspace
+      .get('ws_starter')
+      ?.find((e) => e.paymentId === 'pay_team_bundled_20' && e.kind === 'pass')!;
+    const bundledTeamSeats = entitlementsByWorkspace
+      .get('ws_starter')
+      ?.find((e) => e.paymentId === 'pay_team_bundled_20' && e.kind === 'extra_seats')!;
+
+    const refundTeamBundledRes = await request(app)
+      .post('/api/billing/refund')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_starter',
+        paymentId: 'pay_team_bundled_20',
+        entitlementId: bundledTeamPass.entitlementId,
+      })
+      .expect(200);
+
+    expect(refundTeamBundledRes.body).toMatchObject({
+      ok: true,
+      planId: 'enterprise',
+      extraSeats: 36, // 16 earlier + 20 bundled extra seats survive pass refund intact!
+    });
+    expect(
+      entitlementsByWorkspace
+        .get('ws_starter')
+        ?.find((e) => e.entitlementId === bundledTeamSeats.entitlementId)?.status
+    ).toBe('active');
   });
 });
 

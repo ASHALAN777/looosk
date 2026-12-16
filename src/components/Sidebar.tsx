@@ -17,6 +17,7 @@ import {
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
+  Send,
   Sliders,
   Sun,
   UserPlus,
@@ -78,7 +79,8 @@ const COMPLETE_NAV_GROUPS: {
   {
     label: 'Growth & Insights',
     items: [
-      { id: 'campaigns', label: 'Outreach & Forms', icon: Mail },
+      { id: 'outreach', label: 'Outreach', icon: Send },
+      { id: 'campaigns', label: 'Forms & Sequences', icon: Mail },
       { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
       { id: 'reports', label: 'Reports', icon: BarChart2 },
     ],
@@ -105,6 +107,7 @@ const SIMPLE_NAV_GROUPS: {
       { id: 'contacts', label: 'Contacts', icon: Users },
       { id: 'quotes', label: 'Quotes & Bills', icon: FileText },
       { id: 'activities', label: 'Tasks', icon: CheckSquare },
+      { id: 'outreach', label: 'Outreach', icon: Send },
     ],
   },
   {
