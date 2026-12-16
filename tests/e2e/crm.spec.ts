@@ -199,7 +199,7 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
     await expect(page.getByTestId('settings-ai-models-card')).toBeVisible();
   });
 
-  test('queues async batch outreach from CampaignsView into the non-blocking BackgroundJobsTray', async ({
+  test('queues async batch outreach from Outreach Templates into the non-blocking BackgroundJobsTray', async ({
     page,
   }) => {
     await page.locator('aside').getByRole('button', { name: /Outreach & Forms/ }).click();
@@ -211,6 +211,10 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
     await expect(tray).toBeVisible();
     await expect(tray).toContainText('Background Queue');
     await expect(tray).toContainText('100%', { timeout: 8000 });
+
+    await page.getByTestId('outreach-tab-forms').click();
+    await expect(page.getByTestId('lead-forms-topbar')).toBeVisible();
+    await expect(page.getByTestId('lead-form-title-input')).toHaveValue(/Request-a-Quote/i);
   });
 
   test('records component mount times & virtualization savings via performance monitor hook', async ({

@@ -1725,6 +1725,25 @@ export const AdminConsole: React.FC = () => {
     return events.filter((ev) => ev.ownerId === selectedWorkspace.id).slice(0, 30);
   }, [events, selectedWorkspace]);
 
+  const packBreakdownItems = useMemo(() => {
+    const packCounts = usersSummary?.subscriberPackCounts ?? {
+      monthly30d: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'custom').length,
+      starter: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'starter').length,
+      team: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'team').length,
+      growth: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'growth').length,
+      enterprise: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'enterprise').length,
+      freeGiveaways: usersDirectory.filter((u) => u.workspaceCategoryFlags?.hasFreeGiveaway).length,
+    };
+    return [
+      { id: 'monthly30d', label: '30-Day Pass', value: packCounts.monthly30d, tone: 'text-blue-600' },
+      { id: 'starter', label: 'Starter (1-Yr)', value: packCounts.starter, tone: 'text-slate-900' },
+      { id: 'team', label: 'Small Team (2-Yr)', value: packCounts.team, tone: 'text-slate-900' },
+      { id: 'growth', label: 'Growing Co. (2-Yr)', value: packCounts.growth, tone: 'text-slate-900' },
+      { id: 'enterprise', label: 'Enterprise (2-Yr)', value: packCounts.enterprise, tone: 'text-blue-700' },
+      { id: 'freeGiveaways', label: 'Free Giveaways', value: packCounts.freeGiveaways, tone: 'text-emerald-700' },
+    ];
+  }, [usersSummary, usersDirectory]);
+
   // STRICT ZERO-TRUST GATE
   if (!inMasterContext) {
     return <PlainNotFound />;
@@ -1969,25 +1988,6 @@ export const AdminConsole: React.FC = () => {
       </div>
     );
   }
-
-  const packBreakdownItems = useMemo(() => {
-    const packCounts = usersSummary?.subscriberPackCounts ?? {
-      monthly30d: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'custom').length,
-      starter: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'starter').length,
-      team: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'team').length,
-      growth: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'growth').length,
-      enterprise: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'enterprise').length,
-      freeGiveaways: usersDirectory.filter((u) => u.workspaceCategoryFlags?.hasFreeGiveaway).length,
-    };
-    return [
-      { id: 'monthly30d', label: '30-Day Pass', value: packCounts.monthly30d, tone: 'text-blue-600' },
-      { id: 'starter', label: 'Starter (1-Yr)', value: packCounts.starter, tone: 'text-slate-900' },
-      { id: 'team', label: 'Small Team (2-Yr)', value: packCounts.team, tone: 'text-slate-900' },
-      { id: 'growth', label: 'Growing Co. (2-Yr)', value: packCounts.growth, tone: 'text-slate-900' },
-      { id: 'enterprise', label: 'Enterprise (2-Yr)', value: packCounts.enterprise, tone: 'text-blue-700' },
-      { id: 'freeGiveaways', label: 'Free Giveaways', value: packCounts.freeGiveaways, tone: 'text-emerald-700' },
-    ];
-  }, [usersSummary, usersDirectory]);
 
   const primarySidebarItems: Array<{
     id: AdminTab;

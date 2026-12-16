@@ -67,9 +67,6 @@ const ActivitiesView = lazyWithRetry(() =>
 const OutreachView = lazyWithRetry(() =>
   import('./OutreachView').then((m) => ({ default: m.OutreachView }))
 );
-const CampaignsView = lazyWithRetry(() =>
-  import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
-);
 const SchedulerView = lazyWithRetry(() =>
   import('./SchedulerView').then((m) => ({ default: m.SchedulerView }))
 );
@@ -1425,26 +1422,21 @@ export function CrmWorkspace() {
                       />
                     )}
 
-                    {effectiveSection === 'outreach' && (
+                    {(effectiveSection === 'outreach' || effectiveSection === 'campaigns') && (
                       <OutreachView
                         contacts={contacts}
                         companies={companies}
+                        campaigns={campaigns}
+                        customFields={customFields}
+                        actions={workspaceActions}
+                        workspaceId={workspace?.id || (demoEntryActive ? 'demo-workspace' : undefined)}
                         defaultSenderName={userName}
                         defaultBookingUrl={
                           bookingLinks.find((b) => b.externalUrl)?.externalUrl ||
                           bookingLinks[0]?.externalUrl ||
                           ''
                         }
-                      />
-                    )}
-
-                    {effectiveSection === 'campaigns' && (
-                      <CampaignsView
-                        campaigns={campaigns}
-                        contacts={contacts}
-                        customFields={customFields}
-                        actions={workspaceActions}
-                        workspaceId={workspace?.id || (demoEntryActive ? 'demo-workspace' : undefined)}
+                        defaultCountryCode={defaultCountryCode}
                         pendingBookingSnippet={pendingBookingSnippet}
                         onConsumeBookingSnippet={() => setPendingBookingSnippet(null)}
                         onEnqueueOutreachBatch={async (payload, label) => {
@@ -1456,9 +1448,9 @@ export function CrmWorkspace() {
                         }}
                         onJumpToContact={(id) => setSelectedRecord({ kind: 'contact', id })}
                         onJumpToDeal={(id) => setSelectedRecord({ kind: 'deal', id })}
-                        defaultCountryCode={defaultCountryCode}
                         isDemoMode={demoEntryActive}
                         onRequireAuth={requireAuthForDemo}
+                        initialTab={effectiveSection === 'campaigns' ? 'forms' : 'templates'}
                       />
                     )}
 
@@ -1474,7 +1466,7 @@ export function CrmWorkspace() {
                             return;
                           }
                           setPendingBookingSnippet(bookingUrl);
-                          setActiveSection('campaigns');
+                          setActiveSection('outreach');
                         }}
                       />
                     )}

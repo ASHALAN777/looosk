@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
   ExternalLink,
+  Layers,
   Mail,
   MessageSquare,
   RotateCcw,
@@ -10,7 +11,10 @@ import {
   Send,
   UserCheck,
 } from 'lucide-react';
-import { Company, Contact } from '../types/crm';
+import type { OutreachBatchJobPayload } from '../hooks/useBackgroundJobs';
+import type { CrmActions } from '../hooks/useCrmData';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
+import { Campaign, Company, Contact, CustomFieldDefinition } from '../types/crm';
 import {
   OUTREACH_CATEGORIES,
   OUTREACH_TEMPLATES,
@@ -20,24 +24,63 @@ import {
   interpolateOutreachText,
 } from '../lib/outreachTemplates';
 
+const CampaignsView = lazyWithRetry(() =>
+  import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
+);
+
+export type OutreachHubTab = 'templates' | 'forms';
+
 interface OutreachViewProps {
   contacts: Contact[];
   companies: Company[];
+  campaigns?: Campaign[];
+  customFields?: CustomFieldDefinition[];
+  actions?: CrmActions;
+  workspaceId?: string;
   defaultSenderName?: string;
   defaultBookingUrl?: string;
+  defaultCountryCode?: string;
+  pendingBookingSnippet?: string | null;
+  onConsumeBookingSnippet?: () => void;
+  onEnqueueOutreachBatch?: (payload: OutreachBatchJobPayload, label: string) => Promise<void>;
+  onJumpToContact?: (contactId: string) => void;
+  onJumpToDeal?: (dealId: string) => void;
+  isDemoMode?: boolean;
+  onRequireAuth?: (featureName: string) => void;
+  initialTab?: OutreachHubTab;
 }
 
 export const OutreachView: React.FC<OutreachViewProps> = ({
   contacts,
   companies,
+  campaigns = [],
+  customFields = [],
+  actions,
+  workspaceId = 'demo-workspace',
   defaultSenderName = '',
   defaultBookingUrl = '',
+  defaultCountryCode = '+1',
+  pendingBookingSnippet,
+  onConsumeBookingSnippet,
+  onEnqueueOutreachBatch,
+  onJumpToContact,
+  onJumpToDeal,
+  isDemoMode = false,
+  onRequireAuth,
+  initialTab = 'templates',
 }) => {
+  const [hubTab, setHubTab] = useState<OutreachHubTab>(initialTab);
   const [activeCategory, setActiveCategory] = useState<'all' | OutreachCategoryId>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(OUTREACH_TEMPLATES[0].id);
   const [selectedContactId, setSelectedContactId] = useState<string>('');
   const [copiedKey, setCopiedKey] = useState<'all' | 'subject' | null>(null);
+  const [customSubjectMap, setCustomSubjectMap] = useState<Record<string, string>>({});
+  const [customBodyMap, setCustomBodyMap] = useState<Record<string, string>>({});
+  const [batchScope, setBatchScope] = useState<'all' | 'leads' | 'custom'>('all');
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
+  const [queueingBatch, setQueueingBatch] = useState(false);
+  const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
 
   const [vars, setVars] = useState<OutreachVariables>({
     firstName: '',
@@ -47,6 +90,22 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
     bookingLink: defaultBookingUrl || 'https://cal.example.com/15min',
     prospectEmail: '',
   });
+
+  useEffect(() => {
+    setHubTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (pendingBookingSnippet) {
+      setHubTab('templates');
+      setVars((prev) => ({ ...prev, bookingLink: pendingBookingSnippet }));
+      setBatchFeedback('Inserted booking link into your Outreach Templates.');
+      onConsumeBookingSnippet?.();
+      const timer = window.setTimeout(() => setBatchFeedback(null), 3500);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [pendingBookingSnippet, onConsumeBookingSnippet]);
 
   const companyNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -86,15 +145,22 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
     );
   }, [filteredTemplates, selectedTemplateId]);
 
+  const activeTemplateSubjectSource =
+    customSubjectMap[selectedTemplate.id] ?? selectedTemplate.subject ?? '';
+  const activeTemplateBodySource =
+    customBodyMap[selectedTemplate.id] ?? selectedTemplate.body;
+  const hasTemplateOverrides =
+    selectedTemplate.id in customSubjectMap || selectedTemplate.id in customBodyMap;
+
   const renderedSubject = useMemo(() => {
-    return selectedTemplate.subject
-      ? interpolateOutreachText(selectedTemplate.subject, vars)
+    return activeTemplateSubjectSource
+      ? interpolateOutreachText(activeTemplateSubjectSource, vars)
       : '';
-  }, [selectedTemplate, vars]);
+  }, [activeTemplateSubjectSource, vars]);
 
   const renderedBody = useMemo(() => {
-    return interpolateOutreachText(selectedTemplate.body, vars);
-  }, [selectedTemplate, vars]);
+    return interpolateOutreachText(activeTemplateBodySource, vars);
+  }, [activeTemplateBodySource, vars]);
 
   const bodyCharCount = renderedBody.length;
   const isOverCharLimit =
@@ -132,6 +198,21 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
     }
   };
 
+  const handleResetTemplateDraft = () => {
+    setCustomSubjectMap((prev) => {
+      if (!(selectedTemplate.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[selectedTemplate.id];
+      return next;
+    });
+    setCustomBodyMap((prev) => {
+      if (!(selectedTemplate.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[selectedTemplate.id];
+      return next;
+    });
+  };
+
   const mailtoHref = useMemo(() => {
     const to = encodeURIComponent(vars.prospectEmail.trim());
     const subject = encodeURIComponent(renderedSubject || selectedTemplate.title);
@@ -150,379 +231,682 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
     return `https://mail.google.com/mail/?${params.toString()}`;
   }, [vars.prospectEmail, renderedSubject, renderedBody, selectedTemplate.title]);
 
-  return (
-    <div data-testid="outreach-templates-view" className="space-y-4">
-      {/* Category Filters & Search Header */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900 font-display">
-              Ready-to-Use B2B Outreach Templates
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Personalize merge tags manually or from loaded CRM contacts with zero extra server reads.
-            </p>
-          </div>
+  const batchTargetContacts = useMemo(() => {
+    if (batchScope === 'leads') {
+      return contacts
+        .filter(
+          (c) =>
+            c.lifecycleStage === 'Lead' ||
+            c.lifecycleStage === 'MQL' ||
+            c.lifecycleStage === 'SQL'
+        )
+        .slice(0, 500);
+    }
+    if (batchScope === 'custom') {
+      const idSet = new Set(selectedBatchIds);
+      return contacts.filter((c) => idSet.has(c.id)).slice(0, 500);
+    }
+    return contacts.slice(0, 500);
+  }, [contacts, batchScope, selectedBatchIds]);
 
-          <div className="relative w-full lg:w-72">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              data-testid="outreach-template-search"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search cold emails, LinkedIn, follow-ups..."
-              className="w-full h-9 pl-8 pr-3 text-xs text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-            />
-          </div>
+  const handleQueueBatchOutreach = async () => {
+    if (!onEnqueueOutreachBatch || batchTargetContacts.length === 0) return;
+    if (isDemoMode) {
+      onRequireAuth?.('Live Email & WhatsApp Outreach');
+      return;
+    }
+
+    const prepareBatchTokens = (raw: string): string => {
+      const partial = interpolateOutreachText(raw, {
+        ...vars,
+        firstName: '{{first_name}}',
+        company: '{{company_name}}',
+      });
+      return partial;
+    };
+
+    setQueueingBatch(true);
+    try {
+      await onEnqueueOutreachBatch(
+        {
+          campaignId: selectedTemplate.id,
+          campaignName: selectedTemplate.title,
+          channel: 'Email',
+          subjectTemplate: prepareBatchTokens(activeTemplateSubjectSource || selectedTemplate.title),
+          bodyTemplate: prepareBatchTokens(activeTemplateBodySource),
+          recipients: batchTargetContacts.map((c) => ({
+            contactId: c.id,
+            firstName: c.firstName,
+            lastName: c.lastName,
+            email: c.email,
+            phone: c.phone,
+            companyName: c.companyName,
+          })),
+        },
+        `Email batch: ${selectedTemplate.title} (${batchTargetContacts.length})`
+      );
+      setBatchFeedback(
+        `Queued ${batchTargetContacts.length} outreach messages in the background queue.`
+      );
+      window.setTimeout(() => setBatchFeedback(null), 4000);
+    } catch (err) {
+      setBatchFeedback(err instanceof Error ? err.message : 'Unable to queue outreach batch.');
+    } finally {
+      setQueueingBatch(false);
+    }
+  };
+
+  return (
+    <div data-testid="outreach-unified-hub" className="space-y-4">
+      {/* Unified Outreach & Forms Top Hub Tabs */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900 font-display">
+            Outreach &amp; Forms Hub
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Tweak outreach templates, queue bulk outreach, and configure website lead capture forms from one workspace.
+          </p>
         </div>
 
         <div
           role="tablist"
-          aria-label="Outreach template categories"
-          className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg"
+          aria-label="Outreach and Forms sections"
+          className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-200/80 rounded-lg self-start sm:self-auto shrink-0"
         >
-          {OUTREACH_CATEGORIES.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              role="tab"
-              aria-selected={activeCategory === cat.id}
-              data-testid={`outreach-category-${cat.id}`}
-              onClick={() => setActiveCategory(cat.id)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeCategory === cat.id
-                  ? 'bg-blue-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {cat.label}
-            </button>
-          ))}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={hubTab === 'templates'}
+            data-testid="outreach-tab-templates"
+            onClick={() => setHubTab('templates')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              hubTab === 'templates'
+                ? 'bg-white text-blue-600 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Send className="w-3.5 h-3.5 shrink-0" />
+            <span>Outreach Templates</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={hubTab === 'forms'}
+            data-testid="outreach-tab-forms"
+            onClick={() => setHubTab('forms')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              hubTab === 'forms'
+                ? 'bg-white text-blue-600 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span>Lead Forms</span>
+          </button>
         </div>
       </div>
 
-      {/* Main 2-Column Split: Template Library (Left) + Merge Form & Live Preview (Right) */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-        {/* Left: Template Picker List */}
-        <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
-            <span className="text-xs font-semibold uppercase tracking-wide text-slate-600">
-              Templates ({filteredTemplates.length})
-            </span>
-            <span className="text-[11px] font-mono tabular-nums text-slate-400">
-              Instant Merge Preview
-            </span>
-          </div>
-
-          {filteredTemplates.length === 0 ? (
-            <div className="p-8 text-center space-y-2">
-              <p className="text-sm font-medium text-slate-900">No matching templates</p>
-              <p className="text-xs text-slate-500">
-                Try clearing the search query or switching to All Templates.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveCategory('all');
-                  setSearchQuery('');
-                }}
-                className="mt-2 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
-              >
-                Reset Filters
-              </button>
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
-              {filteredTemplates.map((tpl) => {
-                const isSelected = tpl.id === selectedTemplate.id;
-                return (
-                  <button
-                    key={tpl.id}
-                    type="button"
-                    data-testid={`outreach-template-item-${tpl.id}`}
-                    onClick={() => setSelectedTemplateId(tpl.id)}
-                    className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
-                      isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`text-sm font-semibold truncate ${
-                          isSelected ? 'text-blue-700' : 'text-slate-900'
-                        }`}
-                      >
-                        {tpl.title}
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 shrink-0">
-                        {tpl.channel === 'LinkedIn' ? (
-                          <MessageSquare className="w-3 h-3 text-blue-600" />
-                        ) : (
-                          <Mail className="w-3 h-3 text-slate-400" />
-                        )}
-                        <span>{tpl.channel}</span>
-                        {tpl.charLimit ? (
-                          <span className="font-mono tabular-nums text-slate-400">
-                            · &le;{tpl.charLimit}c
-                          </span>
-                        ) : null}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-600 line-clamp-2">{tpl.description}</p>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Right: Merge Form + Real-Time Message Preview & Actions */}
-        <div className="xl:col-span-7 space-y-4">
-          {/* Interactive Personalization Form */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <UserCheck className="w-4 h-4 text-blue-600" />
-                <h3 className="text-sm font-semibold text-slate-900">
-                  Personalization &amp; Merge Fields
+      {hubTab === 'templates' ? (
+        <div data-testid="outreach-templates-view" className="space-y-4">
+          {/* Category Filters & Search Header */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 font-display">
+                  Ready-to-Tweak B2B Outreach Templates
                 </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedContactId('');
-                  setVars({
-                    firstName: '',
-                    company: '',
-                    painPoint: 'manual pipeline follow-ups',
-                    senderName: defaultSenderName,
-                    bookingLink: defaultBookingUrl || 'https://cal.example.com/15min',
-                    prospectEmail: '',
-                  });
-                }}
-                className="text-xs font-medium text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Reset Fields</span>
-              </button>
-            </div>
-
-            {/* Optional Pre-fill from Loaded In-Memory CRM Contacts */}
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Optional Pre-fill from Loaded CRM Contacts ({sortedContacts.length} in memory)
-              </label>
-              <select
-                aria-label="Pre-fill from CRM contact"
-                data-testid="outreach-contact-prefill"
-                value={selectedContactId}
-                onChange={(e) => handleSelectContact(e.target.value)}
-                className="w-full h-9 px-3 text-xs text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-              >
-                <option value="">Manual entry (select a loaded contact to pre-fill...)</option>
-                {sortedContacts.map((c) => {
-                  const companyLabel =
-                    (c.companyId ? companyNameById.get(c.companyId) : '') || c.companyName || '';
-                  return (
-                    <option key={c.id} value={c.id}>
-                      {getContactDisplayName(c)}
-                      {companyLabel ? ` — ${companyLabel}` : ''}
-                      {c.email ? ` (${c.email})` : ''}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Prospect First Name <span className="font-mono text-slate-400">{'{{firstName}}'}</span>
-                </label>
-                <input
-                  type="text"
-                  data-testid="outreach-input-firstName"
-                  value={vars.firstName}
-                  onChange={(e) => setVars((prev) => ({ ...prev, firstName: e.target.value }))}
-                  placeholder="Alex"
-                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Company Name <span className="font-mono text-slate-400">{'{{company}}'}</span>
-                </label>
-                <input
-                  type="text"
-                  data-testid="outreach-input-company"
-                  value={vars.company}
-                  onChange={(e) => setVars((prev) => ({ ...prev, company: e.target.value }))}
-                  placeholder="Acme Logistics"
-                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Pain Point / Goal <span className="font-mono text-slate-400">{'{{painPoint}}'}</span>
-                </label>
-                <input
-                  type="text"
-                  data-testid="outreach-input-painPoint"
-                  value={vars.painPoint}
-                  onChange={(e) => setVars((prev) => ({ ...prev, painPoint: e.target.value }))}
-                  placeholder="slow quote turnarounds"
-                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Your Name / Role <span className="font-mono text-slate-400">{'{{senderName}}'}</span>
-                </label>
-                <input
-                  type="text"
-                  data-testid="outreach-input-senderName"
-                  value={vars.senderName}
-                  onChange={(e) => setVars((prev) => ({ ...prev, senderName: e.target.value }))}
-                  placeholder="Jordan, Head of Growth"
-                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Booking Link <span className="font-mono text-slate-400">{'{{bookingLink}}'}</span>
-                </label>
-                <input
-                  type="text"
-                  data-testid="outreach-input-bookingLink"
-                  value={vars.bookingLink}
-                  onChange={(e) => setVars((prev) => ({ ...prev, bookingLink: e.target.value }))}
-                  placeholder="https://cal.example.com/15min"
-                  className="w-full h-9 px-3 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Prospect Email <span className="text-slate-400">(for Mail / Gmail)</span>
-                </label>
-                <input
-                  type="email"
-                  data-testid="outreach-input-prospectEmail"
-                  value={vars.prospectEmail}
-                  onChange={(e) => setVars((prev) => ({ ...prev, prospectEmail: e.target.value }))}
-                  placeholder="alex@acme.com"
-                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Live Rendered Message Preview + 1-Click Actions */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Send className="w-4 h-4 text-blue-600 shrink-0" />
-                <h3 className="text-sm font-semibold text-slate-900 truncate">
-                  {selectedTemplate.title}
-                </h3>
-              </div>
-
-              <div className="flex items-center gap-3 font-mono tabular-nums text-xs">
-                {selectedTemplate.charLimit ? (
-                  <span
-                    data-testid="outreach-char-counter"
-                    className={`font-semibold ${
-                      isOverCharLimit
-                        ? 'text-rose-700'
-                        : bodyCharCount >= selectedTemplate.charLimit - 30
-                          ? 'text-amber-700'
-                          : 'text-emerald-700'
-                    }`}
-                  >
-                    {bodyCharCount} / {selectedTemplate.charLimit} chars
-                  </span>
-                ) : (
-                  <span className="text-slate-500">{bodyCharCount} chars</span>
-                )}
-              </div>
-            </div>
-
-            {renderedSubject && (
-              <div className="px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
-                <span className="font-semibold text-slate-500 uppercase tracking-wide text-[10px] block mb-0.5">
-                  Subject Line
-                </span>
-                <p data-testid="outreach-preview-subject" className="font-medium text-slate-900">
-                  {renderedSubject}
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Personalize merge tags or edit copy inline for Cold Email, LinkedIn DM, Follow-Ups, and Proposals.
                 </p>
               </div>
-            )}
 
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-              <pre
-                data-testid="outreach-preview-body"
-                className="text-xs text-slate-800 whitespace-pre-wrap font-sans leading-relaxed"
-              >
-                {renderedBody}
-              </pre>
+              <div className="relative w-full lg:w-72">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  data-testid="outreach-template-search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search cold emails, LinkedIn, follow-ups..."
+                  className="w-full h-9 pl-8 pr-3 text-xs text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                />
+              </div>
             </div>
 
-            {isOverCharLimit && (
-              <p className="text-xs font-medium text-rose-700">
-                LinkedIn connection notes must be {selectedTemplate.charLimit} characters or fewer. Shorten your pain point or sender sign-off above by {bodyCharCount - selectedTemplate.charLimit!} chars.
-              </p>
-            )}
+            <div
+              role="tablist"
+              aria-label="Outreach template categories"
+              className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg"
+            >
+              {OUTREACH_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeCategory === cat.id}
+                  data-testid={`outreach-category-${cat.id}`}
+                  onClick={() => setActiveCategory(cat.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    activeCategory === cat.id
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+          </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                data-testid="outreach-copy-btn"
-                onClick={() => void handleCopyFull()}
-                className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {copiedKey === 'all' ? (
-                  <>
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Copied to Clipboard</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>Copy {renderedSubject ? 'Subject & Body' : 'Message'}</span>
-                  </>
+          {/* Main 2-Column Split: Template Library (Left) + Merge Form & Live Preview (Right) */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+            {/* Left: Template Picker List */}
+            <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
+                <span className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  Templates ({filteredTemplates.length})
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                  Instant Merge Preview
+                </span>
+              </div>
+
+              {filteredTemplates.length === 0 ? (
+                <div className="p-8 text-center space-y-2">
+                  <p className="text-sm font-medium text-slate-900">No matching templates</p>
+                  <p className="text-xs text-slate-500">
+                    Try clearing the search query or switching to All Templates.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveCategory('all');
+                      setSearchQuery('');
+                    }}
+                    className="mt-2 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                  >
+                    Reset Filters
+                  </button>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
+                  {filteredTemplates.map((tpl) => {
+                    const isSelected = tpl.id === selectedTemplate.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        data-testid={`outreach-template-item-${tpl.id}`}
+                        onClick={() => setSelectedTemplateId(tpl.id)}
+                        className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
+                          isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-sm font-semibold truncate ${
+                              isSelected ? 'text-blue-700' : 'text-slate-900'
+                            }`}
+                          >
+                            {tpl.title}
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 shrink-0">
+                            {tpl.channel === 'LinkedIn' ? (
+                              <MessageSquare className="w-3 h-3 text-blue-600" />
+                            ) : (
+                              <Mail className="w-3 h-3 text-slate-400" />
+                            )}
+                            <span>{tpl.channel}</span>
+                            {tpl.charLimit ? (
+                              <span className="font-mono tabular-nums text-slate-400">
+                                · &le;{tpl.charLimit}c
+                              </span>
+                            ) : null}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 line-clamp-2">{tpl.description}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Right: Merge Form + Real-Time Message Preview & Actions */}
+            <div className="xl:col-span-7 space-y-4">
+              {/* Interactive Personalization Form */}
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <UserCheck className="w-4 h-4 text-blue-600" />
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      Personalization &amp; Merge Fields
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedContactId('');
+                      setVars({
+                        firstName: '',
+                        company: '',
+                        painPoint: 'manual pipeline follow-ups',
+                        senderName: defaultSenderName,
+                        bookingLink: defaultBookingUrl || 'https://cal.example.com/15min',
+                        prospectEmail: '',
+                      });
+                    }}
+                    className="text-xs font-medium text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reset Fields</span>
+                  </button>
+                </div>
+
+                {/* Optional Pre-fill from Loaded In-Memory CRM Contacts */}
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Optional Pre-fill from Loaded CRM Contacts ({sortedContacts.length} in memory)
+                  </label>
+                  <select
+                    aria-label="Pre-fill from CRM contact"
+                    data-testid="outreach-contact-prefill"
+                    value={selectedContactId}
+                    onChange={(e) => handleSelectContact(e.target.value)}
+                    className="w-full h-9 px-3 text-xs text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  >
+                    <option value="">Manual entry (select a loaded contact to pre-fill...)</option>
+                    {sortedContacts.map((c) => {
+                      const companyLabel =
+                        (c.companyId ? companyNameById.get(c.companyId) : '') || c.companyName || '';
+                      return (
+                        <option key={c.id} value={c.id}>
+                          {getContactDisplayName(c)}
+                          {companyLabel ? ` — ${companyLabel}` : ''}
+                          {c.email ? ` (${c.email})` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Prospect First Name <span className="font-mono text-slate-400">{'{{firstName}}'}</span>
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="outreach-input-firstName"
+                      value={vars.firstName}
+                      onChange={(e) => setVars((prev) => ({ ...prev, firstName: e.target.value }))}
+                      placeholder="Alex"
+                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Company Name <span className="font-mono text-slate-400">{'{{company}}'}</span>
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="outreach-input-company"
+                      value={vars.company}
+                      onChange={(e) => setVars((prev) => ({ ...prev, company: e.target.value }))}
+                      placeholder="Acme Logistics"
+                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Pain Point / Goal <span className="font-mono text-slate-400">{'{{painPoint}}'}</span>
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="outreach-input-painPoint"
+                      value={vars.painPoint}
+                      onChange={(e) => setVars((prev) => ({ ...prev, painPoint: e.target.value }))}
+                      placeholder="slow quote turnarounds"
+                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Your Name / Role <span className="font-mono text-slate-400">{'{{senderName}}'}</span>
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="outreach-input-senderName"
+                      value={vars.senderName}
+                      onChange={(e) => setVars((prev) => ({ ...prev, senderName: e.target.value }))}
+                      placeholder="Jordan, Head of Growth"
+                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Booking Link <span className="font-mono text-slate-400">{'{{bookingLink}}'}</span>
+                    </label>
+                    <input
+                      type="text"
+                      data-testid="outreach-input-bookingLink"
+                      value={vars.bookingLink}
+                      onChange={(e) => setVars((prev) => ({ ...prev, bookingLink: e.target.value }))}
+                      placeholder="https://cal.example.com/15min"
+                      className="w-full h-9 px-3 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Prospect Email <span className="text-slate-400">(for Mail / Gmail)</span>
+                    </label>
+                    <input
+                      type="email"
+                      data-testid="outreach-input-prospectEmail"
+                      value={vars.prospectEmail}
+                      onChange={(e) => setVars((prev) => ({ ...prev, prospectEmail: e.target.value }))}
+                      placeholder="alex@acme.com"
+                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Editable Template Source + Live Rendered Preview & 1-Click Actions */}
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Send className="w-4 h-4 text-blue-600 shrink-0" />
+                    <h3 className="text-sm font-semibold text-slate-900 truncate">
+                      {selectedTemplate.title}
+                    </h3>
+                  </div>
+
+                  <div className="flex items-center gap-3 font-mono tabular-nums text-xs">
+                    {hasTemplateOverrides && (
+                      <button
+                        type="button"
+                        onClick={handleResetTemplateDraft}
+                        className="text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 font-sans cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Restore Original</span>
+                      </button>
+                    )}
+                    {selectedTemplate.charLimit ? (
+                      <span
+                        data-testid="outreach-char-counter"
+                        className={`font-semibold ${
+                          isOverCharLimit
+                            ? 'text-rose-700'
+                            : bodyCharCount >= selectedTemplate.charLimit - 30
+                              ? 'text-amber-700'
+                              : 'text-emerald-700'
+                        }`}
+                      >
+                        {bodyCharCount} / {selectedTemplate.charLimit} chars
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">{bodyCharCount} chars</span>
+                    )}
+                  </div>
+                </div>
+
+                {(selectedTemplate.subject !== undefined || activeTemplateSubjectSource) && (
+                  <div className="space-y-1">
+                    <label className="block font-semibold text-slate-500 uppercase tracking-wide text-[10px]">
+                      Customize Subject Template
+                    </label>
+                    <input
+                      type="text"
+                      value={activeTemplateSubjectSource}
+                      onChange={(e) =>
+                        setCustomSubjectMap((prev) => ({
+                          ...prev,
+                          [selectedTemplate.id]: e.target.value,
+                        }))
+                      }
+                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    />
+                  </div>
                 )}
-              </button>
 
-              {selectedTemplate.channel === 'Email' && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <a
-                    href={mailtoHref}
-                    data-testid="outreach-mailto-link"
-                    className="h-9 px-3.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                <div className="space-y-1">
+                  <label className="block font-semibold text-slate-500 uppercase tracking-wide text-[10px]">
+                    Customize Message Template
+                  </label>
+                  <textarea
+                    rows={6}
+                    value={activeTemplateBodySource}
+                    onChange={(e) =>
+                      setCustomBodyMap((prev) => ({
+                        ...prev,
+                        [selectedTemplate.id]: e.target.value,
+                      }))
+                    }
+                    className="w-full p-3 text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 leading-relaxed"
+                  />
+                </div>
+
+                {renderedSubject && (
+                  <div className="px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                    <span className="font-semibold text-slate-500 uppercase tracking-wide text-[10px] block mb-0.5">
+                      Live Rendered Subject
+                    </span>
+                    <p data-testid="outreach-preview-subject" className="font-medium text-slate-900">
+                      {renderedSubject}
+                    </p>
+                  </div>
+                )}
+
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <span className="font-semibold text-slate-500 uppercase tracking-wide text-[10px] block mb-1.5">
+                    Live Rendered Preview
+                  </span>
+                  <pre
+                    data-testid="outreach-preview-body"
+                    className="text-xs text-slate-800 whitespace-pre-wrap font-sans leading-relaxed"
                   >
-                    <Mail className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Open in Mail</span>
-                  </a>
-                  <a
-                    href={gmailHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    data-testid="outreach-gmail-link"
-                    className="h-9 px-3.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    {renderedBody}
+                  </pre>
+                </div>
+
+                {isOverCharLimit && (
+                  <p className="text-xs font-medium text-rose-700">
+                    LinkedIn connection notes must be {selectedTemplate.charLimit} characters or fewer. Shorten your text or pain point above by {bodyCharCount - selectedTemplate.charLimit!} chars.
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    data-testid="outreach-copy-btn"
+                    onClick={() => void handleCopyFull()}
+                    className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Open in Gmail</span>
-                  </a>
+                    {copiedKey === 'all' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Copied to Clipboard</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy {renderedSubject ? 'Subject & Body' : 'Message'}</span>
+                      </>
+                    )}
+                  </button>
+
+                  {selectedTemplate.channel === 'Email' && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={mailtoHref}
+                        data-testid="outreach-mailto-link"
+                        className="h-9 px-3.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <Mail className="w-3.5 h-3.5 text-slate-500" />
+                        <span>Open in Mail</span>
+                      </a>
+                      <a
+                        href={gmailHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="outreach-gmail-link"
+                        className="h-9 px-3.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open in Gmail</span>
+                      </a>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Async Batch Outreach Queue (in Outreach Templates tab) */}
+              {onEnqueueOutreachBatch && (
+                <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-blue-600 shrink-0" />
+                      <div>
+                        <h4 className="text-xs font-semibold text-slate-900">
+                          Async Batch Outreach Queue
+                        </h4>
+                        <p className="text-[11px] text-slate-500">
+                          Personalize and log this template across up to 500 contacts asynchronously in the background queue.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="campaigns-queue-batch-outreach"
+                      disabled={queueingBatch || batchTargetContacts.length === 0}
+                      onClick={() => void handleQueueBatchOutreach()}
+                      className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>
+                        {queueingBatch
+                          ? 'Queueing...'
+                          : `Queue Batch (${batchTargetContacts.length} contacts)`}
+                      </span>
+                    </button>
+                  </div>
+
+                  {batchFeedback && (
+                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+                      {batchFeedback}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setBatchScope('all')}
+                      className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                        batchScope === 'all'
+                          ? 'bg-slate-50 border-blue-600 text-blue-700'
+                          : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      All Contacts ({Math.min(contacts.length, 500)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchScope('leads')}
+                      className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                        batchScope === 'leads'
+                          ? 'bg-slate-50 border-blue-600 text-blue-700'
+                          : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Leads &amp; Qualified Only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBatchScope('custom')}
+                      className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                        batchScope === 'custom'
+                          ? 'bg-slate-50 border-blue-600 text-blue-700'
+                          : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Select Contacts ({selectedBatchIds.length})
+                    </button>
+                  </div>
+
+                  {batchScope === 'custom' && (
+                    <div className="max-h-36 overflow-y-auto bg-slate-50 border border-slate-200 rounded-lg divide-y divide-slate-100">
+                      {contacts.slice(0, 100).map((c) => {
+                        const checked = selectedBatchIds.includes(c.id);
+                        return (
+                          <label
+                            key={c.id}
+                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setSelectedBatchIds((prev) =>
+                                    checked
+                                      ? prev.filter((id) => id !== c.id)
+                                      : [...prev, c.id]
+                                  )
+                                }
+                                className="rounded border-slate-300"
+                              />
+                              <span className="font-medium text-slate-800 truncate">
+                                {getContactDisplayName(c)}
+                              </span>
+                            </span>
+                            <span className="text-slate-500 truncate">{c.email}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           </div>
         </div>
-      </div>
+      ) : (
+        <div data-testid="outreach-lead-forms-view">
+          {actions ? (
+            <Suspense
+              fallback={
+                <div className="h-64 bg-white border border-slate-200 rounded-xl p-5 text-xs text-slate-500">
+                  Loading Lead Forms...
+                </div>
+              }
+            >
+              <CampaignsView
+                campaigns={campaigns}
+                contacts={contacts}
+                customFields={customFields}
+                actions={actions}
+                workspaceId={workspaceId}
+                onJumpToContact={onJumpToContact || (() => undefined)}
+                onJumpToDeal={onJumpToDeal}
+                isDemoMode={isDemoMode}
+                onRequireAuth={onRequireAuth}
+              />
+            </Suspense>
+          ) : (
+            <div className="bg-white border border-slate-200 rounded-xl p-6 text-xs text-slate-600">
+              Lead Forms require an active workspace session.
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

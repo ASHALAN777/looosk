@@ -13,7 +13,6 @@ import {
   LayoutDashboard,
   LogIn,
   LogOut,
-  Mail,
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
@@ -79,8 +78,7 @@ const COMPLETE_NAV_GROUPS: {
   {
     label: 'Growth & Insights',
     items: [
-      { id: 'outreach', label: 'Outreach', icon: Send },
-      { id: 'campaigns', label: 'Forms & Sequences', icon: Mail },
+      { id: 'outreach', label: 'Outreach & Forms', icon: Send },
       { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
       { id: 'reports', label: 'Reports', icon: BarChart2 },
     ],
@@ -107,7 +105,7 @@ const SIMPLE_NAV_GROUPS: {
       { id: 'contacts', label: 'Contacts', icon: Users },
       { id: 'quotes', label: 'Quotes & Bills', icon: FileText },
       { id: 'activities', label: 'Tasks', icon: CheckSquare },
-      { id: 'outreach', label: 'Outreach', icon: Send },
+      { id: 'outreach', label: 'Outreach & Forms', icon: Send },
     ],
   },
   {
@@ -248,7 +246,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <div className="space-y-0.5">
                 {group.items.map((item) => {
                   const Icon = item.icon;
-                  const isActive = activeSection === item.id;
+                  const isActive =
+                    activeSection === item.id ||
+                    (item.id === 'outreach' && activeSection === 'campaigns');
                   const count = getCount(item.id);
                   const isReadOnlyItem =
                     isAuthenticated &&
