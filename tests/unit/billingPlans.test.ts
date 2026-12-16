@@ -1041,7 +1041,7 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
       afterRefund79.entitlements.find((e) => e.entitlementId === 'ent_seat_20')?.expiresAt?.getTime()
     ).toBe(addDays(baseNow, 365).getTime());
 
-    // 3) Override $79 with queued $39 -> $79 overridden, $39 active immediately, all 30 seats (even bundled) re-anchor to $39
+    // 3) Override $79 with queued $39 -> $79 overridden AND its linked bundledSeat20 closes immediately; only entSeat10 (10 seats) stays on $39
     const bundledSeat20: RawEntitlementInput = {
       ...entSeat20,
       paymentId: 'pay_79_active',
@@ -1070,9 +1070,12 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
       addDays(baseNow, 7)
     );
     expect(afterOverride.activePass?.entitlementId).toBe('ent_39');
-    expect(afterOverride.extraSeats).toBe(30);
+    expect(afterOverride.extraSeats).toBe(10);
     expect(
-      afterOverride.entitlements.find((e) => e.entitlementId === 'ent_seat_20')?.expiresAt?.getTime()
+      afterOverride.entitlements.find((e) => e.entitlementId === 'ent_seat_20')?.status
+    ).toBe('overridden');
+    expect(
+      afterOverride.entitlements.find((e) => e.entitlementId === 'ent_seat_10')?.expiresAt?.getTime()
     ).toBe(addDays(baseNow, 372).getTime());
 
     // 4) Zero Multi-Year passes remaining (only Monthly pass left) -> all Multi-Year extra seats expire immediately (0 carryover)
@@ -1102,7 +1105,7 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
     expect(zeroMultiYear.extraSeats).toBe(0);
     expect(
       zeroMultiYear.entitlements.find((e) => e.entitlementId === 'ent_seat_10')?.status
-    ).toBe('expired');
+    ).toBe('overridden');
     expect(
       zeroMultiYear.entitlements.find((e) => e.entitlementId === 'ent_seat_20')?.status
     ).toBe('expired');
@@ -1159,6 +1162,75 @@ describe('Subscription Queue, Per-Pass Seat Isolation, Category-Scoped Extra Sea
     expect(
       monthlyPool.entitlements.find((e) => e.entitlementId === 'ent_m_seat_3')?.expiresAt?.getTime()
     ).toBe(addDays(baseNow, 68).getTime());
+  });
+
+  it('excludes cancelled and overridden queued packs from active/queued totals and preserves active pass', () => {
+    const pass1: RawEntitlementInput = {
+      entitlementId: 'ent_p1',
+      paymentId: 'pay_p1',
+      kind: 'pass',
+      planKey: 'starter',
+      billingCategory: 'multi_year',
+      seats: 3,
+      durationDays: 365,
+      startsAt: baseNow,
+      expiresAt: addDays(baseNow, 365),
+      status: 'active',
+      createdAt: baseNow,
+    };
+    const pass2Cancelled: RawEntitlementInput = {
+      entitlementId: 'ent_p2_cancel',
+      paymentId: 'pay_p2',
+      kind: 'pass',
+      planKey: 'team',
+      billingCategory: 'multi_year',
+      seats: 10,
+      durationDays: 730,
+      startsAt: addDays(baseNow, 365),
+      expiresAt: addDays(baseNow, 1095),
+      status: 'cancelled',
+      createdAt: addDays(baseNow, 1),
+    };
+    const seat2Linked: RawEntitlementInput = {
+      entitlementId: 'ent_s2_cancel',
+      paymentId: 'pay_s2',
+      kind: 'extra_seats',
+      planKey: 'team',
+      billingCategory: 'multi_year',
+      seats: 16,
+      durationDays: 730,
+      linkedPassEntitlementId: 'ent_p2_cancel',
+      startsAt: addDays(baseNow, 365),
+      expiresAt: addDays(baseNow, 1095),
+      status: 'scheduled',
+      createdAt: addDays(baseNow, 2),
+    };
+    const pass3Queued: RawEntitlementInput = {
+      entitlementId: 'ent_p3',
+      paymentId: 'pay_p3',
+      kind: 'pass',
+      planKey: 'enterprise',
+      billingCategory: 'multi_year',
+      seats: 100,
+      durationDays: 730,
+      startsAt: addDays(baseNow, 1095),
+      expiresAt: addDays(baseNow, 1825),
+      status: 'scheduled',
+      createdAt: addDays(baseNow, 3),
+    };
+
+    const res = recalculateEntitlementsPure(
+      [pass1, pass2Cancelled, seat2Linked, pass3Queued],
+      addDays(baseNow, 5)
+    );
+    expect(res.activePass?.entitlementId).toBe('ent_p1');
+    expect(res.extraSeats).toBe(0);
+    expect(res.baseSeats).toBe(3);
+    expect(res.scheduledQueue.map((q) => q.entitlementId)).toEqual(['ent_p3']);
+    // Queued pass 3 restitches cleanly behind pass 1 (starts Day 365 -> ends Day 1095)
+    expect(res.scheduledQueue[0]?.startsAt.getTime()).toBe(addDays(baseNow, 365).getTime());
+    expect(res.scheduledQueue[0]?.expiresAt?.getTime()).toBe(addDays(baseNow, 1095).getTime());
+    expect(res.entitlements.find((e) => e.entitlementId === 'ent_s2_cancel')?.status).toBe('cancelled');
   });
 });
 

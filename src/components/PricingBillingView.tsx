@@ -8,6 +8,7 @@ import {
   Gift,
   HardDrive,
   Receipt,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Users,
@@ -79,6 +80,7 @@ interface PricingBillingViewProps {
     graceEndsAt: string | null;
   }>;
   onSyncEntitlements?: () => Promise<void>;
+  onRefreshBilling?: () => Promise<void>;
 }
 
 function formatDateDisplay(value: Date | null | undefined): string {
@@ -120,6 +122,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   onRequestRefund,
   onOverridePass,
   onSyncEntitlements,
+  onRefreshBilling,
 }) => {
   const { plans } = useMemo(() => getClientPlanCatalog(), []);
   const [selectedPlan, setSelectedPlan] = useState<PlanConfig | null>(null);
@@ -143,6 +146,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   const [refundProcessing, setRefundProcessing] = useState(false);
   const [overrideConfirmId, setOverrideConfirmId] = useState<string | null>(null);
   const [overrideProcessingId, setOverrideProcessingId] = useState<string | null>(null);
+  const [refreshingPasses, setRefreshingPasses] = useState(false);
 
   const syncOnceForWsRef = useRef<string | null>(null);
   const checkoutInFlightRef = useRef(false);
@@ -434,7 +438,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
       setOverrideConfirmId(null);
       setBillingNotice({
         type: 'success',
-        text: `Activated ${res.planName} immediately (${res.baseSeats} base + ${res.extraSeats} extra seats). The previous active pass was marked Overridden and downstream queued passes were shifted cleanly.`,
+        text: `Activated ${res.planName} immediately (${res.baseSeats} base + ${res.extraSeats} extra seats). All preceding active/queued passes and any extra seats tied to them were marked Overridden, and downstream queued passes were shifted cleanly.`,
       });
     } catch (err) {
       setBillingNotice({
@@ -444,6 +448,20 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     } finally {
       overrideInFlightRef.current = false;
       setOverrideProcessingId(null);
+    }
+  };
+
+  const handleRefreshPasses = async () => {
+    if (refreshingPasses || isDemoPreview) return;
+    setRefreshingPasses(true);
+    try {
+      if (onSyncEntitlements) {
+        await onSyncEntitlements();
+      } else if (onRefreshBilling) {
+        await onRefreshBilling();
+      }
+    } finally {
+      setRefreshingPasses(false);
     }
   };
 
@@ -1252,10 +1270,24 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 Active pass sits at the top. Queued passes start sequentially in order; only the top pass in your queue can be refunded while newer passes sit ahead of it.
               </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
-              {billingSummary.activePass ? '1 active' : '0 active'} ·{' '}
-              {billingSummary.scheduledQueue.length} queued
-            </span>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span className="text-xs font-mono tabular-nums text-slate-500">
+                {billingSummary.activePass ? '1 active' : '0 active'} ·{' '}
+                {billingSummary.scheduledQueue.length} queued
+              </span>
+              {!isDemoPreview && (onSyncEntitlements || onRefreshBilling) && (
+                <button
+                  type="button"
+                  data-testid="refresh-passes-btn"
+                  disabled={refreshingPasses}
+                  onClick={() => void handleRefreshPasses()}
+                  className="h-7 px-2.5 bg-white border border-slate-200 hover:border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-[11px] font-medium rounded-md inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${refreshingPasses ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              )}
+            </div>
           </div>
 
           {!billingSummary.activePass && billingSummary.scheduledQueue.length === 0 ? (
@@ -1371,12 +1403,13 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 );
               })()}
 
-              {billingSummary.scheduledQueue.map((item) => {
+              {billingSummary.scheduledQueue.map((item, idx) => {
                 const isGiveaway = item.kind === 'admin_grant';
                 const isOverrideConfirming = overrideConfirmId === item.entitlementId;
                 const isRefundConfirming =
                   refundConfirmTarget?.source === 'queue' &&
                   refundConfirmTarget.entitlementId === item.entitlementId;
+                const closedAheadCount = (billingSummary.activePass ? 1 : 0) + idx;
                 return (
                   <div
                     key={item.entitlementId}
@@ -1410,47 +1443,51 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                       </div>
 
                       {isCompanyAdmin && (
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          {onOverridePass && !isOverrideConfirming && (
-                            <button
-                              type="button"
-                              data-testid={`override-pass-btn-${item.entitlementId}`}
-                              disabled={overrideProcessingId !== null || refundProcessing}
-                              onClick={() => {
-                                setRefundConfirmTarget(null);
-                                setOverrideConfirmId(item.entitlementId);
-                              }}
-                              className="h-8 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
-                            >
-                              Activate Now (Override)
-                            </button>
-                          )}
-                          {item.refundEligible && !isRefundConfirming ? (
-                            <button
-                              type="button"
-                              data-testid={`refund-queued-pass-btn-${item.entitlementId}`}
-                              disabled={refundProcessing || overrideProcessingId !== null}
-                              onClick={() => {
-                                setOverrideConfirmId(null);
-                                setRefundConfirmTarget({
-                                  paymentId: item.paymentId,
-                                  entitlementId: item.entitlementId,
-                                  planName: item.planName,
-                                  source: 'queue',
-                                });
-                              }}
-                              className="h-8 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
-                            >
-                              14-Day Refund ({item.refundDaysRemaining ?? 0}d left)
-                            </button>
-                          ) : item.refundBlockedReason ? (
-                            <span
-                              data-testid={`queued-refund-blocked-${item.entitlementId}`}
-                              className="text-[11px] font-mono tabular-nums text-slate-500"
-                            >
-                              {item.refundBlockedReason}
-                            </span>
-                          ) : null}
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+                          <div className="flex items-center sm:justify-end min-w-0">
+                            {item.refundEligible && !isRefundConfirming ? (
+                              <button
+                                type="button"
+                                data-testid={`refund-queued-pass-btn-${item.entitlementId}`}
+                                disabled={refundProcessing || overrideProcessingId !== null}
+                                onClick={() => {
+                                  setOverrideConfirmId(null);
+                                  setRefundConfirmTarget({
+                                    paymentId: item.paymentId,
+                                    entitlementId: item.entitlementId,
+                                    planName: item.planName,
+                                    source: 'queue',
+                                  });
+                                }}
+                                className="h-8 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                              >
+                                14-Day Refund ({item.refundDaysRemaining ?? 0}d left)
+                              </button>
+                            ) : item.refundBlockedReason ? (
+                              <span
+                                data-testid={`queued-refund-blocked-${item.entitlementId}`}
+                                className="text-[11px] font-mono tabular-nums text-slate-500 whitespace-nowrap"
+                              >
+                                {item.refundBlockedReason}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="sm:w-[196px] sm:flex sm:justify-end shrink-0">
+                            {onOverridePass && !isOverrideConfirming && (
+                              <button
+                                type="button"
+                                data-testid={`override-pass-btn-${item.entitlementId}`}
+                                disabled={overrideProcessingId !== null || refundProcessing}
+                                onClick={() => {
+                                  setRefundConfirmTarget(null);
+                                  setOverrideConfirmId(item.entitlementId);
+                                }}
+                                className="h-8 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                              >
+                                Activate Now (Override)
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1461,8 +1498,19 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                         className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2"
                       >
                         <p className="text-xs text-slate-800">
-                          Activating <strong>{item.planName}</strong> immediately unlocks its{' '}
-                          <span className="font-mono tabular-nums">{item.baseSeats}</span> base seats now and marks your current active pass as <strong>Overridden</strong>. Remaining queued passes stay scheduled right after it.
+                          Activating this pass now will immediately close{' '}
+                          <strong className="font-mono tabular-nums">{closedAheadCount}</strong>{' '}
+                          active/queued pass(es) ahead of it and any extra seats attached to them.{' '}
+                          <strong>{item.planName}</strong> will activate now with{' '}
+                          <span className="font-mono tabular-nums">{item.baseSeats}</span> base seats
+                          {item.extraSeats > 0 ? (
+                            <>
+                              {' '}
+                              and <span className="font-mono tabular-nums">{item.extraSeats}</span>{' '}
+                              linked extra seats
+                            </>
+                          ) : null}
+                          .
                         </p>
                         <div className="flex flex-wrap items-center gap-2">
                           <button

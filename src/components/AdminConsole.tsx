@@ -17,7 +17,6 @@ import {
   getDoc,
   getDocs,
   limit,
-  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -56,7 +55,6 @@ import {
   isMasterAdminContext,
   isMasterAdminSession,
 } from '../lib/adminConfig';
-import { BillingTierId, getClientPlanCatalog } from '../lib/billingPlans';
 import {
   MasterDirectorySummary,
   MasterPlanActionPayload,
@@ -155,9 +153,10 @@ interface TwoFactorSetupInfo {
 interface PendingPlanModalState {
   user: MasterUserDirectoryRow;
   targetWorkspaceId: string;
-  action: MasterPlanActionType;
+  action: MasterPlanActionType | 'cancel_entitlement';
   label: string;
-  payload: MasterPlanActionPayload;
+  cancelEntitlementId?: string;
+  payload: MasterPlanActionPayload | { reason?: string };
 }
 
 function toDate(val: unknown): Date {
@@ -360,10 +359,6 @@ export const AdminConsole: React.FC = () => {
   const [userStatusFilter, setUserStatusFilter] = useState<UserStatusFilter>('all');
   const [managingUser, setManagingUser] = useState<MasterUserDirectoryRow | null>(null);
   const [customAddDays, setCustomAddDays] = useState<number>(30);
-  const [grantPlanTier, setGrantPlanTier] = useState<BillingTierId>('team');
-  const [grantBaseSeats, setGrantBaseSeats] = useState<number>(10);
-  const [grantExtraSeats, setGrantExtraSeats] = useState<number>(0);
-  const [grantDurationDays, setGrantDurationDays] = useState<number>(730);
   const [planActionReason, setPlanActionReason] = useState<string>('');
   const [actionFeedback, setActionFeedback] = useState<{
     type: 'success' | 'error';
@@ -425,8 +420,6 @@ export const AdminConsole: React.FC = () => {
   const [perfMemory, setPerfMemory] = useState<MemorySample>(() => sampleMemoryUsage());
   const [perfChunks, setPerfChunks] = useState<ChunkSample>(() => sampleLoadedChunks());
   const syncedAnnouncementKeysRef = useRef<Set<string>>(new Set());
-
-  const { plans: billingPlanCatalog } = useMemo(() => getClientPlanCatalog(), []);
 
   // Strictly Master Admin (admin === true) + verified 2FA session cookie
   const isMasterAdmin = operatorRole === 'master_admin';
@@ -668,7 +661,7 @@ export const AdminConsole: React.FC = () => {
     }
   }, [isAuthorizedOwner, loadUsersDirectory, loadFeedbackReports]);
 
-  useEffect(() => {
+  const loadConsoleCollections = useCallback(async () => {
     if (!authReady || !isAuthorizedOwner) {
       setWorkspaces([]);
       setLicenses([]);
@@ -689,243 +682,247 @@ export const AdminConsole: React.FC = () => {
       orderBy('updatedAt', 'desc'),
       limit(500)
     );
-    const unsubWorkspaces = onSnapshot(
-      wsQuery,
-      (snap) => {
-        const list: Workspace[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data();
-          const rawProvider = typeof d.storageProvider === 'string' ? d.storageProvider : 'none';
-          const storageConnected = Boolean(
-            d.storageConnected === true && rawProvider !== 'none'
-          );
-          const storageProvider: StorageProviderId =
-            storageConnected &&
-            (rawProvider === 'google-drive' ||
-              rawProvider === 'onedrive' ||
-              rawProvider === 'dropbox' ||
-              rawProvider === 'local-folder')
-              ? rawProvider
-              : 'none';
-          return {
-            id: docSnap.id,
-            ownerId: String(d.ownerId || docSnap.id),
-            ownerUid: typeof d.ownerUid === 'string' ? d.ownerUid : String(d.ownerId || docSnap.id),
-            ownerEmail: String(d.ownerEmail || ''),
-            ownerName: String(d.ownerName || 'Workspace Owner'),
-            name: String(d.name || 'Unnamed Workspace'),
-            industry: String(d.industry || 'General'),
-            currency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
-            baseCurrency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
-            monthlyGoal: Number(d.monthlyGoal) || 0,
-            interfaceMode: d.interfaceMode === 'simple' ? 'simple' : 'complete',
-            customStages: Array.isArray(d.customStages) ? d.customStages : [],
-            pipelines: Array.isArray(d.pipelines) ? d.pipelines : [],
-            customFields: Array.isArray(d.customFields) ? d.customFields : [],
-            dashboardLayout: Array.isArray(d.dashboardLayout) ? d.dashboardLayout : [],
-            seeded: Boolean(d.seeded),
-            companyId: typeof d.companyId === 'string' ? d.companyId : docSnap.id,
-            storageProvider,
-            storageConnected,
-            plan: typeof d.plan === 'string' ? (d.plan as Workspace['plan']) : 'unactivated',
-            licenseStatus:
-              typeof d.licenseStatus === 'string'
-                ? (d.licenseStatus as Workspace['licenseStatus'])
-                : 'unactivated',
-            licenseExpiresAt: d.licenseExpiresAt ? toDate(d.licenseExpiresAt) : null,
-            suspended: Boolean(d.suspended),
-            createdAt: toDate(d.createdAt),
-            updatedAt: toDate(d.updatedAt),
-          };
-        });
-        setWorkspaces(list);
-        setLoadingWorkspaces(false);
-      },
-      (err) => {
-        setLoadingWorkspaces(false);
-        handleFirestoreError(err, OperationType.LIST, 'workspaces');
-      }
+    const licensesQuery = query(
+      collection(db, 'licenses'),
+      orderBy('updatedAt', 'desc'),
+      limit(200)
     );
-
-    const licensesQuery = query(collection(db, 'licenses'), orderBy('updatedAt', 'desc'), limit(200));
-    const unsubLicenses = onSnapshot(
-      licensesQuery,
-      (snap) => {
-        setLicenses(
-          snap.docs.map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              id: docSnap.id,
-              companyId: String(d.companyId || docSnap.id),
-              companyName: String(d.companyName || ''),
-              ownerEmail: String(d.ownerEmail || ''),
-              licenseKey: typeof d.licenseKey === 'string' ? d.licenseKey : undefined,
-              plan: (d.plan as CompanyLicense['plan']) || 'free',
-              status: d.status === 'suspended' ? 'suspended' : 'active',
-              seatsLimit: Number(d.seatsLimit) || 5,
-              notes: String(d.notes || ''),
-              createdAt: toDate(d.createdAt),
-              updatedAt: toDate(d.updatedAt),
-            };
-          })
-        );
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'licenses')
-    );
-
     const annQuery = query(
       collection(db, 'system_announcements'),
       orderBy('createdAt', 'desc'),
       limit(50)
     );
-    const unsubAnnouncements = onSnapshot(
-      annQuery,
-      (snap) => {
-        const items: SystemAnnouncement[] = snap.docs.map((docSnap) => {
+    const auditGroupQuery = query(collectionGroup(db, 'auditLogs'), limit(500));
+    const adminsQuery = query(collection(db, 'platform_admins'), limit(100));
+    const invitesQuery = isMasterAdmin
+      ? query(collection(db, 'platform_admin_invites'), limit(100))
+      : null;
+
+    const results = await Promise.allSettled([
+      getDocs(wsQuery),
+      getDocs(licensesQuery),
+      getDocs(annQuery),
+      getDocs(auditGroupQuery),
+      getDocs(adminsQuery),
+      invitesQuery ? getDocs(invitesQuery) : Promise.resolve(null),
+    ]);
+
+    const wsResult = results[0];
+    if (wsResult.status === 'fulfilled') {
+      const list: Workspace[] = wsResult.value.docs.map((docSnap) => {
+        const d = docSnap.data();
+        const rawProvider = typeof d.storageProvider === 'string' ? d.storageProvider : 'none';
+        const storageConnected = Boolean(
+          d.storageConnected === true && rawProvider !== 'none'
+        );
+        const storageProvider: StorageProviderId =
+          storageConnected &&
+          (rawProvider === 'google-drive' ||
+            rawProvider === 'onedrive' ||
+            rawProvider === 'dropbox' ||
+            rawProvider === 'local-folder')
+            ? rawProvider
+            : 'none';
+        return {
+          id: docSnap.id,
+          ownerId: String(d.ownerId || docSnap.id),
+          ownerUid: typeof d.ownerUid === 'string' ? d.ownerUid : String(d.ownerId || docSnap.id),
+          ownerEmail: String(d.ownerEmail || ''),
+          ownerName: String(d.ownerName || 'Workspace Owner'),
+          name: String(d.name || 'Unnamed Workspace'),
+          industry: String(d.industry || 'General'),
+          currency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
+          baseCurrency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
+          monthlyGoal: Number(d.monthlyGoal) || 0,
+          interfaceMode: d.interfaceMode === 'simple' ? 'simple' : 'complete',
+          customStages: Array.isArray(d.customStages) ? d.customStages : [],
+          pipelines: Array.isArray(d.pipelines) ? d.pipelines : [],
+          customFields: Array.isArray(d.customFields) ? d.customFields : [],
+          dashboardLayout: Array.isArray(d.dashboardLayout) ? d.dashboardLayout : [],
+          seeded: Boolean(d.seeded),
+          companyId: typeof d.companyId === 'string' ? d.companyId : docSnap.id,
+          storageProvider,
+          storageConnected,
+          plan: typeof d.plan === 'string' ? (d.plan as Workspace['plan']) : 'unactivated',
+          licenseStatus:
+            typeof d.licenseStatus === 'string'
+              ? (d.licenseStatus as Workspace['licenseStatus'])
+              : 'unactivated',
+          licenseExpiresAt: d.licenseExpiresAt ? toDate(d.licenseExpiresAt) : null,
+          suspended: Boolean(d.suspended),
+          createdAt: toDate(d.createdAt),
+          updatedAt: toDate(d.updatedAt),
+        };
+      });
+      setWorkspaces(list);
+    } else {
+      handleFirestoreError(wsResult.reason, OperationType.LIST, 'workspaces');
+    }
+    setLoadingWorkspaces(false);
+
+    const licResult = results[1];
+    if (licResult.status === 'fulfilled') {
+      setLicenses(
+        licResult.value.docs.map((docSnap) => {
           const d = docSnap.data();
           return {
             id: docSnap.id,
-            title: String(d.title || ''),
-            message: String(d.message || ''),
-            severity: d.severity === 'warning' ? 'warning' : 'info',
-            active: Boolean(d.active),
+            companyId: String(d.companyId || docSnap.id),
+            companyName: String(d.companyName || ''),
+            ownerEmail: String(d.ownerEmail || ''),
+            licenseKey: typeof d.licenseKey === 'string' ? d.licenseKey : undefined,
+            plan: (d.plan as CompanyLicense['plan']) || 'free',
+            status: d.status === 'suspended' ? 'suspended' : 'active',
+            seatsLimit: Number(d.seatsLimit) || 5,
+            notes: String(d.notes || ''),
             createdAt: toDate(d.createdAt),
             updatedAt: toDate(d.updatedAt),
           };
-        });
-        setAnnouncements(items);
-        if (authUser) {
-          for (const ann of items.filter((item) => item.active).slice(0, 5)) {
-            const syncKey = `${ann.id}:${ann.active}:${ann.updatedAt.getTime()}`;
-            if (!syncedAnnouncementKeysRef.current.has(syncKey)) {
-              syncedAnnouncementKeysRef.current.add(syncKey);
-              void authUser
-                .getIdToken()
-                .then((token) =>
-                  fetch('/api/master/announcements', {
-                    method: 'POST',
-                    credentials: 'include',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${token}`,
-                    },
-                    body: JSON.stringify({
-                      id: ann.id,
-                      title: ann.title,
-                      message: ann.message,
-                      severity: ann.severity,
-                      active: ann.active,
-                    }),
-                  })
-                )
-                .catch(() => undefined);
-            }
+        })
+      );
+    } else {
+      handleFirestoreError(licResult.reason, OperationType.LIST, 'licenses');
+    }
+
+    const annResult = results[2];
+    if (annResult.status === 'fulfilled') {
+      const items: SystemAnnouncement[] = annResult.value.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: docSnap.id,
+          title: String(d.title || ''),
+          message: String(d.message || ''),
+          severity: d.severity === 'warning' ? 'warning' : 'info',
+          active: Boolean(d.active),
+          createdAt: toDate(d.createdAt),
+          updatedAt: toDate(d.updatedAt),
+        };
+      });
+      setAnnouncements(items);
+      if (authUser) {
+        for (const ann of items.filter((item) => item.active).slice(0, 5)) {
+          const syncKey = `${ann.id}:${ann.active}:${ann.updatedAt.getTime()}`;
+          if (!syncedAnnouncementKeysRef.current.has(syncKey)) {
+            syncedAnnouncementKeysRef.current.add(syncKey);
+            void authUser
+              .getIdToken()
+              .then((token) =>
+                fetch('/api/master/announcements', {
+                  method: 'POST',
+                  credentials: 'include',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    id: ann.id,
+                    title: ann.title,
+                    message: ann.message,
+                    severity: ann.severity,
+                    active: ann.active,
+                  }),
+                })
+              )
+              .catch(() => undefined);
           }
         }
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'system_announcements')
-    );
+      }
+    } else {
+      handleFirestoreError(annResult.reason, OperationType.LIST, 'system_announcements');
+    }
 
-    const auditGroupQuery = query(collectionGroup(db, 'auditLogs'), limit(500));
-    const unsubEvents = onSnapshot(
-      auditGroupQuery,
-      (snap) => {
-        const list: AuditLogEntry[] = snap.docs.map((docSnap) => {
+    const eventsResult = results[3];
+    if (eventsResult.status === 'fulfilled') {
+      const list: AuditLogEntry[] = eventsResult.value.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: docSnap.id,
+          ownerId: String(d.ownerId || ''),
+          actorEmail: String(d.actorEmail || ''),
+          actorName: String(d.actorName || 'User'),
+          action: d.action,
+          entityType: d.entityType,
+          entityId: String(d.entityId || ''),
+          entityName: String(d.entityName || ''),
+          metadata:
+            d.metadata && typeof d.metadata === 'object'
+              ? (d.metadata as Record<string, string | number | boolean>)
+              : {},
+          createdAt: toDate(d.createdAt),
+        };
+      });
+      list.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      setEvents(list);
+    } else {
+      handleFirestoreError(eventsResult.reason, OperationType.LIST, 'collectionGroup/auditLogs');
+    }
+    setLoadingEvents(false);
+
+    const adminsResult = results[4];
+    if (adminsResult.status === 'fulfilled') {
+      const list: PlatformAdminMember[] = adminsResult.value.docs
+        .map((docSnap) => {
           const d = docSnap.data();
           return {
             id: docSnap.id,
-            ownerId: String(d.ownerId || ''),
-            actorEmail: String(d.actorEmail || ''),
-            actorName: String(d.actorName || 'User'),
-            action: d.action,
-            entityType: d.entityType,
-            entityId: String(d.entityId || ''),
-            entityName: String(d.entityName || ''),
-            metadata:
-              d.metadata && typeof d.metadata === 'object'
-                ? (d.metadata as Record<string, string | number | boolean>)
-                : {},
+            uid: String(d.uid || docSnap.id),
+            email: String(d.email || ''),
+            displayName: String(d.displayName || 'Admin Staff'),
+            role: 'admin_staff' as const,
+            status: d.status === 'suspended' ? ('suspended' as const) : ('active' as const),
+            inviteCode: String(d.inviteCode || ''),
+            invitedByUid: String(d.invitedByUid || ''),
+            invitedByEmail: String(d.invitedByEmail || ''),
             createdAt: toDate(d.createdAt),
+            updatedAt: toDate(d.updatedAt),
           };
-        });
-        list.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        setEvents(list);
-        setLoadingEvents(false);
-      },
-      (err) => {
-        setLoadingEvents(false);
-        handleFirestoreError(err, OperationType.LIST, 'collectionGroup/auditLogs');
-      }
-    );
-
-    const adminsQuery = query(collection(db, 'platform_admins'), limit(100));
-    const unsubAdmins = onSnapshot(
-      adminsQuery,
-      (snap) => {
-        const list: PlatformAdminMember[] = snap.docs
-          .map((docSnap) => {
-            const d = docSnap.data();
-            return {
-              id: docSnap.id,
-              uid: String(d.uid || docSnap.id),
-              email: String(d.email || ''),
-              displayName: String(d.displayName || 'Admin Staff'),
-              role: 'admin_staff' as const,
-              status: d.status === 'suspended' ? ('suspended' as const) : ('active' as const),
-              inviteCode: String(d.inviteCode || ''),
-              invitedByUid: String(d.invitedByUid || ''),
-              invitedByEmail: String(d.invitedByEmail || ''),
-              createdAt: toDate(d.createdAt),
-              updatedAt: toDate(d.updatedAt),
-            };
-          })
-          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        setPlatformAdmins(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'platform_admins')
-    );
-
-    let unsubInvites: (() => void) | null = null;
-    if (isMasterAdmin) {
-      const invitesQuery = query(collection(db, 'platform_admin_invites'), limit(100));
-      unsubInvites = onSnapshot(
-        invitesQuery,
-        (snap) => {
-          const list: PlatformAdminInvite[] = snap.docs
-            .map((docSnap) => {
-              const d = docSnap.data();
-              return {
-                id: docSnap.id,
-                code: String(d.code || docSnap.id),
-                email: String(d.email || ''),
-                role: 'admin_staff' as const,
-                status:
-                  d.status === 'accepted' || d.status === 'revoked'
-                    ? (d.status as 'accepted' | 'revoked')
-                    : ('pending' as const),
-                invitedByUid: String(d.invitedByUid || ''),
-                invitedByEmail: String(d.invitedByEmail || ''),
-                acceptedByUid: typeof d.acceptedByUid === 'string' ? d.acceptedByUid : undefined,
-                expiresAt: toDate(d.expiresAt),
-                createdAt: toDate(d.createdAt),
-                updatedAt: toDate(d.updatedAt),
-              };
-            })
-            .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-          setPlatformAdminInvites(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'platform_admin_invites')
-      );
+        })
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      setPlatformAdmins(list);
+    } else {
+      handleFirestoreError(adminsResult.reason, OperationType.LIST, 'platform_admins');
     }
 
-    return () => {
-      unsubWorkspaces();
-      unsubLicenses();
-      unsubAnnouncements();
-      unsubEvents();
-      unsubAdmins();
-      unsubInvites?.();
-    };
+    const invitesResult = results[5];
+    if (invitesResult.status === 'fulfilled' && invitesResult.value) {
+      const list: PlatformAdminInvite[] = invitesResult.value.docs
+        .map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            code: String(d.code || docSnap.id),
+            email: String(d.email || ''),
+            role: 'admin_staff' as const,
+            status:
+              d.status === 'accepted' || d.status === 'revoked'
+                ? (d.status as 'accepted' | 'revoked')
+                : ('pending' as const),
+            invitedByUid: String(d.invitedByUid || ''),
+            invitedByEmail: String(d.invitedByEmail || ''),
+            acceptedByUid: typeof d.acceptedByUid === 'string' ? d.acceptedByUid : undefined,
+            expiresAt: toDate(d.expiresAt),
+            createdAt: toDate(d.createdAt),
+            updatedAt: toDate(d.updatedAt),
+          };
+        })
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      setPlatformAdminInvites(list);
+    } else if (invitesResult.status === 'rejected') {
+      handleFirestoreError(invitesResult.reason, OperationType.LIST, 'platform_admin_invites');
+    }
   }, [authReady, isAuthorizedOwner, isMasterAdmin, authUser]);
+
+  useEffect(() => {
+    void loadConsoleCollections();
+  }, [loadConsoleCollections]);
+
+  const refreshAllConsoleData = useCallback(async () => {
+    await Promise.all([
+      loadUsersDirectory(),
+      loadFeedbackReports(),
+      loadConsoleCollections(),
+    ]);
+  }, [loadUsersDirectory, loadFeedbackReports, loadConsoleCollections]);
 
   useEffect(() => {
     setShowHistoricalEntitlements(false);
@@ -1075,26 +1072,16 @@ export const AdminConsole: React.FC = () => {
   const openManagingUser = (user: MasterUserDirectoryRow) => {
     setManagingUser(user);
     setActionFeedback(null);
-    const initialTier: BillingTierId =
-      user.planId !== 'unactivated' ? user.planId : 'team';
-    const matchedCfg = billingPlanCatalog.find((p) => p.id === initialTier);
-    const resolvedDays =
-      initialTier === 'custom'
-        ? Math.max(30, matchedCfg?.durationDays ?? 30)
-        : matchedCfg?.durationDays ?? 730;
-    setGrantPlanTier(initialTier);
-    setGrantBaseSeats(user.baseSeats > 0 ? user.baseSeats : matchedCfg?.seats ?? 10);
-    setGrantExtraSeats(user.extraSeats || 0);
-    setGrantDurationDays(resolvedDays);
     setCustomAddDays(30);
     setPlanActionReason('');
   };
 
   const openPlanConfirmation = (params: {
     user: MasterUserDirectoryRow;
-    action: MasterPlanActionType;
+    action: MasterPlanActionType | 'cancel_entitlement';
     label: string;
-    payload: MasterPlanActionPayload;
+    cancelEntitlementId?: string;
+    payload: MasterPlanActionPayload | { reason?: string };
   }) => {
     const targetWorkspaceId = params.user.workspaceId || params.user.uid;
     setModalTotpCode('');
@@ -1105,6 +1092,7 @@ export const AdminConsole: React.FC = () => {
       targetWorkspaceId,
       action: params.action,
       label: params.label,
+      cancelEntitlementId: params.cancelEntitlementId,
       payload: {
         ...params.payload,
         ...(planActionReason.trim() ? { reason: planActionReason.trim() } : {}),
@@ -1120,23 +1108,26 @@ export const AdminConsole: React.FC = () => {
 
     try {
       const token = await authUser.getIdToken();
-      const resp = await fetch(
-        `/api/master/workspaces/${encodeURIComponent(pendingPlanModal.targetWorkspaceId)}/plan-action`,
-        {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            ...pendingPlanModal.payload,
-            ...(modalTotpCode.trim() ? { totpCode: modalTotpCode.trim() } : {}),
-            ...(modalFallbackSecret.trim() ? { fallbackSecret: modalFallbackSecret.trim() } : {}),
-            ...(usePreviewFallback ? { useSessionFallback: true } : {}),
-          }),
-        }
-      );
+      const isCancelEntitlement =
+        pendingPlanModal.action === 'cancel_entitlement' &&
+        Boolean(pendingPlanModal.cancelEntitlementId);
+      const endpointUrl = isCancelEntitlement
+        ? `/api/master/workspaces/${encodeURIComponent(pendingPlanModal.targetWorkspaceId)}/entitlements/${encodeURIComponent(pendingPlanModal.cancelEntitlementId!)}/cancel`
+        : `/api/master/workspaces/${encodeURIComponent(pendingPlanModal.targetWorkspaceId)}/plan-action`;
+      const resp = await fetch(endpointUrl, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...pendingPlanModal.payload,
+          ...(modalTotpCode.trim() ? { totpCode: modalTotpCode.trim() } : {}),
+          ...(modalFallbackSecret.trim() ? { fallbackSecret: modalFallbackSecret.trim() } : {}),
+          ...(usePreviewFallback ? { useSessionFallback: true } : {}),
+        }),
+      });
 
       const data = (await resp.json().catch(() => null)) as
         | (Partial<MasterPlanActionResult> & { error?: string; code?: string })
@@ -1149,7 +1140,7 @@ export const AdminConsole: React.FC = () => {
       }
 
       if (!resp.ok) {
-        setModalActionError(data?.error || 'Plan action failed. Verify your 6-digit code.');
+        setModalActionError(data?.error || 'Action failed. Verify your 6-digit code.');
         return;
       }
 
@@ -1160,9 +1151,9 @@ export const AdminConsole: React.FC = () => {
       setPendingPlanModal(null);
       setModalTotpCode('');
       setModalFallbackSecret('');
-      await loadUsersDirectory();
+      await Promise.all([loadUsersDirectory(), loadConsoleCollections()]);
     } catch (err) {
-      setModalActionError(err instanceof Error ? err.message : 'Unable to execute plan action.');
+      setModalActionError(err instanceof Error ? err.message : 'Unable to execute action.');
     } finally {
       setExecutingPlanAction(false);
     }
@@ -1176,6 +1167,7 @@ export const AdminConsole: React.FC = () => {
         updatedAt: serverTimestamp(),
       });
       setSelectedWorkspace((prev) => (prev && prev.id === ws.id ? { ...prev, suspended: !ws.suspended } : prev));
+      void loadConsoleCollections();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `workspaces/${ws.id}`);
     }
@@ -1278,6 +1270,7 @@ export const AdminConsole: React.FC = () => {
       const msg = `Purged ${summary.totalDeleted} seeded CRM records and ${summary.removedFileLinksCount} sample links cleanly.`;
       setPurgeFeedback({ workspaceId, type: 'success', message: msg });
       setActionFeedback({ type: 'success', message: msg });
+      void loadConsoleCollections();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to purge seeded records.';
       setPurgeFeedback({ workspaceId, type: 'error', message: msg });
@@ -1340,6 +1333,7 @@ export const AdminConsole: React.FC = () => {
       });
       setNewLicenseCompany('');
       setNewLicenseEmail('');
+      await loadConsoleCollections();
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'licenses');
     }
@@ -1352,6 +1346,7 @@ export const AdminConsole: React.FC = () => {
         status: lic.status === 'active' ? 'suspended' : 'active',
         updatedAt: serverTimestamp(),
       });
+      await loadConsoleCollections();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `licenses/${lic.id}`);
     }
@@ -1384,6 +1379,7 @@ export const AdminConsole: React.FC = () => {
         type: 'success',
         message: `Published announcement "${cleanTitle}" to all customer workspaces.`,
       });
+      await loadConsoleCollections();
     } catch (err) {
       setActionFeedback({
         type: 'error',
@@ -1414,6 +1410,7 @@ export const AdminConsole: React.FC = () => {
           ? `Activated announcement "${ann.title}".`
           : `Paused announcement "${ann.title}".`,
       });
+      await loadConsoleCollections();
     } catch (err) {
       setActionFeedback({
         type: 'error',
@@ -1441,6 +1438,7 @@ export const AdminConsole: React.FC = () => {
         type: 'success',
         message: `Deleted announcement "${ann.title}".`,
       });
+      await loadConsoleCollections();
     } catch (err) {
       setActionFeedback({
         type: 'error',
@@ -1488,6 +1486,7 @@ export const AdminConsole: React.FC = () => {
       });
       setNewAdminInviteEmail('');
       setAdminInviteNotice(`Created single-use Admin Staff invite ${code} for ${cleanEmail}.`);
+      await loadConsoleCollections();
     } catch (err) {
       setAdminInviteError(err instanceof Error ? err.message : 'Unable to create Admin Staff invite.');
       handleFirestoreError(err, OperationType.CREATE, 'platform_admin_invites');
@@ -1516,6 +1515,7 @@ export const AdminConsole: React.FC = () => {
         status: 'revoked',
         updatedAt: serverTimestamp(),
       });
+      await loadConsoleCollections();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `platform_admin_invites/${inv.code}`);
     }
@@ -1525,6 +1525,7 @@ export const AdminConsole: React.FC = () => {
     if (!canInviteOrDeletePlatformAdmins(operatorRole)) return;
     try {
       await deleteDoc(doc(db, 'platform_admin_invites', inv.code));
+      await loadConsoleCollections();
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `platform_admin_invites/${inv.code}`);
     }
@@ -1537,6 +1538,7 @@ export const AdminConsole: React.FC = () => {
         status: member.status === 'active' ? 'suspended' : 'active',
         updatedAt: serverTimestamp(),
       });
+      await loadConsoleCollections();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `platform_admins/${member.uid}`);
     }
@@ -1546,6 +1548,7 @@ export const AdminConsole: React.FC = () => {
     if (!canInviteOrDeletePlatformAdmins(operatorRole)) return;
     try {
       await deleteDoc(doc(db, 'platform_admins', member.uid));
+      await loadConsoleCollections();
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `platform_admins/${member.uid}`);
     }
@@ -2023,12 +2026,18 @@ export const AdminConsole: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={() => void loadUsersDirectory()}
-            disabled={loadingUsers}
-            title="Refresh directory"
+            onClick={() => void refreshAllConsoleData()}
+            disabled={loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback}
+            title="Refresh directory, workspaces, and alerts"
             className="h-8.5 px-2.5 text-xs font-medium text-slate-200 bg-slate-900 hover:bg-slate-800 border border-slate-700/80 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${
+                loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback
+                  ? 'animate-spin'
+                  : ''
+              }`}
+            />
             <span className="hidden sm:inline">Refresh</span>
           </button>
           <button
@@ -2259,7 +2268,56 @@ export const AdminConsole: React.FC = () => {
         )}
 
         {activeTab === 'users' && (
-          <MasterRevenueSection revenue={revenueAnalytics} loading={loadingUsers} />
+          <div className="space-y-4">
+            <MasterRevenueSection revenue={revenueAnalytics} loading={loadingUsers} />
+            {(() => {
+              const packCounts = usersSummary?.subscriberPackCounts ?? {
+                monthly30d: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'custom').length,
+                starter: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'starter').length,
+                team: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'team').length,
+                growth: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'growth').length,
+                enterprise: usersDirectory.filter((u) => u.isPlanActive && u.planId === 'enterprise').length,
+                freeGiveaways: usersDirectory.filter((u) => u.workspaceCategoryFlags?.hasFreeGiveaway).length,
+              };
+              const breakdownCards = [
+                { id: 'monthly30d', label: '30-Day Pass', value: packCounts.monthly30d, tone: 'text-blue-700' },
+                { id: 'starter', label: 'Starter (1-Yr)', value: packCounts.starter, tone: 'text-slate-900' },
+                { id: 'team', label: 'Small Team (2-Yr)', value: packCounts.team, tone: 'text-slate-900' },
+                { id: 'growth', label: 'Growing Co. (2-Yr)', value: packCounts.growth, tone: 'text-slate-900' },
+                { id: 'enterprise', label: 'Enterprise (2-Yr)', value: packCounts.enterprise, tone: 'text-indigo-700' },
+                { id: 'freeGiveaways', label: 'Free Giveaways', value: packCounts.freeGiveaways, tone: 'text-emerald-700' },
+              ];
+              return (
+                <section
+                  data-testid="subscribers-by-pack-card"
+                  className="bg-white border border-slate-200/90 rounded-xl p-4 shadow-xs space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                      Subscribers by Pack
+                    </h3>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                      Active paid &amp; gifted workspaces
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                    {breakdownCards.map((card) => (
+                      <div
+                        key={card.id}
+                        data-testid={`pack-count-${card.id}`}
+                        className="px-3 py-2.5 bg-slate-50/80 border border-slate-200/80 rounded-lg"
+                      >
+                        <p className="text-[11px] font-medium text-slate-500 truncate">{card.label}</p>
+                        <p className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${card.tone}`}>
+                          {loadingUsers && !usersSummary ? '—' : card.value}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              );
+            })()}
+          </div>
         )}
 
         {/* Contextual Secondary Filter Strip (when needed) */}
@@ -3472,7 +3530,10 @@ export const AdminConsole: React.FC = () => {
               </div>
 
               {/* 1-Click Executive Pass Presets (Recorded in Customer Payment & Pass History) */}
-              <div className="border border-blue-200/80 bg-blue-50/40 rounded-xl p-4 space-y-3">
+              <div
+                data-testid="master-gift-pack-presets"
+                className="border border-blue-200/80 bg-blue-50/40 rounded-xl p-4 space-y-3"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide inline-flex items-center gap-1.5">
                     <Gift className="w-3.5 h-3.5 text-blue-700" />
@@ -3482,14 +3543,15 @@ export const AdminConsole: React.FC = () => {
                     Queues cleanly at tail · $0.00 Free Giveaway
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                   <button
                     type="button"
+                    data-testid="gift-pack-custom"
                     onClick={() =>
                       openPlanConfirmation({
                         user: managingUser,
                         action: 'grant_plan',
-                        label: '30-Day Pass (+30 Days)',
+                        label: '30-Day Pass (+30 Days · 5 seats)',
                         payload: {
                           action: 'grant_plan',
                           tier: 'custom',
@@ -3506,11 +3568,12 @@ export const AdminConsole: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-testid="gift-pack-starter"
                     onClick={() =>
                       openPlanConfirmation({
                         user: managingUser,
                         action: 'grant_plan',
-                        label: 'Starter Pass (+365 Days)',
+                        label: '1-Year Starter (+365 Days · 3 seats)',
                         payload: {
                           action: 'grant_plan',
                           tier: 'starter',
@@ -3527,11 +3590,12 @@ export const AdminConsole: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-testid="gift-pack-team"
                     onClick={() =>
                       openPlanConfirmation({
                         user: managingUser,
                         action: 'grant_plan',
-                        label: 'Small Team Pass (+730 Days)',
+                        label: '2-Year Small Team (+730 Days · 10 seats)',
                         payload: {
                           action: 'grant_plan',
                           tier: 'team',
@@ -3543,8 +3607,52 @@ export const AdminConsole: React.FC = () => {
                     }
                     className="p-2.5 text-left bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 rounded-lg cursor-pointer transition-colors"
                   >
-                    <p className="text-xs font-semibold text-slate-900">2-Year Team</p>
+                    <p className="text-xs font-semibold text-slate-900">2-Year Small Team</p>
                     <p className="text-[11px] font-mono text-slate-600 mt-0.5">+730 Days · 10 seats</p>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="gift-pack-growth"
+                    onClick={() =>
+                      openPlanConfirmation({
+                        user: managingUser,
+                        action: 'grant_plan',
+                        label: '2-Year Growing Company (+730 Days · 30 seats)',
+                        payload: {
+                          action: 'grant_plan',
+                          tier: 'growth',
+                          baseSeats: 30,
+                          extraSeats: 0,
+                          durationDays: 730,
+                        },
+                      })
+                    }
+                    className="p-2.5 text-left bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 rounded-lg cursor-pointer transition-colors"
+                  >
+                    <p className="text-xs font-semibold text-slate-900">2-Year Growing Company</p>
+                    <p className="text-[11px] font-mono text-slate-600 mt-0.5">+730 Days · 30 seats</p>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="gift-pack-enterprise"
+                    onClick={() =>
+                      openPlanConfirmation({
+                        user: managingUser,
+                        action: 'grant_plan',
+                        label: '2-Year Enterprise (+730 Days · 100 seats)',
+                        payload: {
+                          action: 'grant_plan',
+                          tier: 'enterprise',
+                          baseSeats: 100,
+                          extraSeats: 0,
+                          durationDays: 730,
+                        },
+                      })
+                    }
+                    className="p-2.5 text-left bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-200 rounded-lg cursor-pointer transition-colors"
+                  >
+                    <p className="text-xs font-semibold text-slate-900">2-Year Enterprise</p>
+                    <p className="text-[11px] font-mono text-slate-600 mt-0.5">+730 Days · 100 seats</p>
                   </button>
                 </div>
               </div>
@@ -3599,104 +3707,10 @@ export const AdminConsole: React.FC = () => {
                 </div>
               </div>
 
-              {/* Section 2: Grant / Change Plan Tier & Seats */}
+              {/* Section 2: Lifecycle Controls */}
               <div className="border border-slate-200 rounded-xl p-4 space-y-3">
                 <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
-                  2. Custom Plan Tier &amp; Seat Override
-                </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Target Plan Tier
-                    </label>
-                    <select
-                      value={grantPlanTier}
-                      onChange={(e) => {
-                        const next = e.target.value as BillingTierId;
-                        setGrantPlanTier(next);
-                        const cfg = billingPlanCatalog.find((p) => p.id === next);
-                        if (cfg) {
-                          setGrantBaseSeats(cfg.seats);
-                          setGrantDurationDays(
-                            next === 'custom' ? Math.max(30, cfg.durationDays) : cfg.durationDays
-                          );
-                        }
-                      }}
-                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg"
-                    >
-                      {billingPlanCatalog.map((plan) => (
-                        <option key={plan.id} value={plan.id}>
-                          {plan.name} ({plan.seats} seats · {plan.id === 'custom' ? Math.max(30, plan.durationDays) : plan.durationDays}d)
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Duration Days (0 = Lifetime)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={3650}
-                      value={grantDurationDays}
-                      onChange={(e) => setGrantDurationDays(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-full h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Base Staff Seats
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10000}
-                      value={grantBaseSeats}
-                      onChange={(e) => setGrantBaseSeats(Math.max(1, Number(e.target.value) || 1))}
-                      className="w-full h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Extra Staff Seats
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      max={10000}
-                      value={grantExtraSeats}
-                      onChange={(e) => setGrantExtraSeats(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-full h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
-                    />
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    openPlanConfirmation({
-                      user: managingUser,
-                      action: 'grant_plan',
-                      label: `Grant ${grantPlanTier} plan (+${grantDurationDays} Days · ${grantBaseSeats} + ${grantExtraSeats} seats)`,
-                      payload: {
-                        action: 'grant_plan',
-                        tier: grantPlanTier,
-                        baseSeats: grantBaseSeats,
-                        extraSeats: grantExtraSeats,
-                        durationDays: grantDurationDays,
-                      },
-                    })
-                  }
-                  className="h-9 px-4 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
-                >
-                  Apply Grant / Plan Override
-                </button>
-              </div>
-
-              {/* Section 3: Lifecycle Controls */}
-              <div className="border border-slate-200 rounded-xl p-4 space-y-3">
-                <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
-                  3. Plan &amp; Auth Lifecycle Controls
+                  2. Plan &amp; Auth Lifecycle Controls
                 </h3>
                 <div className="flex flex-wrap gap-2.5">
                   {managingUser.effectiveStatus !== 'suspended' ? (
@@ -3950,6 +3964,58 @@ export const AdminConsole: React.FC = () => {
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-6">
+              {(() => {
+                const matchedOwner =
+                  directoryByWorkspaceId.get(selectedWorkspace.id) ||
+                  usersDirectory.find(
+                    (u) =>
+                      u.workspaceId === selectedWorkspace.id ||
+                      u.uid === selectedWorkspace.ownerUid ||
+                      u.uid === selectedWorkspace.ownerId
+                  );
+                const fullName =
+                  matchedOwner?.displayName || selectedWorkspace.ownerName || 'Workspace Owner';
+                const emailAddress =
+                  matchedOwner?.email || selectedWorkspace.ownerEmail || '—';
+                const workspaceName =
+                  selectedWorkspace.name || matchedOwner?.workspaceName || 'Unnamed Workspace';
+                return (
+                  <div
+                    data-testid="inspector-customer-identity"
+                    className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-medium text-slate-500 block">Full Name</span>
+                      <span className="font-semibold text-slate-900 truncate block mt-0.5">
+                        {fullName}
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-medium text-slate-500 block">Email</span>
+                      <span className="font-medium text-slate-800 truncate block mt-0.5">
+                        {emailAddress}
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-medium text-slate-500 block">
+                        Workspace Name
+                      </span>
+                      <span className="font-semibold text-slate-900 truncate block mt-0.5">
+                        {workspaceName}
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-medium text-slate-500 block">
+                        Workspace ID
+                      </span>
+                      <span className="font-mono text-slate-700 truncate block mt-0.5">
+                        {selectedWorkspace.id}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
                 <div className="text-xs">
                   <span className="font-medium text-slate-900">Account Status: </span>
@@ -4074,13 +4140,15 @@ export const AdminConsole: React.FC = () => {
                   );
                 if (!matchedOwner) return null;
                 const lines = matchedOwner.entitlementLines ?? [];
-                const activeOrQueued = lines.filter(
-                  (line) => line.status === 'active' || line.status === 'scheduled'
-                );
+                const activeLines = lines.filter((line) => line.status === 'active');
+                const queuedLines = lines.filter((line) => line.status === 'scheduled');
                 const historical = lines.filter(
                   (line) => line.status !== 'active' && line.status !== 'scheduled'
                 );
-                const renderEntitlementRow = (line: (typeof lines)[number]) => {
+                const renderEntitlementRow = (
+                  line: (typeof lines)[number],
+                  allowCancelPack: boolean
+                ) => {
                   const statusTone =
                     line.status === 'active'
                       ? 'text-emerald-700'
@@ -4088,7 +4156,9 @@ export const AdminConsole: React.FC = () => {
                         ? 'text-blue-700'
                         : line.status === 'refunded'
                           ? 'text-red-700'
-                          : 'text-slate-500';
+                          : line.status === 'cancelled'
+                            ? 'text-rose-700'
+                            : 'text-slate-500';
                   const originLabel =
                     line.origin === 'bug_bounty'
                       ? 'Bug Bounty'
@@ -4103,15 +4173,43 @@ export const AdminConsole: React.FC = () => {
                     line.amountCents > 0
                       ? `$${(line.amountCents / 100).toFixed(2)}`
                       : '$0.00 (Free)';
+                  const canCancelQueuedPack =
+                    allowCancelPack &&
+                    line.status === 'scheduled' &&
+                    line.kind !== 'extra_seats';
                   return (
-                    <div key={line.entitlementId} className="p-3 text-xs space-y-1">
+                    <div
+                      key={line.entitlementId}
+                      data-testid={`inspector-entitlement-row-${line.entitlementId}`}
+                      className="p-3 text-xs space-y-1"
+                    >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">
-                          {line.planName}
-                        </span>
-                        <span className={`font-semibold uppercase text-[11px] ${statusTone}`}>
-                          {line.status}
-                        </span>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-semibold text-slate-900">
+                            {line.planName}
+                          </span>
+                          <span className={`font-semibold uppercase text-[11px] ${statusTone}`}>
+                            {line.status}
+                          </span>
+                        </div>
+                        {canCancelQueuedPack && (
+                          <button
+                            type="button"
+                            data-testid={`cancel-queued-pack-${line.entitlementId}`}
+                            onClick={() =>
+                              openPlanConfirmation({
+                                user: matchedOwner,
+                                action: 'cancel_entitlement',
+                                cancelEntitlementId: line.entitlementId,
+                                label: `Cancel Queued Pack (${line.planName})`,
+                                payload: {},
+                              })
+                            }
+                            className="h-7 px-2.5 text-[11px] font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-md whitespace-nowrap cursor-pointer"
+                          >
+                            Cancel Pack
+                          </button>
+                        )}
                       </div>
                       <p className="text-[11px] font-mono tabular-nums text-slate-600">
                         {line.billingCategory === 'monthly' ? 'Monthly (30-Day)' : 'Multi-Year'} ·{' '}
@@ -4151,7 +4249,7 @@ export const AdminConsole: React.FC = () => {
                             openPlanConfirmation({
                               user: matchedOwner,
                               action: 'grant_plan',
-                              label: '30-Day Pass (+30 Days)',
+                              label: '30-Day Pass (+30 Days · 5 seats)',
                               payload: {
                                 action: 'grant_plan',
                                 tier: 'custom',
@@ -4171,7 +4269,7 @@ export const AdminConsole: React.FC = () => {
                             openPlanConfirmation({
                               user: matchedOwner,
                               action: 'grant_plan',
-                              label: 'Starter Pass (+365 Days)',
+                              label: '1-Year Starter (+365 Days · 3 seats)',
                               payload: {
                                 action: 'grant_plan',
                                 tier: 'starter',
@@ -4194,20 +4292,40 @@ export const AdminConsole: React.FC = () => {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-xs font-semibold text-slate-900">
-                          Passes &amp; Entitlements Breakdown ({activeOrQueued.length} active/queued)
+                          Passes &amp; Entitlements Breakdown ({activeLines.length} active ·{' '}
+                          {queuedLines.length} queued)
                         </h3>
                         <span className="text-[11px] font-mono tabular-nums text-slate-500">
                           {lines.length} total
                         </span>
                       </div>
 
-                      {activeOrQueued.length === 0 ? (
+                      {activeLines.length === 0 && queuedLines.length === 0 ? (
                         <p className="text-xs text-slate-500">
                           No active or queued passes/extra-seat entitlements on this workspace.
                         </p>
                       ) : (
-                        <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
-                          {activeOrQueued.map(renderEntitlementRow)}
+                        <div className="space-y-3">
+                          {activeLines.length > 0 && (
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700">
+                                Active ({activeLines.length})
+                              </p>
+                              <div className="border border-emerald-200/80 bg-emerald-50/15 rounded-lg divide-y divide-slate-100">
+                                {activeLines.map((line) => renderEntitlementRow(line, false))}
+                              </div>
+                            </div>
+                          )}
+                          {queuedLines.length > 0 && (
+                            <div className="space-y-1.5">
+                              <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-700">
+                                Queued ({queuedLines.length})
+                              </p>
+                              <div className="border border-blue-200/80 rounded-lg divide-y divide-slate-100">
+                                {queuedLines.map((line) => renderEntitlementRow(line, true))}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -4220,7 +4338,8 @@ export const AdminConsole: React.FC = () => {
                             className="w-full px-3 py-2 bg-slate-50 hover:bg-slate-100 text-left text-xs font-medium text-slate-700 flex items-center justify-between gap-2 cursor-pointer"
                           >
                             <span>
-                              Historical Entitlements ({historical.length} expired / overridden / refunded)
+                              Historical Entitlements ({historical.length} overridden / cancelled /
+                              expired / refunded)
                             </span>
                             <ChevronRight
                               className={`w-3.5 h-3.5 text-slate-500 transition-transform ${
@@ -4233,7 +4352,7 @@ export const AdminConsole: React.FC = () => {
                               data-testid="inspector-historical-entitlements-list"
                               className="divide-y divide-slate-100 border-t border-slate-200 bg-white"
                             >
-                              {historical.map(renderEntitlementRow)}
+                              {historical.map((line) => renderEntitlementRow(line, false))}
                             </div>
                           )}
                         </div>

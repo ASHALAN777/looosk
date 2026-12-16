@@ -29,7 +29,8 @@ export type EntitlementStatus =
   | 'scheduled'
   | 'expired'
   | 'refunded'
-  | 'overridden';
+  | 'overridden'
+  | 'cancelled';
 
 export interface RawEntitlementInput {
   id?: string;
@@ -757,7 +758,8 @@ export function normalizeEntitlementRecord(
     rawStatus === 'scheduled' ||
     rawStatus === 'expired' ||
     rawStatus === 'refunded' ||
-    rawStatus === 'overridden'
+    rawStatus === 'overridden' ||
+    rawStatus === 'cancelled'
       ? rawStatus
       : 'scheduled';
 
@@ -1049,16 +1051,36 @@ export function recalculateEntitlementsPure(
     });
   }
 
+  const livePassIds = new Set(liveQueueOrder.map((p) => p.entitlementId));
+
   // Reconcile category-pooled extra_seats entitlements against live passes in the SAME billingCategory:
   // - Extra seats pool across all active + queued passes in that category (expiresAt tracks latest pass)
-  // - Refunding or overriding a pass automatically re-anchors pooled seats to remaining valid passes
+  // - Extra seats tied to overridden or cancelled passes close immediately (zero carryover onto override target)
+  // - Refunding a pass re-anchors non-closed extra seats to remaining valid passes in that category
   // - Zero remaining passes in that category immediately expires those extra seats (zero cross-category carryover)
   for (const seat of seatRecords) {
-    if (seat.status === 'refunded') continue;
+    if (
+      seat.status === 'refunded' ||
+      seat.status === 'overridden' ||
+      seat.status === 'cancelled'
+    ) {
+      continue;
+    }
 
     const linked = seat.linkedPassEntitlementId
       ? passById.get(seat.linkedPassEntitlementId) ?? null
       : null;
+
+    if (linked && (linked.status === 'overridden' || linked.status === 'cancelled')) {
+      seat.status = linked.status;
+      seat.overriddenAt =
+        seat.overriddenAt ||
+        (linked.overriddenAt ? new Date(linked.overriddenAt.getTime()) : new Date(nowMs));
+      if (linked.overriddenByEntitlementId) {
+        seat.overriddenByEntitlementId = linked.overriddenByEntitlementId;
+      }
+      continue;
+    }
 
     const bundledRefunded = Boolean(
       linked &&
@@ -1076,7 +1098,9 @@ export function recalculateEntitlementsPure(
 
     const pool = categoryPools.get(seat.billingCategory) ?? null;
     if (pool) {
-      seat.linkedPassEntitlementId = pool.anchorPass.entitlementId;
+      if (!seat.linkedPassEntitlementId || !livePassIds.has(seat.linkedPassEntitlementId)) {
+        seat.linkedPassEntitlementId = pool.anchorPass.entitlementId;
+      }
       seat.startsAt = new Date(pool.startsAt.getTime());
       seat.expiresAt = pool.expiresAt ? new Date(pool.expiresAt.getTime()) : null;
       seat.graceEndsAt = pool.graceEndsAt ? new Date(pool.graceEndsAt.getTime()) : null;
@@ -1166,7 +1190,11 @@ export function recalculateEntitlementsPure(
       (a, b) => b.createdAt.getTime() - a.createdAt.getTime()
     )[0];
     if (latestTerminal?.status === 'refunded') effectiveStatus = 'refunded';
-    else if (latestTerminal?.status === 'expired' || latestTerminal?.status === 'overridden') {
+    else if (
+      latestTerminal?.status === 'expired' ||
+      latestTerminal?.status === 'overridden' ||
+      latestTerminal?.status === 'cancelled'
+    ) {
       effectiveStatus = 'expired';
     }
   }

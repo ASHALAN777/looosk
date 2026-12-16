@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../../server';
+import { generateTotpCode } from '../../src/lib/totp';
 import {
   computeWorkspaceBillingSummary,
   EntitlementBillingCategory,
@@ -526,17 +527,47 @@ function createInMemoryBillingStore() {
       }
       const ents = bootstrapMockEntitlements(ws);
       const state = recalculateEntitlementsPure(ents, now);
-      const target = state.scheduledQueue.find((q) => q.entitlementId === entitlementId);
-      if (!target) {
+      const liveQueueOrder = [
+        ...(state.activePass ? [state.activePass] : []),
+        ...state.scheduledQueue,
+      ];
+      const targetIdx = liveQueueOrder.findIndex((q) => q.entitlementId === entitlementId);
+      const target = targetIdx >= 0 ? liveQueueOrder[targetIdx] : null;
+      if (!target || target.status !== 'scheduled') {
         throw new BillingHttpError(404, 'Scheduled pass not found in queue.');
       }
+      const passesAhead = liveQueueOrder.slice(0, targetIdx);
+      const closedPassIds = new Set(passesAhead.map((p) => p.entitlementId));
+      const laterPassIds = new Set(liveQueueOrder.slice(targetIdx).map((p) => p.entitlementId));
+      const targetCreatedMs =
+        state.entitlements.find((e) => e.entitlementId === entitlementId)?.createdAt?.getTime() ??
+        now.getTime();
       const prevActiveId = state.activePass?.entitlementId ?? null;
-      if (prevActiveId) {
-        const prevDoc = state.entitlements.find((e) => e.entitlementId === prevActiveId);
-        if (prevDoc) {
-          prevDoc.status = 'overridden';
-          prevDoc.overriddenAt = now;
-          prevDoc.overriddenByEntitlementId = entitlementId;
+      const closedEntitlementIds: string[] = [];
+
+      for (const p of passesAhead) {
+        const doc = state.entitlements.find((e) => e.entitlementId === p.entitlementId);
+        if (doc) {
+          doc.status = 'overridden';
+          doc.overriddenAt = now;
+          doc.overriddenByEntitlementId = entitlementId;
+          closedEntitlementIds.push(doc.entitlementId);
+        }
+      }
+      for (const e of state.entitlements) {
+        if (e.kind !== 'extra_seats' || e.status === 'refunded' || e.status === 'overridden' || e.status === 'cancelled') {
+          continue;
+        }
+        const linkedId = e.linkedPassEntitlementId || null;
+        if (linkedId && laterPassIds.has(linkedId)) continue;
+        if (
+          (linkedId && closedPassIds.has(linkedId)) ||
+          (!linkedId && (e.createdAt?.getTime() ?? 0) < targetCreatedMs)
+        ) {
+          e.status = 'overridden';
+          e.overriddenAt = now;
+          e.overriddenByEntitlementId = entitlementId;
+          closedEntitlementIds.push(e.entitlementId);
         }
       }
       const targetDoc = state.entitlements.find((e) => e.entitlementId === entitlementId);
@@ -561,6 +592,7 @@ function createInMemoryBillingStore() {
         metadata: {
           activatedEntitlementId: entitlementId,
           overriddenEntitlementId: prevActiveId || '',
+          closedCount: passesAhead.length,
           planId: nextState.planId,
         },
       });
@@ -569,12 +601,65 @@ function createInMemoryBillingStore() {
         workspaceId,
         activatedEntitlementId: entitlementId,
         overriddenEntitlementId: prevActiveId,
+        closedCount: passesAhead.length,
+        closedEntitlementIds,
         planId: nextState.planId,
         planName: nextState.planName,
         baseSeats: nextState.baseSeats,
         extraSeats: nextState.extraSeats,
         licenseExpiresAt: nextState.expiresAt ? nextState.expiresAt.toISOString() : null,
         graceEndsAt: nextState.graceEndsAt ? nextState.graceEndsAt.toISOString() : null,
+      };
+    },
+
+    async cancelQueuedEntitlement({
+      workspaceId,
+      entitlementId,
+      actorUid,
+      now = new Date(),
+    }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new BillingHttpError(404, 'Workspace not found.');
+      const ents = bootstrapMockEntitlements(ws);
+      const target = ents.find((e) => e.entitlementId === entitlementId);
+      if (!target || target.kind === 'extra_seats') {
+        throw new BillingHttpError(404, 'Pass entitlement not found.');
+      }
+      if (target.status !== 'scheduled') {
+        throw new BillingHttpError(
+          409,
+          'Only queued (scheduled) packs can be cancelled cleanly without interrupting an active pass.'
+        );
+      }
+      target.status = 'cancelled';
+      for (const e of ents) {
+        if (
+          e.kind === 'extra_seats' &&
+          e.linkedPassEntitlementId === entitlementId &&
+          e.status !== 'refunded'
+        ) {
+          e.status = 'cancelled';
+        }
+      }
+      entitlementsByWorkspace.set(workspaceId, ents);
+      const nextState = syncMockWorkspace(ws, now)!;
+      auditLogs.push({
+        workspaceId,
+        action: 'PASS_CANCELLED',
+        entityType: 'entitlement',
+        entityId: entitlementId,
+        metadata: { actorUid, planKey: String(target.planKey || 'starter') },
+      });
+      return {
+        ok: true,
+        workspaceId,
+        cancelledEntitlementId: entitlementId,
+        planId: nextState.planId,
+        planName: nextState.planName,
+        baseSeats: nextState.baseSeats,
+        extraSeats: nextState.extraSeats,
+        licenseExpiresAt: nextState.expiresAt ? nextState.expiresAt.toISOString() : null,
+        scheduledCount: nextState.scheduledQueue.length,
       };
     },
 
@@ -1937,6 +2022,179 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
     expect(res.body.ok).toBeUndefined();
     expect(res.body.error).toBeTruthy();
     expect(workspaces.get('ws_multiyear_recent')?.licenseStatus).toBe('active');
+  });
+
+  it('closes all preceding queued passes and their linked extra seats on override, and allows Master Admin to cancel a queued pack', async () => {
+    const { store, workspaces, entitlementsByWorkspace, auditLogs } = createInMemoryBillingStore();
+    const rawKey = crypto.randomBytes(32);
+    const whsecSecret = `whsec_${rawKey.toString('base64')}`;
+    const totpSecret = 'JBSWY3DPEHPK3PXP';
+    const sessionSecret = 'test-master-session-secret-32-bytes-min';
+
+    const app = await createApp({
+      enableVite: false,
+      billingStore: store,
+      masterTotpSecret: totpSecret,
+      masterSessionSecret: sessionSecret,
+      verifyMasterToken: async (tok) =>
+        tok === 'master-verified'
+          ? {
+              uid: 'master_1',
+              email: 'alanricky111@gmail.com',
+              emailVerified: true,
+              admin: true,
+            }
+          : verifyToken(tok),
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+        DODO_WEBHOOK_SECRET: whsecSecret,
+      },
+    });
+
+    // Queue Pass 2 (Team + 16 extra seats) and Pass 3 (Enterprise 100 seats) behind active Pass 1 (ws_starter)
+    const nowSec = String(Math.floor(Date.now() / 1000));
+    const webhookEvents = [
+      {
+        id: 'evt_ov_p2',
+        body: JSON.stringify({
+          type: 'payment.succeeded',
+          data: {
+            payment_id: 'pay_ov_p2',
+            metadata: {
+              workspaceId: 'ws_starter',
+              tier: 'team',
+              addonType: 'plan',
+              baseSeats: '10',
+              extraSeatsToAdd: '16',
+              durationDays: '730',
+              overrideCurrentPass: 'false',
+            },
+          },
+        }),
+      },
+      {
+        id: 'evt_ov_p3',
+        body: JSON.stringify({
+          type: 'payment.succeeded',
+          data: {
+            payment_id: 'pay_ov_p3',
+            metadata: {
+              workspaceId: 'ws_starter',
+              tier: 'enterprise',
+              addonType: 'plan',
+              baseSeats: '100',
+              durationDays: '730',
+              overrideCurrentPass: 'false',
+            },
+          },
+        }),
+      },
+      {
+        id: 'evt_ov_p4',
+        body: JSON.stringify({
+          type: 'payment.succeeded',
+          data: {
+            payment_id: 'pay_ov_p4',
+            metadata: {
+              workspaceId: 'ws_starter',
+              tier: 'starter',
+              addonType: 'plan',
+              baseSeats: '3',
+              durationDays: '365',
+              overrideCurrentPass: 'false',
+            },
+          },
+        }),
+      },
+    ];
+
+    for (const evt of webhookEvents) {
+      await request(app)
+        .post('/api/webhooks/dodo')
+        .set('Content-Type', 'application/json')
+        .set('webhook-id', evt.id)
+        .set('webhook-timestamp', nowSec)
+        .set('webhook-signature', signWebhook(rawKey, evt.id, nowSec, evt.body))
+        .send(evt.body)
+        .expect(200);
+    }
+
+    const entsBefore = entitlementsByWorkspace.get('ws_starter') || [];
+    const pass2 = entsBefore.find((e) => e.paymentId === 'pay_ov_p2' && e.kind === 'pass')!;
+    const seat2 = entsBefore.find((e) => e.paymentId === 'pay_ov_p2' && e.kind === 'extra_seats')!;
+    const pass3 = entsBefore.find((e) => e.paymentId === 'pay_ov_p3' && e.kind === 'pass')!;
+    const pass4 = entsBefore.find((e) => e.paymentId === 'pay_ov_p4' && e.kind === 'pass')!;
+
+    // Override directly to Pass 3 (Enterprise) -> Pass 1 & Pass 2 & Pass 2's 16 extra seats must ALL close (0 leaked extra seats!)
+    const overrideRes = await request(app)
+      .post('/api/billing/override-pass')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_starter',
+        entitlementId: pass3.entitlementId,
+      })
+      .expect(200);
+
+    expect(overrideRes.body).toMatchObject({
+      ok: true,
+      planId: 'enterprise',
+      baseSeats: 100,
+      extraSeats: 0,
+      closedCount: 2,
+    });
+    expect(workspaces.get('ws_starter')).toMatchObject({
+      plan: 'enterprise',
+      baseSeats: 100,
+      extraSeats: 0,
+    });
+    const entsAfterOverride = entitlementsByWorkspace.get('ws_starter') || [];
+    expect(entsAfterOverride.find((e) => e.entitlementId === pass2.entitlementId)?.status).toBe('overridden');
+    expect(entsAfterOverride.find((e) => e.entitlementId === seat2.entitlementId)?.status).toBe('overridden');
+    expect(entsAfterOverride.find((e) => e.entitlementId === pass4.entitlementId)?.status).toBe('scheduled');
+
+    // Master Admin authenticates 2FA and cancels queued Pass 4 cleanly without disturbing active Enterprise Pass 3
+    const baseNow = Date.now();
+    const verifyRes = await request(app)
+      .post('/api/master/verify-2fa')
+      .set('Authorization', 'Bearer master-verified')
+      .send({ totpCode: generateTotpCode(totpSecret, baseNow - 30_000) })
+      .expect(200);
+    const masterCookie = verifyRes.headers['set-cookie']?.[0] || '';
+
+    // Active pass cannot be cancelled via queued cancel endpoint (409)
+    await request(app)
+      .post(`/api/master/workspaces/ws_starter/entitlements/${encodeURIComponent(String(pass3.entitlementId))}/cancel`)
+      .set('Cookie', masterCookie)
+      .send({ totpCode: generateTotpCode(totpSecret, baseNow) })
+      .expect(409);
+
+    // Queued Pass 4 cancels cleanly -> status 'cancelled', Enterprise stays active
+    const cancelRes = await request(app)
+      .post(`/api/master/workspaces/ws_starter/entitlements/${encodeURIComponent(String(pass4.entitlementId))}/cancel`)
+      .set('Cookie', masterCookie)
+      .send({
+        totpCode: generateTotpCode(totpSecret, baseNow + 30_000),
+        reason: 'Customer requested queue cleanup',
+      })
+      .expect(200);
+
+    expect(cancelRes.body).toMatchObject({
+      ok: true,
+      cancelledEntitlementId: pass4.entitlementId,
+      planId: 'enterprise',
+      scheduledCount: 0,
+    });
+    expect(
+      entitlementsByWorkspace.get('ws_starter')?.find((e) => e.entitlementId === pass4.entitlementId)?.status
+    ).toBe('cancelled');
+    expect(auditLogs).toContainEqual(
+      expect.objectContaining({
+        workspaceId: 'ws_starter',
+        action: 'PASS_CANCELLED',
+        entityId: String(pass4.entitlementId),
+      })
+    );
   });
 });
 
