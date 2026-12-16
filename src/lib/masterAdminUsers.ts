@@ -114,6 +114,14 @@ export interface MasterDirectorySummary {
     dropbox: number;
     localFolder: number;
   };
+  subscriberPackCounts?: {
+    monthly30d: number;
+    starter: number;
+    team: number;
+    growth: number;
+    enterprise: number;
+    freeGiveaways: number;
+  };
 }
 
 export interface MasterPlanActionPayload {
@@ -213,6 +221,15 @@ export function computeMasterDirectorySummary(
     localFolder: 0,
   };
 
+  const subscriberPackCounts = {
+    monthly30d: 0,
+    starter: 0,
+    team: 0,
+    growth: 0,
+    enterprise: 0,
+    freeGiveaways: 0,
+  };
+
   for (const row of rows) {
     if (row.emailVerified) {
       verifiedTotal += 1;
@@ -249,6 +266,25 @@ export function computeMasterDirectorySummary(
       if (row.daysRemaining !== null && row.daysRemaining <= 7) {
         expiringSoonWorkspaces += 1;
       }
+      if (row.planId === 'custom') subscriberPackCounts.monthly30d += 1;
+      else if (row.planId === 'starter') subscriberPackCounts.starter += 1;
+      else if (row.planId === 'team') subscriberPackCounts.team += 1;
+      else if (row.planId === 'growth') subscriberPackCounts.growth += 1;
+      else if (row.planId === 'enterprise') subscriberPackCounts.enterprise += 1;
+
+      const activePassLine = row.entitlementLines?.find(
+        (l) => l.status === 'active' && (l.kind === 'pass' || l.kind === 'admin_grant')
+      );
+      const isActiveGiveaway = activePassLine
+        ? activePassLine.kind === 'admin_grant' ||
+          activePassLine.origin === 'giveaway' ||
+          activePassLine.origin === 'bug_bounty'
+        : Boolean(row.workspaceCategoryFlags?.hasFreeGiveaway);
+      if (isActiveGiveaway) {
+        subscriberPackCounts.freeGiveaways += 1;
+      }
+    } else if (row.workspaceCategoryFlags?.hasFreeGiveaway) {
+      subscriberPackCounts.freeGiveaways += 1;
     }
   }
 
@@ -260,6 +296,7 @@ export function computeMasterDirectorySummary(
     verifiedTotal,
     verified7d,
     storageBreakdown,
+    subscriberPackCounts,
   };
 }
 
@@ -376,7 +413,8 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
     scheduled: 1,
     expired: 2,
     overridden: 3,
-    refunded: 4,
+    cancelled: 4,
+    refunded: 5,
   };
   lines.sort((a, b) => {
     const rankDiff = orderRank[a.status] - orderRank[b.status];
@@ -463,12 +501,12 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           paymentsGroupSnap,
           entitlementsGroupSnap,
         ] = await Promise.all([
-          db.collection('workspaces').get(),
-          db.collection('user_memberships').get(),
-          db.collectionGroup('members').get(),
-          db.collectionGroup('inviteCodes').get(),
-          db.collectionGroup('payments').get().catch(() => null),
-          db.collectionGroup('entitlements').get().catch(() => null),
+          db.collection('workspaces').limit(2000).get(),
+          db.collection('user_memberships').limit(3000).get(),
+          db.collectionGroup('members').limit(5000).get(),
+          db.collectionGroup('inviteCodes').limit(3000).get(),
+          db.collectionGroup('payments').limit(5000).get().catch(() => null),
+          db.collectionGroup('entitlements').limit(5000).get().catch(() => null),
         ]);
 
         const workspacesById = new Map<string, FirebaseFirestore.DocumentData>();

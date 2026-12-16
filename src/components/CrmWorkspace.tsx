@@ -1,6 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Lock, Megaphone, X } from 'lucide-react';
-import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
   AuthViewMode,
   buildAuthUrl,
@@ -9,7 +8,6 @@ import {
   isDirectDemoLocation,
   parseAuthRouteFromLocation,
 } from '../lib/authRouting';
-import { db, isFirebaseConfigured } from '../lib/firebase';
 import { BackgroundJobsTray } from './BackgroundJobsTray';
 import { DashboardView } from './DashboardView';
 import { LiveCallDock } from './LiveCallDock';
@@ -290,15 +288,6 @@ export function CrmWorkspace() {
       updatedAt: string;
     }>
   >([]);
-  const [firestoreAnnouncements, setFirestoreAnnouncements] = useState<
-    Array<{
-      id: string;
-      title: string;
-      message: string;
-      severity: 'info' | 'warning';
-      updatedAt: string;
-    }>
-  >([]);
   const [dismissedAnnouncementVersions, setDismissedAnnouncementVersions] = useState<
     Record<string, string>
   >(() => {
@@ -376,68 +365,11 @@ export function CrmWorkspace() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!isFirebaseConfigured || !user || needsEmailVerification || demoEntryActive) {
-      setFirestoreAnnouncements([]);
-      return;
-    }
-    const q = query(
-      collection(db, 'system_announcements'),
-      where('active', '==', true),
-      limit(10)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const items = snap.docs
-          .map((docSnap) => {
-            const d = docSnap.data() || {};
-            const rawUpdated = d.updatedAt || d.createdAt;
-            const updatedIso =
-              rawUpdated && typeof (rawUpdated as { toDate?: () => Date }).toDate === 'function'
-                ? (rawUpdated as { toDate: () => Date }).toDate().toISOString()
-                : typeof rawUpdated === 'string' && rawUpdated
-                  ? rawUpdated
-                  : `${d.title || ''}:${d.message || ''}`;
-            return {
-              id: docSnap.id,
-              title: String(d.title || ''),
-              message: String(d.message || ''),
-              severity: d.severity === 'warning' ? ('warning' as const) : ('info' as const),
-              updatedAt: updatedIso,
-            };
-          })
-          .filter((a) => a.title && a.message);
-        setFirestoreAnnouncements(items);
-      },
-      () => {
-        // Non-fatal fallback to API announcements
-      }
-    );
-    return () => unsub();
-  }, [user, needsEmailVerification, demoEntryActive]);
-
   const visibleAnnouncements = useMemo(() => {
-    const merged = new Map<
-      string,
-      {
-        id: string;
-        title: string;
-        message: string;
-        severity: 'info' | 'warning';
-        updatedAt: string;
-      }
-    >();
-    for (const item of apiAnnouncements) {
-      merged.set(item.id, item);
-    }
-    for (const item of firestoreAnnouncements) {
-      merged.set(item.id, item);
-    }
-    return Array.from(merged.values()).filter(
+    return apiAnnouncements.filter(
       (ann) => dismissedAnnouncementVersions[ann.id] !== ann.updatedAt
     );
-  }, [apiAnnouncements, firestoreAnnouncements, dismissedAnnouncementVersions]);
+  }, [apiAnnouncements, dismissedAnnouncementVersions]);
 
   const handleDismissAnnouncement = useCallback((id: string, updatedAt: string) => {
     setDismissedAnnouncementVersions((prev) => {
@@ -1264,6 +1196,7 @@ export function CrmWorkspace() {
                   onRequestRefund={actions.requestSelfServeRefund}
                   onOverridePass={actions.overrideScheduledPass}
                   onSyncEntitlements={actions.syncEntitlements}
+                  onRefreshBilling={actions.refreshWorkspaceBilling}
                 />
               )}
 

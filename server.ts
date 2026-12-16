@@ -506,6 +506,15 @@ const masterPlanActionSchema = z
   })
   .strict();
 
+const masterCancelEntitlementSchema = z
+  .object({
+    reason: z.string().trim().max(300).optional(),
+    totpCode: z.string().trim().max(32).optional(),
+    fallbackSecret: z.string().trim().max(300).optional(),
+    useSessionFallback: z.boolean().optional(),
+  })
+  .strict();
+
 const transferOwnershipSchema = z
   .object({
     newOwnerUid: z
@@ -1034,6 +1043,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     message: { error: 'Too many outbound webhook dispatches. Please slow down.' },
   });
 
+  const SERVER_READ_CACHE_TTL_MS = 60_000;
+  type MasterDirectoryPayload = Awaited<ReturnType<MasterAdminDirectoryService['listUsers']>>;
+  let masterDirectoryCache: { data: MasterDirectoryPayload; expiresAt: number } | null = null;
+  let masterDirectoryInFlight: Promise<MasterDirectoryPayload> | null = null;
+  let announcementsCache: { list: SystemAnnouncementBanner[]; expiresAt: number } | null = null;
+
+  const invalidateMasterDirectoryCache = () => {
+    masterDirectoryCache = null;
+  };
+  const invalidateAnnouncementsCache = () => {
+    announcementsCache = null;
+  };
+
   // Raw-body webhook listener MUST be mounted before express.json() for exact Standard Webhooks HMAC verification
   app.post(
     '/api/webhooks/dodo',
@@ -1084,6 +1106,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           eventType,
           payload,
         });
+        invalidateMasterDirectoryCache();
         res.status(200).json({
           ok: true,
           webhookId,
@@ -1565,6 +1588,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         actorEmail: caller.email,
         actorName: caller.email.split('@')[0] || 'Company Admin',
       });
+      invalidateMasterDirectoryCache();
       res.json({ ok: true, ...summary });
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -2901,6 +2925,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   };
 
   app.get('/api/system/announcements', readEndpointLimiter, async (_req, res) => {
+    const nowMs = Date.now();
+    if (announcementsCache && announcementsCache.expiresAt > nowMs) {
+      res.json({ announcements: announcementsCache.list });
+      return;
+    }
     const mergedById = new Map<string, SystemAnnouncementBanner>();
     const fsItems = await loadFirestoreActiveAnnouncements();
     for (const item of fsItems) {
@@ -2926,6 +2955,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       .filter((a) => a.active)
       .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
       .slice(0, 5);
+    announcementsCache = {
+      list,
+      expiresAt: nowMs + SERVER_READ_CACHE_TTL_MS,
+    };
     res.json({
       announcements: list,
     });
@@ -3325,6 +3358,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ...(parsed.data.paymentId ? { paymentId: parsed.data.paymentId } : {}),
         ...(parsed.data.entitlementId ? { entitlementId: parsed.data.entitlementId } : {}),
       });
+      invalidateMasterDirectoryCache();
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -3380,6 +3414,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         callerEmail: caller.email,
         callerName: caller.email.split('@')[0] || 'Company Admin',
       });
+      invalidateMasterDirectoryCache();
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -3427,6 +3462,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         workspaceId: parsed.data.workspaceId,
         callerUid: caller.uid,
       });
+      invalidateMasterDirectoryCache();
       const workspace = result.workspace ?? {
         id: result.workspaceId,
         plan: result.planId,
@@ -3618,6 +3654,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           displayName: caller.displayName,
           name: parsed.data.name,
         });
+        if (result.created) invalidateMasterDirectoryCache();
         res.status(result.created ? 201 : 200).json({
           ok: true,
           workspaceId: result.workspaceId,
@@ -3702,6 +3739,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return true;
       });
 
+      if (created) invalidateMasterDirectoryCache();
       res.status(created ? 201 : 200).json({
         ok: true,
         workspaceId: uid,
@@ -3771,6 +3809,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         callerName: caller.email.split('@')[0] || 'Company Admin',
         newOwnerUid: parsed.data.newOwnerUid,
       });
+      invalidateMasterDirectoryCache();
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -3965,9 +4004,32 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   });
 
+  const getCachedMasterDirectory = async (): Promise<MasterDirectoryPayload> => {
+    const nowMs = Date.now();
+    if (masterDirectoryCache && masterDirectoryCache.expiresAt > nowMs) {
+      return masterDirectoryCache.data;
+    }
+    if (masterDirectoryInFlight) {
+      return masterDirectoryInFlight;
+    }
+    masterDirectoryInFlight = masterDirectoryService
+      .listUsers()
+      .then((data) => {
+        masterDirectoryCache = {
+          data,
+          expiresAt: Date.now() + SERVER_READ_CACHE_TTL_MS,
+        };
+        return data;
+      })
+      .finally(() => {
+        masterDirectoryInFlight = null;
+      });
+    return masterDirectoryInFlight;
+  };
+
   app.get('/api/master/users', async (_req, res) => {
     try {
-      const directory = await masterDirectoryService.listUsers();
+      const directory = await getCachedMasterDirectory();
       const revenue =
         directory.revenue ??
         computeMasterRevenueAnalytics({
@@ -3990,7 +4052,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.get('/api/master/revenue', async (_req, res) => {
     try {
-      const directory = await masterDirectoryService.listUsers();
+      const directory = await getCachedMasterDirectory();
       const revenue =
         directory.revenue ??
         computeMasterRevenueAnalytics({
@@ -4054,6 +4116,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           reason: parsed.data.reason,
         },
       });
+      invalidateMasterDirectoryCache();
       res.json({ ok: true, ...result });
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -4067,6 +4130,65 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(500).json({ error: 'Unable to execute plan lifecycle action.' });
     }
   });
+
+  app.post(
+    '/api/master/workspaces/:workspaceId/entitlements/:entitlementId/cancel',
+    async (req, res) => {
+      const workspaceId = String(req.params.workspaceId || '').trim();
+      const entitlementId = String(req.params.entitlementId || '').trim();
+      if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(entitlementId)) {
+        res.status(400).json({ error: 'Invalid workspaceId or entitlementId format.' });
+        return;
+      }
+      const parsed = masterCancelEntitlementSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid cancel pack request.',
+        });
+        return;
+      }
+      const session = res.locals.masterSession as VerifiedMasterSession;
+      const secondFactor = await verifyMasterSecondFactor({
+        uid: session.uid,
+        totpCode: parsed.data.totpCode,
+        fallbackSecret: parsed.data.fallbackSecret,
+        useSessionFallback: parsed.data.useSessionFallback,
+      });
+      if (!secondFactor.ok) {
+        if (secondFactor.retryAfterSec) {
+          res.setHeader('Retry-After', String(secondFactor.retryAfterSec));
+        }
+        res.status(secondFactor.status).json({ error: secondFactor.error });
+        return;
+      }
+      if (!billingStore.cancelQueuedEntitlement) {
+        res.status(501).json({ error: 'Queued pack cancellation handler is not configured.' });
+        return;
+      }
+      try {
+        const result = await billingStore.cancelQueuedEntitlement({
+          workspaceId,
+          entitlementId,
+          actorUid: session.uid,
+          actorEmail: String(res.locals.masterEmail || 'master@veylo-crm.local'),
+          actorName: 'Master Admin',
+          reason: parsed.data.reason,
+        });
+        invalidateMasterDirectoryCache();
+        res.status(200).json(result);
+      } catch (err) {
+        if (err instanceof BillingHttpError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        console.error(
+          'Master Admin cancel queued pack failed:',
+          redactSecretsForLog(err instanceof Error ? err.message : String(err))
+        );
+        res.status(500).json({ error: 'Unable to cancel queued pack right now.' });
+      }
+    }
+  );
 
   app.post('/api/master/announcements', async (req, res) => {
     const parsed = announcementPublishSchema.safeParse(req.body);
@@ -4110,6 +4232,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         // Non-fatal when Admin credentials absent
       }
     }
+    invalidateAnnouncementsCache();
     res.status(201).json({ ok: true, announcement: cleanItem });
   });
 
@@ -4138,6 +4261,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         // Non-fatal
       }
     }
+    invalidateAnnouncementsCache();
     res.json({ ok: true });
   });
 
@@ -4161,6 +4285,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         actorEmail: String(res.locals.masterEmail || 'master@veylo-crm.local'),
         actorName: 'Master Admin',
       });
+      invalidateMasterDirectoryCache();
       res.json({ ok: true, ...summary });
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -4212,6 +4337,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         actorName: 'Master Admin',
         executePlanAction: masterDirectoryService.executePlanAction,
       });
+      if (parsed.data.action === 'verify_and_gift_30d') {
+        invalidateMasterDirectoryCache();
+      }
       res.json({ ok: true, ...result });
     } catch (err) {
       if (err instanceof BillingHttpError) {

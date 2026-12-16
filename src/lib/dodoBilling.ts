@@ -286,12 +286,26 @@ export interface OverrideWorkspacePassResult {
   workspaceId: string;
   activatedEntitlementId: string;
   overriddenEntitlementId: string | null;
+  closedCount?: number;
+  closedEntitlementIds?: string[];
   planId: WorkspacePlanId;
   planName: string;
   baseSeats: number;
   extraSeats: number;
   licenseExpiresAt: string | null;
   graceEndsAt: string | null;
+}
+
+export interface CancelQueuedEntitlementResult {
+  ok: true;
+  workspaceId: string;
+  cancelledEntitlementId: string;
+  planId: WorkspacePlanId;
+  planName: string;
+  baseSeats: number;
+  extraSeats: number;
+  licenseExpiresAt: string | null;
+  scheduledCount: number;
 }
 
 export interface SyncWorkspaceEntitlementsResult {
@@ -386,6 +400,15 @@ export interface BillingPersistenceStore {
     callerName: string;
     now?: Date;
   }) => Promise<OverrideWorkspacePassResult>;
+  cancelQueuedEntitlement?: (params: {
+    workspaceId: string;
+    entitlementId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorName: string;
+    reason?: string;
+    now?: Date;
+  }) => Promise<CancelQueuedEntitlementResult>;
   recalculateWorkspaceEntitlements?: (params: {
     workspaceId: string;
     callerUid?: string;
@@ -1120,10 +1143,28 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               let overriddenPassId: string | null = null;
               let startsAt = now;
 
-              if (overrideCurrentPass && stateBefore.activePass) {
-                overriddenPassId = stateBefore.activePass.entitlementId;
+              if (
+                overrideCurrentPass &&
+                (stateBefore.activePass || stateBefore.scheduledQueue.length > 0)
+              ) {
+                const liveBefore = [
+                  ...(stateBefore.activePass ? [stateBefore.activePass] : []),
+                  ...stateBefore.scheduledQueue,
+                ];
+                const closedPassIds = new Set(liveBefore.map((p) => p.entitlementId));
+                overriddenPassId = liveBefore[0]?.entitlementId ?? null;
                 for (const item of rawEntitlements) {
-                  if ((item.entitlementId || item.id) === overriddenPassId) {
+                  const itemId = String(item.entitlementId || item.id || '');
+                  if (closedPassIds.has(itemId)) {
+                    item.status = 'overridden';
+                    item.overriddenAt = now;
+                    item.overriddenByEntitlementId = newPassEntitlementId;
+                  } else if (
+                    item.kind === 'extra_seats' &&
+                    item.status !== 'refunded' &&
+                    item.status !== 'overridden' &&
+                    item.status !== 'cancelled'
+                  ) {
                     item.status = 'overridden';
                     item.overriddenAt = now;
                     item.overriddenByEntitlementId = newPassEntitlementId;
@@ -1729,14 +1770,71 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             );
           }
 
-          const overriddenEntitlementId = beforeState.activePass?.entitlementId ?? null;
-          if (overriddenEntitlementId) {
-            for (const item of rawEntitlements) {
-              if ((item.entitlementId || item.id) === overriddenEntitlementId) {
-                item.status = 'overridden';
-                item.overriddenAt = now;
-                item.overriddenByEntitlementId = entitlementId;
-              }
+          const liveQueueOrder = [
+            ...(beforeState.activePass ? [beforeState.activePass] : []),
+            ...beforeState.scheduledQueue,
+          ];
+          const targetIdx = liveQueueOrder.findIndex((p) => p.entitlementId === entitlementId);
+          const passesAhead = targetIdx > 0 ? liveQueueOrder.slice(0, targetIdx) : [];
+          const closedPassIds = new Set(passesAhead.map((p) => p.entitlementId));
+          const targetAndAfterPassIds = new Set(
+            (targetIdx >= 0 ? liveQueueOrder.slice(targetIdx) : []).map((p) => p.entitlementId)
+          );
+          const livePassIdsSet = new Set(liveQueueOrder.map((p) => p.entitlementId));
+          const overriddenEntitlementId =
+            passesAhead[0]?.entitlementId ?? beforeState.activePass?.entitlementId ?? null;
+          const closedEntitlementIds: string[] = [];
+
+          // 1) Close EVERY active or queued pass scheduled ahead of target pass
+          for (const item of rawEntitlements) {
+            const itemId = String(item.entitlementId || item.id || '');
+            if (
+              (item.kind === 'pass' || item.kind === 'admin_grant') &&
+              closedPassIds.has(itemId)
+            ) {
+              item.status = 'overridden';
+              item.overriddenAt = now;
+              item.overriddenByEntitlementId = entitlementId;
+              closedEntitlementIds.push(itemId);
+            }
+          }
+
+          // 2) Close ALL extra_seats tied to any closed earlier pass so zero old seats carry over
+          const targetCreatedMs = targetNorm.createdAt.getTime();
+          for (const item of rawEntitlements) {
+            if (item.kind !== 'extra_seats') continue;
+            if (
+              item.status === 'refunded' ||
+              item.status === 'overridden' ||
+              item.status === 'cancelled'
+            ) {
+              continue;
+            }
+            const isBundledWithTarget = Boolean(
+              item.paymentId &&
+                targetItem.paymentId &&
+                String(item.paymentId) === String(targetItem.paymentId)
+            );
+            if (isBundledWithTarget) continue;
+
+            const linkedId =
+              typeof item.linkedPassEntitlementId === 'string'
+                ? item.linkedPassEntitlementId.trim()
+                : '';
+            if (linkedId && targetAndAfterPassIds.has(linkedId)) continue;
+
+            const linkedToClosed = Boolean(linkedId) && closedPassIds.has(linkedId);
+            const itemCreatedMs = coerceDateOrNull(item.createdAt)?.getTime() ?? 0;
+            const unlinkedPriorSeat =
+              closedPassIds.size > 0 &&
+              (!linkedId || !livePassIdsSet.has(linkedId)) &&
+              itemCreatedMs <= targetCreatedMs;
+
+            if (linkedToClosed || unlinkedPriorSeat) {
+              item.status = 'overridden';
+              item.overriddenAt = now;
+              item.overriddenByEntitlementId = entitlementId;
+              closedEntitlementIds.push(String(item.entitlementId || item.id || ''));
             }
           }
 
@@ -1747,6 +1845,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             ? new Date(nextExpires.getTime() + PASS_GRACE_PERIOD_MS)
             : null;
 
+          // 3) Promote target pass to Active immediately with its exact base seats
           targetItem.startsAt = now;
           targetItem.expiresAt = nextExpires;
           targetItem.graceEndsAt = nextGrace;
@@ -1773,6 +1872,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             metadata: sanitizeAuditMetadata({
               activatedEntitlementId: entitlementId,
               overriddenEntitlementId: overriddenEntitlementId || 'none',
+              closedCount: closedEntitlementIds.length,
               planId: recalcAfter.planId,
               baseSeats: recalcAfter.baseSeats,
               extraSeats: recalcAfter.extraSeats,
@@ -1785,12 +1885,157 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             workspaceId,
             activatedEntitlementId: entitlementId,
             overriddenEntitlementId,
+            closedCount: passesAhead.length,
+            closedEntitlementIds,
             planId: recalcAfter.planId,
             planName: recalcAfter.planName,
             baseSeats: recalcAfter.baseSeats,
             extraSeats: recalcAfter.extraSeats,
             licenseExpiresAt: recalcAfter.expiresAt ? recalcAfter.expiresAt.toISOString() : null,
             graceEndsAt: recalcAfter.graceEndsAt ? recalcAfter.graceEndsAt.toISOString() : null,
+          };
+        });
+      } catch (err) {
+        mapAdminSdkError(err);
+      }
+    },
+
+    async cancelQueuedEntitlement({
+      workspaceId,
+      entitlementId,
+      actorUid,
+      actorEmail,
+      actorName,
+      reason,
+      now = new Date(),
+    }) {
+      try {
+        const db = getAdminFirestore();
+        const wsRef = db.collection('workspaces').doc(workspaceId);
+        return await db.runTransaction(async (tx) => {
+          const [wsSnap, entitlementsSnap, membersSnap] = await Promise.all([
+            tx.get(wsRef),
+            tx.get(wsRef.collection('entitlements')),
+            tx.get(wsRef.collection('members')),
+          ]);
+          if (!wsSnap.exists) {
+            throw new BillingHttpError(404, 'Workspace not found.');
+          }
+          const wsData = wsSnap.data() || {};
+          const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
+          const beforeState = recalculateEntitlementsPure(rawEntitlements, now);
+
+          const targetItem = rawEntitlements.find(
+            (e) =>
+              (e.entitlementId || e.id) === entitlementId &&
+              (e.kind === 'pass' || e.kind === 'admin_grant')
+          );
+          if (!targetItem) {
+            throw new BillingHttpError(404, 'Queued pass entitlement was not found.');
+          }
+
+          const targetNorm = beforeState.entitlements.find(
+            (e) => e.entitlementId === entitlementId
+          );
+          if (!targetNorm || targetNorm.status !== 'scheduled') {
+            throw new BillingHttpError(
+              409,
+              'Only a queued (scheduled) pass can be cancelled without affecting the active pass.'
+            );
+          }
+
+          const cleanReason =
+            typeof reason === 'string' && reason.trim()
+              ? reason.trim().slice(0, 300)
+              : 'Cancelled by Master Admin';
+
+          targetItem.status = 'cancelled';
+          targetItem.overriddenAt = now;
+          targetItem.reason = cleanReason;
+
+          for (const item of rawEntitlements) {
+            if (item.kind !== 'extra_seats') continue;
+            if (
+              item.status === 'refunded' ||
+              item.status === 'overridden' ||
+              item.status === 'cancelled'
+            ) {
+              continue;
+            }
+            const linkedMatch = String(item.linkedPassEntitlementId || '') === entitlementId;
+            const paymentMatch = Boolean(
+              item.paymentId &&
+                targetItem.paymentId &&
+                String(item.paymentId) === String(targetItem.paymentId)
+            );
+            if (linkedMatch || paymentMatch) {
+              item.status = 'cancelled';
+              item.overriddenAt = now;
+              item.reason = cleanReason;
+            }
+          }
+
+          const recalcAfter = syncEntitlementsInTransaction({
+            tx,
+            db,
+            wsRef,
+            wsData,
+            rawEntitlements,
+            membersSnap,
+            now,
+          });
+
+          const cleanActorEmail = actorEmail.trim().slice(0, 200) || 'master@veylocrm.com';
+          const cleanActorName = actorName.trim().slice(0, 120) || 'Master Admin';
+
+          tx.set(wsRef.collection('auditLogs').doc(), {
+            ownerId: String(wsData.ownerId || workspaceId),
+            actorEmail: cleanActorEmail,
+            actorName: cleanActorName,
+            action: 'PASS_CANCELLED',
+            entityType: 'billing',
+            entityId: entitlementId,
+            entityName: `Cancelled queued ${targetNorm.planName}`,
+            metadata: sanitizeAuditMetadata({
+              entitlementId,
+              planKey: targetNorm.planKey,
+              reason: cleanReason,
+              scheduledRemaining: recalcAfter.scheduledQueue.length,
+            }),
+            createdAt: FieldValue.serverTimestamp(),
+          });
+
+          tx.set(db.collection('master_audit_logs').doc(), {
+            actorUid,
+            actorEmail: cleanActorEmail,
+            actorName: cleanActorName,
+            targetUid: String(wsData.ownerUid || wsData.ownerId || workspaceId),
+            targetWorkspaceId: workspaceId,
+            action: 'MASTER_PACK_CANCELLED',
+            reason: cleanReason,
+            before: {
+              entitlementId,
+              planKey: targetNorm.planKey,
+              status: 'scheduled',
+            },
+            after: {
+              entitlementId,
+              status: 'cancelled',
+              scheduledRemaining: recalcAfter.scheduledQueue.length,
+            },
+            createdAt: FieldValue.serverTimestamp(),
+          });
+
+          return {
+            ok: true,
+            workspaceId,
+            cancelledEntitlementId: entitlementId,
+            planId: recalcAfter.planId,
+            planName: recalcAfter.planName,
+            baseSeats: recalcAfter.baseSeats,
+            extraSeats: recalcAfter.extraSeats,
+            licenseExpiresAt: recalcAfter.expiresAt ? recalcAfter.expiresAt.toISOString() : null,
+            scheduledCount: recalcAfter.scheduledQueue.length,
           };
         });
       } catch (err) {

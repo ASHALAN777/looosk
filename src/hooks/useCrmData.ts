@@ -2481,58 +2481,64 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
     );
 
-    const unsubEntitlements = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'entitlements'), limit(200)),
-      (snap) => {
-        const rows: RawEntitlementInput[] = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            entitlementId: typeof data.entitlementId === 'string' ? data.entitlementId : d.id,
-            paymentId: typeof data.paymentId === 'string' ? data.paymentId : '',
-            kind: data.kind,
-            planKey: data.planKey,
-            planName: typeof data.planName === 'string' ? data.planName : undefined,
-            billingCategory: data.billingCategory,
-            billingCycle: data.billingCycle,
-            seats: data.seats,
-            baseSeats: data.baseSeats,
-            extraSeats: data.extraSeats,
-            durationDays: data.durationDays,
-            startsAt: coerceDateOrNull(data.startsAt),
-            expiresAt: coerceDateOrNull(data.expiresAt),
-            graceEndsAt: coerceDateOrNull(data.graceEndsAt),
-            status: data.status,
-            linkedPassEntitlementId:
-              typeof data.linkedPassEntitlementId === 'string'
-                ? data.linkedPassEntitlementId
-                : null,
-            overriddenAt: coerceDateOrNull(data.overriddenAt),
-            overriddenByEntitlementId:
-              typeof data.overriddenByEntitlementId === 'string'
-                ? data.overriddenByEntitlementId
-                : null,
-            refundedAt: coerceDateOrNull(data.refundedAt),
-            refundId: typeof data.refundId === 'string' ? data.refundId : null,
-            amountCents: data.amountCents,
-            grantedByEmail: typeof data.grantedByEmail === 'string' ? data.grantedByEmail : null,
-            reason: typeof data.reason === 'string' ? data.reason : null,
-            createdAt: coerceDateOrNull(data.createdAt),
-          };
-        });
-        setEntitlements(rows);
-      },
-      () => {
-        setEntitlements([]);
-      }
-    );
-
     return () => {
       unsubWs();
       unsubMembers();
-      unsubEntitlements();
     };
   }, [authReady, user, activeWorkspaceId, readyWorkspaceId]);
+
+  const fetchEntitlementsOnce = useCallback(async (wsId: string) => {
+    try {
+      const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'entitlements'), limit(200)));
+      const rows: RawEntitlementInput[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          entitlementId: typeof data.entitlementId === 'string' ? data.entitlementId : d.id,
+          paymentId: typeof data.paymentId === 'string' ? data.paymentId : '',
+          kind: data.kind,
+          planKey: data.planKey,
+          planName: typeof data.planName === 'string' ? data.planName : undefined,
+          billingCategory: data.billingCategory,
+          billingCycle: data.billingCycle,
+          seats: data.seats,
+          baseSeats: data.baseSeats,
+          extraSeats: data.extraSeats,
+          durationDays: data.durationDays,
+          startsAt: coerceDateOrNull(data.startsAt),
+          expiresAt: coerceDateOrNull(data.expiresAt),
+          graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+          status: data.status,
+          linkedPassEntitlementId:
+            typeof data.linkedPassEntitlementId === 'string'
+              ? data.linkedPassEntitlementId
+              : null,
+          overriddenAt: coerceDateOrNull(data.overriddenAt),
+          overriddenByEntitlementId:
+            typeof data.overriddenByEntitlementId === 'string'
+              ? data.overriddenByEntitlementId
+              : null,
+          refundedAt: coerceDateOrNull(data.refundedAt),
+          refundId: typeof data.refundId === 'string' ? data.refundId : null,
+          amountCents: data.amountCents,
+          grantedByEmail: typeof data.grantedByEmail === 'string' ? data.grantedByEmail : null,
+          reason: typeof data.reason === 'string' ? data.reason : null,
+          createdAt: coerceDateOrNull(data.createdAt),
+        };
+      });
+      setEntitlements(rows);
+    } catch {
+      setEntitlements([]);
+    }
+  }, []);
+
+  const userUid = user?.uid ?? null;
+  useEffect(() => {
+    if (!authReady || !userUid || !activeWorkspaceId || readyWorkspaceId !== activeWorkspaceId) {
+      return;
+    }
+    void fetchEntitlementsOnce(activeWorkspaceId);
+  }, [authReady, userUid, activeWorkspaceId, readyWorkspaceId, fetchEntitlementsOnce]);
 
   const workspaceHasPaidAccess = useMemo(() => {
     if (isDemoMode || !user) return true;
@@ -2998,200 +3004,230 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     teamMembers,
   ]);
 
-  // Subscribe to company inviteCodes ONLY for Company Admins (firestore.rules locks inviteCodes to company_admin)
+  const canManageTeamBool = canManageTeam(accessContext);
+  const canViewAuditLogsBool = canViewAuditLogs(accessContext);
+  const canManageBillingBool = canManageBilling(accessContext);
+  const isCompanyStaffBool = accessContext.isCompanyStaff;
+  const loadedWorkspaceId = workspace?.id ?? null;
+
+  const fetchInviteCodesOnce = useCallback(async (wsId: string) => {
+    const invitesPath = `workspaces/${wsId}/inviteCodes`;
+    try {
+      const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'inviteCodes'), limit(100)));
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            code: String(data.code || ''),
+            email: String(data.email || ''),
+            companyId: String(data.companyId || wsId),
+            systemRole: 'company_staff' as const,
+            status:
+              data.status === 'accepted' || data.status === 'revoked' ? data.status : 'pending',
+            invitedByUid: String(data.invitedByUid || wsId),
+            invitedByEmail: String(data.invitedByEmail || ''),
+            expiresAt: toDate(data.expiresAt),
+            createdAt: toDate(data.createdAt),
+            updatedAt: toDate(data.updatedAt),
+          } as StaffInvite;
+        })
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      setInviteCodes(list);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, invitesPath);
+    }
+  }, []);
+
+  // Fetch company inviteCodes once ONLY for Company Admins (re-fetched on explicit actions)
   useEffect(() => {
     if (
       !authReady ||
-      !user ||
+      !userUid ||
       !activeWorkspaceId ||
-      !workspace ||
-      workspace.id !== activeWorkspaceId ||
-      !canManageTeam(accessContext)
+      loadedWorkspaceId !== activeWorkspaceId ||
+      !canManageTeamBool
     ) {
-      if (user && accessContext.isCompanyStaff) {
+      if (userUid && isCompanyStaffBool) {
         setInviteCodes([]);
       }
       return;
     }
-    const wsId = activeWorkspaceId;
-    const invitesPath = `workspaces/${wsId}/inviteCodes`;
-    const unsubInvites = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'inviteCodes'), limit(100)),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              code: String(data.code || ''),
-              email: String(data.email || ''),
-              companyId: String(data.companyId || wsId),
-              systemRole: 'company_staff' as const,
-              status:
-                data.status === 'accepted' || data.status === 'revoked' ? data.status : 'pending',
-              invitedByUid: String(data.invitedByUid || wsId),
-              invitedByEmail: String(data.invitedByEmail || ''),
-              expiresAt: toDate(data.expiresAt),
-              createdAt: toDate(data.createdAt),
-              updatedAt: toDate(data.updatedAt),
-            } as StaffInvite;
-          })
-          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        setInviteCodes(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, invitesPath)
-    );
-    return () => unsubInvites();
-  }, [authReady, user, activeWorkspaceId, workspace, accessContext]);
+    void fetchInviteCodesOnce(activeWorkspaceId);
+  }, [
+    authReady,
+    userUid,
+    activeWorkspaceId,
+    loadedWorkspaceId,
+    canManageTeamBool,
+    isCompanyStaffBool,
+    fetchInviteCodesOnce,
+  ]);
 
-  // Subscribe to tamper-proof auditLogs ONLY for Company Admins & Platform Operators
+  const fetchAuditLogsOnce = useCallback(async (wsId: string, limitCount: number) => {
+    const auditLogsPath = `workspaces/${wsId}/auditLogs`;
+    try {
+      const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'auditLogs'), limit(limitCount)));
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            ownerId: data.ownerId,
+            actorEmail: data.actorEmail || '',
+            actorName: data.actorName || '',
+            action: data.action,
+            entityType: data.entityType,
+            entityId: data.entityId || '',
+            entityName: data.entityName || '',
+            metadata:
+              data.metadata && typeof data.metadata === 'object'
+                ? sanitizeAuditMetadata(data.metadata as Record<string, unknown>)
+                : {},
+            createdAt: toDate(data.createdAt),
+          } as AuditLogEntry;
+        })
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      setAuditLogs(list);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, auditLogsPath);
+    }
+  }, []);
+
+  // Fetch tamper-proof auditLogs once ONLY for Company Admins & Platform Operators
   useEffect(() => {
     if (
       !authReady ||
-      !user ||
+      !userUid ||
       !activeWorkspaceId ||
       readyWorkspaceId !== activeWorkspaceId ||
-      !workspace ||
-      workspace.id !== activeWorkspaceId ||
-      !canViewAuditLogs(accessContext)
+      loadedWorkspaceId !== activeWorkspaceId ||
+      !canViewAuditLogsBool
     ) {
-      if (user && accessContext.isCompanyStaff) {
+      if (userUid && isCompanyStaffBool) {
         setAuditLogs([]);
       }
       return;
     }
-    const wsId = activeWorkspaceId;
-    const auditLogsPath = `workspaces/${wsId}/auditLogs`;
-    const unsubAuditLogs = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'auditLogs'), limit(pageLimits.auditLogs)),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              ownerId: data.ownerId,
-              actorEmail: data.actorEmail || '',
-              actorName: data.actorName || '',
-              action: data.action,
-              entityType: data.entityType,
-              entityId: data.entityId || '',
-              entityName: data.entityName || '',
-              metadata:
-                data.metadata && typeof data.metadata === 'object'
-                  ? sanitizeAuditMetadata(data.metadata as Record<string, unknown>)
-                  : {},
-              createdAt: toDate(data.createdAt),
-            } as AuditLogEntry;
-          })
-          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        setAuditLogs(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, auditLogsPath)
-    );
-    return () => unsubAuditLogs();
-  }, [authReady, user, activeWorkspaceId, readyWorkspaceId, workspace, accessContext, pageLimits.auditLogs]);
+    void fetchAuditLogsOnce(activeWorkspaceId, pageLimits.auditLogs);
+  }, [
+    authReady,
+    userUid,
+    activeWorkspaceId,
+    readyWorkspaceId,
+    loadedWorkspaceId,
+    canViewAuditLogsBool,
+    isCompanyStaffBool,
+    pageLimits.auditLogs,
+    fetchAuditLogsOnce,
+  ]);
 
-  // Subscribe to billing payments ledger ONLY for Company Admins & Platform Operators
+  const fetchPaymentsOnce = useCallback(async (wsId: string) => {
+    try {
+      const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'payments'), limit(100)));
+      const list = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const tier = typeof data.tier === 'string' ? data.tier : 'starter';
+          const kind: PaymentRecord['kind'] =
+            data.kind === 'admin_grant'
+              ? 'admin_grant'
+              : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
+                ? 'extra_seats'
+                : data.kind === 'refund' || data.type === 'refund'
+                  ? 'refund'
+                  : data.kind === 'license' || data.type === 'license_redemption'
+                    ? 'license'
+                    : 'plan';
+          const amountCents =
+            typeof data.amountCents === 'number'
+              ? data.amountCents
+              : typeof data.amount === 'number'
+                ? Math.round(data.amount)
+                : 0;
+          const status: PaymentRecord['status'] =
+            data.status === 'granted'
+              ? 'granted'
+              : data.status === 'refunded'
+                ? 'refunded'
+                : data.status === 'failed' || data.status === 'cancelled'
+                  ? 'failed'
+                  : 'succeeded';
+          return {
+            id: d.id,
+            companyId: typeof data.companyId === 'string' ? data.companyId : wsId,
+            workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : wsId,
+            paymentId:
+              typeof data.paymentId === 'string'
+                ? data.paymentId
+                : typeof data.providerPaymentId === 'string'
+                  ? data.providerPaymentId
+                  : d.id,
+            entitlementId:
+              typeof data.entitlementId === 'string' ? data.entitlementId : undefined,
+            kind,
+            tier,
+            planName:
+              typeof data.planName === 'string'
+                ? data.planName
+                : typeof data.description === 'string'
+                  ? data.description
+                  : getPlanDisplayName(normalizeLegacyOrTierPlan(tier)),
+            billingCategory:
+              data.billingCategory === 'monthly' || data.billingCategory === 'multi_year'
+                ? data.billingCategory
+                : undefined,
+            amountCents,
+            currency: typeof data.currency === 'string' ? data.currency : 'USD',
+            extraSeatsGranted: Math.max(
+              0,
+              Number(data.extraSeatsGranted ?? data.seatsGranted ?? data.extraSeatsAdded) || 0
+            ),
+            daysGranted:
+              typeof data.daysGranted === 'number' && Number.isFinite(data.daysGranted)
+                ? data.daysGranted
+                : undefined,
+            grantedByEmail:
+              typeof data.grantedByEmail === 'string' ? data.grantedByEmail : undefined,
+            reason: typeof data.reason === 'string' ? data.reason : undefined,
+            status,
+            refundedAt: coerceDateOrNull(data.refundedAt),
+            createdAt: toDate(data.createdAt),
+          } satisfies PaymentRecord;
+        })
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      setPayments(list);
+    } catch {
+      // Non-fatal if payments collection is empty or temporarily unavailable
+    }
+  }, []);
+
+  // Fetch billing payments ledger once ONLY for Company Admins & Platform Operators
   useEffect(() => {
     if (
       !authReady ||
-      !user ||
+      !userUid ||
       !activeWorkspaceId ||
       readyWorkspaceId !== activeWorkspaceId ||
-      !workspace ||
-      workspace.id !== activeWorkspaceId ||
-      !canManageBilling(accessContext)
+      loadedWorkspaceId !== activeWorkspaceId ||
+      !canManageBillingBool
     ) {
-      if (user && accessContext.isCompanyStaff) {
+      if (userUid && isCompanyStaffBool) {
         setPayments([]);
       }
       return;
     }
-    const wsId = activeWorkspaceId;
-    const paymentsPath = `workspaces/${wsId}/payments`;
-    const unsubPayments = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'payments'), limit(100)),
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
-            const data = d.data();
-            const tier = typeof data.tier === 'string' ? data.tier : 'starter';
-            const kind: PaymentRecord['kind'] =
-              data.kind === 'admin_grant'
-                ? 'admin_grant'
-                : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
-                  ? 'extra_seats'
-                  : data.kind === 'refund' || data.type === 'refund'
-                    ? 'refund'
-                    : data.kind === 'license' || data.type === 'license_redemption'
-                      ? 'license'
-                      : 'plan';
-            const amountCents =
-              typeof data.amountCents === 'number'
-                ? data.amountCents
-                : typeof data.amount === 'number'
-                  ? Math.round(data.amount)
-                  : 0;
-            const status: PaymentRecord['status'] =
-              data.status === 'granted'
-                ? 'granted'
-                : data.status === 'refunded'
-                  ? 'refunded'
-                  : data.status === 'failed' || data.status === 'cancelled'
-                    ? 'failed'
-                    : 'succeeded';
-            return {
-              id: d.id,
-              companyId: typeof data.companyId === 'string' ? data.companyId : wsId,
-              workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : wsId,
-              paymentId:
-                typeof data.paymentId === 'string'
-                  ? data.paymentId
-                  : typeof data.providerPaymentId === 'string'
-                    ? data.providerPaymentId
-                    : d.id,
-              entitlementId:
-                typeof data.entitlementId === 'string' ? data.entitlementId : undefined,
-              kind,
-              tier,
-              planName:
-                typeof data.planName === 'string'
-                  ? data.planName
-                  : typeof data.description === 'string'
-                    ? data.description
-                    : getPlanDisplayName(normalizeLegacyOrTierPlan(tier)),
-              billingCategory:
-                data.billingCategory === 'monthly' || data.billingCategory === 'multi_year'
-                  ? data.billingCategory
-                  : undefined,
-              amountCents,
-              currency: typeof data.currency === 'string' ? data.currency : 'USD',
-              extraSeatsGranted: Math.max(
-                0,
-                Number(data.extraSeatsGranted ?? data.seatsGranted ?? data.extraSeatsAdded) || 0
-              ),
-              daysGranted:
-                typeof data.daysGranted === 'number' && Number.isFinite(data.daysGranted)
-                  ? data.daysGranted
-                  : undefined,
-              grantedByEmail:
-                typeof data.grantedByEmail === 'string' ? data.grantedByEmail : undefined,
-              reason: typeof data.reason === 'string' ? data.reason : undefined,
-              status,
-              refundedAt: coerceDateOrNull(data.refundedAt),
-              createdAt: toDate(data.createdAt),
-            } satisfies PaymentRecord;
-          })
-          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-        setPayments(list);
-      },
-      () => {
-        // Non-fatal if payments collection is empty or temporarily unavailable
-      }
-    );
-    return () => unsubPayments();
-  }, [authReady, user, activeWorkspaceId, readyWorkspaceId, workspace, accessContext]);
+    void fetchPaymentsOnce(activeWorkspaceId);
+  }, [
+    authReady,
+    userUid,
+    activeWorkspaceId,
+    readyWorkspaceId,
+    loadedWorkspaceId,
+    canManageBillingBool,
+    isCompanyStaffBool,
+    fetchPaymentsOnce,
+  ]);
 
   // Subscribe to pending inbound public form queue submissions
   useEffect(() => {
@@ -3294,11 +3330,21 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           ...payload,
           createdAt: serverTimestamp(),
         });
+        setAuditLogs((prev) =>
+          [
+            {
+              id,
+              ...payload,
+              createdAt: new Date(),
+            },
+            ...prev,
+          ].slice(0, Math.max(100, pageLimits.auditLogs))
+        );
       } catch (err) {
         handleFirestoreError(err, OperationType.CREATE, logPath);
       }
     },
-    [user, activeWorkspaceId, ownerName]
+    [user, activeWorkspaceId, ownerName, pageLimits.auditLogs]
   );
 
   const redeemInviteCode = useCallback<CrmActions['redeemInviteCode']>(
@@ -6659,6 +6705,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           };
         };
         if (apiResp.ok && apiData.invite) {
+          const createdInvite: StaffInvite = {
+            ...apiData.invite,
+            expiresAt: new Date(apiData.invite.expiresAt),
+            createdAt: new Date(apiData.invite.createdAt),
+            updatedAt: new Date(apiData.invite.updatedAt),
+          };
+          setInviteCodes((prev) => [
+            createdInvite,
+            ...prev.filter((inv) => inv.id !== createdInvite.id),
+          ]);
           void recordAuditLog({
             action: 'TEAM_MEMBER_INVITED',
             entityType: 'team',
@@ -6666,12 +6722,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             entityName: cleanEmail,
             metadata: { systemRole: 'company_staff' },
           });
-          return {
-            ...apiData.invite,
-            expiresAt: new Date(apiData.invite.expiresAt),
-            createdAt: new Date(apiData.invite.createdAt),
-            updatedAt: new Date(apiData.invite.updatedAt),
-          };
+          return createdInvite;
         }
         // Fail closed on seat limits / permission / validation errors
         if (apiResp.status !== 503) {
@@ -6786,6 +6837,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             updatedAt: serverTimestamp(),
           });
         });
+        setInviteCodes((prev) => [
+          inviteRecord,
+          ...prev.filter((inv) => inv.id !== inviteRecord.id),
+        ]);
         return inviteRecord;
       } catch (err) {
         if (err instanceof Error && err.message.includes('Seat Limit Reached')) {
@@ -6825,6 +6880,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           });
         }
         await batch.commit();
+        setInviteCodes((prev) =>
+          prev.map((inv) =>
+            inv.id === id ? { ...inv, status: 'revoked', updatedAt: new Date() } : inv
+          )
+        );
         void recordAuditLog({
           action: 'TEAM_MEMBER_REVOKED',
           entityType: 'team',
@@ -7786,7 +7846,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     if (!user) return;
     const wsId = activeWorkspaceId || workspace?.id || user.uid;
     try {
-      const snap = await getDocFromServer(doc(db, 'workspaces', wsId));
+      const [snap] = await Promise.all([
+        getDocFromServer(doc(db, 'workspaces', wsId)),
+        fetchEntitlementsOnce(wsId),
+        canManageBilling(accessContext) ? fetchPaymentsOnce(wsId) : Promise.resolve(),
+      ]);
       if (!snap.exists()) return;
       const data = snap.data();
       setWorkspace((prev) =>
@@ -7820,9 +7884,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           : prev
       );
     } catch {
-      // Fallback safely to live onSnapshot listener
+      // Non-fatal on transient billing read failures
     }
-  }, [user, activeWorkspaceId, workspace?.id]);
+  }, [
+    user,
+    activeWorkspaceId,
+    workspace?.id,
+    accessContext,
+    fetchEntitlementsOnce,
+    fetchPaymentsOnce,
+  ]);
 
   const syncEntitlementsInFlightRef = useRef<Promise<void> | null>(null);
   const syncEntitlementsBlockedRef = useRef(false);

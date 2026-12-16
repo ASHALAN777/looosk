@@ -114,6 +114,14 @@ describe('Veylo 7-Upgrade Guarantees', () => {
       dropbox: 0,
       localFolder: 0,
     });
+    expect(summary.subscriberPackCounts).toEqual({
+      monthly30d: 1,
+      starter: 0,
+      team: 0,
+      growth: 0,
+      enterprise: 0,
+      freeGiveaways: 0,
+    });
   });
 
   it('configures custom 30-Day Pass tier for a full 30 days rather than 7 days', () => {
