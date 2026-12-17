@@ -146,6 +146,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   });
 
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const stored = window.localStorage.getItem('veylo_dark_mode');
+      if (stored !== null) return stored === '1';
+      return true;
+    } catch {
+      return true;
+    }
+  });
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('veylo_dark_mode', isDarkMode ? '1' : '0');
+      if (isDarkMode) {
+        document.documentElement.classList.add('dark');
+        document.documentElement.classList.remove('light');
+      } else {
+        document.documentElement.classList.remove('dark');
+        document.documentElement.classList.add('light');
+      }
+    } catch {
+      // ignore
+    }
+  }, [isDarkMode]);
+
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
       const next = !prev;
@@ -179,21 +206,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return (
       <div
         data-testid={isMobileDrawer ? 'mobile-sidebar' : 'desktop-sidebar'}
-        className={`h-full bg-[#0F172A] text-slate-100 flex flex-col border-r border-slate-800/90 transition-[width] duration-200 select-none ${
-          isRail ? 'w-16' : 'w-60'
+        className={`h-full bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface flex flex-col border-r border-light-outline-variant dark:border-dark-outline-variant transition-[width] duration-100 select-none ${
+          isRail ? 'w-16' : 'w-[220px]'
         }`}
       >
         {/* Top Brand + Collapse Row */}
         <div
-          className={`h-13 flex items-center border-b border-slate-800/80 shrink-0 ${
-            isRail ? 'justify-center px-1.5 gap-1' : 'justify-between px-3.5'
+          className={`h-14 sm:h-16 flex items-center border-b border-light-outline-variant dark:border-dark-outline-variant shrink-0 ${
+            isRail ? 'justify-center px-1.5 gap-1' : 'justify-between px-3'
           }`}
         >
           {isRail ? (
-            <BrandLogo theme="dark" size="sm" compact />
+            <BrandLogo theme={isDarkMode ? 'dark' : 'light'} size="sm" compact />
           ) : (
             <BrandLogo
-              theme="dark"
+              theme={isDarkMode ? 'dark' : 'light'}
               size="sm"
               wordmarkText="Veylo"
               subtitle={workspace?.name || 'Business Workspace'}
@@ -208,7 +235,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClick={toggleCollapsed}
               title={isRail ? 'Expand sidebar' : 'Collapse sidebar (64px rail)'}
               aria-label={isRail ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-md transition-colors cursor-pointer shrink-0"
+              className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md transition-colors cursor-pointer shrink-0"
             >
               {isRail ? (
                 <PanelLeftOpen className="w-4 h-4" />
@@ -239,7 +266,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {navGroups.map((group) => (
             <div key={group.label}>
               {!isRail && (
-                <p className="px-2 mb-0.5 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+                <p className="px-2 mb-1 text-[10px] font-semibold tracking-wider text-light-on-surface-variant/70 dark:text-dark-on-surface-variant/70 uppercase font-headline">
                   {group.label}
                 </p>
               )}
@@ -275,14 +302,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         isRail ? 'justify-center px-0 py-1.5' : 'justify-between gap-2 px-2.5 py-1.5'
                       } rounded-r-md rounded-l-xs text-[13px] font-medium transition-colors cursor-pointer ${
                         isActive
-                          ? 'bg-blue-600/15 text-blue-400 border-l-2 border-blue-500'
-                          : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border-l-2 border-transparent'
+                          ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border-l-2 border-light-primary dark:border-dark-primary'
+                          : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface border-l-2 border-transparent'
                       }`}
                     >
                       <span className="flex items-center gap-2.5 min-w-0">
                         <Icon
                           className={`w-4 h-4 shrink-0 ${
-                            isActive ? 'text-blue-400' : 'text-slate-400'
+                            isActive
+                              ? 'text-light-primary dark:text-dark-primary'
+                              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
                           }`}
                         />
                         {!isRail && (
@@ -292,10 +321,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {!isRail &&
                         count !== null && (
                           <span
-                            className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
+                            className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-sm shrink-0 ${
                               isActive
-                                ? 'bg-blue-500/20 text-blue-300'
-                                : 'bg-slate-800/80 text-slate-400'
+                                ? 'bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary font-semibold'
+                                : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
                             }`}
                           >
                             {count}
@@ -310,7 +339,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
 
         {/* Bottom Single-Row Workspace / Account Card */}
-        <div className="p-2 border-t border-slate-800/80 shrink-0 bg-slate-950/40">
+        <div className="p-2 border-t border-light-outline-variant dark:border-dark-outline-variant shrink-0 bg-light-surface-container-low/50 dark:bg-dark-surface-container-lowest/50">
           {isAuthenticated && needsEmailVerification && !isRail && (
             <button
               type="button"
@@ -318,7 +347,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onOpenAuth('login');
                 onCloseMobile();
               }}
-              className="mb-1.5 w-full flex items-center justify-center px-2 py-1 text-[11px] font-medium text-amber-200 bg-amber-900/50 hover:bg-amber-900/70 border border-amber-700/60 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="mb-1.5 w-full flex items-center justify-center px-2 py-1 text-[11px] font-medium text-amber-text dark:text-amber-dark-text bg-amber-soft dark:bg-amber-dark-soft border border-light-outline-variant dark:border-dark-outline-variant rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Verify Email for Cloud Sync
             </button>
@@ -335,7 +364,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     onReplayWalkthrough();
                     onCloseMobile();
                   }}
-                  className="p-1.5 text-slate-400 hover:text-blue-400 hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                  className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-primary dark:hover:text-dark-primary hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md transition-colors cursor-pointer"
                 >
                   <HelpCircle className="w-4 h-4" />
                 </button>
@@ -348,17 +377,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     onExportBackup();
                     onCloseMobile();
                   }}
-                  className="p-1.5 text-slate-400 hover:text-emerald-400 hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                  className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-emerald hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md transition-colors cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
                 </button>
               )}
+              <button
+                type="button"
+                title={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+                onClick={() => setIsDarkMode((prev) => !prev)}
+                className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-amber hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md transition-colors cursor-pointer"
+              >
+                <Sun className="w-4 h-4" />
+              </button>
               {isAuthenticated ? (
                 <button
                   type="button"
                   title={`Sign out (${userEmail})`}
                   onClick={onSignOut}
-                  className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                  className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md transition-colors cursor-pointer"
                 >
                   <LogOut className="w-4 h-4" />
                 </button>
@@ -370,23 +407,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     onOpenAuth('login');
                     onCloseMobile();
                   }}
-                  className="p-1.5 text-blue-400 hover:text-white hover:bg-blue-600/20 rounded-md transition-colors cursor-pointer"
+                  className="p-1.5 text-light-primary dark:text-dark-primary hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-primary-container dark:hover:bg-dark-primary-container rounded-md transition-colors cursor-pointer"
                 >
                   <LogIn className="w-4 h-4" />
                 </button>
               )}
             </div>
           ) : (
-            <div className="flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-lg bg-slate-900/80 border border-slate-800/80">
+            <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
               <div className="flex items-center gap-2 min-w-0 flex-1">
-                <div className="w-7 h-7 rounded-md bg-slate-800 border border-slate-700 flex items-center justify-center text-[11px] font-semibold text-slate-200 shrink-0">
+                <div className="w-7 h-7 rounded-sm bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-center text-[11px] font-mono font-semibold text-light-on-surface dark:text-dark-on-surface shrink-0">
                   {getInitials(userName)}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="text-xs font-medium text-slate-100 truncate leading-tight">
+                  <p className="text-xs font-medium text-light-on-surface dark:text-dark-on-surface truncate leading-tight">
                     {userName}
                   </p>
-                  <p className="text-[10px] text-slate-400 truncate leading-tight">
+                  <p className="text-[10px] text-light-on-surface-variant dark:text-dark-on-surface-variant truncate leading-tight font-mono">
                     {isAuthenticated ? userEmail : isDemoMode ? 'Live Demo' : 'Local Mode'}
                   </p>
                 </div>
@@ -402,7 +439,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       onReplayWalkthrough();
                       onCloseMobile();
                     }}
-                    className="p-1.5 text-slate-400 hover:text-blue-400 hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                    className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-primary dark:hover:text-dark-primary hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
                   >
                     <HelpCircle className="w-3.5 h-3.5" />
                   </button>
@@ -415,17 +452,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       onExportBackup();
                       onCloseMobile();
                     }}
-                    className="p-1.5 text-slate-400 hover:text-emerald-400 hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                    className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-emerald hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                   </button>
                 )}
+                <button
+                  type="button"
+                  title={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+                  onClick={() => setIsDarkMode((prev) => !prev)}
+                  className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-amber hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
+                >
+                  <Sun className="w-3.5 h-3.5" />
+                </button>
                 {isAuthenticated ? (
                   <button
                     type="button"
                     title="Sign out"
                     onClick={onSignOut}
-                    className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                    className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5" />
                   </button>
@@ -438,7 +483,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         onOpenAuth('login');
                         onCloseMobile();
                       }}
-                      className="p-1.5 text-slate-300 hover:text-white hover:bg-slate-800 rounded-md transition-colors cursor-pointer"
+                      className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
                     >
                       <LogIn className="w-3.5 h-3.5" />
                     </button>
@@ -449,7 +494,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         onOpenAuth('signup');
                         onCloseMobile();
                       }}
-                      className="p-1.5 text-blue-400 hover:text-white hover:bg-blue-600/30 rounded-md transition-colors cursor-pointer"
+                      className="p-1.5 text-light-primary dark:text-dark-primary hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-primary-container dark:hover:bg-dark-primary-container rounded-md transition-colors cursor-pointer"
                     >
                       <UserPlus className="w-3.5 h-3.5" />
                     </button>

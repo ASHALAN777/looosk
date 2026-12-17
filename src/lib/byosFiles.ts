@@ -51,14 +51,18 @@ export function getProviderDisplayLabel(provider: CrmFileLink['provider']): stri
   }
 }
 
-export function isByosProviderConnected(providerId: StorageProviderId): boolean {
-  const provider = createStorageProvider(providerId);
+export function isByosProviderConnected(
+  providerId: StorageProviderId,
+  workspaceId?: string
+): boolean {
+  const provider = createStorageProvider(providerId, fetch, workspaceId);
   return provider.isConnected();
 }
 
 export async function uploadCrmFile(params: {
   file: File;
   activeProviderId: StorageProviderId;
+  workspaceId?: string;
   linkedEntityType?: 'contact' | 'company' | 'deal' | 'workspace';
   linkedEntityId?: string;
   linkedEntityName?: string;
@@ -78,7 +82,7 @@ export async function uploadCrmFile(params: {
     };
   }
 
-  const provider = createStorageProvider(params.activeProviderId);
+  const provider = createStorageProvider(params.activeProviderId, fetch, params.workspaceId);
   if (provider.isConnected() && provider.uploadFile) {
     const entry: ByosFileEntry = await provider.uploadFile(params.file);
     return {
@@ -93,7 +97,7 @@ export async function uploadCrmFile(params: {
     };
   }
 
-  const vaultLink = await saveVaultFile(params.file);
+  const vaultLink = await saveVaultFile(params.file, params.workspaceId);
   return {
     ...vaultLink,
     mimeType: inferMimeFromName(vaultLink.name, vaultLink.mimeType),
@@ -101,7 +105,10 @@ export async function uploadCrmFile(params: {
   };
 }
 
-export async function fetchCrmFileBlob(link: CrmFileLink): Promise<Blob> {
+export async function fetchCrmFileBlob(
+  link: CrmFileLink,
+  workspaceId?: string
+): Promise<Blob> {
   if (link.provider === 'demo-vault') {
     const memBlob = getDemoVaultBlob(link.externalId);
     if (memBlob) return memBlob;
@@ -112,7 +119,7 @@ export async function fetchCrmFileBlob(link: CrmFileLink): Promise<Blob> {
     return blob;
   }
 
-  const provider = createStorageProvider(link.provider);
+  const provider = createStorageProvider(link.provider, fetch, workspaceId);
   if (!provider.isConnected() || !provider.downloadFileBlob) {
     throw new Error(
       `Connect ${getProviderDisplayLabel(link.provider)} in Settings to download or preview this file.`
@@ -128,7 +135,7 @@ export async function fetchCrmFileBlob(link: CrmFileLink): Promise<Blob> {
 
 export async function deleteCrmFileRemote(
   link: CrmFileLink,
-  options?: { isDemoMode?: boolean }
+  options?: { isDemoMode?: boolean; workspaceId?: string }
 ): Promise<void> {
   if (link.provider === 'demo-vault') {
     deleteDemoVaultFileInMemory(link.externalId);
@@ -138,7 +145,7 @@ export async function deleteCrmFileRemote(
     return;
   }
 
-  const provider = createStorageProvider(link.provider);
+  const provider = createStorageProvider(link.provider, fetch, options?.workspaceId);
   if (!provider.isConnected() || !provider.deleteFile) {
     throw new Error(
       `Connect ${getProviderDisplayLabel(link.provider)} in Settings to remove the remote file.`
@@ -149,6 +156,7 @@ export async function deleteCrmFileRemote(
 
 export async function syncRemoteByosFiles(params: {
   activeProviderId: StorageProviderId;
+  workspaceId?: string;
   existingLinks: CrmFileLink[];
   isDemoMode?: boolean;
 }): Promise<CrmFileLink[]> {
@@ -156,7 +164,7 @@ export async function syncRemoteByosFiles(params: {
     return params.existingLinks;
   }
 
-  const provider = createStorageProvider(params.activeProviderId);
+  const provider = createStorageProvider(params.activeProviderId, fetch, params.workspaceId);
   const existingByExternal = new Map<string, CrmFileLink>();
   for (const item of params.existingLinks) {
     existingByExternal.set(`${item.provider}:${item.externalId}`, item);
@@ -184,7 +192,7 @@ export async function syncRemoteByosFiles(params: {
       }
     }
   } else {
-    const vaultFiles = await listVaultFiles();
+    const vaultFiles = await listVaultFiles(params.workspaceId);
     for (const vf of vaultFiles) {
       const key = `demo-vault:${vf.id}`;
       if (!existingByExternal.has(key)) {

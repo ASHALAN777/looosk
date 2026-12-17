@@ -75,6 +75,8 @@ interface QuotesViewProps {
   defaultCountryCode?: string;
   activeEmailProvider?: EmailProviderId;
   aiLocked?: boolean;
+  aiEnabled?: boolean;
+  onOpenAiSettings?: () => void;
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
 }
@@ -112,11 +114,14 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   defaultCountryCode = '+1',
   activeEmailProvider = 'gmail',
   aiLocked = false,
+  aiEnabled = true,
+  onOpenAiSettings,
   isDemoMode = false,
   onRequireAuth,
 }) => {
   const { hasKey: hasByokKey } = useByokApiKey();
-  const effectiveQuoteAiLocked = isDemoMode ? false : !hasByokKey && aiLocked;
+  const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
+  const effectiveQuoteAiLocked = isDemoMode ? false : aiDisabledByOptIn || (!hasByokKey && aiLocked);
   const [filterTab, setFilterTab] = useState<FilterTab>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -763,64 +768,64 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   return (
     <div className="space-y-6">
       {/* KPI Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 hover:border-slate-300 transition-colors rounded-xl p-5 min-w-0">
-          <span className="text-xs font-medium text-slate-500">Active Proposals &amp; Quotes</span>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900 font-mono tabular-nums truncate">
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
+        <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 sm:p-5 min-w-0">
+          <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant font-label">Active Proposals &amp; Quotes</span>
+          <p className="mt-1.5 text-2xl font-bold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums truncate">
             {formatCurrency(metrics.quotesTotal, currency)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+          <p className="mt-1 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums font-body">
             {metrics.quotesCount} open quotes awaiting approval
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 hover:border-slate-300 transition-colors rounded-xl p-5 min-w-0">
-          <span className="text-xs font-medium text-slate-500">Outstanding Invoices</span>
-          <p className="mt-1.5 text-2xl font-bold text-blue-700 font-mono tabular-nums truncate">
+        <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 sm:p-5 min-w-0">
+          <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant font-label">Outstanding Invoices</span>
+          <p className="mt-1.5 text-2xl font-bold text-light-primary dark:text-dark-primary font-mono tabular-nums truncate">
             {formatCurrency(metrics.outstandingTotal, currency)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+          <p className="mt-1 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums font-body">
             {metrics.outstandingCount} sent or awaiting payment
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 hover:border-slate-300 transition-colors rounded-xl p-5 min-w-0">
-          <span className="text-xs font-medium text-slate-500">Collected Paid Revenue</span>
-          <p className="mt-1.5 text-2xl font-bold text-emerald-700 font-mono tabular-nums truncate">
+        <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 sm:p-5 min-w-0">
+          <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant font-label">Collected Paid Revenue</span>
+          <p className="mt-1.5 text-2xl font-bold text-emerald font-mono tabular-nums truncate">
             {formatCurrency(metrics.paidTotal, currency)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+          <p className="mt-1 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums font-body">
             {metrics.paidCount} settled invoices
           </p>
         </div>
 
-        <div className="bg-white border border-slate-200 hover:border-slate-300 transition-colors rounded-xl p-5 min-w-0">
-          <span className="text-xs font-medium text-slate-500">Overdue Balance</span>
+        <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 sm:p-5 min-w-0">
+          <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant font-label">Overdue Balance</span>
           <p
             className={`mt-1.5 text-2xl font-bold font-mono tabular-nums truncate ${
-              metrics.overdueCount > 0 ? 'text-red-700' : 'text-slate-900'
+              metrics.overdueCount > 0 ? 'text-light-on-error-container dark:text-dark-on-error-container' : 'text-light-on-surface dark:text-dark-on-surface'
             }`}
           >
             {formatCurrency(metrics.overdueTotal, currency)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+          <p className="mt-1 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums font-body">
             {metrics.overdueCount} overdue {metrics.overdueCount === 1 ? 'document' : 'documents'}
           </p>
         </div>
       </section>
 
       {/* Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-3 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-1 p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md self-start">
           {(['All', 'Quote', 'Invoice', 'Overdue', 'Paid'] as FilterTab[]).map((tab) => (
             <button
               key={tab}
               type="button"
               onClick={() => setFilterTab(tab)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 filterTab === tab
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
+                  : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
               }`}
             >
               {tab === 'Quote' ? 'Quotes' : tab === 'Invoice' ? 'Invoices' : tab}
@@ -830,20 +835,20 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
 
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative flex-1 sm:flex-initial min-w-[180px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search # or client..."
-              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-52"
+              className="h-8 sm:h-9 pl-8 pr-3 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 w-full sm:w-52"
             />
           </div>
 
           <button
             type="button"
             onClick={() => openCreateModal()}
-            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8 sm:h-9 px-3.5 bg-light-primary dark:bg-dark-primary hover:brightness-110 text-light-on-primary dark:text-dark-on-primary text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4" />
             <span>New Quote / Invoice</span>
@@ -852,19 +857,19 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
       </div>
 
       {/* Quotes & Invoices Table */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[760px] text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
-                <th className="py-2.5 px-4">Number</th>
-                <th className="py-2.5 px-4">Title &amp; Linked Deal</th>
-                <th className="py-2.5 px-4">Client</th>
-                <th className="py-2.5 px-4">Type</th>
-                <th className="py-2.5 px-4">Status</th>
-                <th className="py-2.5 px-4">Due Date</th>
-                <th className="py-2.5 px-4 text-right">Total</th>
-                <th className="py-2.5 px-4 text-right">Actions</th>
+              <tr className="bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant text-xs font-label text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                <th className="py-2.5 px-4 font-medium">Number</th>
+                <th className="py-2.5 px-4 font-medium">Title &amp; Linked Deal</th>
+                <th className="py-2.5 px-4 font-medium">Client</th>
+                <th className="py-2.5 px-4 font-medium">Type</th>
+                <th className="py-2.5 px-4 font-medium">Status</th>
+                <th className="py-2.5 px-4 font-medium">Due Date</th>
+                <th className="py-2.5 px-4 font-medium text-right">Total</th>
+                <th className="py-2.5 px-4 font-medium text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
@@ -1053,7 +1058,20 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     )
                   )}
                 </div>
-                {!isDemoMode && effectiveQuoteAiLocked ? (
+                {aiDisabledByOptIn ? (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                    <span>AI quote generation is off until you enable BYOK AI in Settings.</span>
+                    {onOpenAiSettings && (
+                      <button
+                        type="button"
+                        onClick={onOpenAiSettings}
+                        className="font-semibold underline text-amber-900 cursor-pointer"
+                      >
+                        Enable in Settings
+                      </button>
+                    )}
+                  </div>
+                ) : !isDemoMode && effectiveQuoteAiLocked ? (
                   <ByokSessionKeyPanel compact providerLabel="Gemini / Custom AI" />
                 ) : (
                   <>

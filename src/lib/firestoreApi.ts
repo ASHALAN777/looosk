@@ -334,6 +334,7 @@ export function validateEntityPayload(
       'storageProvider',
       'storageConnected',
       'staffVisibilityMode',
+      'aiEnabled',
       'suspended',
       'plan',
       'licenseStatus',
@@ -482,6 +483,9 @@ export function validateEntityPayload(
       !STAFF_VISIBILITY_MODES.has(String(payload.staffVisibilityMode))
     ) {
       return { valid: false, status: 400, error: 'Invalid staffVisibilityMode enum.' };
+    }
+    if ('aiEnabled' in payload && typeof payload.aiEnabled !== 'boolean') {
+      return { valid: false, status: 400, error: 'aiEnabled must be a boolean.' };
     }
     if ('suspended' in payload && typeof payload.suspended !== 'boolean') {
       return { valid: false, status: 400, error: 'suspended must be a boolean.' };

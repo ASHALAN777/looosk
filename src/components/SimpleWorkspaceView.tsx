@@ -53,6 +53,8 @@ interface SimpleWorkspaceViewProps {
   onQuickCreate: (type: 'deal' | 'contact' | 'activity') => void;
   onOpenAiCopilot: () => void;
   aiLocked?: boolean;
+  aiEnabled?: boolean;
+  onOpenAiSettings?: () => void;
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
   billingSummary?: WorkspaceBillingSummary;
@@ -91,6 +93,8 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
   onQuickCreate,
   onOpenAiCopilot,
   aiLocked = false,
+  aiEnabled = true,
+  onOpenAiSettings,
   isDemoMode = false,
   onRequireAuth,
   billingSummary,
@@ -101,7 +105,8 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
   const pipelines = workspace?.pipelines || DEFAULT_PIPELINES;
   const { hasKey: hasByokKey } = useByokApiKey();
-  const effectiveSimpleAiLocked = isDemoMode ? false : !hasByokKey && aiLocked;
+  const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
+  const effectiveSimpleAiLocked = isDemoMode ? false : aiDisabledByOptIn || (!hasByokKey && aiLocked);
 
   const [quickTaskTitle, setQuickTaskTitle] = useState('');
   const [addingTask, setAddingTask] = useState(false);
@@ -1189,6 +1194,19 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                       >
                         Sign up to use your own API key
                       </button>
+                    </div>
+                  ) : aiDisabledByOptIn ? (
+                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                      <span>AI Wrap-Up is turned off. Enable BYOK AI &amp; data sharing in Settings to parse notes.</span>
+                      {onOpenAiSettings && (
+                        <button
+                          type="button"
+                          onClick={onOpenAiSettings}
+                          className="font-semibold underline text-amber-900 cursor-pointer"
+                        >
+                          Enable in Settings
+                        </button>
+                      )}
                     </div>
                   ) : (
                     effectiveSimpleAiLocked && (

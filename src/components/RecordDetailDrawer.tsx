@@ -101,6 +101,8 @@ interface RecordDetailDrawerProps {
   activeStorageProvider?: StorageProviderId;
   fileLinks?: CrmFileLink[];
   aiLocked?: boolean;
+  aiEnabled?: boolean;
+  onOpenAiSettings?: () => void;
   isDemoMode?: boolean;
   readOnly?: boolean;
   onOpenUpgrade?: () => void;
@@ -130,13 +132,16 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   activeStorageProvider = 'google-drive',
   fileLinks = [],
   aiLocked = false,
+  aiEnabled = true,
+  onOpenAiSettings,
   isDemoMode = false,
   readOnly = false,
   onOpenUpgrade,
   onRequireAuth,
 }) => {
   const { hasKey: hasByokKey } = useByokApiKey();
-  const effectiveDrawerAiLocked = isDemoMode ? false : !hasByokKey && aiLocked;
+  const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
+  const effectiveDrawerAiLocked = isDemoMode ? false : aiDisabledByOptIn || (!hasByokKey && aiLocked);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'files'>('overview');
   const [uploadingFile, setUploadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -1639,6 +1644,22 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 >
                   Sign up to enter your own API key
                 </button>
+              </div>
+            ) : aiDisabledByOptIn ? (
+              <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <span>AI features are disabled. Enable BYOK AI in Settings to analyze deals or draft outreach.</span>
+                {onOpenAiSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenAiSettings();
+                    }}
+                    className="font-semibold underline text-amber-900 cursor-pointer"
+                  >
+                    Enable in Settings
+                  </button>
+                )}
               </div>
             ) : (
               effectiveDrawerAiLocked && (

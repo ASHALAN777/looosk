@@ -321,29 +321,29 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
       </div>
 
       {/* Toolbar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-3 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-6 text-sm">
           <div>
-            <span className="text-xs text-slate-500 block">Open Pipeline</span>
-            <span className="font-bold text-slate-900 font-mono tabular-nums">
+            <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label">Open Pipeline</span>
+            <span className="font-bold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums">
               {formatCurrency(summary.total, currency)}
             </span>
           </div>
           {interfaceMode === 'complete' && (
             <>
-              <div className="h-7 w-px bg-slate-200 hidden sm:block" />
+              <div className="h-7 w-px bg-light-outline-variant dark:bg-dark-outline-variant hidden sm:block" />
               <div>
-                <span className="text-xs text-slate-500 block">Weighted Forecast</span>
-                <span className="font-semibold text-blue-700 font-mono tabular-nums">
+                <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label">Weighted Forecast</span>
+                <span className="font-semibold text-light-primary dark:text-dark-primary font-mono tabular-nums">
                   {formatCurrency(summary.weighted, currency)}
                 </span>
               </div>
             </>
           )}
-          <div className="h-7 w-px bg-slate-200 hidden sm:block" />
+          <div className="h-7 w-px bg-light-outline-variant dark:bg-dark-outline-variant hidden sm:block" />
           <div>
-            <span className="text-xs text-slate-500 block">Closed Won</span>
-            <span className="font-semibold text-emerald-700 font-mono tabular-nums">
+            <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label">Closed Won</span>
+            <span className="font-semibold text-emerald font-mono tabular-nums">
               {formatCurrency(summary.won, currency)}
             </span>
           </div>
@@ -351,13 +351,13 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative flex-1 sm:flex-initial min-w-[160px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filter deals..."
-              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-52"
+              className="h-8 sm:h-9 pl-8 pr-3 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 w-full sm:w-52"
             />
           </div>
 
@@ -369,7 +369,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 setActiveViewId(null);
               }}
               aria-label="Filter by priority"
-              className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="h-8 sm:h-9 px-3 text-xs sm:text-sm bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface rounded-md focus:outline-none focus:border-blue-500"
             >
               <option value="All">All Priorities</option>
               {PRIORITIES.map((p) => (
@@ -380,14 +380,14 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             </select>
           )}
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          <div className="flex items-center gap-1 p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md">
             <button
               type="button"
               onClick={() => setViewMode('board')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 viewMode === 'board'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
+                  : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
               }`}
             >
               Board
@@ -395,10 +395,10 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             <button
               type="button"
               onClick={() => setViewMode('table')}
-              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 viewMode === 'table'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
+                  : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
               }`}
             >
               Table
@@ -409,7 +409,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             <button
               type="button"
               onClick={openStageEditor}
-              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Sliders className="w-3.5 h-3.5" />
               <span>Customize Stages</span>
@@ -419,7 +419,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
           <button
             type="button"
             onClick={() => onNewDeal(activePipeline?.id || 'pipe_sales')}
-            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8 sm:h-9 px-3.5 bg-light-primary dark:bg-dark-primary hover:brightness-110 text-light-on-primary dark:text-dark-on-primary text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4" />
             <span>Add Deal</span>
@@ -639,20 +639,22 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                   }}
                   onDragLeave={() => setDragOverStage(null)}
                   onDrop={() => handleDropOnStage(stageMeta)}
-                  className={`w-[235px] shrink-0 bg-slate-100/80 border rounded-xl p-3 flex flex-col min-h-[540px] transition-colors ${
-                    isDropTarget ? 'border-blue-500 bg-blue-50/40' : 'border-slate-200'
+                  className={`w-[245px] shrink-0 bg-light-surface-container-low dark:bg-dark-surface-container-low border rounded-md p-3 flex flex-col min-h-[540px] transition-colors ${
+                    isDropTarget
+                      ? 'border-light-primary dark:border-dark-primary bg-light-primary-container/20 dark:bg-dark-primary-container/20'
+                      : 'border-light-outline-variant dark:border-dark-outline-variant'
                   }`}
                 >
-                  <div className="pb-3 mb-3 border-b border-slate-200">
+                  <div className="pb-2.5 mb-2.5 border-b border-light-outline-variant dark:border-dark-outline-variant">
                     <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-xs font-semibold text-slate-900 truncate">
+                      <h3 className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate">
                         {stageMeta.stage}
                       </h3>
-                      <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
+                      <span className="text-xs font-mono tabular-nums text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0">
                         {stageDeals.length}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-xs text-slate-500 font-mono tabular-nums">
+                    <div className="mt-1 flex items-center justify-between text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono tabular-nums">
                       <span>{formatCompactCurrency(stageSum, currency)}</span>
                       {interfaceMode === 'complete' && (
                         <span>{stageMeta.defaultProbability}%</span>
@@ -660,9 +662,9 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="space-y-2.5 flex-1">
+                  <div className="space-y-2 flex-1">
                     {stageDeals.length === 0 ? (
-                      <div className="py-8 text-center text-xs text-slate-400">
+                      <div className="py-8 text-center text-xs text-light-on-surface-variant/60 dark:text-dark-on-surface-variant/60 font-body">
                         Drop deal here
                       </div>
                     ) : (
@@ -688,41 +690,41 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                                 setDragOverStage(null);
                               }}
                               onClick={() => onSelectRecord({ kind: 'deal', id: deal.id })}
-                              className={`bg-white border border-slate-200 hover:border-blue-400 rounded-lg p-3.5 transition-colors cursor-pointer ${
+                              className={`bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:border-light-primary dark:hover:border-dark-primary rounded-md p-3 transition-colors cursor-pointer ${
                                 draggedDealId === deal.id ? 'opacity-50' : ''
                               }`}
                             >
                               <div className="flex items-start justify-between gap-2">
-                                <p className="text-sm font-semibold text-slate-900 leading-snug line-clamp-2">
+                                <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface font-headline leading-snug line-clamp-2">
                                   {deal.title}
                                 </p>
                                 {isLocked && (
                                   <Lock
-                                    className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5"
+                                    className="w-3.5 h-3.5 text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0 mt-0.5"
                                     aria-label={`Locked ${deal.status}`}
                                   />
                                 )}
                               </div>
 
-                              <p className="mt-1 text-xs text-slate-500 truncate">
+                              <p className="mt-1 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant font-body truncate">
                                 {deal.companyName || deal.contactName || 'Unassigned account'}
                               </p>
 
-                              <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                              <div className="mt-2.5 pt-2 border-t border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-2">
                                 <div className="min-w-0">
-                                  <span className="text-sm font-bold text-slate-900 font-mono tabular-nums block">
+                                  <span className="text-xs font-bold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums block">
                                     {formatCurrency(deal.value, dealCurr)}
                                   </span>
                                   {(conv.convertedFromForeign || conv.isLegacyBase) && (
-                                    <span className="text-[10px] text-slate-500 font-mono tabular-nums block">
+                                    <span className="text-[10px] text-light-on-surface-variant dark:text-dark-on-surface-variant font-mono tabular-nums block">
                                       ≈ {formatCompactCurrency(conv.baseAmount, conv.snapshotBaseCurrency || currency)}
                                       {conv.isLegacyBase ? ' · Legacy' : ''}
                                     </span>
                                   )}
                                 </div>
                                 <span
-                                  className={`text-xs font-mono tabular-nums shrink-0 ${
-                                    closeOverdue ? 'text-red-700 font-medium' : 'text-slate-500'
+                                  className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                                    closeOverdue ? 'text-light-on-error-container dark:text-dark-on-error-container font-medium' : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
                                   }`}
                                 >
                                   {formatShortDate(deal.expectedCloseDate)}
@@ -730,17 +732,17 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                               </div>
 
                               {interfaceMode === 'complete' && (
-                                <div className="mt-1.5 flex items-center justify-between text-xs text-slate-500">
+                                <div className="mt-1.5 flex items-center justify-between text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
                                   <span
                                     className={
                                       deal.priority === 'High'
-                                        ? 'text-amber-700 font-medium'
-                                        : 'text-slate-500'
+                                        ? 'text-amber-text dark:text-amber-dark-text font-medium'
+                                        : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
                                     }
                                   >
                                     {deal.priority} priority
                                   </span>
-                                  <span>{deal.source}</span>
+                                  <span className="truncate max-w-[90px]">{deal.source}</span>
                                 </div>
                               )}
                             </div>

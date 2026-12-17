@@ -198,7 +198,7 @@ service cloud.firestore {
     // Entity validation helpers
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'dashboardLayout', 'seeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
@@ -229,6 +229,7 @@ service cloud.firestore {
         && (!('storageProvider' in data) || data.storageProvider in ['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder'])
         && (!('storageConnected' in data) || data.storageConnected is bool)
         && (!('staffVisibilityMode' in data) || data.staffVisibilityMode in ['all', 'assigned'])
+        && (!('aiEnabled' in data) || data.aiEnabled is bool)
         && (!('suspended' in data) || data.suspended is bool)
         && (!('plan' in data) || data.plan in ['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom'])
         && (!('licenseStatus' in data) || data.licenseStatus in ['unactivated', 'active', 'expired', 'suspended', 'refunded'])
@@ -276,6 +277,7 @@ service cloud.firestore {
         && (!('storageProvider' in changed) || data.storageProvider in ['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder'])
         && (!('storageConnected' in changed) || data.storageConnected is bool)
         && (!('staffVisibilityMode' in changed) || data.staffVisibilityMode in ['all', 'assigned'])
+        && (!('aiEnabled' in changed) || data.aiEnabled is bool)
         && (!('suspended' in changed) || data.suspended is bool)
         && (!('plan' in changed) || data.plan in ['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom'])
         && (!('licenseStatus' in changed) || data.licenseStatus in ['unactivated', 'active', 'expired', 'suspended', 'refunded'])
@@ -951,8 +953,8 @@ service cloud.firestore {
           isCompanyAdmin(workspaceId)
           && (!('suspended' in incoming()) || incoming().suspended == existing().get('suspended', false))
           && (
-            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'updatedAt'])) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'defaultCountryCode', 'onboardingCompleted', 'updatedAt']) ||
+            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'defaultCountryCode', 'onboardingCompleted', 'aiEnabled', 'updatedAt']) ||
             (existing().get('onboardingSetupCompleted', true) == false && incoming().onboardingSetupCompleted == true && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storageProvider', 'storageConnected', 'onboardingSetupCompleted', 'seeded', 'updatedAt'])) ||
             (existing().get('seeded', false) == true && incoming().seeded == false && (!('fileLinks' in incoming().diff(existing()).affectedKeys()) || incoming().fileLinks.size() == 0) && incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'fileLinks', 'updatedAt']))
           )

@@ -50,17 +50,30 @@ export async function fetchOAuthAvailability(
   }
 }
 
-function isAllowedMessageOrigin(origin: string): boolean {
-  if (!origin || typeof window === 'undefined') return false;
-  if (origin === window.location.origin) return true;
+export function isAllowedOAuthMessageOrigin(
+  origin: string,
+  expectedOrigin: string | undefined = typeof window !== 'undefined' ? window.location.origin : undefined
+): boolean {
+  if (!origin || !expectedOrigin) return false;
+  if (origin === expectedOrigin) return true;
+  const extraOriginsRaw =
+    (typeof import.meta !== 'undefined' &&
+      (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_OAUTH_ALLOWED_ORIGINS) ||
+    '';
+  const extraOrigins = extraOriginsRaw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (extraOrigins.includes(origin)) return true;
   try {
     const parsed = new URL(origin);
-    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) {
-      return true;
-    }
+    const expectedParsed = new URL(expectedOrigin);
+    const isLocalhost = (host: string) => host === 'localhost' || host === '127.0.0.1';
     if (
       (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+      isLocalhost(parsed.hostname) &&
+      isLocalhost(expectedParsed.hostname) &&
+      parsed.port === expectedParsed.port
     ) {
       return true;
     }
@@ -139,7 +152,8 @@ export async function launchOAuthPopup(
     };
 
     const handleMessage = (event: MessageEvent) => {
-      if (!isAllowedMessageOrigin(event.origin)) return;
+      if (event.source !== popup) return;
+      if (!isAllowedOAuthMessageOrigin(event.origin)) return;
       const msg = event.data as
         | {
             type?: string;

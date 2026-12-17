@@ -96,6 +96,7 @@ import {
   Activity,
   AuditLogEntry,
   Company,
+  ConflictCopyRecord,
   Contact,
   CurrencyCode,
   CustomFieldDefinition,
@@ -111,6 +112,7 @@ import {
   Quote,
   StaffInvite,
   StorageProviderId,
+  StorageQuotaStatus,
   SyncStatus,
   TEAM_ROLES,
   TeamMember,
@@ -154,6 +156,9 @@ interface SettingsViewProps {
   byosSyncPaused?: boolean;
   byosSyncPausedReason?: string | null;
   retryingByosSync?: boolean;
+  conflictCopies?: ConflictCopyRecord[];
+  pendingSyncCount?: number;
+  storageQuotaWarning?: StorageQuotaStatus | null;
   onRetryByosSync?: () => Promise<void>;
   activeStorageProvider?: StorageProviderId;
   activeEmailProvider?: EmailProviderId;
@@ -162,7 +167,7 @@ interface SettingsViewProps {
   onDisconnectStorage?: (id: StorageProviderId) => Promise<void>;
   onChangeEmailProvider?: (id: EmailProviderId) => void;
   onReplayWalkthrough?: () => void;
-  onDeleteWorkspace?: () => Promise<void>;
+  onDeleteWorkspace?: (options?: { deleteAuthAccount?: boolean }) => Promise<void>;
   billingSummary?: WorkspaceBillingSummary;
   activeStaffCount?: number;
   isPlanActive?: boolean;
@@ -228,6 +233,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   byosSyncPaused = false,
   byosSyncPausedReason = null,
   retryingByosSync = false,
+  conflictCopies = [],
+  pendingSyncCount = 0,
+  storageQuotaWarning = null,
   onRetryByosSync,
   activeStorageProvider = 'none',
   activeEmailProvider = 'gmail',
@@ -408,6 +416,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   } | null>(null);
   const [confirmEmptyTrashOpen, setConfirmEmptyTrashOpen] = useState(false);
   const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [deleteFullAccount, setDeleteFullAccount] = useState(false);
+  const [togglingAi, setTogglingAi] = useState(false);
+  const [conflictBusyId, setConflictBusyId] = useState<string | null>(null);
 
   const allowTeamManagement = canManageTeam(accessContext);
   const allowStorageManagement = canManageStorageConnections(accessContext);
@@ -1775,6 +1786,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </p>
                 </div>
               </div>
+              <label className="flex items-start gap-2 text-xs text-red-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteFullAccount}
+                  onChange={(e) => setDeleteFullAccount(e.target.checked)}
+                  className="mt-0.5 rounded border-red-300 text-red-600 focus:ring-red-500"
+                />
+                <span>
+                  Also permanently delete my Firebase login account and user profile (erases Auth login, memberships, and cached workspace data).
+                </span>
+              </label>
               <div className="flex flex-wrap items-center gap-2.5">
                 <input
                   type="text"
@@ -1789,14 +1811,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={async () => {
                     setDeletingWorkspace(true);
                     try {
-                      await onDeleteWorkspace();
+                      await onDeleteWorkspace({ deleteAuthAccount: deleteFullAccount });
                     } finally {
                       setDeletingWorkspace(false);
                     }
                   }}
                   className="h-9 px-4 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {deletingWorkspace ? 'Deleting Workspace...' : 'Delete Workspace Permanently'}
+                  {deletingWorkspace
+                    ? 'Deleting...'
+                    : deleteFullAccount
+                      ? 'Delete Account & Workspace Permanently'
+                      : 'Delete Workspace Permanently'}
                 </button>
               </div>
             </div>
@@ -1835,6 +1861,121 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {integrationNotice && (
               <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
                 {integrationNotice}
+              </div>
+            )}
+
+            {storageQuotaWarning?.exceeded && (
+              <div
+                role="alert"
+                data-testid="settings-quota-warning"
+                className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-900 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-semibold">Browser Offline Storage Quota Exceeded</p>
+                  <p className="text-red-800">
+                    {storageQuotaWarning.message || 'IndexedDB storage is full. Export a JSON backup or remove old local attachments.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleExportFullBackup}
+                    className="h-8 px-3 bg-white border border-red-200 hover:bg-red-100 text-red-900 font-medium rounded-lg cursor-pointer"
+                  >
+                    Export JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void actions.dismissStorageQuotaWarning()}
+                    className="h-8 px-2.5 text-red-700 hover:text-red-950 font-medium cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!isDemoMode && pendingSyncCount > 0 && (
+              <div
+                data-testid="settings-pending-sync-banner"
+                className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-950 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span>
+                  <strong className="font-mono">{pendingSyncCount}</strong> offline CRM edit{pendingSyncCount === 1 ? '' : 's'} queued in IndexedDB — automatically syncing when online.
+                </span>
+                <span className="text-[11px] text-blue-700">
+                  Offline-ready: Deals, Contacts, Companies, Quotes, Tasks &amp; Bookings · Online-only: AI, Billing, Lead Forms &amp; Email Dispatch
+                </span>
+              </div>
+            )}
+
+            {!isDemoMode && conflictCopies.length > 0 && (
+              <div
+                data-testid="settings-conflict-copies"
+                className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3"
+              >
+                <div>
+                  <h3 className="text-xs font-semibold text-amber-950">
+                    Sync Conflict Copies ({conflictCopies.length})
+                  </h3>
+                  <p className="text-xs text-amber-900 mt-0.5">
+                    Diverging edits were detected during BYOS cloud sync. The latest revision was kept active and the displaced version is preserved below.
+                  </p>
+                </div>
+                <div className="divide-y divide-amber-200/70 bg-white border border-amber-200 rounded-lg px-3">
+                  {conflictCopies.map((copy) => {
+                    const busy = conflictBusyId === copy.id;
+                    return (
+                      <div
+                        key={copy.id}
+                        className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-medium text-slate-900 truncate">
+                            {copy.reason} ({copy.source === 'local' ? 'Displaced Local Copy' : 'Displaced Remote Copy'})
+                          </p>
+                          <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                            {new Date(copy.savedAt).toLocaleString()} · {copy.snapshot.contacts.length} contacts · {copy.snapshot.deals.length} deals
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => downloadWorkspaceBackup(copy.snapshot)}
+                            className="h-8 px-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium rounded-md cursor-pointer"
+                          >
+                            Download JSON
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setConflictBusyId(copy.id);
+                              try {
+                                await actions.restoreConflictCopy(copy.id);
+                                setIntegrationNotice('Restored conflict copy snapshot.');
+                              } finally {
+                                setConflictBusyId(null);
+                              }
+                            }}
+                            className="h-8 px-2.5 bg-amber-900 hover:bg-amber-950 text-white font-medium rounded-md cursor-pointer disabled:opacity-50"
+                          >
+                            {busy ? 'Restoring...' : 'Restore Copy'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void actions.dismissConflictCopy(copy.id)}
+                            className="h-8 px-2 text-slate-500 hover:text-red-700 font-medium cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
@@ -2317,6 +2458,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {aiSavedNotice}
                 </span>
               )}
+            </div>
+
+            {/* Explicit Workspace AI Opt-In & Data Sharing Toggle */}
+            <div
+              data-testid="settings-ai-enabled-card"
+              className="p-4 border border-slate-200 bg-white rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="space-y-0.5">
+                <p className="text-xs font-semibold text-slate-900">
+                  Enable BYOK AI Features &amp; CRM Data Sharing
+                </p>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Off by default. Turning this on lets AI Copilot, Quote Builder, Deal Coach, and Brain Dump send selected prompts or CRM record context to your chosen AI provider. Turning it off blocks AI calls and immediately wipes your RAM session key.
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  data-testid="settings-ai-enabled-toggle"
+                  disabled={workspaceLocked || togglingAi}
+                  checked={Boolean(workspace?.aiEnabled)}
+                  onChange={async (e) => {
+                    if (isDemoMode) {
+                      onRequireAuth?.('BYOK AI Features');
+                      return;
+                    }
+                    const nextVal = e.target.checked;
+                    setTogglingAi(true);
+                    try {
+                      if (!nextVal) {
+                        clearByokKey();
+                        setKeyDraft('');
+                        setShowKeyPassword(false);
+                      }
+                      await actions.updateWorkspace({ aiEnabled: nextVal });
+                      setAiSavedNotice(
+                        nextVal
+                          ? 'BYOK AI features enabled for this workspace.'
+                          : 'BYOK AI disabled and session API key cleared.'
+                      );
+                      scheduleNoticeClear(() => setAiSavedNotice(null), 4000);
+                    } finally {
+                      setTogglingAi(false);
+                    }
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+                />
+                <span className="text-xs font-semibold text-slate-800">
+                  {workspace?.aiEnabled ? 'Enabled' : 'Disabled'}
+                </span>
+              </label>
             </div>
 
             {/* Step 1: Provider Selector + Session Key + Fetch */}
@@ -3499,6 +3691,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
 
+          {/* Privacy Notice, Data Flow & UK Data Rights */}
+          <div
+            data-testid="settings-privacy-notice-card"
+            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-3"
+          >
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 font-display">
+                Privacy, Data Flow &amp; Data Rights Notice
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Transparent summary of where CRM, file, and AI data live across your browser, Firebase, and connected BYOS storage.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-slate-700">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900">Account &amp; Workspace Sync</p>
+                <p className="text-slate-600 leading-relaxed">
+                  Authentication runs via Firebase Auth. Signed-in workspace records (Contacts, Companies, Deals, Tasks, Quotes, Campaigns, Settings) sync through Cloud Firestore with multi-tab IndexedDB persistence (<code className="font-mono">kestrel_crm_byos_v1</code>) for offline editing.
+                </p>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900">Customer-Controlled BYOS &amp; Vault Files</p>
+                <p className="text-slate-600 leading-relaxed">
+                  Connected backups and attachments are isolated per workspace ID under your chosen Google Drive (<code className="font-mono">drive.file</code>), OneDrive App Folder, Dropbox App Folder, or Local Folder, plus workspace-scoped IndexedDB cache.
+                </p>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900">BYOK AI Keys &amp; Data Sharing</p>
+                <p className="text-slate-600 leading-relaxed">
+                  AI API keys exist strictly in browser RAM for your active tab and are never stored in Firestore or localStorage. CRM data is only sent to your chosen AI provider when AI features are explicitly enabled.
+                </p>
+              </div>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900">Retention, Export &amp; Erasure</p>
+                <p className="text-slate-600 leading-relaxed">
+                  Trashed CRM records purge automatically after {TRASH_RETENTION_DAYS} days. You may export a full JSON archive anytime or permanently erase workspace records and your login account below. Formal UK GDPR compliance also requires your organization privacy policy and ICO registration where applicable.
+                </p>
+              </div>
+            </div>
+          </div>
+
           {/* Account Deletion inside Security & Account Deletion */}
           {allowWorkspaceDeletion && onDeleteWorkspace && (
             <div
@@ -3509,14 +3742,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <AlertTriangle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
                 <div>
                   <h2 className="text-base font-semibold text-red-900 font-display">
-                    Danger Zone · Delete Workspace
+                    Danger Zone · Delete Workspace &amp; Account Data
                   </h2>
                   <p className="text-xs text-red-700 mt-0.5">
-                    Permanently deletes this workspace cache and removes workspace records. Type{' '}
+                    Permanently deletes workspace collections, BYOS tokens, local IndexedDB cache, and session credentials. Type{' '}
                     <span className="font-mono font-semibold">DELETE</span> to confirm.
                   </p>
                 </div>
               </div>
+              <label className="flex items-start gap-2 text-xs text-red-900 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="settings-delete-full-account-checkbox"
+                  checked={deleteFullAccount}
+                  onChange={(e) => setDeleteFullAccount(e.target.checked)}
+                  className="mt-0.5 rounded border-red-300 text-red-600 focus:ring-red-500"
+                />
+                <span>
+                  Also permanently delete my Firebase login account and user profile (right to erasure).
+                </span>
+              </label>
               <div className="flex flex-wrap items-center gap-2.5">
                 <input
                   type="text"
@@ -3527,18 +3772,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
                 <button
                   type="button"
+                  data-testid="settings-delete-workspace-btn"
                   disabled={deleteConfirmText !== 'DELETE' || deletingWorkspace}
                   onClick={async () => {
                     setDeletingWorkspace(true);
                     try {
-                      await onDeleteWorkspace();
+                      await onDeleteWorkspace({ deleteAuthAccount: deleteFullAccount });
                     } finally {
                       setDeletingWorkspace(false);
                     }
                   }}
                   className="h-9 px-4 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {deletingWorkspace ? 'Deleting Workspace...' : 'Delete Workspace Permanently'}
+                  {deletingWorkspace
+                    ? 'Deleting...'
+                    : deleteFullAccount
+                      ? 'Delete Account & Workspace Permanently'
+                      : 'Delete Workspace Permanently'}
                 </button>
               </div>
             </div>

@@ -741,6 +741,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
               uid: 'gd_user_1',
               email: 'owner@acme.test',
               emailVerified: true,
+              admin: true,
             }
           : null,
       oauthCredentials: {

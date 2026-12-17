@@ -16,6 +16,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getFirebaseServerConfig } from './src/lib/firebaseServerConfig.ts';
+import { getFirebaseAdminAuth, getFirebaseAdminFirestore } from './src/lib/firebaseAdmin.ts';
 import {
   createRateLimiter,
   RateCheckResult,
@@ -253,6 +254,11 @@ export interface CreateAppOptions {
     workspaceId: string,
     input: PublicLeadSubmissionInput
   ) => Promise<{ id: string; queued: true; spamFiltered?: boolean }>;
+  deleteAccountData?: (params: {
+    workspaceId: string;
+    callerUid: string;
+    deleteAuthAccount: boolean;
+  }) => Promise<{ deletedWorkspace: boolean; deletedAuthAccount: boolean }>;
   publicFormFetcher?: (workspaceId: string, formId: string) => Promise<PublicFormFetchResult>;
   outboundWebhookFetch?: typeof fetch;
   feedbackService?: FeedbackService;
@@ -2105,7 +2111,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const requestKey = readRequestByokKey(req);
     const serverKey =
       provider === 'gemini'
-        ? (options.aiChat?.geminiApiKey ?? process.env.GEMINI_API_KEY ?? '')
+        ? (options.aiChat?.geminiApiKey ?? '')
         : (options.aiChat?.customApiKey ?? process.env.CUSTOM_AI_API_KEY ?? '');
     const apiKey = (requestKey || serverKey).trim();
 
@@ -2157,7 +2163,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           }
           res.status(upstreamRes.status >= 400 && upstreamRes.status < 500 ? 400 : 502).json({
             ok: false,
-            error: errorMsg,
+            error: redactSecretsForLog(errorMsg),
           });
           return;
         }
@@ -2314,7 +2320,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         }
         res.status(upstreamRes.status >= 400 && upstreamRes.status < 500 ? 400 : 502).json({
           ok: false,
-          error: errorMsg,
+          error: redactSecretsForLog(errorMsg),
         });
         return;
       }
@@ -4426,11 +4432,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const isTrustedOpenerOrigin = (originCandidate: string, baseUrl: string): boolean => {
     try {
       const parsed = new URL(originCandidate);
-      if (parsed.origin === new URL(baseUrl).origin) return true;
+      const baseOrigin = new URL(baseUrl).origin;
+      if (parsed.origin === baseOrigin) return true;
       if (
-        (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) ||
-        ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-          (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
+        (new URL(baseUrl).hostname === 'localhost' || new URL(baseUrl).hostname === '127.0.0.1')
       ) {
         return true;
       }
@@ -4442,7 +4449,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const renderOAuthCallbackHtml = (payload: Record<string, unknown>, targetOrigin: string): string => {
     const safePayloadJson = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-    const safeOriginJson = JSON.stringify(targetOrigin || '*').replace(/</g, '\\u003c');
+    const resolvedTargetOrigin =
+      targetOrigin && targetOrigin !== '*' ? targetOrigin : '';
+    const safeOriginJson = JSON.stringify(resolvedTargetOrigin).replace(/</g, '\\u003c');
     const isSuccess = payload.type === 'KESTREL_OAUTH_SUCCESS';
     const statusText = isSuccess
       ? 'Connection verified. Returning to Veylo CRM...'
@@ -4469,11 +4478,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       (function () {
         var data = ${safePayloadJson};
         var targetOrigin = ${safeOriginJson};
-        if (window.opener && !window.opener.closed) {
+        if (window.opener && !window.opener.closed && targetOrigin) {
           try {
             window.opener.postMessage(data, targetOrigin);
           } catch (e) {
-            window.opener.postMessage(data, '*');
+            // Do not fall back to wildcard '*' targetOrigin
           }
           window.close();
         }
@@ -5388,6 +5397,149 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.post('/api/webhooks/outbound/test', webhookDispatchLimiter, handleOutboundWebhookDelivery);
   app.post('/api/webhooks/outbound/dispatch', webhookDispatchLimiter, handleOutboundWebhookDelivery);
+
+  const accountDeleteSchema = z
+    .object({
+      workspaceId: z.string().trim().min(1).max(128).optional(),
+      deleteAuthAccount: z.boolean().optional(),
+    })
+    .strict();
+
+  app.post('/api/account/delete', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    const parsed = accountDeleteSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid account deletion payload.' });
+      return;
+    }
+
+    const wsId = (parsed.data.workspaceId || caller.companyId || caller.uid).trim();
+    if (!isValidFirestoreId(wsId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const deleteAuthAccount = Boolean(parsed.data.deleteAuthAccount);
+
+    if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
+      res.status(403).json({ error: 'Forbidden: only workspace owners/admins may delete a workspace.' });
+      return;
+    }
+    const canDeleteWs =
+      wsId === caller.uid ||
+      (caller.companyId === wsId && caller.role === 'company_admin') ||
+      Boolean(caller.emailVerified && caller.admin === true);
+
+    try {
+      if (options.deleteAccountData) {
+        if (!canDeleteWs && wsId !== caller.uid) {
+          res.status(403).json({ error: 'Forbidden: you do not own this workspace.' });
+          return;
+        }
+        const result = await options.deleteAccountData({
+          workspaceId: wsId,
+          callerUid: caller.uid,
+          deleteAuthAccount,
+        });
+        res.json({ ok: true, ...result });
+        return;
+      }
+
+      const adminDb = getFirebaseAdminFirestore();
+      const wsRef = adminDb.collection('workspaces').doc(wsId);
+      const wsSnap = await wsRef.get().catch(() => null);
+      const wsData = wsSnap?.exists ? wsSnap.data() : null;
+      const isDocOwner =
+        wsData &&
+        (wsData.ownerId === caller.uid || wsData.ownerUid === caller.uid);
+      if (!canDeleteWs && !isDocOwner) {
+        res.status(403).json({ error: 'Forbidden: you do not own this workspace.' });
+        return;
+      }
+
+      let deletedWorkspace = false;
+      if (wsSnap?.exists) {
+        const subcollections = [
+          'companies',
+          'contacts',
+          'deals',
+          'activities',
+          'campaigns',
+          'quotes',
+          'automations',
+          'bookingLinks',
+          'webhooks',
+          'inbound_lead_queue',
+          'teamMembers',
+          'members',
+          'inviteCodes',
+          'auditLogs',
+          'entitlements',
+          'payments',
+        ];
+        for (const colName of subcollections) {
+          let hasMore = true;
+          while (hasMore) {
+            const snap = await wsRef.collection(colName).limit(400).get();
+            if (snap.empty) {
+              hasMore = false;
+              break;
+            }
+            const batch = adminDb.batch();
+            for (const docSnap of snap.docs) {
+              batch.delete(docSnap.ref);
+            }
+            await batch.commit();
+            hasMore = snap.docs.length === 400;
+          }
+        }
+        await wsRef.delete().catch(() => undefined);
+        deletedWorkspace = true;
+      }
+
+      // Clean up workspace-scoped BYOS tokens, public forms, invite directory, and user profile docs
+      await adminDb.collection('byos_google_tokens').doc(`${wsId}__${caller.uid}`).delete().catch(() => undefined);
+      await adminDb.collection('byos_google_tokens').doc(`${wsId}_${caller.uid}`).delete().catch(() => undefined);
+      const inviteSnap = await adminDb.collection('invite_directory').where('workspaceId', '==', wsId).limit(400).get().catch(() => null);
+      if (inviteSnap && !inviteSnap.empty) {
+        const b = adminDb.batch();
+        for (const d of inviteSnap.docs) b.delete(d.ref);
+        await b.commit().catch(() => undefined);
+      }
+      const formsSnap = await adminDb.collection('public_forms').where('workspaceId', '==', wsId).limit(400).get().catch(() => null);
+      if (formsSnap && !formsSnap.empty) {
+        const b = adminDb.batch();
+        for (const d of formsSnap.docs) b.delete(d.ref);
+        await b.commit().catch(() => undefined);
+      }
+      await adminDb.collection('users').doc(caller.uid).delete().catch(() => undefined);
+      await adminDb.collection('user_memberships').doc(caller.uid).delete().catch(() => undefined);
+
+      let deletedAuthAccount = false;
+      if (deleteAuthAccount) {
+        try {
+          await getFirebaseAdminAuth().deleteUser(caller.uid);
+          deletedAuthAccount = true;
+        } catch (authErr) {
+          console.warn('[account/delete] Failed to delete Firebase Auth user:', redactSecretsForLog(authErr));
+        }
+      }
+
+      res.json({ ok: true, deletedWorkspace, deletedAuthAccount });
+    } catch (err) {
+      console.error('[account/delete] Account deletion failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to delete account data right now.' });
+    }
+  });
 
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

@@ -1,21 +1,98 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
+  --color-emerald: #059669;
+  --color-emerald-soft: #ECFDF5;
+  --color-emerald-dark-soft: #064E3B;
+  --color-amber: #D97706;
+  --color-amber-soft: #FFFBEB;
+  --color-amber-text: #B45309;
+  --color-amber-dark-soft: #451A03;
+  --color-amber-dark-text: #FCD34D;
+  --color-rose: #E11D48;
+  --color-rose-soft: #FFF1F2;
+  --color-rose-dark-soft: #4C0519;
+
+  --color-light-primary: #2563EB;
+  --color-light-on-primary: #FFFFFF;
+  --color-light-primary-container: #EFF6FF;
+  --color-light-on-primary-container: #1D4ED8;
+  --color-light-secondary: #059669;
+  --color-light-on-secondary: #1C1C1C;
+  --color-light-secondary-container: #ECFDF5;
+  --color-light-on-secondary-container: #047857;
+  --color-light-error: #E11D48;
+  --color-light-on-error: #FFFFFF;
+  --color-light-error-container: #FFF1F2;
+  --color-light-on-error-container: #BE123C;
+  --color-light-background: #F8FAFC;
+  --color-light-on-background: #0F172A;
+  --color-light-surface: #F8FAFC;
+  --color-light-surface-container-lowest: #FFFFFF;
+  --color-light-surface-container-low: #F1F5F9;
+  --color-light-surface-container: #E2E8F0;
+  --color-light-on-surface: #0F172A;
+  --color-light-on-surface-variant: #475569;
+  --color-light-outline: #64748B;
+  --color-light-outline-variant: #E2E8F0;
+
+  --color-dark-primary: #3B82F6;
+  --color-dark-on-primary: #090D16;
+  --color-dark-primary-container: #172554;
+  --color-dark-on-primary-container: #93C5FD;
+  --color-dark-secondary: #10B981;
+  --color-dark-on-secondary: #090D16;
+  --color-dark-secondary-container: #064E3B;
+  --color-dark-on-secondary-container: #6EE7B7;
+  --color-dark-error: #FB7185;
+  --color-dark-on-error: #090D16;
+  --color-dark-error-container: #4C0519;
+  --color-dark-on-error-container: #FDA4AF;
+  --color-dark-background: #090D16;
+  --color-dark-on-background: #F8FAFC;
+  --color-dark-surface: #090D16;
+  --color-dark-surface-container-lowest: #0F1623;
+  --color-dark-surface-container-low: #161F30;
+  --color-dark-surface-container: #1E293B;
+  --color-dark-on-surface: #F8FAFC;
+  --color-dark-on-surface-variant: #94A3B8;
+  --color-dark-outline: #64748B;
+  --color-dark-outline-variant: #1E293B;
+
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+  --spacing-section: 32px;
+  --spacing-page-margin: 24px;
+
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-headline: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-title: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-body: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-label: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 @layer base {
   html {
-    font-family: var(--font-sans);
-    color: #0f172a;
-    background-color: #f8fafc;
+    font-family: var(--font-body);
+    color: #F8FAFC;
+    background-color: #090D16;
     overflow-x: clip;
   }
 
-  h1, h2, h3, h4, .font-display {
+  html.light {
+    color: #0F172A;
+    background-color: #F8FAFC;
+  }
+
+  h1, h2, h3, h4, .font-display, .font-headline, .font-title {
     font-family: var(--font-display);
+    letter-spacing: -0.02em;
   }
 
   code, pre, .font-mono {
@@ -47,12 +124,16 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #334155;
   border-radius: 3px;
 }
 
+.light ::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+}
+
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: #64748b;
 }
 
 @media print {
@@ -83,4 +164,3 @@
     padding: 1rem !important;
   }
 }
-
