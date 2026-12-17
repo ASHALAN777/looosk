@@ -243,24 +243,23 @@ export const FilesView: React.FC<FilesViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Header & Destination Strip */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="studio-card p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-bold text-slate-900 font-display">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-base font-bold text-[#0F172A] font-display tracking-[-0.02em]">
               BYOS File Manager &amp; Contracts
             </h2>
             <span
-              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 text-xs font-medium rounded-md border ${
-                cloudConnected
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                  : 'bg-slate-100 border-slate-200 text-slate-700'
+              className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                cloudConnected ? 'text-emerald-700' : 'text-[#64748B]'
               }`}
             >
+              <span className="text-[#94A3B8]">·</span>
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
               <span>{destinationLabel}</span>
             </span>
           </div>
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-[#64748B]">
             {isDemoMode
               ? 'Files stay strictly in ephemeral browser memory during this live demo and reset on refresh. Sign up to connect Google Drive, OneDrive, Dropbox, or a Local Folder.'
               : cloudConnected
@@ -280,7 +279,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                   onNavigateSettings();
                 }
               }}
-              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+              className="studio-press h-9 px-3 text-xs font-medium text-[#475569] bg-white border border-[rgba(15,23,42,0.1)] hover:bg-[#F4F7FA] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
             >
               Connect BYOS Storage
             </button>
@@ -289,7 +288,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
             type="button"
             disabled={syncing}
             onClick={() => void handleRefreshFiles()}
-            className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="studio-press h-9 px-3 text-xs font-medium text-[#475569] bg-white border border-[rgba(15,23,42,0.1)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
             <span>{syncing ? 'Syncing...' : 'Refresh Files'}</span>
@@ -305,7 +304,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
             type="button"
             disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>{uploading ? 'Uploading...' : 'Upload Files'}</span>
@@ -352,36 +351,36 @@ export const FilesView: React.FC<FilesViewProps> = ({
           void handleUploadFiles(e.dataTransfer.files);
         }}
         onClick={() => fileInputRef.current?.click()}
-        className={`border-2 border-dashed rounded-xl p-5 text-center transition-colors cursor-pointer ${
+        className={`border border-dashed rounded-xl p-5 text-center transition-colors cursor-pointer ${
           draggingOver
-            ? 'border-blue-500 bg-blue-50/70'
-            : 'border-slate-200 bg-white hover:border-slate-300'
+            ? 'border-[#2563EB] bg-[#EFF6FF]'
+            : 'border-[rgba(15,23,42,0.14)] bg-white hover:border-[rgba(15,23,42,0.24)]'
         }`}
       >
-        <FolderOpen className="w-6 h-6 text-slate-400 mx-auto mb-1.5" />
-        <p className="text-xs font-medium text-slate-700">
+        <FolderOpen className="w-6 h-6 text-[#94A3B8] mx-auto mb-1.5" />
+        <p className="text-xs font-medium text-[#0F172A]">
           Drop contracts, PDFs, proposals, or images here — or click to browse
         </p>
-        <p className="text-[11px] text-slate-500 mt-0.5">
+        <p className="text-[11px] text-[#64748B] mt-0.5">
           Destination: {destinationLabel}
         </p>
       </div>
 
       {/* Filters + File Table */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="studio-card overflow-hidden">
+        <div className="p-4 border-b border-[rgba(15,23,42,0.08)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-sm">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-4 h-4 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search files by name, linked record, or drive..."
-              className="w-full h-9 pl-9 pr-3 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="studio-input w-full h-9 pl-9 pr-3 text-xs"
             />
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          <div className="studio-segmented flex-wrap">
             {(
               [
                 { id: 'all', label: 'All' },
@@ -395,10 +394,10 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setEntityFilter(tab.id)}
-                className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                className={`px-2.5 py-1 text-xs font-medium rounded-[6px] whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   entityFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white text-[#0F172A] shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                    : 'text-[#64748B] hover:text-[#0F172A]'
                 }`}
               >
                 {tab.label}
@@ -410,7 +409,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+              <tr className="bg-[#F4F7FA] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
                 <th className="py-3 px-4">File</th>
                 <th className="py-3 px-4">Linked Record</th>
                 <th className="py-3 px-4">Storage</th>
@@ -419,10 +418,10 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 <th className="py-3 px-4 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-sm">
+            <tbody className="divide-y divide-[rgba(15,23,42,0.06)] text-sm">
               {filteredFiles.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-xs text-slate-500">
+                  <td colSpan={6} className="py-10 text-center text-xs text-[#64748B]">
                     {fileLinks.length === 0
                       ? 'No files uploaded yet. Upload a PDF, contract, or proposal above.'
                       : 'No files match the current search or filter.'}
@@ -438,7 +437,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                       : 'workspace';
 
                   return (
-                    <tr key={item.id} className="hover:bg-slate-50/70">
+                    <tr key={item.id} className="h-[52px] hover:bg-[#F4F7FA] transition-colors">
                       <td className="py-3 px-4 min-w-[200px]">
                         <div className="flex items-center gap-2.5">
                           <FileIcon mime={item.mimeType} name={item.name} />
@@ -557,7 +556,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
       {pendingDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/50"
+            className="fixed inset-0 bg-[#0B1120]/45"
             onClick={() => !deleting && setPendingDelete(null)}
             aria-hidden="true"
           />
@@ -565,26 +564,26 @@ export const FilesView: React.FC<FilesViewProps> = ({
             role="dialog"
             aria-modal="true"
             aria-label="Confirm file deletion"
-            className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh]"
           >
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 bg-white">
-              <h3 className="text-base font-semibold text-slate-900 font-display">
+            <div className="shrink-0 px-5 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white">
+              <h3 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
                 Delete File Permanently?
               </h3>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-5">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Remove <strong className="text-slate-900">{pendingDelete.name}</strong> from{' '}
+              <p className="text-xs text-[#475569] leading-relaxed">
+                Remove <strong className="text-[#0F172A]">{pendingDelete.name}</strong> from{' '}
                 <strong>{getProviderDisplayLabel(pendingDelete.provider)}</strong> and unlink it
                 from your CRM workspace? This action cannot be undone.
               </p>
             </div>
-            <div className="shrink-0 px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+            <div className="shrink-0 px-5 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex justify-end gap-2">
               <button
                 type="button"
                 disabled={deleting}
                 onClick={() => setPendingDelete(null)}
-                className="h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+                className="studio-press h-9 px-3.5 text-xs font-medium text-[#475569] bg-white border border-[rgba(15,23,42,0.1)] hover:bg-slate-100 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Cancel
               </button>
@@ -592,7 +591,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 type="button"
                 disabled={deleting}
                 onClick={() => void handleConfirmDelete()}
-                className="h-9 px-4 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer disabled:opacity-50"
+                className="studio-press h-9 px-4 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
               >
                 {deleting ? 'Deleting...' : 'Delete File'}
               </button>

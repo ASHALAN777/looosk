@@ -389,12 +389,12 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
       {/* Top Form Selector Bar */}
       <div
         data-testid="lead-forms-topbar"
-        className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+        className="studio-card p-4 sm:p-4.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
       >
         <div className="flex flex-col sm:flex-row sm:items-center gap-3 min-w-0 flex-1">
           <div className="flex items-center gap-2 shrink-0">
-            <FileText className="w-4 h-4 text-blue-600 shrink-0" />
-            <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+            <FileText className="w-4 h-4 text-[#2563EB] shrink-0" />
+            <span className="text-xs font-semibold text-[#64748B]">
               Lead Form
             </span>
           </div>
@@ -409,7 +409,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 setSelectedId(e.target.value);
                 setFormCreatedResult(null);
               }}
-              className="h-9 px-3 text-xs font-semibold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 sm:max-w-[260px]"
+              className="studio-input h-9 px-3 text-xs font-semibold sm:max-w-[260px]"
             >
               {leadForms.map((form) => (
                 <option key={form.id} value={form.id}>
@@ -435,9 +435,9 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   }
                 }}
                 placeholder="Website Request-a-Quote Form"
-                className="h-9 px-3 text-sm font-semibold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 min-w-[200px] flex-1 max-w-sm"
+                className="studio-input h-9 px-3 text-sm font-semibold min-w-[200px] flex-1 max-w-sm"
               />
-              <span className="text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap">
+              <span className="text-xs text-[#64748B] font-mono tabular-nums whitespace-nowrap">
                 {activeForm.conversionCount} submissions
               </span>
             </div>
@@ -456,7 +456,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 }
                 aria-label="Lead form status"
                 data-testid="lead-form-status-select"
-                className="h-9 px-3 text-xs font-medium text-slate-800 border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600 cursor-pointer"
+                className="h-9 px-3 text-xs font-medium text-[#0F172A] border border-[rgba(15,23,42,0.12)] rounded-lg bg-white focus:outline-none focus:border-[#2563EB] cursor-pointer"
               >
                 <option value="Active">Active</option>
                 <option value="Paused">Paused</option>
@@ -468,7 +468,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 onClick={() => actions.deleteCampaign(activeForm.id)}
                 aria-label="Delete lead form"
                 title="Delete this form"
-                className="h-9 w-9 inline-flex items-center justify-center text-slate-400 hover:text-red-600 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                className="studio-press h-9 w-9 inline-flex items-center justify-center text-[#94A3B8] hover:text-[#DC2626] border border-[rgba(15,23,42,0.12)] rounded-lg hover:bg-[#F4F7FA] cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -485,7 +485,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               }
               setCreating((prev) => !prev);
             }}
-            className="h-9 px-3.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-9 px-3.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>{creating ? 'Back to Form' : 'New Form'}</span>
@@ -494,7 +494,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
       </div>
 
       {/* Main Lead Form Workspace */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6">
+      <div className="studio-card p-5 sm:p-6">
         {creating ? (
           <form onSubmit={handleCreateLeadForm} className="space-y-4 max-w-2xl">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -631,14 +631,14 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
         ) : (
           <div className="space-y-6">
             {/* Direct Public Link & Auto-Resize Embed Bar */}
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="studio-card-subtle p-4 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <h4 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                    <Link2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <h4 className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
+                    <Link2 className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
                     <span>Hosted Public Form Link &amp; Website Embed</span>
                   </h4>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
+                  <p className="text-[11px] text-[#64748B] mt-0.5">
                     Visitors can submit without signing in — synced directly to Contacts and Open Inbound Deals.
                   </p>
                 </div>
@@ -651,10 +651,10 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       setCopiedLink(true);
                       setTimeout(() => setCopiedLink(false), 2000);
                     }}
-                    className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F1F5F9] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {copiedLink ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      <Check className="w-3.5 h-3.5 text-[#059669]" />
                     ) : (
                       <Copy className="w-3.5 h-3.5" />
                     )}
@@ -665,7 +665,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       href={localPreviewUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#2563EB] bg-[#EFF6FF] border border-[#BFDBFE] hover:bg-blue-100 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                     >
                       <span>Open Form</span>
                       <ExternalLink className="w-3 h-3" />
@@ -674,7 +674,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 </div>
               </div>
 
-              <div className="px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-mono text-slate-700 truncate">
+              <div className="px-3 py-2 bg-white border border-[rgba(15,23,42,0.08)] rounded-lg text-xs font-mono text-[#334155] truncate">
                 {publicShareUrl}
               </div>
 
@@ -686,8 +686,8 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1">
-                    <Code2 className="w-3.5 h-3.5 text-slate-500" />
+                  <span className="text-[11px] font-semibold text-[#334155] inline-flex items-center gap-1">
+                    <Code2 className="w-3.5 h-3.5 text-[#64748B]" />
                     <span>Auto-Resize &lt;iframe&gt; Website Embed</span>
                   </span>
                   <button
@@ -698,17 +698,17 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       setCopiedEmbed(true);
                       setTimeout(() => setCopiedEmbed(false), 2000);
                     }}
-                    className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="studio-press px-2.5 py-1 text-[11px] font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F1F5F9] rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {copiedEmbed ? (
-                      <Check className="w-3 h-3 text-emerald-600" />
+                      <Check className="w-3 h-3 text-[#059669]" />
                     ) : (
                       <Copy className="w-3 h-3" />
                     )}
                     <span>{copiedEmbed ? 'Embed Copied' : 'Copy Embed Code'}</span>
                   </button>
                 </div>
-                <pre className="p-3 bg-slate-900 text-slate-100 text-[11px] font-mono rounded-lg overflow-x-auto leading-relaxed">
+                <pre className="p-3 bg-[#0B1120] text-slate-100 text-[11px] font-mono rounded-lg overflow-x-auto leading-relaxed">
                   {iframeEmbedCode}
                 </pre>
               </div>
@@ -719,7 +719,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               {/* Left: Builder Controls */}
               <div className="xl:col-span-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-sm font-semibold text-slate-900 font-display">
+                  <h4 className="text-sm font-semibold text-[#0F172A] font-display">
                     Drag-and-Drop Form Builder
                   </h4>
                   <button
@@ -727,10 +727,10 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     data-testid="save-form-design-btn"
                     disabled={savingFormConfig}
                     onClick={() => void handleSaveFormConfig()}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`studio-press px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                       hasUnsavedFormChanges
-                        ? 'bg-blue-600 hover:bg-blue-700 text-white'
-                        : 'bg-slate-900 hover:bg-slate-800 text-white'
+                        ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
+                        : 'bg-[#0B1120] hover:bg-[#1E293B] text-white'
                     } disabled:opacity-60`}
                   >
                     <Save className="w-3.5 h-3.5" />
@@ -751,8 +751,8 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 )}
 
                 {/* Field Palette */}
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 block">
+                <div className="studio-card-subtle p-3.5 space-y-2">
+                  <span className="text-[11px] font-medium text-[#64748B] block">
                     Field Palette (Drag or Click to Add)
                   </span>
                   <div className="flex flex-wrap gap-1.5">
@@ -823,7 +823,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             className="w-4 h-4 text-slate-400 shrink-0 cursor-grab"
                             aria-hidden="true"
                           />
-                          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 truncate">
+                          <span className="text-[11px] font-semibold text-[#64748B] truncate">
                             {FORM_FIELD_PALETTE.find((p) => p.type === field.type)
                               ?.paletteLabel || field.type}
                           </span>
@@ -1101,8 +1101,8 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   </button>
                 </div>
 
-                <div className="p-4 sm:p-5 bg-[#F8FAFC] border border-slate-200 rounded-xl">
-                  <div className="bg-white border border-slate-200/80 shadow-xs rounded-xl overflow-hidden">
+                <div className="p-4 sm:p-5 bg-[#F8FAFC] border border-[rgba(15,23,42,0.08)] rounded-xl">
+                  <div className="studio-card overflow-hidden">
                     <div className="h-1.5 w-full" style={{ backgroundColor: previewBrandColor }} />
                     {previewThankYou ? (
                       <div className="p-6 text-center space-y-3">
@@ -1114,10 +1114,10 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             className="h-8 max-w-[140px] object-contain mx-auto"
                           />
                         )}
-                        <div className="w-9 h-9 rounded-full bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto">
-                          <Check className="w-4 h-4 text-emerald-600" />
+                        <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto">
+                          <Check className="w-4 h-4 text-[#059669]" />
                         </div>
-                        <h4 className="text-base font-bold text-slate-900 font-display">
+                        <h4 className="text-base font-bold text-[#0F172A] font-display">
                           {draftFormConfig.branding.title}
                         </h4>
                         <p className="text-xs text-slate-600 leading-relaxed">

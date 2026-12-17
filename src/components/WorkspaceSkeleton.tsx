@@ -6,16 +6,16 @@ export const WorkspaceSkeleton: React.FC = () => {
       data-testid="workspace-skeleton"
       aria-busy="true"
       aria-label="Loading Veylo CRM workspace"
-      className="min-h-screen bg-slate-50 flex"
+      className="min-h-screen bg-[#F8FAFC] flex"
     >
-      {/* Sidebar skeleton matching w-60 bg-slate-900 */}
-      <aside className="hidden lg:flex w-60 bg-slate-900 border-r border-slate-800 flex-col shrink-0 h-screen sticky top-0">
-        <div className="h-14 px-5 flex items-center border-b border-slate-800">
-          <div className="h-5 w-28 bg-slate-700/80 rounded animate-pulse" />
+      {/* Sidebar skeleton matching w-60 bg-[#0B1120] */}
+      <aside className="hidden lg:flex w-60 bg-[#0B1120] border-r border-white/[0.08] flex-col shrink-0 h-screen sticky top-0">
+        <div className="h-14 px-4 flex items-center border-b border-white/[0.08]">
+          <div className="h-5 w-28 bg-white/10 rounded animate-pulse" />
         </div>
-        <div className="px-4 py-3 border-b border-slate-800 space-y-1.5">
-          <div className="h-3.5 w-32 bg-slate-700/70 rounded animate-pulse" />
-          <div className="h-3 w-24 bg-slate-800 rounded animate-pulse" />
+        <div className="px-4 py-3 border-b border-white/[0.08] space-y-1.5">
+          <div className="h-3.5 w-32 bg-white/10 rounded animate-pulse" />
+          <div className="h-3 w-24 bg-white/[0.06] rounded animate-pulse" />
         </div>
         <div className="flex-1 px-3 py-4 space-y-5">
           {[1, 2, 3].map((group) => (
@@ -50,15 +50,15 @@ export const WorkspaceSkeleton: React.FC = () => {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* TopBar skeleton matching h-14 */}
-        <header className="h-14 bg-white border-b border-slate-200 px-4 lg:px-6 flex items-center justify-between gap-4 shrink-0">
+        <header className="h-14 bg-white border-b border-[rgba(15,23,42,0.08)] px-4 lg:px-6 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3">
             <div className="h-5 w-40 bg-slate-200 rounded animate-pulse" />
-            <div className="hidden md:block h-7 w-32 bg-slate-100 border border-slate-200 rounded-lg animate-pulse" />
+            <div className="hidden md:block h-7 w-32 bg-[#F1F5F9] border border-[rgba(15,23,42,0.08)] rounded-lg animate-pulse" />
           </div>
           <div className="flex items-center gap-2.5">
-            <div className="hidden sm:block h-8 w-52 bg-slate-100 border border-slate-200 rounded-lg animate-pulse" />
-            <div className="h-8 w-24 bg-slate-100 border border-slate-200 rounded-lg animate-pulse" />
-            <div className="h-8 w-24 bg-blue-100 rounded-lg animate-pulse" />
+            <div className="hidden sm:block h-9 w-52 bg-[#F1F5F9] rounded-lg animate-pulse" />
+            <div className="h-9 w-24 bg-[#F1F5F9] rounded-lg animate-pulse" />
+            <div className="h-9 w-24 bg-blue-100 rounded-lg animate-pulse" />
           </div>
         </header>
 
@@ -69,7 +69,7 @@ export const WorkspaceSkeleton: React.FC = () => {
             {[1, 2, 3, 4].map((idx) => (
               <div
                 key={idx}
-                className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+                className="studio-card p-5 space-y-3"
               >
                 <div className="flex items-center justify-between">
                   <div className="h-3.5 w-24 bg-slate-200 rounded animate-pulse" />

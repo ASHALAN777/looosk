@@ -115,7 +115,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
       <div
-        className="fixed inset-0 bg-slate-900/55 backdrop-blur-xs"
+        className="fixed inset-0 bg-[#0B1120]/60 backdrop-blur-xs"
         onClick={onClose}
         aria-hidden="true"
       />
@@ -123,14 +123,14 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
         role="dialog"
         aria-modal="true"
         aria-label={`Preview ${file.name}`}
-        className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-4xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-4xl border border-[rgba(15,23,42,0.08)] rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-4">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h3 className="text-base font-semibold text-slate-900 font-display truncate">
+            <h3 className="text-base font-semibold text-[#0F172A] font-display truncate">
               {file.name}
             </h3>
-            <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2">
+            <p className="text-xs text-[#64748B] mt-0.5 flex flex-wrap items-center gap-2">
               <span>{getProviderDisplayLabel(file.provider)}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">{formatFileSize(file.sizeBytes)}</span>
@@ -147,7 +147,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
               <a
                 href={objectUrl}
                 download={file.name}
-                className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5"
+                className="studio-press h-9 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download</span>
@@ -157,23 +157,23 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
               type="button"
               onClick={onClose}
               aria-label="Close preview"
-              className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+              className="studio-press p-1.5 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F7FA] rounded-lg cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 bg-slate-50">
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 bg-[#F8FAFC]">
           {loading && (
-            <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-500">
-              <Loader2 className="w-5 h-5 animate-spin text-blue-600" />
+            <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-[#64748B]">
+              <Loader2 className="w-5 h-5 animate-spin text-[#2563EB]" />
               <span>Loading file preview...</span>
             </div>
           )}
 
           {!loading && error && (
-            <div className="p-4 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+            <div className="p-4 bg-[#FEF2F2] border border-[#FCA5A5]/40 rounded-lg text-xs text-[#DC2626]">
               {error}
             </div>
           )}
@@ -182,12 +182,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
             <iframe
               src={objectUrl}
               title={file.name}
-              className="w-full h-[65vh] bg-white border border-slate-200 rounded-lg"
+              className="w-full h-[65vh] bg-white border border-[rgba(15,23,42,0.08)] rounded-xl"
             />
           )}
 
           {!loading && !error && objectUrl && img && (
-            <div className="flex items-center justify-center bg-white border border-slate-200 rounded-lg p-4">
+            <div className="flex items-center justify-center bg-white border border-[rgba(15,23,42,0.08)] rounded-xl p-4">
               <img
                 src={objectUrl}
                 alt={file.name}
@@ -199,31 +199,31 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
           {!loading && !error && text && textPreview !== null && (
             <div className="space-y-2">
               {textTruncated && (
-                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                   Showing first 200 KB of file. Download for full contents.
                 </p>
               )}
-              <pre className="p-4 bg-white border border-slate-200 rounded-lg text-xs font-mono text-slate-800 whitespace-pre-wrap overflow-x-auto max-h-[60vh]">
+              <pre className="p-4 bg-white border border-[rgba(15,23,42,0.08)] rounded-xl text-xs font-mono text-[#0F172A] whitespace-pre-wrap overflow-x-auto max-h-[60vh]">
                 {textPreview}
               </pre>
             </div>
           )}
 
           {!loading && !error && objectUrl && !pdf && !img && !text && (
-            <div className="py-12 text-center bg-white border border-slate-200 rounded-xl space-y-3">
-              <FileText className="w-8 h-8 text-slate-400 mx-auto" />
+            <div className="py-12 text-center bg-white border border-[rgba(15,23,42,0.08)] rounded-xl space-y-3">
+              <FileText className="w-8 h-8 text-[#94A3B8] mx-auto" />
               <div className="space-y-1">
-                <p className="text-sm font-medium text-slate-900">
+                <p className="text-sm font-medium text-[#0F172A]">
                   Preview unavailable for {file.mimeType || 'this file type'}
                 </p>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-[#64748B]">
                   Use the Download button above to open it locally.
                 </p>
               </div>
               <a
                 href={objectUrl}
                 download={file.name}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg"
+                className="studio-press inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download {file.name}</span>

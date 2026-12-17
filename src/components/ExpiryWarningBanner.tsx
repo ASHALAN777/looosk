@@ -122,10 +122,10 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
             type="button"
             data-testid="extend-upgrade-pass-btn"
             onClick={onOpenUpgradeModal}
-            className={`h-8 px-3 font-semibold rounded-md text-white whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`studio-press h-8 px-3 font-semibold rounded-lg text-white whitespace-nowrap shrink-0 cursor-pointer ${
               isUrgent24h
                 ? 'bg-red-700 hover:bg-red-800'
-                : 'bg-slate-900 hover:bg-slate-800'
+                : 'bg-[#0B1120] hover:bg-[#1E293B]'
             }`}
           >
             Extend / Upgrade Pass
@@ -136,7 +136,7 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
           data-testid="dismiss-seven-day-banner"
           onClick={handleDismiss}
           aria-label="Dismiss expiry reminder"
-          className={`h-8 px-2.5 font-medium rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
+          className={`studio-press h-8 px-2.5 font-medium rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer ${
             isUrgent24h
               ? 'text-red-900 hover:bg-red-100/80'
               : 'text-amber-900 hover:bg-amber-100/80'

@@ -232,21 +232,21 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
     >
       <div ref={containerRef} className="w-full max-w-lg">
         {loading ? (
-          <div className="bg-white border border-slate-200/80 shadow-xs rounded-2xl p-8 flex flex-col items-center justify-center gap-3 text-slate-500">
-            <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+          <div className="studio-card rounded-2xl p-8 flex flex-col items-center justify-center gap-3 text-[#64748B]">
+            <Loader2 className="w-6 h-6 animate-spin text-[#2563EB]" />
             <p className="text-sm font-medium">Loading form...</p>
           </div>
         ) : loadError || !formDoc ? (
-          <div className="bg-white border border-slate-200/80 shadow-xs rounded-2xl p-8 text-center space-y-2">
-            <h1 className="text-lg font-semibold text-slate-900 font-display">Form Unavailable</h1>
-            <p className="text-sm text-slate-500">
+          <div className="studio-card rounded-2xl p-8 text-center space-y-2">
+            <h1 className="text-lg font-semibold text-[#0F172A] font-display">Form Unavailable</h1>
+            <p className="text-sm text-[#64748B]">
               {loadError || 'This form is no longer accepting submissions.'}
             </p>
           </div>
         ) : submitted ? (
           <div
             data-testid="public-form-thank-you"
-            className="bg-white border border-slate-200/80 shadow-sm rounded-2xl overflow-hidden"
+            className="studio-card rounded-2xl overflow-hidden"
           >
             <div className="h-2 w-full" style={{ backgroundColor: brandColor }} />
             <div className="p-7 sm:p-9 text-center space-y-4">
@@ -258,15 +258,15 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                   className="h-10 max-w-[160px] object-contain mx-auto"
                 />
               )}
-              <div className="w-12 h-12 rounded-full bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto">
-                <CheckCircle2 className="w-6 h-6 text-emerald-600" />
+              <div className="w-12 h-12 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center mx-auto">
+                <CheckCircle2 className="w-6 h-6 text-[#059669]" />
               </div>
-              <h1 className="text-xl font-bold text-slate-900 font-display">{formDoc.title}</h1>
-              <p className="text-sm text-slate-600 leading-relaxed">{formDoc.thankYouMessage}</p>
+              <h1 className="text-xl font-bold text-[#0F172A] font-display">{formDoc.title}</h1>
+              <p className="text-sm text-[#64748B] leading-relaxed">{formDoc.thankYouMessage}</p>
             </div>
           </div>
         ) : (
-          <div className="bg-white border border-slate-200/80 shadow-sm rounded-2xl overflow-hidden">
+          <div className="studio-card rounded-2xl overflow-hidden">
             <div className="h-2 w-full" style={{ backgroundColor: brandColor }} />
             <form onSubmit={handleSubmit} className="p-6 sm:p-8 space-y-5">
               <div className="space-y-2">
@@ -278,11 +278,11 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                     className="h-10 max-w-[180px] object-contain mb-3"
                   />
                 )}
-                <h1 className="text-xl sm:text-2xl font-bold text-slate-900 font-display">
+                <h1 className="text-xl sm:text-2xl font-bold text-[#0F172A] font-display">
                   {formDoc.title}
                 </h1>
                 {formDoc.subtitle && (
-                  <p className="text-sm text-slate-600 leading-relaxed">{formDoc.subtitle}</p>
+                  <p className="text-sm text-[#64748B] leading-relaxed">{formDoc.subtitle}</p>
                 )}
               </div>
 
@@ -310,7 +310,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                       <label
                         key={field.id}
                         htmlFor={inputId}
-                        className="flex items-start gap-2.5 text-sm text-slate-700 cursor-pointer pt-1"
+                        className="flex items-start gap-2.5 text-sm text-[#0F172A] cursor-pointer pt-1"
                       >
                         <input
                           id={inputId}
@@ -318,11 +318,11 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                           checked={Boolean(values[field.id])}
                           required={field.required}
                           onChange={(e) => handleFieldChange(field, e.target.checked)}
-                          className="mt-1 rounded border-slate-300"
+                          className="mt-1 rounded border-[rgba(15,23,42,0.2)] text-[#2563EB] focus:ring-[#2563EB]/20"
                         />
                         <span>
                           {field.label}
-                          {field.required && <span className="text-red-600 ml-0.5">*</span>}
+                          {field.required && <span className="text-[#DC2626] ml-0.5">*</span>}
                         </span>
                       </label>
                     );
@@ -332,10 +332,10 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                     <div key={field.id} className="space-y-1.5">
                       <label
                         htmlFor={inputId}
-                        className="block text-xs font-semibold text-slate-700"
+                        className="block text-xs font-semibold text-[#0F172A]"
                       >
                         {field.label}
-                        {field.required && <span className="text-red-600 ml-0.5">*</span>}
+                        {field.required && <span className="text-[#DC2626] ml-0.5">*</span>}
                       </label>
 
                       {field.type === 'textarea' ? (
@@ -346,7 +346,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                           placeholder={field.placeholder}
                           value={strVal}
                           onChange={(e) => handleFieldChange(field, e.target.value)}
-                          className="w-full p-3 text-sm bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                          className="studio-input w-full p-3 text-sm rounded-lg"
                         />
                       ) : field.type === 'dropdown' ? (
                         <select
@@ -354,7 +354,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                           required={field.required}
                           value={strVal}
                           onChange={(e) => handleFieldChange(field, e.target.value)}
-                          className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                          className="studio-input w-full h-10 px-3 text-sm rounded-lg"
                         >
                           <option value="">{field.placeholder || 'Select an option...'}</option>
                           {(field.options || []).map((opt) => (
@@ -377,7 +377,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                           placeholder={field.placeholder}
                           value={strVal}
                           onChange={(e) => handleFieldChange(field, e.target.value)}
-                          className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                          className="studio-input w-full h-10 px-3 text-sm rounded-lg"
                         />
                       )}
                     </div>
@@ -386,7 +386,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
               </div>
 
               {submitError && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs font-medium text-red-700">
+                <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-xs font-medium text-[#DC2626]">
                   {submitError}
                 </div>
               )}
@@ -395,7 +395,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
                 type="submit"
                 disabled={submitting}
                 style={{ backgroundColor: brandColor }}
-                className="w-full h-11 px-4 text-sm font-semibold text-white rounded-xl shadow-xs hover:opacity-95 disabled:opacity-60 transition-opacity cursor-pointer"
+                className="studio-press w-full h-11 px-4 text-sm font-semibold text-white rounded-lg hover:opacity-95 disabled:opacity-60 transition-opacity cursor-pointer"
               >
                 {submitting ? 'Submitting...' : formDoc.buttonText}
               </button>
@@ -403,13 +403,13 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
           </div>
         )}
 
-        <p className="mt-4 text-center text-[11px] text-slate-400">
+        <p className="mt-4 text-center text-[11px] text-[#94A3B8]">
           Powered by{' '}
           <a
             href="https://veylocrm.com"
             target="_blank"
             rel="noopener noreferrer"
-            className="font-medium text-slate-500 hover:text-slate-700"
+            className="font-medium text-[#64748B] hover:text-[#0F172A]"
           >
             Veylo
           </a>

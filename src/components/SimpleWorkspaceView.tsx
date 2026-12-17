@@ -595,15 +595,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       />
       {/* Simple Top Bar: 3 essential numbers + 1-click quick actions */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        <div className="bg-white border border-slate-200 hover:border-slate-300 transition-colors rounded-xl p-5 flex items-center justify-between gap-4 min-w-0">
+        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
           <div className="min-w-0">
-            <span className="text-xs font-medium text-slate-500">Tasks To Do</span>
-            <p className="mt-1 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+            <span className="text-[11px] font-medium text-[#64748B]">Tasks To Do</span>
+            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] font-mono tabular-nums">
               {stats.tasksCount}
             </p>
-            <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
+            <p className="mt-0.5 text-xs text-[#64748B] tabular-nums">
               {stats.overdueCount > 0 ? (
-                <span className="text-red-700 font-medium">{stats.overdueCount} overdue</span>
+                <span className="text-[#DC2626] font-medium">{stats.overdueCount} overdue</span>
               ) : (
                 'All on schedule'
               )}
@@ -612,45 +612,45 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
           <button
             type="button"
             onClick={() => onQuickCreate('activity')}
-            className="h-9 px-3 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="h-9 px-3 text-xs font-medium text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Task</span>
           </button>
         </div>
 
-        <div className="bg-white border border-slate-200 hover:border-slate-300 transition-colors rounded-xl p-5 flex items-center justify-between gap-4 min-w-0">
+        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
           <div className="min-w-0">
-            <span className="text-xs font-medium text-slate-500">Active Deals</span>
-            <p className="mt-1 text-2xl font-bold text-slate-900 font-mono tabular-nums truncate">
+            <span className="text-[11px] font-medium text-[#64748B]">Active Deals</span>
+            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] font-mono tabular-nums truncate">
               {formatCurrency(stats.openVal, currency)}
             </p>
-            <p className="mt-0.5 text-xs text-slate-500 tabular-nums truncate">
-              {stats.openCount} open · {formatCurrency(stats.wonVal, currency)} won
+            <p className="mt-0.5 text-xs text-[#64748B] tabular-nums truncate">
+              {stats.openCount} open <span aria-hidden="true" className="text-[#94A3B8]">·</span> {formatCurrency(stats.wonVal, currency)} won
             </p>
           </div>
           <button
             type="button"
             onClick={() => onQuickCreate('deal')}
-            className="h-9 px-3 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="h-9 px-3 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Deal</span>
           </button>
         </div>
 
-        <div className="bg-white border border-slate-200 hover:border-slate-300 transition-colors rounded-xl p-5 flex items-center justify-between gap-4 min-w-0">
+        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
           <div className="min-w-0">
-            <span className="text-xs font-medium text-slate-500">People Directory</span>
-            <p className="mt-1 text-2xl font-bold text-slate-900 font-mono tabular-nums">
+            <span className="text-[11px] font-medium text-[#64748B]">People Directory</span>
+            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] font-mono tabular-nums">
               {contacts.length}
             </p>
-            <p className="mt-0.5 text-xs text-slate-500">Saved contacts &amp; leads</p>
+            <p className="mt-0.5 text-xs text-[#64748B]">Saved contacts &amp; leads</p>
           </div>
           <button
             type="button"
             onClick={() => onQuickCreate('contact')}
-            className="h-9 px-3 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="h-9 px-3 text-xs font-medium text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Contact</span>
@@ -659,15 +659,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       </section>
 
       {/* Deal Health Radar · Proactive Daily Focus */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+      <section className="studio-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5 sm:mt-0" />
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-slate-900 font-display">
+              <h2 className="text-sm font-semibold text-[#0F172A] font-display">
                 Deal Health Radar · Needs Attention Today
               </h2>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-[#64748B]">
                 Overdue invoices, won deals ready for onboarding, closing deals without next steps, and hot leads
               </p>
             </div>
@@ -677,16 +677,16 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             <button
               type="button"
               onClick={openWrapupModal}
-              className="h-8 px-3 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-8 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
             >
-              <CalendarClock className="w-3.5 h-3.5 text-emerald-600" />
+              <CalendarClock className="w-3.5 h-3.5 text-[#059669]" />
               <span>60-Sec Wrap-Up</span>
             </button>
 
             <button
               type="button"
               onClick={onOpenAiCopilot}
-              className="h-8 px-3 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-8 px-3 text-xs font-medium text-[#1D4ED8] bg-blue-50/70 border border-blue-200/80 hover:bg-blue-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>AI Paste Call Note</span>
@@ -695,15 +695,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         </div>
 
         {radarAlerts.length === 0 ? (
-          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
+          <div className="p-3.5 bg-[#F4F7FA] rounded-lg text-xs text-[#334155]">
             All deals, invoices, onboarding handoffs, and high-score leads have active follow-ups scheduled.
           </div>
         ) : (
-          <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+          <div className="divide-y divide-[rgba(15,23,42,0.06)] border-t border-[rgba(15,23,42,0.08)]">
             {radarAlerts.map((alert) => (
               <div
                 key={alert.id}
-                className="px-4 py-3 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
                 <div className="min-w-0">
                   <button
@@ -711,23 +711,23 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     onClick={() => alert.onInspect?.()}
                     className={`text-sm font-medium text-left truncate block ${
                       alert.kind === 'overdue_invoice'
-                        ? 'text-red-700'
+                        ? 'text-[#DC2626]'
                         : alert.kind === 'won_onboarding'
-                          ? 'text-emerald-800 hover:text-emerald-900'
-                          : 'text-slate-900 hover:text-blue-700'
+                          ? 'text-[#059669] hover:text-emerald-900'
+                          : 'text-[#0F172A] hover:text-[#2563EB]'
                     } ${alert.onInspect ? 'cursor-pointer' : ''}`}
                   >
                     {alert.title}
                   </button>
-                  <p className="text-xs text-slate-500 mt-0.5 truncate">{alert.detail}</p>
+                  <p className="text-xs text-[#64748B] mt-0.5 truncate">{alert.detail}</p>
                 </div>
                 <button
                   type="button"
                   onClick={alert.onAction}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer ${
+                  className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer studio-press ${
                     alert.kind === 'won_onboarding'
-                      ? 'text-white bg-emerald-600 hover:bg-emerald-700'
-                      : 'text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-200'
+                      ? 'text-white bg-[#059669] hover:bg-emerald-700'
+                      : 'text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-blue-50/70 hover:text-[#1D4ED8] hover:border-blue-200'
                   }`}
                 >
                   {alert.actionLabel}
@@ -741,20 +741,20 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       {/* Main 2-column Simple Workspace */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Today's Tasks with inline quick add */}
-        <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-4 min-w-0">
+        <div className="lg:col-span-6 studio-card p-5 space-y-4 min-w-0">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900 font-display">
+              <h2 className="text-base font-semibold text-[#0F172A] font-display">
                 Today&apos;s Follow-Ups
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-[#64748B] mt-0.5">
                 Check off calls and reminders as you go
               </p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('activities')}
-              className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
               All tasks
             </button>
@@ -766,12 +766,12 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
               value={quickTaskTitle}
               onChange={(e) => setQuickTaskTitle(e.target.value)}
               placeholder="Add a quick follow-up for today..."
-              className="flex-1 min-w-0 h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+              className="studio-input flex-1 min-w-0 h-9 px-3 text-sm"
             />
             <button
               type="submit"
               disabled={addingTask || !quickTaskTitle.trim()}
-              className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-9 px-3.5 bg-[#0B1120] hover:bg-[#111827] disabled:opacity-50 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
             >
               Add
             </button>
@@ -841,20 +841,20 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         </div>
 
         {/* Right: Active Deals with 1-click stage advance */}
-        <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-5 space-y-4 min-w-0">
+        <div className="lg:col-span-6 studio-card p-5 space-y-4 min-w-0">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900 font-display">
+              <h2 className="text-base font-semibold text-[#0F172A] font-display">
                 Deals In Progress
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-[#64748B] mt-0.5">
                 Click a deal for details or advance it to the next step
               </p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('pipeline')}
-              className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
               Open board
             </button>
@@ -862,17 +862,17 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
           {openDeals.length === 0 ? (
             <div className="py-10 text-center">
-              <p className="text-sm font-medium text-slate-900">No open deals</p>
+              <p className="text-sm font-medium text-[#0F172A]">No open deals</p>
               <button
                 type="button"
                 onClick={() => onQuickCreate('deal')}
-                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer studio-press"
               >
                 Create Deal
               </button>
             </div>
           ) : (
-            <div className="divide-y divide-slate-100">
+            <div className="divide-y divide-[rgba(15,23,42,0.06)]">
               {openDeals.slice(0, 7).map((deal) => {
                 const nextStage = getNextStage(deal);
                 return (
@@ -885,16 +885,16 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                       onClick={() => onSelectRecord({ kind: 'deal', id: deal.id })}
                       className="min-w-0 text-left flex-1 cursor-pointer group"
                     >
-                      <p className="text-sm font-medium text-slate-900 group-hover:text-blue-700 truncate">
+                      <p className="text-sm font-medium text-[#0F172A] group-hover:text-[#1D4ED8] truncate">
                         {deal.title}
                       </p>
-                      <p className="mt-0.5 text-xs text-slate-500 truncate">
+                      <p className="mt-0.5 text-xs text-[#64748B] truncate">
                         {deal.companyName || deal.contactName || 'No contact'} · {deal.stage}
                       </p>
                     </button>
 
                     <div className="flex items-center gap-2.5 shrink-0 self-start sm:self-auto">
-                      <span className="text-sm font-semibold text-slate-900 font-mono tabular-nums">
+                      <span className="text-sm font-semibold text-[#0F172A] font-mono tabular-nums">
                         {formatCurrency(deal.value, deal.currencyCode || currency)}
                       </span>
                       {nextStage && (
@@ -902,7 +902,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                           type="button"
                           onClick={() => actions.moveDealStage(deal.id, nextStage)}
                           title={`Move to ${nextStage}`}
-                          className="px-2.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                          className="px-2.5 py-1.5 text-xs font-medium text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-blue-50/70 hover:text-[#1D4ED8] hover:border-blue-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
                         >
                           <span className="max-w-[90px] truncate">{nextStage}</span>
                           <ArrowRight className="w-3 h-3" />
@@ -918,31 +918,31 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       </section>
 
       {/* Bottom: Quick Contacts Directory */}
-      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+      <section className="studio-card p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900 font-display">
+            <h2 className="text-base font-semibold text-[#0F172A] font-display">
               Quick Contacts
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-[#64748B] mt-0.5">
               Reach out or click any person to log notes and see history
             </p>
           </div>
           <div className="flex items-center gap-3 w-full sm:w-auto">
             <div className="relative flex-1 sm:flex-initial min-w-0">
-              <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={contactSearch}
                 onChange={(e) => setContactSearch(e.target.value)}
                 placeholder="Find person..."
-                className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-52"
+                className="studio-input h-9 pl-8 pr-3 text-sm w-full sm:w-52"
               />
             </div>
             <button
               type="button"
               onClick={() => onNavigate('contacts')}
-              className="text-xs font-medium text-blue-600 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
               All contacts
             </button>
@@ -950,11 +950,11 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         </div>
 
         {filteredContacts.length === 0 ? (
-          <div className="py-8 text-center border border-dashed border-slate-200 rounded-xl space-y-2.5">
-            <p className="text-sm font-medium text-slate-900">
+          <div className="py-8 text-center border border-dashed border-[rgba(15,23,42,0.12)] rounded-xl space-y-2.5">
+            <p className="text-sm font-medium text-[#0F172A]">
               {contacts.length === 0 ? 'No contacts saved yet' : 'No contacts match your search'}
             </p>
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-[#64748B]">
               {contacts.length === 0
                 ? 'Add your first lead or client to start tracking outreach and calls.'
                 : 'Clear or adjust your search term above.'}
@@ -963,7 +963,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
               <button
                 type="button"
                 onClick={() => onQuickCreate('contact')}
-                className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add First Contact</span>
@@ -977,26 +977,26 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 key={c.id}
                 type="button"
                 onClick={() => onSelectRecord({ kind: 'contact', id: c.id })}
-                className="p-3.5 text-left border border-slate-200 hover:border-blue-400 rounded-xl transition-colors flex items-start gap-3 cursor-pointer"
+                className="p-3.5 text-left bg-[#F4F7FA] border border-[rgba(15,23,42,0.06)] hover:border-blue-400 hover:bg-white rounded-xl transition-colors flex items-start gap-3 cursor-pointer"
               >
-                <div className="w-9 h-9 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-xs font-semibold text-slate-700 shrink-0">
+                <div className="w-9 h-9 rounded-lg bg-white border border-[rgba(15,23,42,0.08)] flex items-center justify-center text-xs font-semibold text-[#334155] shrink-0">
                   {getInitials(`${c.firstName} ${c.lastName}`)}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-slate-900 truncate">
+                  <p className="text-sm font-semibold text-[#0F172A] truncate">
                     {c.firstName} {c.lastName}
                   </p>
-                  <p className="text-xs text-slate-500 truncate">
+                  <p className="text-xs text-[#64748B] truncate">
                     {c.companyName || c.jobTitle || c.lifecycleStage}
                   </p>
-                  <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                  <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-[#334155]">
                     <span className="inline-flex items-center gap-1 truncate">
-                      <Mail className="w-3 h-3 text-slate-400 shrink-0" />
+                      <Mail className="w-3 h-3 text-[#94A3B8] shrink-0" />
                       <span className="truncate">{c.email}</span>
                     </span>
                     {c.phone && (
                       <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                        <Phone className="w-3 h-3 text-slate-400 shrink-0" />
+                        <Phone className="w-3 h-3 text-[#94A3B8] shrink-0" />
                         <span>{c.phone}</span>
                       </span>
                     )}
@@ -1012,15 +1012,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       {wrapupOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-[#0B1120]/45"
             onClick={() => setWrapupOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-4">
+          <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 min-w-0">
-                <CalendarClock className="w-4 h-4 text-emerald-600 shrink-0" />
-                <h3 className="text-base font-semibold text-slate-900 font-display truncate">
+                <CalendarClock className="w-4 h-4 text-[#059669] shrink-0" />
+                <h3 className="text-base font-semibold text-[#0F172A] font-display truncate">
                   60-Second Daily Wrap-Up
                 </h3>
               </div>
@@ -1028,21 +1028,21 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 type="button"
                 onClick={() => setWrapupOpen(false)}
                 aria-label="Close wrap-up modal"
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+                className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
-              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+              <div className="studio-segmented inline-flex items-center gap-1 w-fit">
                 <button
                   type="button"
                   onClick={() => setWrapupTab('triage')}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
+                  className={`px-3 py-1.5 text-xs font-medium rounded-[6px] cursor-pointer ${
                     wrapupTab === 'triage'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white text-[#0F172A] border border-[rgba(15,23,42,0.08)]'
+                      : 'text-[#64748B] hover:text-[#0F172A]'
                   }`}
                 >
                   Rapid-Fire Triage ({triageQueue.length})
@@ -1050,13 +1050,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setWrapupTab('brain_dump')}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 cursor-pointer ${
+                  className={`px-3 py-1.5 text-xs font-medium rounded-[6px] inline-flex items-center gap-1.5 cursor-pointer ${
                     wrapupTab === 'brain_dump'
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white text-[#0F172A] border border-[rgba(15,23,42,0.08)]'
+                      : 'text-[#64748B] hover:text-[#0F172A]'
                   }`}
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                  <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
                   <span>AI Evening Brain Dump</span>
                 </button>
               </div>

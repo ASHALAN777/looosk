@@ -142,7 +142,7 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
         <button
           type="button"
           onClick={() => onToggleOpen(true)}
-          className="h-10 px-3.5 bg-slate-900 hover:bg-slate-800 text-white border border-slate-700 rounded-xl shadow-lg inline-flex items-center gap-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+          className="h-10 px-3.5 bg-[#0B1120] hover:bg-[#111827] text-white border border-white/[0.12] rounded-xl shadow-lg inline-flex items-center gap-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer studio-press"
         >
           <Phone className="w-3.5 h-3.5 text-emerald-400" />
           <span>Live Call Log</span>
@@ -157,8 +157,8 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
   }
 
   return (
-    <div className="fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm max-h-[85vh] bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col">
-      <div className="shrink-0 px-4 py-2.5 bg-slate-900 text-white flex items-center justify-between gap-2">
+    <div className="studio-modal fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm max-h-[85vh] overflow-hidden flex flex-col studio-animate-in">
+      <div className="shrink-0 px-4 py-2.5 bg-[#0B1120] text-white flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Phone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
           <span className="text-xs font-semibold truncate">Live Call Scratchpad</span>
@@ -215,7 +215,7 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
             value={contactId}
             onChange={(e) => handleSelectContact(e.target.value)}
             aria-label="Select contact for call"
-            className="h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+            className="studio-input h-8 px-2 text-xs"
           >
             <option value="">Contact (optional)</option>
             {contacts.slice(0, 80).map((c) => (
@@ -229,7 +229,7 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
             value={dealId}
             onChange={(e) => setDealId(e.target.value)}
             aria-label="Select deal for call"
-            className="h-8 px-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+            className="studio-input h-8 px-2 text-xs"
           >
             <option value="">Deal (optional)</option>
             {openDeals.slice(0, 80).map((d) => (
@@ -244,7 +244,7 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
           value={outcome}
           onChange={(e) => setOutcome(e.target.value)}
           aria-label="Call outcome"
-          className="w-full h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+          className="studio-input w-full h-8 px-2.5 text-xs"
         >
           {CALL_OUTCOMES.map((o) => (
             <option key={o} value={o}>
@@ -259,10 +259,10 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
           value={notes}
           onChange={(e) => setNotes(e.target.value)}
           placeholder="Type live call takeaways, pricing objections, or next steps..."
-          className="w-full p-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+          className="studio-input w-full p-2.5 text-xs"
         />
 
-        <label className="flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+        <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
           <input
             type="checkbox"
             checked={createFollowUp}
@@ -273,13 +273,13 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
         </label>
 
         <div className="flex items-center justify-between gap-2 pt-1">
-          <span className="text-xs font-medium text-emerald-700 truncate">
+          <span className="text-xs font-medium text-[#059669] truncate">
             {savedNotice || ''}
           </span>
           <button
             type="submit"
             disabled={saving || (!notes.trim() && !selectedContact && !dealId)}
-            className="h-8 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8 px-3 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             <Check className="w-3.5 h-3.5" />
             <span>{saving ? 'Logging...' : 'Save Call'}</span>

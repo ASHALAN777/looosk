@@ -391,7 +391,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center pt-[10vh] px-4 overflow-hidden">
       <div
-        className="fixed inset-0 bg-slate-900/45"
+        className="fixed inset-0 bg-[#0B1120]/45"
         onClick={onClose}
         aria-hidden="true"
       />
@@ -400,10 +400,10 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         aria-modal="true"
         aria-label="Command palette"
         onKeyDown={handleKeyDown}
-        className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[82vh]"
+        className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[82vh]"
       >
-        <div className="shrink-0 px-4 py-3 border-b border-slate-200 bg-white flex items-center gap-3">
-          <Search className="w-4 h-4 text-slate-400 shrink-0" />
+        <div className="shrink-0 px-4 py-3 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center gap-3">
+          <Search className="w-4 h-4 text-[#94A3B8] shrink-0" />
           <input
             ref={inputRef}
             type="text"
@@ -413,24 +413,24 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               setActiveIdx(0);
             }}
             placeholder="Jump to any contact, deal, view, or run a command..."
-            className="flex-1 min-w-0 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none bg-transparent"
+            className="flex-1 min-w-0 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none bg-transparent"
           />
-          <kbd className="hidden sm:inline-block px-1.5 py-0.5 text-[11px] font-mono text-slate-500 bg-slate-100 border border-slate-200 rounded">
+          <kbd className="hidden sm:inline-block px-1.5 py-0.5 text-[11px] font-mono text-[#64748B] bg-[#F4F7FA] border border-[rgba(15,23,42,0.08)] rounded">
             ESC
           </kbd>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close command palette"
-            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg cursor-pointer studio-press"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100">
+        <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[rgba(15,23,42,0.06)]">
           {items.length === 0 ? (
-            <div className="py-10 text-center text-sm text-slate-500">
+            <div className="py-10 text-center text-sm text-[#64748B]">
               No matching records or commands for &ldquo;{query}&rdquo;.
             </div>
           ) : (
@@ -443,7 +443,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               return (
                 <div key={item.id}>
                   {showGroup && (
-                    <div className="px-4 py-1.5 bg-slate-50 text-[11px] font-semibold text-slate-500">
+                    <div className="px-4 py-1.5 bg-[#F4F7FA] text-[11px] font-semibold text-[#64748B]">
                       {item.group}
                     </div>
                   )}
@@ -451,27 +451,27 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                     type="button"
                     onMouseEnter={() => setActiveIdx(idx)}
                     onClick={item.onRun}
-                    className={`w-full px-4 py-2.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
-                      active ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                    className={`w-full px-4 py-2.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer studio-press ${
+                      active ? 'bg-blue-50/70' : 'hover:bg-[#F4F7FA]'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <div
                         className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 ${
                           active
-                            ? 'bg-blue-600 text-white border-blue-600'
-                            : 'bg-slate-50 text-slate-600 border-slate-200'
+                            ? 'bg-[#2563EB] text-white border-[#2563EB]'
+                            : 'bg-[#F4F7FA] text-[#334155] border-[rgba(15,23,42,0.08)]'
                         }`}
                       >
                         <Icon className="w-3.5 h-3.5" />
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-slate-900 truncate">{item.title}</p>
-                        <p className="text-xs text-slate-500 truncate">{item.subtitle}</p>
+                        <p className="text-sm font-medium text-[#0F172A] truncate">{item.title}</p>
+                        <p className="text-xs text-[#64748B] truncate">{item.subtitle}</p>
                       </div>
                     </div>
                     {item.meta && (
-                      <span className="text-xs font-mono tabular-nums font-medium text-slate-600 shrink-0">
+                      <span className="text-xs font-mono tabular-nums font-medium text-[#334155] shrink-0">
                         {item.meta}
                       </span>
                     )}
@@ -482,14 +482,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           )}
         </div>
 
-        <div className="shrink-0 px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-500">
+        <div className="shrink-0 px-4 py-2.5 bg-[#F4F7FA] border-t border-[rgba(15,23,42,0.08)] flex items-center justify-between text-[11px] text-[#64748B]">
           <div className="flex items-center gap-3">
             <span className="inline-flex items-center gap-1">
-              <kbd className="px-1 py-0.5 font-mono bg-white border border-slate-200 rounded">↑↓</kbd>
+              <kbd className="px-1 py-0.5 font-mono bg-white border border-[rgba(15,23,42,0.08)] rounded">↑↓</kbd>
               <span>Navigate</span>
             </span>
             <span className="inline-flex items-center gap-1">
-              <kbd className="px-1 py-0.5 font-mono bg-white border border-slate-200 rounded">↵</kbd>
+              <kbd className="px-1 py-0.5 font-mono bg-white border border-[rgba(15,23,42,0.08)] rounded">↵</kbd>
               <span>Run</span>
             </span>
           </div>

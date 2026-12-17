@@ -40,17 +40,17 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
       <div
-        className="fixed inset-0 bg-slate-900/45"
+        className="fixed inset-0 bg-[#0B1120]/45 backdrop-blur-xs"
         onClick={onClose}
         aria-hidden="true"
       />
-      <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-3xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-4">
+      <div className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-3xl bg-white border border-[rgba(15,23,42,0.08)] rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h3 className="text-base font-semibold text-slate-900 font-display truncate">
+            <h3 className="text-base font-semibold text-[#0F172A] font-display truncate">
               Duplicate Contact Merger
             </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-[#64748B] mt-0.5">
               Pick the primary record to keep. Open deals, tasks, quotes, tags, and notes from duplicates are preserved and moved over.
             </p>
           </div>
@@ -58,15 +58,15 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close duplicate merger"
-            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+            className="studio-press p-1.5 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F7FA] rounded-lg shrink-0 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4 bg-[#F8FAFC]">
           {duplicateGroups.length === 0 ? (
-            <div className="py-10 text-center text-sm text-slate-600">
+            <div className="py-10 text-center text-sm text-[#64748B]">
               No duplicate contacts remaining. Your directory is clean.
             </div>
           ) : (
@@ -75,17 +75,17 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
               return (
                 <div
                   key={group.key}
-                  className="border border-slate-200 rounded-xl p-4 space-y-3"
+                  className="studio-card p-4 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-amber-800">
+                    <span className="text-xs font-semibold text-amber-900">
                       {group.reason} · {group.items.length} records
                     </span>
                     <button
                       type="button"
                       disabled={mergingGroupKey === group.key}
                       onClick={() => handleMergeGroup(group)}
-                      className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      className="studio-press px-3 py-1.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <GitMerge className="w-3.5 h-3.5" />
                       <span>
@@ -100,10 +100,10 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
                       return (
                         <label
                           key={c.id}
-                          className={`p-3 border rounded-lg cursor-pointer transition-colors ${
+                          className={`p-3 border rounded-xl cursor-pointer transition-colors ${
                             isPrimary
-                              ? 'border-blue-600 bg-blue-50/40'
-                              : 'border-slate-200 hover:bg-slate-50'
+                              ? 'border-[#2563EB] bg-[#EFF6FF]'
+                              : 'border-[rgba(15,23,42,0.08)] bg-white hover:bg-[#F4F7FA]'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
@@ -112,6 +112,7 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
                                 type="radio"
                                 name={`primary_${group.key}`}
                                 checked={isPrimary}
+                                className="accent-[#2563EB]"
                                 onChange={() =>
                                   setSelectedPrimaryByGroup((prev) => ({
                                     ...prev,
@@ -119,22 +120,22 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
                                   }))
                                 }
                               />
-                              <span className="text-sm font-semibold text-slate-900 truncate">
+                              <span className="text-sm font-semibold text-[#0F172A] truncate">
                                 {c.firstName} {c.lastName}
                               </span>
                             </div>
-                            <span className="text-xs font-medium text-slate-600">
+                            <span className="text-xs font-medium text-[#64748B]">
                               {isPrimary ? 'Primary' : 'Duplicate'}
                             </span>
                           </div>
-                          <div className="mt-2 space-y-0.5 text-xs text-slate-600 pl-5">
+                          <div className="mt-2 space-y-0.5 text-xs text-[#64748B] pl-5">
                             <p className="truncate">{c.email}</p>
                             <p className="font-mono tabular-nums">{c.phone || 'No phone'}</p>
                             <p className="truncate">
                               {[c.companyName, c.jobTitle].filter(Boolean).join(' · ') ||
                                 'No company'}
                             </p>
-                            <p className="font-mono tabular-nums text-slate-500">
+                            <p className="font-mono tabular-nums text-[#64748B]">
                               Score {c.leadScore} · {c.lifecycleStage}
                             </p>
                           </div>
@@ -148,14 +149,14 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
           )}
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
-          <span className="text-xs text-slate-500 font-mono tabular-nums">
+        <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-between gap-3">
+          <span className="text-xs text-[#64748B] font-mono tabular-nums">
             {duplicateGroups.length} duplicate {duplicateGroups.length === 1 ? 'group' : 'groups'} remaining
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+            className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#0B1120] hover:bg-[#1E293B] rounded-lg cursor-pointer"
           >
             Done
           </button>

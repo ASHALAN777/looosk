@@ -51,15 +51,15 @@ const ModalWrapper: React.FC<ModalWrapperProps> = ({ title, onClose, children })
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-      <div className="fixed inset-0 bg-slate-900/45" onClick={onClose} aria-hidden="true" />
-      <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-4">
-          <h2 className="text-base font-semibold text-slate-900 font-display truncate">{title}</h2>
+      <div className="fixed inset-0 bg-[#0B1120]/45" onClick={onClose} aria-hidden="true" />
+      <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
+          <h2 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em] truncate">{title}</h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 shrink-0 cursor-pointer"
+            className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
           >
             <X className="w-4 h-4" />
           </button>
@@ -85,21 +85,21 @@ const CustomFieldsInputs: React.FC<CustomFieldsInputsProps> = ({
 }) => {
   if (fields.length === 0) return null;
   return (
-    <div className="pt-3 border-t border-slate-100 space-y-3">
-      <p className="text-xs font-semibold text-slate-700">Custom Fields</p>
+    <div className="pt-3 border-t border-[rgba(15,23,42,0.06)] space-y-3">
+      <p className="text-xs font-semibold text-[#334155]">Custom Fields</p>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         {fields.map((field) => {
           const val = values[field.id] || '';
           return (
             <div key={field.id}>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className="block text-xs font-medium text-[#334155] mb-1">
                 {field.label}
               </label>
               {field.type === 'select' ? (
                 <select
                   value={val}
                   onChange={(e) => onChange({ ...values, [field.id]: e.target.value })}
-                  className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm studio-input"
                 >
                   <option value="">Select...</option>
                   {field.options.map((opt) => (
@@ -126,7 +126,7 @@ const CustomFieldsInputs: React.FC<CustomFieldsInputsProps> = ({
                   placeholder={field.type === 'currency' ? getCurrencyPlaceholder(currency) : undefined}
                   value={val}
                   onChange={(e) => onChange({ ...values, [field.id]: e.target.value })}
-                  className={`w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 ${
+                  className={`w-full h-9 px-3 text-sm studio-input ${
                     field.type === 'number' ||
                     field.type === 'currency' ||
                     field.type === 'date' ||
@@ -229,70 +229,70 @@ export const ContactModal: React.FC<ContactModalProps> = ({
         )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">First Name *</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">First Name *</label>
             <input
               type="text"
               required
               maxLength={FIELD_LIMITS.firstName}
               value={firstName}
               onChange={(e) => setFirstName(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Last Name *</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Last Name *</label>
             <input
               type="text"
               required
               maxLength={FIELD_LIMITS.lastName}
               value={lastName}
               onChange={(e) => setLastName(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Email *</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Email *</label>
             <input
               type="email"
               required
               maxLength={FIELD_LIMITS.email}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Phone</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Phone</label>
             <input
               type="text"
               maxLength={FIELD_LIMITS.phone}
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Job Title</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Job Title</label>
             <input
               type="text"
               maxLength={FIELD_LIMITS.jobTitle}
               value={jobTitle}
               onChange={(e) => setJobTitle(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Company</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Company</label>
             <select
               value={companyId}
               onChange={(e) => setCompanyId(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               <option value="">No company linked</option>
               {companies.map((c) => (
@@ -306,11 +306,11 @@ export const ContactModal: React.FC<ContactModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Lifecycle Stage</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Lifecycle Stage</label>
             <select
               value={lifecycleStage}
               onChange={(e) => setLifecycleStage(e.target.value as Contact['lifecycleStage'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {LIFECYCLE_STAGES.map((s) => (
                 <option key={s} value={s}>
@@ -320,11 +320,11 @@ export const ContactModal: React.FC<ContactModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Lead Status</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Lead Status</label>
             <select
               value={leadStatus}
               onChange={(e) => setLeadStatus(e.target.value as Contact['leadStatus'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {LEAD_STATUSES.map((s) => (
                 <option key={s} value={s}>
@@ -334,25 +334,25 @@ export const ContactModal: React.FC<ContactModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Lead Score (0–100)</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Lead Score (0–100)</label>
             <input
               type="number"
               min={0}
               max={100}
               value={leadScore}
               onChange={(e) => setLeadScore(e.target.value)}
-              className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Source</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Source</label>
             <select
               value={source}
               onChange={(e) => setSource(e.target.value as Contact['source'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {LEAD_SOURCES.map((s) => (
                 <option key={s} value={s}>
@@ -362,25 +362,25 @@ export const ContactModal: React.FC<ContactModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Tags (comma separated)</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Tags (comma separated)</label>
             <input
               type="text"
               placeholder="VIP, Q4 Target"
               value={tagsText}
               onChange={(e) => setTagsText(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Notes</label>
+          <label className="block text-xs font-medium text-[#334155] mb-1">Notes</label>
           <textarea
             rows={3}
             maxLength={FIELD_LIMITS.notes}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="w-full p-3 text-sm studio-input"
           />
         </div>
 
@@ -391,18 +391,18 @@ export const ContactModal: React.FC<ContactModalProps> = ({
         />
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             {saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Contact'}
           </button>
@@ -485,46 +485,46 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
         )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Company Name *</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Company Name *</label>
             <input
               type="text"
               required
               maxLength={FIELD_LIMITS.companyName}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Website Domain</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Website Domain</label>
             <input
               type="text"
               placeholder="acme.com"
               maxLength={FIELD_LIMITS.domain}
               value={domain}
               onChange={(e) => setDomain(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Industry</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Industry</label>
             <input
               type="text"
               maxLength={FIELD_LIMITS.industry}
               value={industry}
               onChange={(e) => setIndustry(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Team Size</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Team Size</label>
             <select
               value={size}
               onChange={(e) => setSize(e.target.value as Company['size'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {COMPANY_SIZES.map((s) => (
                 <option key={s} value={s}>
@@ -534,11 +534,11 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Account Type</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Account Type</label>
             <select
               value={accountType}
               onChange={(e) => setAccountType(e.target.value as Company['accountType'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {ACCOUNT_TYPES.map((t) => (
                 <option key={t} value={t}>
@@ -551,7 +551,7 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
+            <label className="block text-xs font-medium text-[#334155] mb-1">
               Annual Revenue ({currency})
             </label>
             <input
@@ -561,50 +561,50 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
               placeholder={getCurrencyPlaceholder(currency)}
               value={annualRevenue}
               onChange={(e) => setAnnualRevenue(e.target.value)}
-              className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">City</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">City</label>
             <input
               type="text"
               maxLength={FIELD_LIMITS.cityCountry}
               value={city}
               onChange={(e) => setCity(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Country</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Country</label>
             <input
               type="text"
               maxLength={FIELD_LIMITS.cityCountry}
               value={country}
               onChange={(e) => setCountry(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Phone</label>
+          <label className="block text-xs font-medium text-[#334155] mb-1">Phone</label>
           <input
             type="text"
             maxLength={FIELD_LIMITS.phone}
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
-            className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="w-full h-9 px-3 text-sm studio-input"
           />
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Account Notes</label>
+          <label className="block text-xs font-medium text-[#334155] mb-1">Account Notes</label>
           <textarea
             rows={3}
             maxLength={FIELD_LIMITS.notes}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="w-full p-3 text-sm studio-input"
           />
         </div>
 
@@ -616,18 +616,18 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
         />
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             {saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Company'}
           </button>
@@ -841,7 +841,7 @@ export const DealModal: React.FC<DealModalProps> = ({
         )}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-slate-700 mb-1">Deal Title *</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Deal Title *</label>
             <input
               type="text"
               required
@@ -849,15 +849,15 @@ export const DealModal: React.FC<DealModalProps> = ({
               maxLength={FIELD_LIMITS.title}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Pipeline</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Pipeline</label>
             <select
               value={pipelineId}
               onChange={(e) => handlePipelineChange(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {pipelines.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -870,11 +870,11 @@ export const DealModal: React.FC<DealModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Company</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Company</label>
             <select
               value={companyId}
               onChange={(e) => setCompanyId(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               <option value="">No company linked</option>
               {companies.map((c) => (
@@ -885,11 +885,11 @@ export const DealModal: React.FC<DealModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Primary Contact</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Primary Contact</label>
             <select
               value={contactId}
               onChange={(e) => setContactId(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               <option value="">No contact linked</option>
               {contacts.map((c) => (
@@ -903,7 +903,7 @@ export const DealModal: React.FC<DealModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Deal Currency</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Deal Currency</label>
             <CurrencySelector
               value={dealCurrency}
               baseCurrency={workspaceBase}
@@ -912,7 +912,7 @@ export const DealModal: React.FC<DealModalProps> = ({
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
+            <label className="block text-xs font-medium text-[#334155] mb-1">
               Deal Value ({dealCurrency})
             </label>
             <input
@@ -922,7 +922,7 @@ export const DealModal: React.FC<DealModalProps> = ({
               placeholder={getCurrencyPlaceholder(dealCurrency)}
               value={value}
               onChange={(e) => setValue(e.target.value)}
-              className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />
           </div>
         </div>
@@ -944,11 +944,11 @@ export const DealModal: React.FC<DealModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Stage</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Stage</label>
             <select
               value={stage}
               onChange={(e) => handleStageChange(e.target.value as DealStage)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {stages.map((s) => (
                 <option key={s.id} value={s.stage}>
@@ -958,25 +958,25 @@ export const DealModal: React.FC<DealModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Probability (%)</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Probability (%)</label>
             <input
               type="number"
               min={0}
               max={100}
               value={probability}
               onChange={(e) => setProbability(e.target.value)}
-              className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Priority</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Priority</label>
             <select
               value={priority}
               onChange={(e) => setPriority(e.target.value as Deal['priority'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {PRIORITIES.map((p) => (
                 <option key={p} value={p}>
@@ -986,21 +986,21 @@ export const DealModal: React.FC<DealModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Expected Close</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Expected Close</label>
             <input
               type="date"
               required
               value={expectedCloseDate}
               onChange={(e) => setExpectedCloseDate(e.target.value)}
-              className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Source</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Source</label>
             <select
               value={source}
               onChange={(e) => setSource(e.target.value as Deal['source'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {LEAD_SOURCES.map((s) => (
                 <option key={s} value={s}>
@@ -1013,26 +1013,26 @@ export const DealModal: React.FC<DealModalProps> = ({
 
         {selectedStageStatus === 'Lost' && (
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Lost Reason</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Lost Reason</label>
             <input
               type="text"
               placeholder="e.g. Budget freeze, Competitor chosen"
               maxLength={FIELD_LIMITS.lostReason}
               value={lostReason}
               onChange={(e) => setLostReason(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             />
           </div>
         )}
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Deal Notes</label>
+          <label className="block text-xs font-medium text-[#334155] mb-1">Deal Notes</label>
           <textarea
             rows={3}
             maxLength={FIELD_LIMITS.notes}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
-            className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="w-full p-3 text-sm studio-input"
           />
         </div>
 
@@ -1044,18 +1044,18 @@ export const DealModal: React.FC<DealModalProps> = ({
         />
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             {saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Deal'}
           </button>
@@ -1145,11 +1145,11 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
         )}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Activity Type</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Activity Type</label>
             <select
               value={type}
               onChange={(e) => setType(e.target.value as ActivityType)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {ACTIVITY_TYPES.map((t) => (
                 <option key={t} value={t}>
@@ -1159,11 +1159,11 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Priority</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Priority</label>
             <select
               value={priority}
               onChange={(e) => setPriority(e.target.value as Activity['priority'])}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               {PRIORITIES.map((p) => (
                 <option key={p} value={p}>
@@ -1173,19 +1173,19 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Due / Activity Date</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Due / Activity Date</label>
             <input
               type="date"
               required
               value={dueDate}
               onChange={(e) => setDueDate(e.target.value)}
-              className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />
           </div>
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Subject *</label>
+          <label className="block text-xs font-medium text-[#334155] mb-1">Subject *</label>
           <input
             type="text"
             required
@@ -1193,17 +1193,17 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
             maxLength={FIELD_LIMITS.subject}
             value={subject}
             onChange={(e) => setSubject(e.target.value)}
-            className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="w-full h-9 px-3 text-sm studio-input"
           />
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Contact</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Contact</label>
             <select
               value={contactId}
               onChange={(e) => setContactId(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               <option value="">None</option>
               {contacts.map((c) => (
@@ -1214,11 +1214,11 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Company</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Company</label>
             <select
               value={companyId}
               onChange={(e) => setCompanyId(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               <option value="">None</option>
               {companies.map((c) => (
@@ -1229,11 +1229,11 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Deal</label>
+            <label className="block text-xs font-medium text-[#334155] mb-1">Deal</label>
             <select
               value={dealId}
               onChange={(e) => setDealId(e.target.value)}
-              className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+              className="w-full h-9 px-3 text-sm studio-input"
             >
               <option value="">None</option>
               {deals.map((d) => (
@@ -1248,54 +1248,54 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
         {type !== 'Note' && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+              <label className="block text-xs font-medium text-[#334155] mb-1">Status</label>
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as 'Open' | 'Completed')}
-                className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white focus:outline-none focus:border-blue-600"
+                className="w-full h-9 px-3 text-sm studio-input"
               >
                 <option value="Open">Open (Scheduled / To-do)</option>
                 <option value="Completed">Completed (Log past activity)</option>
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Outcome</label>
+              <label className="block text-xs font-medium text-[#334155] mb-1">Outcome</label>
               <input
                 type="text"
                 placeholder="e.g. Connected, Left Voicemail"
                 maxLength={FIELD_LIMITS.outcome}
                 value={outcome}
                 onChange={(e) => setOutcome(e.target.value)}
-                className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                className="w-full h-9 px-3 text-sm studio-input"
               />
             </div>
           </div>
         )}
 
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Details / Notes</label>
+          <label className="block text-xs font-medium text-[#334155] mb-1">Details / Notes</label>
           <textarea
             rows={3}
             maxLength={FIELD_LIMITS.activityBody}
             value={body}
             onChange={(e) => setBody(e.target.value)}
-            className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="w-full p-3 text-sm studio-input"
           />
         </div>
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg cursor-pointer"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             {saving ? 'Saving...' : 'Save Activity'}
           </button>

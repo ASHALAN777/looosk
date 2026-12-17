@@ -68,17 +68,17 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+      <div className="studio-card p-3.5 flex flex-col xl:flex-row xl:items-center justify-between gap-3.5">
+        <div className="studio-segmented flex flex-wrap items-center gap-1 self-start">
           {(['Open', 'Overdue', 'Completed', 'All'] as ActivityTab[]).map((t) => (
             <button
               key={t}
               type="button"
               onClick={() => setTab(t)}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`studio-press px-3 py-1.5 text-xs font-medium rounded-[6px] whitespace-nowrap shrink-0 cursor-pointer ${
                 tab === t
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-white text-[#0F172A] ring-1 ring-[rgba(15,23,42,0.08)]'
+                  : 'text-[#64748B] hover:text-[#0F172A]'
               }`}
             >
               {t === 'Open' ? 'Open Queue' : t === 'Completed' ? 'Completed Log' : t}
@@ -86,15 +86,15 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 sm:flex-initial min-w-[180px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search tasks & logs..."
-              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-52"
+              className="studio-input h-9 pl-8 pr-3 text-sm w-full sm:w-52"
             />
           </div>
 
@@ -102,7 +102,7 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
             value={typeFilter}
             onChange={(e) => setTypeFilter(e.target.value as 'All' | ActivityType)}
             aria-label="Filter by activity type"
-            className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="studio-input h-9 px-3 text-sm"
           >
             <option value="All">All Types</option>
             {ACTIVITY_TYPES.map((t) => (
@@ -115,7 +115,7 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
           <button
             type="button"
             onClick={onNewActivity}
-            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-9 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Log Activity</span>
@@ -123,17 +123,17 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
         </div>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+      <div className="studio-card divide-y divide-[rgba(15,23,42,0.06)] overflow-hidden">
         {filtered.length === 0 ? (
           <div className="py-12 text-center">
-            <p className="text-sm font-medium text-slate-900">No activities in this view</p>
-            <p className="text-xs text-slate-500 mt-1">
+            <p className="text-sm font-medium text-[#0F172A]">No activities in this view</p>
+            <p className="text-xs text-[#64748B] mt-1">
               Log a call, meeting note, or follow-up task to track outreach.
             </p>
             <button
               type="button"
               onClick={onNewActivity}
-              className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+              className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
             >
               Log Activity
             </button>
@@ -145,7 +145,7 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
             const isCompleting = completingId === act.id;
 
             return (
-              <div key={act.id} className="p-4 sm:p-5 hover:bg-slate-50/70 transition-colors">
+              <div key={act.id} className="p-4 sm:p-5 hover:bg-[#F4F7FA] transition-colors">
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -278,14 +278,14 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
           })
         )}
         {filtered.length > visibleCount && (
-          <div className="px-4 py-3 bg-slate-50 flex items-center justify-between text-xs text-slate-600">
+          <div className="px-4 py-2.5 bg-[#F4F7FA] flex items-center justify-between text-xs text-[#64748B]">
             <span className="font-mono tabular-nums">
               Showing {visibleActivities.length} of {filtered.length} activities
             </span>
             <button
               type="button"
               onClick={() => setVisibleCount((prev) => prev + 50)}
-              className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium text-slate-700 cursor-pointer"
+              className="studio-press px-3 py-1.5 bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F1F5F9] rounded-md font-medium text-[#334155] cursor-pointer"
             >
               Show 50 more
             </button>

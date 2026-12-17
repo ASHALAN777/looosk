@@ -44,22 +44,22 @@ export const SavedViewsBar: React.FC<SavedViewsBarProps> = ({
   return (
     <div
       data-testid={`saved-views-bar-${entity}`}
-      className="flex flex-wrap items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-xl"
+      className="studio-card flex flex-wrap items-center gap-2 px-3.5 py-2"
     >
-      <div className="flex items-center gap-1.5 text-xs font-medium text-slate-500 mr-1 shrink-0">
-        <Bookmark className="w-3.5 h-3.5 text-slate-400" />
+      <div className="flex items-center gap-1.5 text-xs font-medium text-[#64748B] mr-1 shrink-0">
+        <Bookmark className="w-3.5 h-3.5 text-[#94A3B8]" />
         <span>Views</span>
       </div>
 
       <button
         type="button"
         onClick={() => onSelectView(null)}
-        className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+        className={`px-2.5 py-1 text-xs font-medium rounded-md border studio-press whitespace-nowrap shrink-0 cursor-pointer ${
           activeViewId === null && !hasActiveFilters
-            ? 'bg-slate-900 text-white border-slate-900'
+            ? 'bg-[#0B1120] text-white border-[#0B1120]'
             : activeViewId === null
-              ? 'bg-slate-100 text-slate-900 border-slate-300'
-              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+              ? 'bg-[#F1F5F9] text-[#0F172A] border-[rgba(15,23,42,0.14)]'
+              : 'bg-white text-[#64748B] border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA]'
         }`}
       >
         All

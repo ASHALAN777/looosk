@@ -71,17 +71,17 @@ function getStatusDisplay(status: ClientFeedbackReport['status']): {
     case 'verified_gifted':
       return {
         label: 'Verified & 30-Day Pass Gifted',
-        toneClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+        toneClass: 'text-emerald-700',
       };
     case 'closed':
       return {
         label: 'Closed',
-        toneClass: 'bg-slate-100 text-slate-700 border-slate-200',
+        toneClass: 'text-[#64748B]',
       };
     default:
       return {
         label: 'Under Review',
-        toneClass: 'bg-amber-50 text-amber-800 border-amber-200',
+        toneClass: 'text-amber-700',
       };
   }
 }
@@ -301,14 +301,14 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
   return (
     <div className="max-w-5xl mx-auto space-y-6" data-testid="feedback-view">
       {/* Warm Personalized Greeting */}
-      <div className="bg-white border border-slate-200/90 rounded-xl p-6 shadow-xs">
+      <div className="studio-card p-6">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-2">
-            <div className="inline-flex items-center gap-2 text-xs font-semibold text-blue-700">
+            <div className="inline-flex items-center gap-2 text-xs font-semibold text-[#1D4ED8]">
               <MessageSquarePlus className="w-4 h-4" />
               <span>Bug Reports &amp; Feedback</span>
             </div>
-            <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight leading-snug">
+            <h1 className="text-lg sm:text-xl font-bold text-[#0F172A] font-display tracking-[-0.02em] leading-snug">
               Hey {greetingName}, if you find any bug, UI error, or glitch anywhere in Veylo CRM,
               please tell us where it happened and attach a screenshot if possible—it goes straight
               to our team.
@@ -319,7 +319,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
               type="button"
               onClick={() => void loadReports()}
               disabled={loadingReports}
-              className="h-9 px-3 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="studio-press h-9 px-3 text-xs font-medium text-[#475569] bg-[#F4F7FA] hover:bg-slate-200/70 border border-[rgba(15,23,42,0.08)] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingReports ? 'animate-spin' : ''}`} />
               <span>Refresh Status</span>
@@ -347,7 +347,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
       {giftedReports.length > 0 && (
         <div
           data-testid="feedback-bounty-banner"
-          className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-xs"
+          className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
         >
           <div className="flex items-start gap-3">
             <span className="w-9 h-9 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
@@ -368,7 +368,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
             <button
               type="button"
               onClick={onNavigateBilling}
-              className="h-9 px-3.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              className="studio-press h-9 px-3.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
             >
               View Pass History
             </button>
@@ -380,9 +380,9 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
         {/* Submit Report Form */}
         <form
           onSubmit={handleSubmit}
-          className="lg:col-span-6 bg-white border border-slate-200/90 rounded-xl p-5 sm:p-6 shadow-xs space-y-4"
+          className="lg:col-span-6 studio-card p-5 sm:p-6 space-y-4"
         >
-          <h2 className="text-sm font-semibold text-slate-900">Submit a Bug Report</h2>
+          <h2 className="text-sm font-semibold text-[#0F172A] font-display">Submit a Bug Report</h2>
 
           {submitNotice && (
             <div
@@ -412,7 +412,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
               id="feedback-module"
               value={selectedModule}
               onChange={(e) => setSelectedModule(e.target.value)}
-              className="w-full h-9.5 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+              className="studio-input w-full h-9.5 px-3 text-xs"
             >
               {FEEDBACK_MODULE_OPTIONS.map((mod) => (
                 <option key={mod} value={mod}>
@@ -426,11 +426,11 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
             <div className="flex items-center justify-between mb-1.5">
               <label
                 htmlFor="feedback-description"
-                className="block text-xs font-medium text-slate-700"
+                className="block text-xs font-medium text-[#475569]"
               >
                 What happened? (Steps or error details)
               </label>
-              <span className="text-[11px] font-mono tabular-nums text-slate-400">
+              <span className="text-[11px] font-mono tabular-nums text-[#94A3B8]">
                 {description.trim().length}/4000
               </span>
             </div>
@@ -443,7 +443,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Describe what you clicked, what you expected to see, and what went wrong..."
-              className="w-full p-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 resize-y"
+              className="studio-input w-full p-3 text-xs resize-y"
             />
           </div>
 
@@ -511,7 +511,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
             type="submit"
             disabled={submitting}
             data-testid="submit-feedback-btn"
-            className="w-full h-10 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+            className="studio-press w-full h-10 px-4 text-xs font-semibold text-white bg-[#0B1120] hover:bg-[#1E293B] disabled:opacity-60 rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
           >
             <Send className="w-3.5 h-3.5" />
             <span>
@@ -525,15 +525,15 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
         </form>
 
         {/* Submitted Reports Status List */}
-        <div className="lg:col-span-6 bg-white border border-slate-200/90 rounded-xl shadow-xs overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+        <div className="lg:col-span-6 studio-card overflow-hidden">
+          <div className="px-5 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900">Your Submitted Reports</h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <h2 className="text-sm font-semibold text-[#0F172A] font-display">Your Submitted Reports</h2>
+              <p className="text-xs text-[#64748B] mt-0.5">
                 Track admin reviews, thank-you replies, and 30-Day Pass awards.
               </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-slate-500">
+            <span className="text-xs font-mono tabular-nums text-[#64748B]">
               {reports.length} total
             </span>
           </div>
@@ -546,48 +546,48 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
 
           {isDemoMode || !user ? (
             <div className="p-8 text-center space-y-2">
-              <p className="text-sm font-medium text-slate-900">Sign in to track bug reports</p>
-              <p className="text-xs text-slate-500">
+              <p className="text-sm font-medium text-[#0F172A]">Sign in to track bug reports</p>
+              <p className="text-xs text-[#64748B]">
                 Your submitted bug reports and 30-Day Pass rewards appear here once signed in.
               </p>
             </div>
           ) : reports.length === 0 ? (
             <div className="p-8 text-center space-y-1.5">
-              <MessageSquarePlus className="w-6 h-6 text-slate-400 mx-auto" />
-              <p className="text-sm font-medium text-slate-900">
+              <MessageSquarePlus className="w-6 h-6 text-[#94A3B8] mx-auto" />
+              <p className="text-sm font-medium text-[#0F172A]">
                 {loadingReports ? 'Loading your reports...' : 'No bug reports submitted yet'}
               </p>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-[#64748B]">
                 Spot an issue anywhere in Veylo CRM? Use the form to report it directly to us.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 max-h-[600px] overflow-y-auto">
+            <div className="divide-y divide-[rgba(15,23,42,0.06)] max-h-[600px] overflow-y-auto">
               {reports.map((rep) => {
                 const statusMeta = getStatusDisplay(rep.status);
                 return (
                   <div key={rep.id} className="p-4 sm:p-5 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-slate-900">{rep.module}</span>
+                      <span className="text-xs font-semibold text-[#0F172A]">{rep.module}</span>
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium ${statusMeta.toneClass}`}
+                        className={`text-xs font-semibold ${statusMeta.toneClass}`}
                       >
                         {statusMeta.label}
                       </span>
                     </div>
 
-                    <p className="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed">
+                    <p className="text-xs text-[#475569] whitespace-pre-wrap leading-relaxed">
                       {rep.description}
                     </p>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono tabular-nums">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B] font-mono tabular-nums">
                       <span>Submitted {new Date(rep.createdAt).toLocaleString()}</span>
                       {rep.hasScreenshot && rep.screenshotUrl && (
                         <button
                           type="button"
                           disabled={loadingPreview}
                           onClick={() => void handleOpenSavedScreenshot(rep)}
-                          className="font-sans font-semibold text-blue-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                          className="font-sans font-semibold text-[#1D4ED8] hover:underline inline-flex items-center gap-1 cursor-pointer"
                         >
                           <ImageIcon className="w-3 h-3" />
                           <span>View Screenshot</span>
@@ -596,9 +596,9 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
                     </div>
 
                     {rep.adminReply && (
-                      <div className="mt-2 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
-                        <p className="font-semibold text-slate-900">Veylo Admin Reply</p>
-                        <p className="text-slate-700 whitespace-pre-wrap">{rep.adminReply}</p>
+                      <div className="mt-2 p-3 studio-card-subtle text-xs space-y-1">
+                        <p className="font-semibold text-[#0F172A]">Veylo Admin Reply</p>
+                        <p className="text-[#475569] whitespace-pre-wrap">{rep.adminReply}</p>
                       </div>
                     )}
                   </div>
@@ -614,19 +614,19 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-[#0B1120]/75 flex items-center justify-center p-4"
           onClick={() => setPreviewUrl(null)}
         >
           <div
-            className="bg-white rounded-xl border border-slate-200 max-w-3xl w-full p-3 space-y-2 shadow-xl"
+            className="studio-modal studio-animate-in max-w-3xl w-full p-3.5 space-y-2.5"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold text-slate-800">Attached Screenshot</span>
+              <span className="text-xs font-semibold text-[#0F172A]">Attached Screenshot</span>
               <button
                 type="button"
                 onClick={() => setPreviewUrl(null)}
-                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
+                className="p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -634,7 +634,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
             <img
               src={previewUrl}
               alt="Submitted bug report screenshot"
-              className="w-full max-h-[75vh] object-contain rounded-lg bg-slate-50"
+              className="w-full max-h-[75vh] object-contain rounded-lg bg-[#F4F7FA]"
             />
           </div>
         </div>

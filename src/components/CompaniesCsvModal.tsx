@@ -208,20 +208,20 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
       <div
-        className="fixed inset-0 bg-slate-900/45"
+        className="fixed inset-0 bg-[#0B1120]/45 backdrop-blur-xs"
         onClick={handleClose}
         aria-hidden="true"
       />
       <form
         onSubmit={handleImportSubmit}
-        className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-4xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-4xl bg-white border border-[rgba(15,23,42,0.08)] rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-4">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h3 className="text-base font-semibold text-slate-900 font-display truncate">
+            <h3 className="text-base font-semibold text-[#0F172A] font-display truncate">
               Company CSV Schema Validator &amp; Importer
             </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-[#64748B] mt-0.5">
               Validates headers and custom fields against DEFAULT_CUSTOM_FIELDS ({schemaCustomFields.length} company custom{' '}
               {schemaCustomFields.length === 1 ? 'field' : 'fields'}) before syncing.
             </p>
@@ -230,15 +230,15 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
             type="button"
             onClick={handleClose}
             aria-label="Close company CSV importer"
-            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+            className="studio-press p-1.5 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F7FA] rounded-lg shrink-0 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5 bg-[#F8FAFC]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="h-8 px-3 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
+            <label className="studio-press h-8 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
               <Upload className="w-3.5 h-3.5" />
               <span>Upload .CSV File</span>
               <input
@@ -251,7 +251,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
             <button
               type="button"
               onClick={() => setCsvText(SAMPLE_COMPANY_CSV)}
-              className="text-xs font-medium text-blue-600 hover:underline cursor-pointer"
+              className="studio-press text-xs font-medium text-[#2563EB] hover:underline cursor-pointer"
             >
               Reset to sample Company CSV
             </button>
@@ -263,22 +263,22 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
             onChange={(e) => setCsvText(e.target.value)}
             data-testid="company-csv-textarea"
             placeholder="Paste Company CSV text here..."
-            className="w-full p-3 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+            className="studio-input w-full p-3 text-xs font-mono text-[#0F172A]"
           />
 
           <div
             data-testid="company-csv-validation-banner"
-            className={`p-3.5 rounded-lg border text-xs ${
+            className={`p-3.5 rounded-xl border text-xs ${
               csvValidation.isValid
-                ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
-                : 'bg-red-50 border-red-200 text-red-900'
+                ? 'bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]'
+                : 'bg-[#FEF2F2] border-[#FCA5A5]/40 text-[#DC2626]'
             }`}
           >
             <div className="flex items-start gap-2.5">
               {csvValidation.isValid ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <CheckCircle2 className="w-4 h-4 text-[#059669] shrink-0 mt-0.5" />
               ) : (
-                <ShieldAlert className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                <ShieldAlert className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" />
               )}
               <div className="space-y-1 min-w-0">
                 <p className="font-semibold">
@@ -289,7 +289,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
                       } must be resolved:`}
                 </p>
                 {!csvValidation.isValid && (
-                  <ul className="list-disc pl-4 space-y-0.5 text-red-800">
+                  <ul className="list-disc pl-4 space-y-0.5 text-[#DC2626]">
                     {csvValidation.issues.slice(0, 5).map((issue, idx) => (
                       <li key={idx}>{issue.message}</li>
                     ))}
@@ -301,7 +301,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
 
           {parsedCsv.headers.length > 0 && (
             <div className="space-y-2">
-              <span className="text-xs font-semibold text-slate-700 block">
+              <span className="text-xs font-semibold text-[#0F172A] block">
                 Header Mapping ({parsedCsv.headers.length} columns)
               </span>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -311,18 +311,18 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
                   return (
                     <div
                       key={`${header}_${idx}`}
-                      className={`p-2.5 border rounded-lg space-y-1 ${
+                      className={`p-2.5 border rounded-xl space-y-1 ${
                         isUnmapped
-                          ? 'border-red-300 bg-red-50/60'
-                          : 'border-slate-200 bg-slate-50'
+                          ? 'border-[#FCA5A5]/60 bg-[#FEF2F2]'
+                          : 'border-[rgba(15,23,42,0.08)] bg-white'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-600 truncate">
-                          CSV: <span className="text-slate-900">{header}</span>
+                        <span className="text-xs font-medium text-[#64748B] truncate">
+                          CSV: <span className="text-[#0F172A]">{header}</span>
                         </span>
                         {isUnmapped && (
-                          <span className="text-[11px] font-semibold text-red-700 shrink-0">
+                          <span className="text-[11px] font-semibold text-[#DC2626] shrink-0">
                             Unmapped
                           </span>
                         )}
@@ -335,8 +335,8 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
                           next[idx] = e.target.value as CsvColumnMapping;
                           setColumnMappings(next);
                         }}
-                        className={`w-full h-8 px-2 text-xs bg-white border rounded-md ${
-                          isUnmapped ? 'border-red-300 text-red-900' : 'border-slate-200'
+                        className={`studio-input w-full h-8 px-2 text-xs text-[#0F172A] ${
+                          isUnmapped ? 'border-[#FCA5A5] text-[#DC2626]' : ''
                         }`}
                       >
                         {mappingOptions.map((opt) => (
@@ -352,22 +352,22 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-5 text-xs text-slate-700">
+          <div className="flex flex-wrap items-center gap-5 text-xs text-[#334155]">
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
                 checked={skipExistingDuplicates}
                 onChange={(e) => setSkipExistingDuplicates(e.target.checked)}
-                className="rounded border-slate-300"
+                className="rounded border-[rgba(15,23,42,0.15)] accent-[#2563EB]"
               />
               <span>Skip rows matching existing Company Name or Domain</span>
             </label>
           </div>
 
           {mappedPreviewRows.length > 0 && (
-            <div className="border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs text-slate-600">
-                <span className="font-medium text-slate-800">
+            <div className="border border-[rgba(15,23,42,0.08)] rounded-xl overflow-hidden bg-white">
+              <div className="px-3.5 py-2.5 bg-[#F4F7FA] border-b border-[rgba(15,23,42,0.08)] flex items-center justify-between text-xs text-[#64748B]">
+                <span className="font-medium text-[#0F172A]">
                   Preview (showing {Math.min(5, mappedPreviewRows.length)} of{' '}
                   {mappedPreviewRows.length} rows)
                 </span>
@@ -378,35 +378,35 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 px-3">Company</th>
-                      <th className="py-2 px-3">Industry &amp; Size</th>
-                      <th className="py-2 px-3 text-right">Annual Revenue</th>
-                      <th className="py-2 px-3">Type</th>
-                      <th className="py-2 px-3">Status</th>
+                    <tr className="border-b border-[rgba(15,23,42,0.06)] text-[#64748B]">
+                      <th className="py-2.5 px-3.5 font-medium">Company</th>
+                      <th className="py-2.5 px-3.5 font-medium">Industry &amp; Size</th>
+                      <th className="py-2.5 px-3.5 text-right font-medium">Annual Revenue</th>
+                      <th className="py-2.5 px-3.5 font-medium">Type</th>
+                      <th className="py-2.5 px-3.5 font-medium">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y divide-[rgba(15,23,42,0.04)]">
                     {mappedPreviewRows.slice(0, 5).map((r, i) => (
-                      <tr key={i}>
-                        <td className="py-2 px-3 font-medium text-slate-900">
+                      <tr key={i} className="hover:bg-[#F8FAFC]">
+                        <td className="py-2.5 px-3.5 font-medium text-[#0F172A]">
                           {r.name}
                           {r.domain ? ` · ${r.domain}` : ''}
                         </td>
-                        <td className="py-2 px-3 text-slate-600">
+                        <td className="py-2.5 px-3.5 text-[#64748B]">
                           {r.industry} · {r.size}
                         </td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700">
+                        <td className="py-2.5 px-3.5 text-right font-mono tabular-nums text-[#0F172A]">
                           {formatCurrency(r.annualRevenue, currency)}
                         </td>
-                        <td className="py-2 px-3 text-slate-700">{r.accountType}</td>
-                        <td className="py-2 px-3">
+                        <td className="py-2.5 px-3.5 text-[#334155]">{r.accountType}</td>
+                        <td className="py-2.5 px-3.5">
                           {r.rowErrors.length > 0 ? (
-                            <span className="text-red-700 font-medium">{r.rowErrors[0]}</span>
+                            <span className="text-[#DC2626] font-medium">· {r.rowErrors[0]}</span>
                           ) : r.isDuplicate ? (
-                            <span className="text-amber-700 font-medium">Duplicate</span>
+                            <span className="text-amber-700 font-medium">· Duplicate</span>
                           ) : (
-                            <span className="text-emerald-700 font-medium">Valid</span>
+                            <span className="text-[#059669] font-medium">· Valid</span>
                           )}
                         </td>
                       </tr>
@@ -418,15 +418,15 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
           )}
 
           {importStatus && (
-            <p className="text-xs font-medium text-blue-700">{importStatus}</p>
+            <p className="text-xs font-medium text-[#2563EB]">{importStatus}</p>
           )}
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex justify-end gap-2.5">
           <button
             type="button"
             onClick={handleClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+            className="studio-press h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg cursor-pointer"
           >
             Cancel
           </button>
@@ -434,7 +434,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
             type="submit"
             data-testid="company-csv-sync-button"
             disabled={importing || !csvValidation.isValid || candidateCount === 0}
-            className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg cursor-pointer"
+            className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 disabled:cursor-not-allowed rounded-lg cursor-pointer"
           >
             {importing
               ? 'Syncing Companies...'

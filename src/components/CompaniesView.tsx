@@ -216,8 +216,8 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+      <div className="studio-card p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
+        <div className="studio-segmented flex flex-wrap items-center gap-1 self-start">
           {(['All', ...ACCOUNT_TYPES] as const).map((t) => (
             <button
               key={t}
@@ -226,10 +226,10 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                 setTypeFilter(t);
                 setActiveViewId(null);
               }}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`studio-press px-3 py-1.5 text-xs font-medium rounded-[6px] whitespace-nowrap shrink-0 cursor-pointer ${
                 typeFilter === t
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  ? 'bg-white text-[#0F172A] ring-1 ring-[rgba(15,23,42,0.08)]'
+                  : 'text-[#64748B] hover:text-[#0F172A]'
               }`}
             >
               {t === 'All' ? 'All Accounts' : t}
@@ -237,15 +237,15 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative flex-1 sm:flex-initial min-w-[180px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search companies..."
-              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-52"
+              className="studio-input h-9 pl-8 pr-3 text-sm w-full sm:w-52"
             />
           </div>
 
@@ -254,9 +254,9 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
               type="button"
               onClick={() => setImportOpen(true)}
               data-testid="companies-open-csv-import"
-              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="studio-press h-9 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Upload className="w-3.5 h-3.5" />
+              <Upload className="w-3.5 h-3.5 text-[#64748B]" />
               <span>Smart Import CSV</span>
             </button>
           )}
@@ -264,16 +264,16 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
           <button
             type="button"
             onClick={handleExport}
-            className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-9 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Download className="w-3.5 h-3.5" />
+            <Download className="w-3.5 h-3.5 text-[#64748B]" />
             <span>Export CSV</span>
           </button>
 
           <button
             type="button"
             onClick={onNewCompany}
-            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-9 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Add Company</span>
@@ -328,7 +328,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
       {actions && selectedIds.size > 0 && (
         <div
           data-testid="companies-bulk-action-bar"
-          className="bg-blue-50/90 border border-blue-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+          className="bg-[#EFF6FF] border border-[#BFDBFE] rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex items-center gap-3">
             <span className="text-xs font-semibold text-blue-900 font-mono tabular-nums">
@@ -337,7 +337,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
             <button
               type="button"
               onClick={() => setSelectedIds(new Set())}
-              className="text-xs text-blue-700 hover:underline cursor-pointer"
+              className="text-xs text-[#2563EB] hover:underline cursor-pointer"
             >
               Clear
             </button>
@@ -371,7 +371,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+                className="studio-press h-8 px-2.5 text-xs font-medium text-[#0F172A] bg-white border border-blue-200 hover:bg-[#F4F7FA] rounded-md cursor-pointer disabled:opacity-50"
               >
                 Apply Type
               </button>
@@ -407,7 +407,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+                className="studio-press h-8 px-2.5 text-xs font-medium text-[#0F172A] bg-white border border-blue-200 hover:bg-[#F4F7FA] rounded-md cursor-pointer disabled:opacity-50"
               >
                 Assign
               </button>
@@ -417,7 +417,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
               type="button"
               disabled={bulkBusy}
               onClick={() => setConfirmBulkTrashOpen(true)}
-              className="h-8 px-3 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              className="studio-press h-8 px-3 text-xs font-medium text-white bg-[#DC2626] hover:bg-red-700 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Move to Trash</span>
@@ -426,16 +426,16 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
         </div>
       )}
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="studio-card overflow-hidden">
         <VirtualizedTable
           items={enriched}
           getRowKey={(c) => c.id}
-          estimateSize={60}
+          estimateSize={56}
           colSpan={actions ? 8 : 7}
           resetScrollKey={`${typeFilter}:${debouncedQuery}`}
           dataTestId="companies-virtualized-table"
           header={
-            <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+            <tr className="bg-[#F4F7FA] border-b border-[rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
               {actions && (
                 <th className="py-2.5 px-3 w-10">
                   <input
@@ -464,14 +464,14 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
           }
           emptyState={
             <>
-              <p className="text-sm font-medium text-slate-900">No companies found</p>
-              <p className="text-xs text-slate-500 mt-1">
+              <p className="text-sm font-medium text-[#0F172A]">No companies found</p>
+              <p className="text-xs text-[#64748B] mt-1">
                 Create an account record or import a CSV to group contacts and deals.
               </p>
               <button
                 type="button"
                 onClick={onNewCompany}
-                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
               >
                 Add Company
               </button>
@@ -480,12 +480,12 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
           renderRow={(c) => (
             <tr
               onClick={() => onSelectRecord({ kind: 'company', id: c.id })}
-              className={`h-[60px] hover:bg-slate-50 cursor-pointer ${
+              className={`h-[56px] hover:bg-[#F4F7FA] transition-colors cursor-pointer ${
                 selectedIds.has(c.id) ? 'bg-blue-50/40' : ''
               }`}
             >
               {actions && (
-                <td className="py-2.5 px-3 w-10" onClick={(e) => e.stopPropagation()}>
+                <td className="py-2 px-3 w-10" onClick={(e) => e.stopPropagation()}>
                   <input
                     type="checkbox"
                     checked={selectedIds.has(c.id)}
@@ -502,9 +502,9 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                   />
                 </td>
               )}
-              <td className="py-2.5 px-4">
-                <p className="font-medium text-slate-900">{c.name}</p>
-                <p className="text-xs text-slate-500">{c.domain || 'No domain'}</p>
+              <td className="py-2 px-4">
+                <p className="font-medium text-[#0F172A]">{c.name}</p>
+                <p className="text-xs text-[#64748B]">{c.domain || 'No domain'}</p>
               </td>
               <td className="py-2.5 px-4 text-slate-600" onClick={(e) => e.stopPropagation()}>
                 {actions && editingCell?.id === c.id && editingCell.field === 'industry' ? (
@@ -619,7 +619,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
         />
 
         {(enriched.length > 0 || companies.length >= pageLimit) && (
-          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <div className="px-4 py-2.5 bg-[#F4F7FA] border-t border-[rgba(15,23,42,0.08)] flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B]">
             <span className="font-mono tabular-nums">
               {enriched.length} {enriched.length === 1 ? 'company' : 'companies'} (virtualized viewport)
             </span>
@@ -627,7 +627,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
               <button
                 type="button"
                 onClick={() => actions.loadMoreCollection('companies')}
-                className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium text-blue-700 cursor-pointer"
+                className="studio-press px-3 py-1.5 bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F1F5F9] rounded-md font-medium text-[#2563EB] cursor-pointer"
               >
                 Load next 200 from cloud
               </button>
@@ -652,27 +652,27 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
       {actions && confirmBulkTrashOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-[#0B1120]/45"
             onClick={() => setConfirmBulkTrashOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+          <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
+            <div className="shrink-0 px-5 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0" />
+              <h3 className="text-sm font-semibold text-[#0F172A] font-display">
                 Move <span className="font-mono tabular-nums">{selectedIds.size}</span>{' '}
                 {selectedIds.size === 1 ? 'Company' : 'Companies'} to Trash?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-[#64748B]">
               Selected companies will be moved to the 30-day Recycle Bin in Settings, where they can
               be restored at any time before auto-purge.
             </div>
-            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="shrink-0 px-5 py-3 bg-[#F4F7FA] border-t border-[rgba(15,23,42,0.08)] flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmBulkTrashOpen(false)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+                className="studio-press h-8 px-3 text-xs font-medium text-[#334155] hover:text-[#0F172A] border border-[rgba(15,23,42,0.12)] rounded-lg bg-white cursor-pointer"
               >
                 Cancel
               </button>
@@ -689,7 +689,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-3.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 rounded-lg cursor-pointer"
+                className="studio-press h-8 px-3.5 text-xs font-medium text-white bg-[#DC2626] hover:bg-red-700 disabled:opacity-40 rounded-lg cursor-pointer"
               >
                 Move to Trash
               </button>

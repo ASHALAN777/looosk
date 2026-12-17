@@ -211,16 +211,16 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
         </div>
       )}
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="studio-card overflow-hidden">
         <VirtualizedTable
           items={deals}
           getRowKey={(deal) => deal.id}
-          estimateSize={48}
+          estimateSize={44}
           colSpan={interfaceMode === 'complete' ? 9 : 6}
           resetScrollKey={resetScrollKey}
           dataTestId="deals-virtualized-table"
           header={
-            <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+            <tr className="bg-[#F4F7FA] border-b border-[rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
               <th className="py-2.5 px-3 w-10">
                 <input
                   type="checkbox"
@@ -260,7 +260,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
             return (
               <tr
                 onClick={() => onSelectRecord({ kind: 'deal', id: deal.id })}
-                className={`h-12 hover:bg-slate-50 cursor-pointer ${
+                className={`h-11 hover:bg-[#F4F7FA] transition-colors cursor-pointer ${
                   selectedIds.has(deal.id) ? 'bg-blue-50/40' : ''
                 }`}
               >
@@ -431,7 +431,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
           }}
         />
         {deals.length > 0 && (
-          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500 font-mono tabular-nums">
+          <div className="px-4 py-2.5 bg-[#F4F7FA] border-t border-[rgba(15,23,42,0.08)] flex items-center justify-between text-xs text-[#64748B] font-mono tabular-nums">
             <span>{deals.length} deals in table (virtualized)</span>
             <span>Sticky header viewport</span>
           </div>
@@ -441,23 +441,23 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
       {confirmBulkTrashOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-[#0B1120]/45"
             onClick={() => setConfirmBulkTrashOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+          <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
+            <div className="shrink-0 px-5 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0" />
+              <h3 className="text-sm font-semibold text-[#0F172A] font-display">
                 Move <span className="font-mono tabular-nums">{selectedIds.size}</span>{' '}
                 {selectedIds.size === 1 ? 'Deal' : 'Deals'} to Trash?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-[#64748B]">
               Selected deals will be moved to the 30-day Recycle Bin in Settings, where they can be
               restored at any time before auto-purge.
             </div>
-            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="shrink-0 px-5 py-3 bg-[#F4F7FA] border-t border-[rgba(15,23,42,0.08)] flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmBulkTrashOpen(false)}
