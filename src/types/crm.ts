@@ -285,6 +285,9 @@ export type SyncStatus =
   | 'saved'
   | 'offline-queued'
   | 'needs-reconnect'
+  | 'conflict'
+  | 'read-only'
+  | 'quota-exceeded'
   | 'error';
 
 export type WorkspacePlanId =
@@ -358,6 +361,12 @@ export type NavSection =
   | 'scheduler'
   | 'files'
   | 'reports'
+  | 'team-overview'
+  | 'team-members'
+  | 'team-roles'
+  | 'team-collaboration'
+  | 'team-performance'
+  | 'team-settings'
   | 'billing'
   | 'feedback'
   | 'settings';
@@ -946,8 +955,58 @@ export interface AuditLogEntry {
   createdAt: Date;
 }
 
+export interface TeamSettingsDoc {
+  roundRobinEnabled: boolean;
+  requireSharePreviewBeforeAccept: boolean;
+  notifyOnInvite: boolean;
+  notifyOnShare: boolean;
+  notifyOnTransfer: boolean;
+  attributionRule: 'Closed-Won Deal Value';
+  updatedAt: string;
+}
+
+export interface TeamNotificationItem {
+  id: string;
+  kind: 'invite' | 'share' | 'assignment' | 'transfer' | 'role' | 'system';
+  title: string;
+  message: string;
+  read: boolean;
+  createdAt: string;
+  entityId?: string;
+}
+
+export interface TeamActivityItem {
+  id: string;
+  actorUid: string;
+  actorName: string;
+  actorEmail: string;
+  action: string;
+  summary: string;
+  entityType?: string;
+  entityId?: string;
+  createdAt: string;
+}
+
+export interface PendingLegacyMigrationState {
+  detected: boolean;
+  legacyFileName: string;
+  sourcePath: string;
+  recordCounts: {
+    companies: number;
+    contacts: number;
+    deals: number;
+    activities: number;
+    quotes: number;
+    campaigns: number;
+  };
+  workspaceIdMatch: boolean;
+  status: 'prompt' | 'migrating' | 'completed' | 'dismissed';
+  checkpointCollection?: string;
+  error?: string;
+}
+
 export interface WorkspaceBackupSnapshot {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   exportedAt: string;
   workspace: {
     id?: string;
@@ -980,6 +1039,11 @@ export interface WorkspaceBackupSnapshot {
   automations: Array<Omit<AutomationRule, 'ownerId' | 'createdAt' | 'updatedAt'>>;
   bookingLinks: Array<Omit<BookingLink, 'ownerId' | 'createdAt' | 'updatedAt'>>;
   teamMembers: Array<Omit<TeamMember, 'ownerId' | 'createdAt' | 'updatedAt'>>;
+  outboundWebhooks?: Array<Omit<OutboundWebhookConfig, 'ownerId' | 'createdAt' | 'updatedAt'>>;
+  auditLogs?: AuditLogEntry[];
+  teamSettings?: TeamSettingsDoc;
+  teamNotifications?: TeamNotificationItem[];
+  teamActivity?: TeamActivityItem[];
 }
 
 export type SyncQueueOpStatus = 'pending' | 'syncing' | 'failed';
@@ -996,6 +1060,7 @@ export interface SyncQueueOperation {
     | 'quote'
     | 'automation'
     | 'bookingLink'
+    | 'teamMember'
     | 'auditLog'
     | 'workspace'
     | 'trash'
@@ -1026,5 +1091,181 @@ export interface StorageQuotaStatus {
   message?: string;
   occurredAt?: string;
 }
+
+export type CustomRolePermissionKey =
+  | 'view_team_overview'
+  | 'manage_leads'
+  | 'manage_deals'
+  | 'share_records'
+  | 'assign_leads'
+  | 'transfer_records'
+  | 'view_team_performance'
+  | 'view_team_activity'
+  | 'export_reports';
+
+export const ALLOWED_CUSTOM_ROLE_PERMISSIONS: readonly CustomRolePermissionKey[] = [
+  'view_team_overview',
+  'manage_leads',
+  'manage_deals',
+  'share_records',
+  'assign_leads',
+  'transfer_records',
+  'view_team_performance',
+  'view_team_activity',
+  'export_reports',
+] as const;
+
+export const FORBIDDEN_CUSTOM_ROLE_PERMISSIONS: readonly string[] = [
+  'master_admin',
+  'admin_staff',
+  'company_admin',
+  'delete_workspace',
+  'manage_billing',
+  'transfer_workspace_ownership',
+  'manage_system_roles',
+  'cross_company_access',
+  'view_private_rep_workspaces',
+] as const;
+
+export interface CompanyCustomRole {
+  id: string;
+  companyId: string;
+  name: string;
+  description: string;
+  permissions: CustomRolePermissionKey[];
+  createdByUid: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamMemberDirectoryEntry {
+  uid: string;
+  email: string;
+  displayName: string;
+  workspaceId: string;
+  companyId: string;
+  systemRole: 'company_admin' | 'company_staff';
+  customRoleId?: string | null;
+  customRoleName?: string | null;
+  status: 'active' | 'suspended' | 'revoked';
+  joinedAt: string;
+  updatedAt: string;
+}
+
+export interface TeamInviteEntry {
+  id: string;
+  code: string;
+  email: string;
+  workspaceId: string;
+  companyId: string;
+  systemRole: 'company_staff';
+  customRoleId?: string | null;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+  invitedByUid: string;
+  invitedByEmail: string;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ShareStatus = 'pending' | 'accepted' | 'rejected' | 'revoked' | 'expired';
+
+export interface ScopedShareCoordination {
+  id: string;
+  workspaceId: string;
+  companyId: string;
+  entityType: 'contact' | 'deal' | 'company';
+  entityId: string;
+  entityLabel: string;
+  senderUid: string;
+  senderEmail: string;
+  recipientUid: string;
+  recipientEmail: string;
+  scope: 'single' | 'selected' | 'all';
+  shareFields: string[];
+  previewSummary: string;
+  payloadSha256: string;
+  status: ShareStatus;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LeadAssignmentRecord {
+  id: string;
+  workspaceId: string;
+  companyId: string;
+  leadId: string;
+  leadName: string;
+  leadEmail: string;
+  source: string;
+  mode: 'manual' | 'manager_selected' | 'round_robin';
+  assignedToUid: string | null;
+  assignedToEmail: string | null;
+  assignedByUid: string;
+  status: 'unassigned' | 'assigned' | 'acknowledged';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type OwnershipTransferStatus =
+  | 'initiated'
+  | 'staged'
+  | 'awaiting_destination_ack'
+  | 'destination_verified'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+export interface OwnershipTransferCoordination {
+  id: string;
+  workspaceId: string;
+  companyId: string;
+  entityType: 'contact' | 'deal' | 'company';
+  entityId: string;
+  entityLabel: string;
+  originalOwnerUid: string;
+  previousOwnerUid: string;
+  newOwnerUid: string;
+  newOwnerEmail: string;
+  initiatedByUid: string;
+  status: OwnershipTransferStatus;
+  stagedSha256: string;
+  destinationVerifiedSha256?: string | null;
+  failureReason?: string | null;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberRevenueAttestation {
+  uid: string;
+  displayName: string;
+  email: string;
+  workspaceId: string;
+  attributionRule: 'Closed-Won Deal Value';
+  closedWonValue: number;
+  closedWonCount: number;
+  openPipelineValue: number;
+  openDealsCount: number;
+  contactsCount: number;
+  activitiesCompletedCount: number;
+  updatedAt: string;
+}
+
+export interface AuthoritativeSeatBreakdown {
+  purchasedSeats: number;
+  baseSeats: number;
+  extraSeats: number;
+  totalAllowedStaff: number;
+  activeMembersCount: number;
+  reservedPendingInvitesCount: number;
+  suspendedMembersCount: number;
+  availableSeats: number;
+  excessSeatsCount: number;
+  isPlanActive: boolean;
+}
+
 
 

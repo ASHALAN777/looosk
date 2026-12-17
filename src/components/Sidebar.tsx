@@ -4,6 +4,8 @@ import {
   Building2,
   CalendarClock,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   CreditCard,
   Download,
   FileText,
@@ -21,6 +23,7 @@ import {
   Sun,
   UserPlus,
   Users,
+  UsersRound,
   X,
 } from 'lucide-react';
 import { InterfaceMode, NavSection, Workspace } from '../types/crm';
@@ -52,9 +55,19 @@ interface SidebarProps {
   onReplayWalkthrough?: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  unreadTeamNotifications?: number;
 }
 
 const SIDEBAR_COLLAPSE_KEY = 'kestrel_sidebar_collapsed';
+
+const TEAM_HUB_SUBMENU: { id: NavSection; label: string }[] = [
+  { id: 'team-overview', label: 'Team Overview' },
+  { id: 'team-members', label: 'Members & Invitations' },
+  { id: 'team-roles', label: 'Roles & Permissions' },
+  { id: 'team-collaboration', label: 'Lead & Deal Collaboration' },
+  { id: 'team-performance', label: 'Performance & Revenue' },
+  { id: 'team-settings', label: 'Team Activity & Settings' },
+];
 
 const COMPLETE_NAV_GROUPS: {
   label: string;
@@ -136,7 +149,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onReplayWalkthrough,
   mobileOpen,
   onCloseMobile,
+  unreadTeamNotifications = 0,
 }) => {
+  const [teamHubExpanded, setTeamHubExpanded] = useState<boolean>(() =>
+    activeSection.startsWith('team-')
+  );
+
+  React.useEffect(() => {
+    if (activeSection.startsWith('team-')) {
+      setTeamHubExpanded(true);
+    }
+  }, [activeSection]);
+
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -257,12 +281,101 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </div>
 
-        {/* Navigation Links (Zero-Scrollbar on Desktop) */}
+        {/* Navigation Links */}
         <nav
-          className={`flex-1 min-h-0 px-2 py-2 ${
-            isMobileDrawer ? 'overflow-y-auto space-y-3' : 'lg:overflow-y-hidden overflow-y-auto space-y-2'
+          className={`flex-1 min-h-0 px-2 py-2 overflow-y-auto ${
+            isMobileDrawer ? 'space-y-3' : 'space-y-2'
           }`}
         >
+          {/* Single Expandable Team Hub Entry (Identical 6 sub-items in Simple & Complete modes) */}
+          {(() => {
+            const isTeamHubActive = activeSection.startsWith('team-');
+            return (
+              <div className="mb-1">
+                {!isRail && (
+                  <p className="px-2 mb-1 text-[10px] font-semibold tracking-wider text-light-on-surface-variant/70 dark:text-dark-on-surface-variant/70 uppercase font-headline">
+                    Collaboration
+                  </p>
+                )}
+                <button
+                  type="button"
+                  data-testid="sidebar-team-hub-toggle"
+                  aria-expanded={teamHubExpanded}
+                  title={isRail ? 'Team Hub' : undefined}
+                  onClick={() => {
+                    if (isRail) {
+                      onSelectSection('team-overview');
+                      onCloseMobile();
+                      return;
+                    }
+                    setTeamHubExpanded((prev) => !prev);
+                  }}
+                  className={`w-full flex items-center ${
+                    isRail ? 'justify-center px-0 py-1.5' : 'justify-between gap-2 px-2.5 py-1.5'
+                  } rounded-r-md rounded-l-xs text-[13px] font-medium transition-colors cursor-pointer ${
+                    isTeamHubActive
+                      ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border-l-2 border-light-primary dark:border-dark-primary'
+                      : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface border-l-2 border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <UsersRound
+                      className={`w-4 h-4 shrink-0 ${
+                        isTeamHubActive
+                          ? 'text-light-primary dark:text-dark-primary'
+                          : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                      }`}
+                    />
+                    {!isRail && <span className="whitespace-nowrap truncate">Team Hub</span>}
+                  </span>
+                  {!isRail && (
+                    <span className="flex items-center gap-1 shrink-0">
+                      {unreadTeamNotifications > 0 && (
+                        <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-sm bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-semibold">
+                          {unreadTeamNotifications}
+                        </span>
+                      )}
+                      {teamHubExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5 opacity-75" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 opacity-75" />
+                      )}
+                    </span>
+                  )}
+                </button>
+
+                {!isRail && teamHubExpanded && (
+                  <div
+                    data-testid="sidebar-team-hub-submenu"
+                    className="mt-0.5 ml-3 pl-2.5 border-l border-light-outline-variant dark:border-dark-outline-variant space-y-0.5"
+                  >
+                    {TEAM_HUB_SUBMENU.map((sub) => {
+                      const subActive = activeSection === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          data-testid={`sidebar-nav-${sub.id}`}
+                          onClick={() => {
+                            onSelectSection(sub.id);
+                            onCloseMobile();
+                          }}
+                          className={`w-full text-left px-2 py-1 rounded-md text-xs transition-colors truncate cursor-pointer ${
+                            subActive
+                              ? 'bg-light-primary-container/80 dark:bg-dark-primary-container/80 text-light-on-primary-container dark:text-dark-on-primary-container font-semibold'
+                              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface'
+                          }`}
+                        >
+                          {sub.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {navGroups.map((group) => (
             <div key={group.label}>
               {!isRail && (

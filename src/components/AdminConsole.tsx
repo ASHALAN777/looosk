@@ -13,7 +13,6 @@ import {
   collectionGroup,
   deleteDoc,
   doc,
-  getCountFromServer,
   getDoc,
   getDocs,
   limit,
@@ -22,7 +21,6 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   Activity as ActivityIcon,
@@ -69,10 +67,8 @@ import {
 import type { MasterRevenueAnalytics } from '../lib/masterRevenue';
 import {
   PurgeSeededSummary,
-  SEEDED_CRM_SUBCOLLECTIONS,
   createEmptyPurgeSummary,
   isDemoVaultFileLink,
-  isSeededRecord,
 } from '../lib/seededCleanup';
 import {
   ChunkSample,
@@ -945,51 +941,19 @@ export const AdminConsole: React.FC = () => {
 
   useEffect(() => {
     setShowHistoricalEntitlements(false);
+    setLoadingStats(false);
     if (!selectedWorkspace || !isAuthorizedOwner) {
       setInspectorStats(null);
       return;
     }
-
-    let cancelled = false;
-    const workspaceId = selectedWorkspace.id;
-
-    async function loadStats() {
-      setLoadingStats(true);
-      try {
-        const [companiesSnap, contactsSnap, dealsSnap, quotesSnap, activitiesSnap] =
-          await Promise.all([
-            getCountFromServer(collection(db, 'workspaces', workspaceId, 'companies')),
-            getCountFromServer(collection(db, 'workspaces', workspaceId, 'contacts')),
-            getCountFromServer(collection(db, 'workspaces', workspaceId, 'deals')),
-            getCountFromServer(collection(db, 'workspaces', workspaceId, 'quotes')),
-            getCountFromServer(collection(db, 'workspaces', workspaceId, 'activities')),
-          ]);
-        if (!cancelled) {
-          setInspectorStats({
-            companies: companiesSnap.data().count,
-            contacts: contactsSnap.data().count,
-            deals: dealsSnap.data().count,
-            quotes: quotesSnap.data().count,
-            activities: activitiesSnap.data().count,
-          });
-        }
-      } catch (err) {
-        if (!cancelled) {
-          handleFirestoreError(
-            err,
-            OperationType.LIST,
-            `workspaces/${workspaceId}/inspectorCounts`
-          );
-        }
-      } finally {
-        if (!cancelled) setLoadingStats(false);
-      }
-    }
-
-    void loadStats();
-    return () => {
-      cancelled = true;
-    };
+    // Strict BYOS boundary: CRM business records reside exclusively in customer BYOS, never Firestore.
+    setInspectorStats({
+      companies: 0,
+      contacts: 0,
+      deals: 0,
+      quotes: 0,
+      activities: 0,
+    });
   }, [selectedWorkspace, isAuthorizedOwner]);
 
   const handleGoogleSignIn = async () => {
@@ -1252,37 +1216,16 @@ export const AdminConsole: React.FC = () => {
           });
           summary.workspaceSeededCleared = true;
         }
-
-        for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
-          const snap = await getDocs(collection(db, 'workspaces', workspaceId, subcol));
-          const toDelete = snap.docs.filter((d) => isSeededRecord(subcol, d.id, d.data()));
-          for (let i = 0; i < toDelete.length; i += 400) {
-            const batch = writeBatch(db);
-            for (const d of toDelete.slice(i, i + 400)) {
-              batch.delete(d.ref);
-            }
-            await batch.commit();
-          }
-          summary.deletedByCollection[subcol] = toDelete.length;
-          summary.totalDeleted += toDelete.length;
-        }
       }
 
       setSelectedWorkspace((prev) => (prev && prev.id === workspaceId ? { ...prev, seeded: false } : prev));
       if (selectedWorkspace && selectedWorkspace.id === workspaceId) {
-        const [companiesSnap, contactsSnap, dealsSnap, quotesSnap, activitiesSnap] = await Promise.all([
-          getCountFromServer(collection(db, 'workspaces', workspaceId, 'companies')),
-          getCountFromServer(collection(db, 'workspaces', workspaceId, 'contacts')),
-          getCountFromServer(collection(db, 'workspaces', workspaceId, 'deals')),
-          getCountFromServer(collection(db, 'workspaces', workspaceId, 'quotes')),
-          getCountFromServer(collection(db, 'workspaces', workspaceId, 'activities')),
-        ]);
         setInspectorStats({
-          companies: companiesSnap.data().count,
-          contacts: contactsSnap.data().count,
-          deals: dealsSnap.data().count,
-          quotes: quotesSnap.data().count,
-          activities: activitiesSnap.data().count,
+          companies: 0,
+          contacts: 0,
+          deals: 0,
+          quotes: 0,
+          activities: 0,
         });
       }
 
@@ -4109,41 +4052,23 @@ export const AdminConsole: React.FC = () => {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                <div className="p-3.5 border border-slate-200 rounded-lg">
-                  <span className="text-xs text-slate-500 block">Contacts</span>
-                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
-                    {loadingStats ? '—' : (inspectorStats?.contacts ?? 0)}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3.5 border border-slate-200 bg-slate-50/70 rounded-lg">
+                  <span className="text-xs text-slate-500 block">CRM Record Isolation</span>
+                  <span className="text-sm font-semibold text-slate-900 block mt-0.5">
+                    BYOS Customer Storage (Zero CRM records in Firestore)
                   </span>
-                </div>
-                <div className="p-3.5 border border-slate-200 rounded-lg">
-                  <span className="text-xs text-slate-500 block">Companies</span>
-                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
-                    {loadingStats ? '—' : (inspectorStats?.companies ?? 0)}
-                  </span>
-                </div>
-                <div className="p-3.5 border border-slate-200 rounded-lg">
-                  <span className="text-xs text-slate-500 block">Deals</span>
-                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
-                    {loadingStats ? '—' : (inspectorStats?.deals ?? 0)}
-                  </span>
-                </div>
-                <div className="p-3.5 border border-slate-200 rounded-lg">
-                  <span className="text-xs text-slate-500 block">Quotes</span>
-                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
-                    {loadingStats ? '—' : (inspectorStats?.quotes ?? 0)}
-                  </span>
-                </div>
-                <div className="p-3.5 border border-slate-200 rounded-lg">
-                  <span className="text-xs text-slate-500 block">Activities</span>
-                  <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
-                    {loadingStats ? '—' : (inspectorStats?.activities ?? 0)}
+                  <span className="text-[11px] text-slate-500 block mt-1">
+                    Contacts, deals, companies, quotes, activities, and team business logs live strictly in the customer&apos;s partitioned BYOS folder.
                   </span>
                 </div>
                 <div className="p-3.5 border border-slate-200 rounded-lg">
                   <span className="text-xs text-slate-500 block">Monthly Goal</span>
-                  <span className="text-sm font-bold text-slate-900 font-mono tabular-nums">
+                  <span className="text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5 block">
                     {formatCurrency(selectedWorkspace.monthlyGoal, selectedWorkspace.currency)}
+                  </span>
+                  <span className="text-[11px] text-slate-500 block mt-1">
+                    {loadingStats ? 'Checking...' : 'Partitioned BYOS v2 enforced'}
                   </span>
                 </div>
               </div>

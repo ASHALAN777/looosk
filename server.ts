@@ -68,13 +68,28 @@ import {
   OutboundWebhookHttpError,
 } from './src/lib/outboundWebhooks.ts';
 import {
+  ackPublicLeadSubmission,
+  deletePublicFormDefinition,
+  drainPublicLeadSubmissions,
   enqueuePublicLeadSubmission,
   fetchPublicFormDefinition,
+  nackPublicLeadSubmission,
   PublicFormFetchResult,
   PublicFormHttpError,
   PublicLeadSubmissionInput,
   publicLeadSubmissionSchema,
+  upsertPublicFormDefinition,
 } from './src/lib/publicForms.ts';
+import {
+  defaultEncryptedSpool,
+  EncryptedTtlSpool,
+  SpoolError,
+} from './src/lib/encryptedTtlSpool.ts';
+import {
+  defaultTeamHubService,
+  TeamCallerContext,
+  TeamHubService,
+} from './src/lib/teamHubService.ts';
 import {
   BillingTierId,
   calculateExtraSeatsBreakdown,
@@ -120,13 +135,7 @@ import {
   MasterAdminDirectoryService,
 } from './src/lib/masterAdminUsers.ts';
 import { computeMasterRevenueAnalytics } from './src/lib/masterRevenue.ts';
-import {
-  DEFAULT_CUSTOM_FIELDS,
-  DEFAULT_DASHBOARD_LAYOUT,
-  DEFAULT_PIPELINE_STAGES,
-  DEFAULT_PIPELINES,
-  DEFAULT_SERVICE_CATALOG,
-} from './src/types/crm.ts';
+import { DEFAULT_DASHBOARD_LAYOUT } from './src/types/crm.ts';
 import {
   createFeedbackService,
   FeedbackService,
@@ -268,6 +277,8 @@ export interface CreateAppOptions {
     displayName?: string;
     name?: string;
   }) => Promise<{ workspaceId: string; created: boolean }>;
+  encryptedSpool?: EncryptedTtlSpool;
+  teamHubService?: TeamHubService;
 }
 
 const workspaceBootstrapSchema = z
@@ -1314,6 +1325,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     Boolean(process.env.VITEST_WORKER_ID);
 
   const enforcePaidPassOnRoutes = options.requireAuthForPaidRoutes ?? !isTestRuntime;
+  const encryptedSpool = options.encryptedSpool ?? defaultEncryptedSpool;
+  const teamHubService =
+    options.teamHubService ??
+    (options.encryptedSpool
+      ? new TeamHubService({ spool: options.encryptedSpool })
+      : defaultTeamHubService);
   const masterTokenVerifier =
     options.verifyMasterToken ||
     options.firestoreApi?.verifyToken ||
@@ -3724,12 +3741,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           baseCurrency: 'USD',
           monthlyGoal: 35000,
           interfaceMode: 'complete',
-          customStages: DEFAULT_PIPELINE_STAGES,
-          pipelines: DEFAULT_PIPELINES,
-          customFields: DEFAULT_CUSTOM_FIELDS,
-          serviceCatalog: DEFAULT_SERVICE_CATALOG,
-          savedViews: [],
-          fileLinks: [],
           dashboardLayout: DEFAULT_DASHBOARD_LAYOUT,
           seeded: false,
           companyId: uid,
@@ -5221,7 +5232,105 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  // 10. Public Lead Forms & Unauthenticated Inbound Lead Queue (rate-limited + honeypot protected)
+  // 10. Public Lead Forms & Encrypted Bounded-TTL Ingress Relay (zero CRM/PII in Firestore)
+  const verifyWorkspaceCallerHelper = async (
+    req: express.Request,
+    res: express.Response,
+    workspaceId: string,
+    opts: { requireCompanyAdmin?: boolean; requireActivePass?: boolean } = {}
+  ): Promise<{ caller: VerifiedCaller; idToken: string; teamCaller: TeamCallerContext } | null> => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return null;
+    }
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return null;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: 'Email verification is required.' });
+      return null;
+    }
+    const isMaster = Boolean(caller.emailVerified && caller.admin === true);
+    if (caller.status && caller.status !== 'active' && !isMaster) {
+      res.status(403).json({ error: 'Account is suspended or inactive.' });
+      return null;
+    }
+    if (caller.role === 'admin_staff' && !isMaster) {
+      res.status(403).json({ error: 'Forbidden: platform support staff cannot access tenant CRM data.' });
+      return null;
+    }
+    const hasMemberAccess = await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
+    if (!hasMemberAccess && !isMaster) {
+      res.status(403).json({ error: 'Forbidden: workspace access denied.' });
+      return null;
+    }
+    if (opts.requireCompanyAdmin && !isMaster && caller.role === 'company_staff') {
+      res.status(403).json({ error: 'Forbidden: only Company Admins may perform this action.' });
+      return null;
+    }
+    if ((opts.requireActivePass ?? enforcePaidPassOnRoutes) && !isMaster) {
+      const access = await resolveWorkspaceAccessState(workspaceId, idToken);
+      if (access.suspended) {
+        res.status(403).json({ error: 'Forbidden: workspace is suspended.' });
+        return null;
+      }
+      if (!access.isPlanActive) {
+        res.status(403).json({
+          code: 'SUBSCRIPTION_REQUIRED',
+          error: 'Subscription required: an active workspace pass is needed for this action.',
+        });
+        return null;
+      }
+    }
+    const role: TeamCallerContext['role'] = isMaster
+      ? 'master_admin'
+      : caller.role === 'company_staff'
+        ? 'company_staff'
+        : 'company_admin';
+    return {
+      caller,
+      idToken,
+      teamCaller: {
+        uid: caller.uid,
+        email: caller.email,
+        displayName: caller.displayName,
+        role,
+        companyId: caller.companyId || workspaceId,
+        isMaster,
+      },
+    };
+  };
+
+  const publicFormUpsertSchema = z
+    .object({
+      title: z.string().trim().min(1).max(160),
+      subtitle: z.string().trim().max(500).default(''),
+      brandColor: z.string().trim().regex(/^#[0-9a-fA-F]{6}$/).default('#4f46e5'),
+      logoUrl: z.string().trim().max(400).default(''),
+      buttonText: z.string().trim().min(1).max(60).default('Submit'),
+      thankYouMessage: z.string().trim().min(1).max(400).default('Thank you! We will be in touch shortly.'),
+      fields: z
+        .array(
+          z.object({
+            id: z.string().trim().min(1).max(64),
+            type: z.string().trim().min(1).max(32),
+            label: z.string().trim().min(1).max(120),
+            placeholder: z.string().trim().max(160).default(''),
+            required: z.boolean().default(false),
+            options: z.array(z.string().trim().max(80)).max(20).optional(),
+          })
+        )
+        .min(1)
+        .max(20),
+      active: z.boolean().default(true),
+    })
+    .strict();
+
   app.get('/api/public/forms/:workspaceId/:formId', async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const formId = String(req.params.formId || '').trim();
@@ -5232,7 +5341,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     try {
       const form = options.publicFormFetcher
         ? await options.publicFormFetcher(workspaceId, formId)
-        : await fetchPublicFormDefinition(workspaceId, formId, options.fetchImpl || fetch);
+        : await fetchPublicFormDefinition(workspaceId, formId, options.fetchImpl || fetch, encryptedSpool);
       res.json({ ok: true, form });
     } catch (err) {
       if (err instanceof PublicFormHttpError) {
@@ -5242,6 +5351,49 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       console.error('Public form fetch error:', redactSecretsForLog(err));
       res.status(500).json({ error: 'Unable to load form.' });
     }
+  });
+
+  app.put('/api/public/forms/:workspaceId/:formId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const formId = String(req.params.formId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(formId)) {
+      res.status(400).json({ error: 'Invalid form identifier.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+
+    const parsed = publicFormUpsertSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid form definition.' });
+      return;
+    }
+    try {
+      const form = await upsertPublicFormDefinition(workspaceId, formId, parsed.data, encryptedSpool);
+      res.json({ ok: true, form });
+    } catch (err) {
+      if (err instanceof SpoolError || err instanceof PublicFormHttpError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.error('Public form upsert error:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to publish form definition.' });
+    }
+  });
+
+  app.delete('/api/public/forms/:workspaceId/:formId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const formId = String(req.params.formId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(formId)) {
+      res.status(400).json({ error: 'Invalid form identifier.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const deleted = await deletePublicFormDefinition(workspaceId, formId, encryptedSpool);
+    res.json({ ok: true, deleted });
   });
 
   app.post('/api/public/leads/:workspaceId', publicLeadRouteLimiter, async (req, res) => {
@@ -5260,7 +5412,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     try {
       const result = options.publicLeadSubmitter
         ? await options.publicLeadSubmitter(workspaceId, parsed.data)
-        : await enqueuePublicLeadSubmission(workspaceId, parsed.data, options.fetchImpl || fetch);
+        : await enqueuePublicLeadSubmission(workspaceId, parsed.data, options.fetchImpl || fetch, encryptedSpool);
       res.status(201).json({
         ok: true,
         id: result.id,
@@ -5273,6 +5425,612 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       console.error('Public lead capture error:', redactSecretsForLog(err));
       res.status(500).json({ error: 'Unable to save form submission right now.' });
+    }
+  });
+
+  app.get('/api/public/leads/:workspaceId/drain', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    const includeLeased = req.query.includeLeased === 'true';
+    const items = await drainPublicLeadSubmissions(workspaceId, {
+      limit,
+      includeLeased,
+      spool: encryptedSpool,
+    });
+    res.json({ ok: true, leads: items });
+  });
+
+  app.post('/api/public/leads/:workspaceId/:leadId/ack', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const leadId = String(req.params.leadId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(leadId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const verifiedSha256 =
+      req.body && typeof req.body.verifiedSha256 === 'string'
+        ? req.body.verifiedSha256.trim()
+        : undefined;
+    try {
+      const ack = await ackPublicLeadSubmission(workspaceId, leadId, verifiedSha256, encryptedSpool);
+      res.json({ ok: true, ...ack });
+    } catch (err) {
+      if (err instanceof PublicFormHttpError || err instanceof SpoolError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to acknowledge lead delivery.' });
+    }
+  });
+
+  app.post('/api/public/leads/:workspaceId/:leadId/nack', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const leadId = String(req.params.leadId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(leadId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const reason = typeof req.body?.errorReason === 'string' ? req.body.errorReason : 'BYOS write retry';
+    try {
+      const updated = await nackPublicLeadSubmission(workspaceId, leadId, reason, encryptedSpool);
+      res.json({ ok: true, meta: updated });
+    } catch (err) {
+      if (err instanceof PublicFormHttpError || err instanceof SpoolError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to record lead retry.' });
+    }
+  });
+
+  app.get('/api/public/leads/:workspaceId/dlq', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const items = await encryptedSpool.listDlqEntries(workspaceId);
+    res.json({ ok: true, items });
+  });
+
+  // 10B. Complete 6-Section Team Hub APIs (Coordination Metadata + Encrypted Staging; zero CRM records in Firestore)
+  const handleTeamRouteError = (res: express.Response, err: unknown, fallback: string) => {
+    if (err instanceof BillingHttpError || err instanceof SpoolError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error('Team Hub API error:', redactSecretsForLog(err));
+    res.status(500).json({ error: fallback });
+  };
+
+  app.get('/api/workspaces/:workspaceId/team/seats', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const seats = teamHubService.getSeatBreakdown(workspaceId, auth.teamCaller);
+      res.json({ ok: true, seats });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load seat breakdown.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/members', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const data = teamHubService.listMembersAndInvites(workspaceId, auth.teamCaller);
+      const customRoles = teamHubService.listCustomRoles(workspaceId, auth.teamCaller);
+      res.json({ ok: true, ...data, customRoles });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load team members.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/invites', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const schema = z
+      .object({
+        email: z.string().trim().email().max(200),
+        customRoleId: z.string().trim().max(128).nullable().optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid invite payload.' });
+      return;
+    }
+    try {
+      const invite = teamHubService.createInvite(workspaceId, auth.teamCaller, parsed.data);
+      res.status(201).json({ ok: true, invite });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to create team invite.');
+    }
+  });
+
+  app.delete('/api/workspaces/:workspaceId/team/invites/:inviteId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const inviteId = String(req.params.inviteId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(inviteId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    try {
+      const invite = teamHubService.revokeInvite(workspaceId, auth.teamCaller, inviteId);
+      res.json({ ok: true, invite });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to revoke invite.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/invites/redeem', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller || !caller.emailVerified) {
+      res.status(401).json({ error: 'Verified authentication token required.' });
+      return;
+    }
+    const schema = z
+      .object({
+        code: z.string().trim().min(4).max(32),
+        displayName: z.string().trim().max(120).optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid invite code.' });
+      return;
+    }
+    try {
+      const member = teamHubService.acceptInvite(workspaceId, parsed.data.code, {
+        uid: caller.uid,
+        email: caller.email,
+        displayName: parsed.data.displayName || caller.displayName,
+      });
+      res.json({ ok: true, member });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to redeem invite.');
+    }
+  });
+
+  app.patch('/api/workspaces/:workspaceId/team/members/:memberUid', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const memberUid = String(req.params.memberUid || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(memberUid)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const schema = z
+      .object({
+        status: z.enum(['active', 'suspended', 'revoked']).optional(),
+        customRoleId: z.string().trim().max(128).nullable().optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid member update.' });
+      return;
+    }
+    try {
+      const member = teamHubService.updateMember(workspaceId, auth.teamCaller, memberUid, parsed.data);
+      res.json({ ok: true, member });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to update team member.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/custom-roles', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const roles = teamHubService.listCustomRoles(workspaceId, auth.teamCaller);
+      res.json({ ok: true, roles });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to list custom roles.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/custom-roles', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const schema = z
+      .object({
+        id: z.string().trim().max(128).optional(),
+        name: z.string().trim().min(1).max(80),
+        description: z.string().trim().max(240).optional(),
+        permissions: z.array(z.string().trim().max(64)).max(20),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid custom role payload.' });
+      return;
+    }
+    try {
+      const role = teamHubService.createOrUpdateCustomRole(workspaceId, auth.teamCaller, parsed.data);
+      res.status(201).json({ ok: true, role });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to save custom role.');
+    }
+  });
+
+  app.delete('/api/workspaces/:workspaceId/team/custom-roles/:roleId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const roleId = String(req.params.roleId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(roleId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    try {
+      const out = teamHubService.deleteCustomRole(workspaceId, auth.teamCaller, roleId);
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to delete custom role.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/shares', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const shares = teamHubService.listScopedShares(workspaceId, auth.teamCaller);
+      res.json({ ok: true, shares });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load shared records.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/shares', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: enforcePaidPassOnRoutes });
+    if (!auth) return;
+    const schema = z
+      .object({
+        entityType: z.enum(['contact', 'deal', 'company']),
+        entityId: z.string().trim().min(1).max(128),
+        entityLabel: z.string().trim().min(1).max(160),
+        scope: z.enum(['single', 'selected', 'all']),
+        recipientUids: z.array(z.string().trim().max(128)).max(100).optional(),
+        shareFields: z.array(z.string().trim().max(64)).max(40).optional(),
+        recordPayload: z.record(z.string(), z.unknown()),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid share request.' });
+      return;
+    }
+    try {
+      const created = await teamHubService.createScopedShares(workspaceId, auth.teamCaller, parsed.data);
+      res.status(201).json({ ok: true, shares: created });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to create scoped share.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/shares/:shareId/action', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const shareId = String(req.params.shareId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(shareId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const parsed = z.object({ action: z.enum(['accept', 'reject', 'revoke', 'preview']) }).strict().safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid share action.' });
+      return;
+    }
+    try {
+      const out = await teamHubService.actOnScopedShare(workspaceId, auth.teamCaller, shareId, parsed.data.action);
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to process share action.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/assignments', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const data = teamHubService.getAssignmentSettings(workspaceId, auth.teamCaller);
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load lead assignments.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/assignments', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: enforcePaidPassOnRoutes });
+    if (!auth) return;
+    const schema = z
+      .object({
+        leadId: z.string().trim().min(1).max(128),
+        leadName: z.string().trim().min(1).max(160),
+        leadEmail: z.string().trim().email().max(200),
+        source: z.string().trim().max(80).optional(),
+        mode: z.enum(['manual', 'manager_selected', 'round_robin']),
+        assigneeUid: z.string().trim().max(128).optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid lead assignment request.' });
+      return;
+    }
+    try {
+      const assignment = teamHubService.assignLead(workspaceId, auth.teamCaller, parsed.data);
+      res.status(201).json({ ok: true, assignment });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to assign lead.');
+    }
+  });
+
+  app.patch('/api/workspaces/:workspaceId/team/assignments/settings', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const parsed = z.object({ roundRobinEnabled: z.boolean() }).strict().safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'roundRobinEnabled boolean required.' });
+      return;
+    }
+    try {
+      const out = teamHubService.setRoundRobinEnabled(workspaceId, auth.teamCaller, parsed.data.roundRobinEnabled);
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to update round-robin setting.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/transfers', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const transfers = teamHubService.listTransfers(workspaceId, auth.teamCaller);
+      res.json({ ok: true, transfers });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load ownership transfers.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/transfers', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: enforcePaidPassOnRoutes });
+    if (!auth) return;
+    const schema = z
+      .object({
+        entityType: z.enum(['contact', 'deal', 'company']),
+        entityId: z.string().trim().min(1).max(128),
+        entityLabel: z.string().trim().min(1).max(160),
+        originalOwnerUid: z.string().trim().max(128).optional(),
+        newOwnerUid: z.string().trim().min(1).max(128),
+        recordPayload: z.record(z.string(), z.unknown()),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid transfer request.' });
+      return;
+    }
+    try {
+      const transfer = await teamHubService.initiateOwnershipTransfer(workspaceId, auth.teamCaller, parsed.data);
+      res.status(201).json({ ok: true, transfer });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to initiate ownership transfer.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/transfers/:transferId/pull', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const transferId = String(req.params.transferId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const out = await teamHubService.pullStagedTransferForDestination(workspaceId, auth.teamCaller, transferId);
+      res.json({ ok: true, ...out });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to pull staged transfer.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/transfers/:transferId/commit', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const transferId = String(req.params.transferId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const schema = z
+      .object({
+        destinationChecksumSha256: z.string().trim().min(16).max(128),
+        simulateFailureReason: z.string().trim().max(240).optional(),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Checksum verification payload required.' });
+      return;
+    }
+    try {
+      const transfer = await teamHubService.verifyAndCommitTransfer(workspaceId, auth.teamCaller, transferId, parsed.data);
+      res.json({ ok: true, transfer });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to verify destination transfer.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/transfers/:transferId/cancel', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const transferId = String(req.params.transferId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
+      res.status(400).json({ error: 'Invalid identifier format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const transfer = await teamHubService.cancelTransfer(workspaceId, auth.teamCaller, transferId);
+      res.json({ ok: true, transfer });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to cancel transfer.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/performance', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const summary = teamHubService.getTeamPerformanceSummary(workspaceId, auth.teamCaller);
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load team performance.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/team/performance/attest', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    const schema = z
+      .object({
+        closedWonValue: z.number().min(0).max(1_000_000_000),
+        closedWonCount: z.number().int().min(0).max(1_000_000),
+        openPipelineValue: z.number().min(0).max(1_000_000_000),
+        openDealsCount: z.number().int().min(0).max(1_000_000),
+        contactsCount: z.number().int().min(0).max(10_000_000),
+        activitiesCompletedCount: z.number().int().min(0).max(10_000_000),
+      })
+      .strict();
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid attestation metrics.' });
+      return;
+    }
+    try {
+      const attestation = teamHubService.recordMemberAttestation(workspaceId, auth.teamCaller, parsed.data);
+      res.json({ ok: true, attestation });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to record performance attestation.');
     }
   });
 
@@ -5469,18 +6227,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       let deletedWorkspace = false;
       if (wsSnap?.exists) {
         const subcollections = [
-          'companies',
-          'contacts',
-          'deals',
-          'activities',
-          'campaigns',
-          'quotes',
-          'automations',
-          'bookingLinks',
-          'webhooks',
-          'inbound_lead_queue',
-          'teamMembers',
           'members',
+          'customRoles',
+          'teamCoordination',
           'inviteCodes',
           'auditLogs',
           'entitlements',
@@ -5506,19 +6255,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         deletedWorkspace = true;
       }
 
-      // Clean up workspace-scoped BYOS tokens, public forms, invite directory, and user profile docs
+      // Clean up encrypted TTL spool entries, BYOS tokens, invite directory, and user profile docs
+      await encryptedSpool.purgeWorkspace(wsId).catch(() => undefined);
       await adminDb.collection('byos_google_tokens').doc(`${wsId}__${caller.uid}`).delete().catch(() => undefined);
       await adminDb.collection('byos_google_tokens').doc(`${wsId}_${caller.uid}`).delete().catch(() => undefined);
       const inviteSnap = await adminDb.collection('invite_directory').where('workspaceId', '==', wsId).limit(400).get().catch(() => null);
       if (inviteSnap && !inviteSnap.empty) {
         const b = adminDb.batch();
         for (const d of inviteSnap.docs) b.delete(d.ref);
-        await b.commit().catch(() => undefined);
-      }
-      const formsSnap = await adminDb.collection('public_forms').where('workspaceId', '==', wsId).limit(400).get().catch(() => null);
-      if (formsSnap && !formsSnap.empty) {
-        const b = adminDb.batch();
-        for (const d of formsSnap.docs) b.delete(d.ref);
         await b.commit().catch(() => undefined);
       }
       await adminDb.collection('users').doc(caller.uid).delete().catch(() => undefined);

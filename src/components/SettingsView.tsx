@@ -1844,13 +1844,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>Bring Your Own Storage (BYOS)</span>
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Customer-owned cloud storage with IndexedDB offline cache · Reconnects automatically upon renewal
+                  Strict customer-owned partitioned JSON storage (500 records / 512 KB partitions, journaled writes &amp; IndexedDB offline cache)
                 </p>
               </div>
               <span className="text-xs font-mono text-slate-600">
                 Sync status: {isDemoMode ? 'Sample Demo Vault' : workspaceLocked ? 'Locked' : syncStatus}
               </span>
             </div>
+
+            {!isDemoMode &&
+              (syncStatus === 'conflict' ||
+                syncStatus === 'read-only' ||
+                syncStatus === 'quota-exceeded') && (
+                <div
+                  role="alert"
+                  data-testid="settings-byos-error-banner"
+                  className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>
+                    {syncStatus === 'conflict'
+                      ? 'A remote BYOS revision conflict occurred (ETag / rev / checksum mismatch). Review conflict copies below or retry sync.'
+                      : syncStatus === 'read-only'
+                        ? 'Your selected folder or OAuth token has read-only permissions. Reconnect with write access.'
+                        : 'Storage quota exceeded. Export JSON or clear old attachments.'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={retryingByosSync}
+                    onClick={() => void (onRetryByosSync ? onRetryByosSync() : actions.retryByosSync())}
+                    className="h-8 px-3 bg-amber-900 text-white font-semibold rounded-lg cursor-pointer"
+                  >
+                    {retryingByosSync ? 'Retrying...' : 'Retry Sync'}
+                  </button>
+                </div>
+              )}
 
             {integrationError && (
               <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
@@ -3706,15 +3733,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-slate-700">
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <p className="font-semibold text-slate-900">Account &amp; Workspace Sync</p>
+                <p className="font-semibold text-slate-900">Strict Identity &amp; License Metadata</p>
                 <p className="text-slate-600 leading-relaxed">
-                  Authentication runs via Firebase Auth. Signed-in workspace records (Contacts, Companies, Deals, Tasks, Quotes, Campaigns, Settings) sync through Cloud Firestore with multi-tab IndexedDB persistence (<code className="font-mono">kestrel_crm_byos_v1</code>) for offline editing.
+                  Authentication runs via Firebase Auth. Firebase Firestore stores strictly lightweight account identity, workspace membership, and billing entitlements—never CRM leads, contacts, deals, quotes, or private backups. Offline edits queue locally in IndexedDB (<code className="font-mono">kestrel_crm_byos_v1</code>).
                 </p>
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <p className="font-semibold text-slate-900">Customer-Controlled BYOS &amp; Vault Files</p>
+                <p className="font-semibold text-slate-900">Customer-Controlled Partitioned BYOS</p>
                 <p className="text-slate-600 leading-relaxed">
-                  Connected backups and attachments are isolated per workspace ID under your chosen Google Drive (<code className="font-mono">drive.file</code>), OneDrive App Folder, Dropbox App Folder, or Local Folder, plus workspace-scoped IndexedDB cache.
+                  All CRM records and attachments persist exclusively inside your chosen Google Drive (<code className="font-mono">drive.file</code>), OneDrive App Folder, Dropbox App Folder, or Local Folder as partitioned JSON chunks (<code className="font-mono">500 records / 512 KB</code>) with journaled recovery.
                 </p>
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">

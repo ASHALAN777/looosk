@@ -54,15 +54,24 @@ export const googleProvider = new GoogleAuthProvider();
 export const microsoftProvider = new OAuthProvider('microsoft.com');
 microsoftProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const GOOGLE_WORKSPACE_SCOPES = [
+export const GOOGLE_DRIVE_BYOS_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
+] as const;
+
+export const GOOGLE_GMAIL_SCOPES = [
   'https://www.googleapis.com/auth/gmail.send',
   'https://www.googleapis.com/auth/gmail.readonly',
 ] as const;
 
-export function createGoogleWorkspaceProvider(): GoogleAuthProvider {
+/** @deprecated Prefer GOOGLE_DRIVE_BYOS_SCOPES for storage or GOOGLE_GMAIL_SCOPES for email actions */
+export const GOOGLE_WORKSPACE_SCOPES = [
+  ...GOOGLE_DRIVE_BYOS_SCOPES,
+  ...GOOGLE_GMAIL_SCOPES,
+] as const;
+
+export function createGoogleDriveByosProvider(): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
-  for (const scope of GOOGLE_WORKSPACE_SCOPES) {
+  for (const scope of GOOGLE_DRIVE_BYOS_SCOPES) {
     provider.addScope(scope);
   }
   provider.setCustomParameters({
@@ -70,6 +79,22 @@ export function createGoogleWorkspaceProvider(): GoogleAuthProvider {
     prompt: 'consent',
   });
   return provider;
+}
+
+export function createGoogleGmailProvider(): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  for (const scope of GOOGLE_GMAIL_SCOPES) {
+    provider.addScope(scope);
+  }
+  provider.setCustomParameters({
+    include_granted_scopes: 'true',
+    prompt: 'consent',
+  });
+  return provider;
+}
+
+export function createGoogleWorkspaceProvider(): GoogleAuthProvider {
+  return createGoogleDriveByosProvider();
 }
 
 export enum OperationType {

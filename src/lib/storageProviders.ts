@@ -12,12 +12,16 @@ import {
   refreshGoogleDriveAccessToken,
   setInMemoryGoogleToken,
 } from './googleWorkspaceAuth';
+import { ByosTransportError } from './byosPartitionEngine';
 import {
   CachedWorkspaceRecord,
+  clearLocalDirectoryHandle,
   loadCachedWorkspace,
+  loadLocalDirectoryHandle,
   markWorkspaceSynced,
   queueLocalWorkspaceEdit,
   saveConflictCopy,
+  saveLocalDirectoryHandle,
   shouldOverwriteLocalWithRemote,
 } from './indexedDbStore';
 import { launchOAuthPopup } from './oauthPopup';
@@ -1349,14 +1353,23 @@ export function createLocalFolderStorageProvider(workspaceId?: string): StorageP
       session.dataFolderHandle = dataFolderHandle;
       session.workspaceFolderHandle = workspaceFolderHandle;
       session.explicitlyConnected = true;
+      await saveLocalDirectoryHandle(sessionKey, rootHandle);
       syncStatus = 'saved';
     },
     async disconnect() {
       localFolderSessions.delete(sessionKey);
+      await clearLocalDirectoryHandle(sessionKey);
       syncStatus = 'idle';
     },
     async loadWorkspace(): Promise<StorageLoadResult> {
-      const session = localFolderSessions.get(sessionKey);
+      const session = getOrCreateLocalFolderSession(sessionKey);
+      if (!session.rootHandle) {
+        const persistedHandle = await loadLocalDirectoryHandle(sessionKey);
+        if (persistedHandle) {
+          session.rootHandle = persistedHandle;
+          session.explicitlyConnected = true;
+        }
+      }
       const dataFolder = await ensureLocalDataFolderHandle(sessionKey, workspaceFolderSlug);
       if (!dataFolder && !session?.rootHandle) {
         return { snapshot: null };
@@ -1665,6 +1678,7 @@ export function createAutoSyncController(params: {
   onStatusChange?: (status: SyncStatus) => void;
   onUnsyncedChange?: (hasUnsyncedChanges: boolean) => void;
   onConflictSaved?: (conflict: ConflictCopyRecord) => void;
+  onSyncError?: (error: unknown) => void;
   isOnline?: () => boolean;
 }): AutoSyncController {
   const debounceMs = params.debounceMs ?? 5000;
@@ -1821,9 +1835,22 @@ export function createAutoSyncController(params: {
     } catch (err) {
       if (destroyed) return;
       setUnsynced(true);
-      if (err instanceof StorageAuthExpiredError) {
+      params.onSyncError?.(err);
+      if (
+        err instanceof StorageAuthExpiredError ||
+        (err instanceof ByosTransportError && err.code === 'auth_expired')
+      ) {
         retryCount = 0;
         setStatus('needs-reconnect');
+      } else if (err instanceof ByosTransportError && err.code === 'conflict') {
+        retryCount = 0;
+        setStatus('conflict');
+      } else if (err instanceof ByosTransportError && err.code === 'read_only') {
+        retryCount = 0;
+        setStatus('read-only');
+      } else if (err instanceof ByosTransportError && err.code === 'quota_exceeded') {
+        retryCount = 0;
+        setStatus('quota-exceeded');
       } else if (!checkOnline()) {
         retryCount = 0;
         setStatus('offline-queued');

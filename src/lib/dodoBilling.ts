@@ -361,6 +361,80 @@ export interface TransferOwnershipResult {
   newOwnerName: string;
 }
 
+export interface AuthoritativeSeatBreakdown {
+  purchasedSeats: number;
+  baseSeats: number;
+  extraSeats: number;
+  totalAllowedStaff: number;
+  activeMembersCount: number;
+  reservedPendingInvitesCount: number;
+  suspendedMembersCount: number;
+  availableSeats: number;
+  excessSeatsCount: number;
+  isPlanActive: boolean;
+}
+
+export function computeAuthoritativeSeatBreakdown(params: {
+  workspace: {
+    plan?: WorkspacePlanId | string;
+    licenseStatus?: WorkspaceLicenseStatus | string;
+    baseSeats?: number;
+    extraSeats?: number;
+    licenseExpiresAt?: Date | null;
+    licenseGraceEndsAt?: Date | null;
+    suspended?: boolean;
+  };
+  activeStaffCount: number;
+  reservedPendingInvitesCount: number;
+  suspendedMembersCount?: number;
+  entitlements?: Parameters<typeof computeWorkspaceBillingSummary>[5];
+  now?: Date;
+}): AuthoritativeSeatBreakdown {
+  const now = params.now ?? new Date();
+  const activeStaffCount = Math.max(0, Math.floor(params.activeStaffCount || 0));
+  const reservedPendingInvitesCount = Math.max(
+    0,
+    Math.floor(params.reservedPendingInvitesCount || 0)
+  );
+  const suspendedMembersCount = Math.max(0, Math.floor(params.suspendedMembersCount || 0));
+
+  const summary = computeWorkspaceBillingSummary(
+    {
+      plan: params.workspace.plan as WorkspacePlanId,
+      licenseStatus: params.workspace.licenseStatus as WorkspaceLicenseStatus,
+      baseSeats: params.workspace.baseSeats,
+      extraSeats: params.workspace.extraSeats,
+      licenseExpiresAt: params.workspace.licenseExpiresAt,
+      licenseGraceEndsAt: params.workspace.licenseGraceEndsAt,
+      suspended: params.workspace.suspended,
+    },
+    activeStaffCount,
+    reservedPendingInvitesCount,
+    now,
+    undefined,
+    params.entitlements
+  );
+
+  // Total company seats = 1 Company Owner + totalAllowedStaff
+  const purchasedSeats = summary.isPlanActive ? Math.max(1, 1 + summary.totalAllowedStaff) : 1;
+  const availableSeats = summary.isPlanActive
+    ? Math.max(0, summary.totalAllowedStaff - (activeStaffCount + reservedPendingInvitesCount))
+    : 0;
+
+  return {
+    purchasedSeats,
+    baseSeats: summary.baseSeats,
+    extraSeats: summary.extraSeats,
+    totalAllowedStaff: summary.totalAllowedStaff,
+    activeMembersCount: activeStaffCount + 1,
+    reservedPendingInvitesCount,
+    suspendedMembersCount,
+    availableSeats,
+    excessSeatsCount: summary.excessSeatsCount,
+    isPlanActive: summary.isPlanActive,
+  };
+}
+
 export interface BillingPersistenceStore {
   verifyWorkspaceAdmin: (
     workspaceId: string,
@@ -523,20 +597,24 @@ export async function purgeWorkspaceSeededRecords(params: {
     }
 
     for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
-      const snap = await wsRef.collection(subcol).get();
-      const refsToDelete = snap.docs
-        .filter((d) => isSeededRecord(subcol, d.id, d.data() || {}))
-        .map((d) => d.ref);
+      try {
+        const snap = await wsRef.collection(subcol).get();
+        const refsToDelete = snap.docs
+          .filter((d) => isSeededRecord(subcol, d.id, d.data() || {}))
+          .map((d) => d.ref);
 
-      for (let i = 0; i < refsToDelete.length; i += 400) {
-        const batch = db.batch();
-        for (const ref of refsToDelete.slice(i, i + 400)) {
-          batch.delete(ref);
+        for (let i = 0; i < refsToDelete.length; i += 400) {
+          const batch = db.batch();
+          for (const ref of refsToDelete.slice(i, i + 400)) {
+            batch.delete(ref);
+          }
+          await batch.commit();
         }
-        await batch.commit();
+        summary.deletedByCollection[subcol] = refsToDelete.length;
+        summary.totalDeleted += refsToDelete.length;
+      } catch {
+        summary.deletedByCollection[subcol] = 0;
       }
-      summary.deletedByCollection[subcol] = refsToDelete.length;
-      summary.totalDeleted += refsToDelete.length;
     }
 
     if (summary.totalDeleted > 0 || summary.removedFileLinksCount > 0 || summary.workspaceSeededCleared) {
@@ -2199,8 +2277,22 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
 
           const membersSnap = await tx.get(wsRef.collection('members'));
           let activeStaffCount = 0;
+          const ownerEmailLower = String(wsData.ownerEmail || '').trim().toLowerCase();
+          if (ownerEmailLower && ownerEmailLower === cleanEmail) {
+            throw new BillingHttpError(
+              409,
+              'This email is already the Company Owner of this workspace.'
+            );
+          }
           for (const docSnap of membersSnap.docs) {
             const m = docSnap.data();
+            const mEmail = String(m.email || '').trim().toLowerCase();
+            if (mEmail && mEmail === cleanEmail && m.status === 'active') {
+              throw new BillingHttpError(
+                409,
+                `${cleanEmail} is already an active member of this workspace.`
+              );
+            }
             if (
               m.status === 'active' &&
               m.role === 'company_staff' &&
@@ -2216,7 +2308,15 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           for (const invDoc of invitesSnap.docs) {
             const inv = invDoc.data();
             const invExpiry = coerceDateOrNull(inv.expiresAt);
-            if (inv.status === 'pending' && (!invExpiry || invExpiry.getTime() > now.getTime())) {
+            const isLivePending =
+              inv.status === 'pending' && (!invExpiry || invExpiry.getTime() > now.getTime());
+            if (isLivePending) {
+              if (String(inv.email || '').trim().toLowerCase() === cleanEmail) {
+                throw new BillingHttpError(
+                  409,
+                  `A pending invitation already exists for ${cleanEmail}.`
+                );
+              }
               unredeemedInvitesCount += 1;
             }
           }

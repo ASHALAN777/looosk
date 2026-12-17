@@ -1,0 +1,766 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { sanitizeExternalText } from './sanitization.ts';
+
+export interface StrippedPublicFormDefinition {
+  workspaceId: string;
+  formId: string;
+  title: string;
+  subtitle: string;
+  brandColor: string;
+  logoUrl: string;
+  buttonText: string;
+  thankYouMessage: string;
+  fields: Array<{
+    id: string;
+    type: string;
+    label: string;
+    placeholder: string;
+    required: boolean;
+    options?: string[];
+  }>;
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface StagedInboundLeadPayload {
+  workspaceId: string;
+  formId: string;
+  formName: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  companyName: string;
+  message: string;
+  fields: Record<string, string | boolean>;
+  submittedAt: string;
+}
+
+export interface StagedTransferPayload {
+  transferId: string;
+  workspaceId: string;
+  senderUid: string;
+  recipientUid: string;
+  entityType: 'contact' | 'deal' | 'company' | 'workspace_bundle';
+  entityId: string;
+  payloadSha256: string;
+  record: Record<string, unknown>;
+  stagedAt: string;
+}
+
+export type SpoolEntryStatus = 'pending' | 'leased' | 'dlq';
+
+export interface SpoolEntryMeta {
+  id: string;
+  kind: 'inbound_lead' | 'transfer_stage';
+  workspaceId: string;
+  status: SpoolEntryStatus;
+  retryCount: number;
+  maxRetries: number;
+  idempotencyKey?: string;
+  payloadSha256: string;
+  byteSize: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs: number;
+  lastError?: string;
+}
+
+interface EncryptedEnvelope {
+  v: 1;
+  alg: 'aes-256-gcm';
+  iv: string;
+  tag: string;
+  ct: string;
+  meta: SpoolEntryMeta;
+}
+
+export interface EncryptedTtlSpoolOptions {
+  spoolDir?: string;
+  encryptionKeySecret?: string;
+  persistToDisk?: boolean;
+  leadTtlMs?: number;
+  transferTtlMs?: number;
+  maxLeadPayloadBytes?: number;
+  maxTransferPayloadBytes?: number;
+  maxWorkspaceQueueDepth?: number;
+  maxGlobalEntries?: number;
+  maxRetries?: number;
+}
+
+export class SpoolError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'SpoolError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const DEFAULT_LEAD_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
+export const DEFAULT_TRANSFER_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const DEFAULT_MAX_LEAD_BYTES = 64 * 1024; // 64 KB
+export const DEFAULT_MAX_TRANSFER_BYTES = 512 * 1024; // 512 KB
+export const DEFAULT_MAX_WORKSPACE_DEPTH = 500;
+export const DEFAULT_MAX_GLOBAL_ENTRIES = 100_000;
+export const DEFAULT_MAX_RETRIES = 5;
+
+function deriveAesKey(secretInput?: string): Buffer {
+  const raw =
+    secretInput?.trim() ||
+    process.env.VEYLO_SPOOL_SECRET?.trim() ||
+    process.env.APP_SECRET?.trim() ||
+    process.env.DODO_PAYMENTS_WEBHOOK_KEY?.trim() ||
+    process.env.MASTER_SESSION_SECRET?.trim() ||
+    '';
+
+  if (raw) {
+    return crypto.createHash('sha256').update(`veylo-ttl-spool-v1:${raw}`).digest();
+  }
+
+  // Deterministic per-process fallback for local dev / test environments when env secret is unset
+  const globalKeyHolder = globalThis as { __veyloEphemeralSpoolKey?: Buffer };
+  if (!globalKeyHolder.__veyloEphemeralSpoolKey) {
+    globalKeyHolder.__veyloEphemeralSpoolKey = crypto.randomBytes(32);
+  }
+  return globalKeyHolder.__veyloEphemeralSpoolKey;
+}
+
+function sanitizePathSegment(raw: string): string {
+  return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'unknown';
+}
+
+export function computeSha256Hex(value: string | Buffer): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+export class EncryptedTtlSpool {
+  private readonly aesKey: Buffer;
+  private readonly persistToDisk: boolean;
+  private readonly spoolDir: string;
+  private readonly leadTtlMs: number;
+  private readonly transferTtlMs: number;
+  private readonly maxLeadPayloadBytes: number;
+  private readonly maxTransferPayloadBytes: number;
+  private readonly maxWorkspaceQueueDepth: number;
+  private readonly maxGlobalEntries: number;
+  private readonly maxRetries: number;
+
+  private readonly envelopes = new Map<string, EncryptedEnvelope>();
+  private readonly idempotencyIndex = new Map<string, { id: string; expiresAtMs: number }>();
+  private readonly formsIndex = new Map<string, StrippedPublicFormDefinition>();
+  private dirReady = false;
+  private loadedFromDisk = false;
+
+  constructor(options: EncryptedTtlSpoolOptions = {}) {
+    this.aesKey = deriveAesKey(options.encryptionKeySecret);
+    this.persistToDisk = options.persistToDisk ?? process.env.NODE_ENV !== 'test';
+    this.spoolDir =
+      options.spoolDir ||
+      path.join(os.tmpdir(), 'veylo-ttl-spool');
+    this.leadTtlMs = options.leadTtlMs ?? DEFAULT_LEAD_TTL_MS;
+    this.transferTtlMs = options.transferTtlMs ?? DEFAULT_TRANSFER_TTL_MS;
+    this.maxLeadPayloadBytes = options.maxLeadPayloadBytes ?? DEFAULT_MAX_LEAD_BYTES;
+    this.maxTransferPayloadBytes = options.maxTransferPayloadBytes ?? DEFAULT_MAX_TRANSFER_BYTES;
+    this.maxWorkspaceQueueDepth = options.maxWorkspaceQueueDepth ?? DEFAULT_MAX_WORKSPACE_DEPTH;
+    this.maxGlobalEntries = options.maxGlobalEntries ?? DEFAULT_MAX_GLOBAL_ENTRIES;
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  }
+
+  private async ensureDirs(): Promise<void> {
+    if (!this.persistToDisk) return;
+    if (!this.dirReady) {
+      await fs.mkdir(path.join(this.spoolDir, 'entries'), { recursive: true });
+      await fs.mkdir(path.join(this.spoolDir, 'forms'), { recursive: true });
+      this.dirReady = true;
+    }
+    if (!this.loadedFromDisk) {
+      this.loadedFromDisk = true;
+      await this.hydrateFromDisk().catch(() => undefined);
+    }
+  }
+
+  private async hydrateFromDisk(): Promise<void> {
+    if (!this.persistToDisk) return;
+    const nowMs = Date.now();
+    try {
+      const entryFiles = await fs.readdir(path.join(this.spoolDir, 'entries'));
+      for (const file of entryFiles) {
+        if (!file.endsWith('.enc.json')) continue;
+        const fullPath = path.join(this.spoolDir, 'entries', file);
+        const raw = await fs.readFile(fullPath, 'utf8').catch(() => null);
+        if (!raw) continue;
+        try {
+          const env = JSON.parse(raw) as EncryptedEnvelope;
+          if (!env?.meta?.id || env.meta.expiresAtMs <= nowMs) {
+            await fs.unlink(fullPath).catch(() => undefined);
+            continue;
+          }
+          const key = this.composeKey(env.meta.workspaceId, env.meta.id);
+          this.envelopes.set(key, env);
+          if (env.meta.idempotencyKey) {
+            this.idempotencyIndex.set(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`, {
+              id: env.meta.id,
+              expiresAtMs: env.meta.expiresAtMs,
+            });
+          }
+        } catch {
+          // Ignore corrupt entry file
+        }
+      }
+    } catch {
+      // Directory may not exist yet
+    }
+
+    try {
+      const formFiles = await fs.readdir(path.join(this.spoolDir, 'forms'));
+      for (const file of formFiles) {
+        if (!file.endsWith('.json')) continue;
+        const fullPath = path.join(this.spoolDir, 'forms', file);
+        const raw = await fs.readFile(fullPath, 'utf8').catch(() => null);
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw) as StrippedPublicFormDefinition;
+          if (parsed?.workspaceId && parsed?.formId) {
+            this.formsIndex.set(`${parsed.workspaceId}_${parsed.formId}`, parsed);
+          }
+        } catch {
+          // Ignore corrupt form file
+        }
+      }
+    } catch {
+      // Directory may not exist yet
+    }
+  }
+
+  private composeKey(workspaceId: string, id: string): string {
+    return `${sanitizePathSegment(workspaceId)}__${sanitizePathSegment(id)}`;
+  }
+
+  private entryFilePath(workspaceId: string, id: string): string {
+    return path.join(this.spoolDir, 'entries', `${this.composeKey(workspaceId, id)}.enc.json`);
+  }
+
+  private formFilePath(workspaceId: string, formId: string): string {
+    return path.join(
+      this.spoolDir,
+      'forms',
+      `${sanitizePathSegment(workspaceId)}_${sanitizePathSegment(formId)}.json`
+    );
+  }
+
+  private encryptPayload(plaintext: unknown, meta: SpoolEntryMeta): EncryptedEnvelope {
+    const json = JSON.stringify(plaintext);
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', this.aesKey, iv);
+    const aad = Buffer.from(`${meta.workspaceId}:${meta.id}:${meta.kind}`);
+    cipher.setAAD(aad);
+    const ct = Buffer.concat([cipher.update(json, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return {
+      v: 1,
+      alg: 'aes-256-gcm',
+      iv: iv.toString('base64'),
+      tag: tag.toString('base64'),
+      ct: ct.toString('base64'),
+      meta,
+    };
+  }
+
+  private decryptPayload<T>(envelope: EncryptedEnvelope): T {
+    const iv = Buffer.from(envelope.iv, 'base64');
+    const tag = Buffer.from(envelope.tag, 'base64');
+    const ct = Buffer.from(envelope.ct, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', this.aesKey, iv);
+    decipher.setAAD(
+      Buffer.from(`${envelope.meta.workspaceId}:${envelope.meta.id}:${envelope.meta.kind}`)
+    );
+    decipher.setAuthTag(tag);
+    const pt = Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+    return JSON.parse(pt) as T;
+  }
+
+  private async persistEnvelope(envelope: EncryptedEnvelope): Promise<void> {
+    if (!this.persistToDisk) return;
+    await this.ensureDirs();
+    const filePath = this.entryFilePath(envelope.meta.workspaceId, envelope.meta.id);
+    const tmpPath = `${filePath}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(envelope), 'utf8');
+    await fs.rename(tmpPath, filePath);
+  }
+
+  private async removeEnvelopeFile(workspaceId: string, id: string): Promise<void> {
+    if (!this.persistToDisk) return;
+    await fs.unlink(this.entryFilePath(workspaceId, id)).catch(() => undefined);
+  }
+
+  /**
+   * Inspect raw encrypted envelope on disk/memory (used by tests to prove ciphertext isolation).
+   */
+  public getRawEnvelopeForInspection(workspaceId: string, id: string): EncryptedEnvelope | null {
+    return this.envelopes.get(this.composeKey(workspaceId, id)) ?? null;
+  }
+
+  public async purgeExpired(nowMs = Date.now()): Promise<{ purgedCount: number }> {
+    let purgedCount = 0;
+    for (const [key, env] of this.envelopes.entries()) {
+      if (env.meta.expiresAtMs <= nowMs) {
+        this.envelopes.delete(key);
+        if (env.meta.idempotencyKey) {
+          this.idempotencyIndex.delete(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`);
+        }
+        await this.removeEnvelopeFile(env.meta.workspaceId, env.meta.id);
+        purgedCount += 1;
+      }
+    }
+    for (const [idemKey, entry] of this.idempotencyIndex.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.idempotencyIndex.delete(idemKey);
+      }
+    }
+    return { purgedCount };
+  }
+
+  private countWorkspaceActiveEntries(workspaceId: string, kind: SpoolEntryMeta['kind'], nowMs: number): number {
+    let count = 0;
+    for (const env of this.envelopes.values()) {
+      if (
+        env.meta.workspaceId === workspaceId &&
+        env.meta.kind === kind &&
+        env.meta.expiresAtMs > nowMs
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1. Stripped Non-PII Public Form Definitions
+  // ---------------------------------------------------------------------------
+
+  public async upsertFormDefinition(
+    workspaceId: string,
+    formId: string,
+    def: Omit<StrippedPublicFormDefinition, 'workspaceId' | 'formId' | 'updatedAt'>
+  ): Promise<StrippedPublicFormDefinition> {
+    await this.ensureDirs();
+    const cleanWorkspaceId = sanitizePathSegment(workspaceId);
+    const cleanFormId = sanitizePathSegment(formId);
+    const cleanDef: StrippedPublicFormDefinition = {
+      workspaceId: cleanWorkspaceId,
+      formId: cleanFormId,
+      title: sanitizeExternalText(def.title, 160) || 'Contact Form',
+      subtitle: sanitizeExternalText(def.subtitle, 500),
+      brandColor: /^#[0-9a-fA-F]{6}$/.test(String(def.brandColor || ''))
+        ? String(def.brandColor)
+        : '#2563EB',
+      logoUrl: sanitizeExternalText(def.logoUrl, 400),
+      buttonText: sanitizeExternalText(def.buttonText, 60) || 'Submit',
+      thankYouMessage:
+        sanitizeExternalText(def.thankYouMessage, 400) ||
+        'Thanks for reaching out! We have received your inquiry.',
+      fields: Array.isArray(def.fields) ? def.fields.slice(0, 30) : [],
+      active: Boolean(def.active),
+      updatedAt: new Date().toISOString(),
+    };
+
+    const docKey = `${cleanWorkspaceId}_${cleanFormId}`;
+    this.formsIndex.set(docKey, cleanDef);
+    if (this.persistToDisk) {
+      const targetPath = this.formFilePath(cleanWorkspaceId, cleanFormId);
+      const tmpPath = `${targetPath}.tmp`;
+      await fs.writeFile(tmpPath, JSON.stringify(cleanDef), 'utf8');
+      await fs.rename(tmpPath, targetPath);
+    }
+    return cleanDef;
+  }
+
+  public async getFormDefinition(
+    workspaceId: string,
+    formId: string
+  ): Promise<StrippedPublicFormDefinition | null> {
+    await this.ensureDirs();
+    const cleanWorkspaceId = sanitizePathSegment(workspaceId);
+    const cleanFormId = sanitizePathSegment(formId);
+    const docKey = `${cleanWorkspaceId}_${cleanFormId}`;
+    return this.formsIndex.get(docKey) ?? null;
+  }
+
+  public async deleteFormDefinition(workspaceId: string, formId: string): Promise<boolean> {
+    await this.ensureDirs();
+    const cleanWorkspaceId = sanitizePathSegment(workspaceId);
+    const cleanFormId = sanitizePathSegment(formId);
+    const docKey = `${cleanWorkspaceId}_${cleanFormId}`;
+    const existed = this.formsIndex.delete(docKey);
+    if (this.persistToDisk) {
+      await fs.unlink(this.formFilePath(cleanWorkspaceId, cleanFormId)).catch(() => undefined);
+    }
+    return existed;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Encrypted Bounded-TTL Inbound Lead Staging
+  // ---------------------------------------------------------------------------
+
+  public async enqueueInboundLead(
+    payload: StagedInboundLeadPayload,
+    options: { idempotencyKey?: string; nowMs?: number } = {}
+  ): Promise<{ id: string; deduplicated: boolean; meta: SpoolEntryMeta }> {
+    await this.ensureDirs();
+    const nowMs = options.nowMs ?? Date.now();
+    await this.purgeExpired(nowMs);
+
+    const workspaceId = sanitizePathSegment(payload.workspaceId);
+    const cleanIdem = options.idempotencyKey
+      ? sanitizeExternalText(options.idempotencyKey, 128)
+      : undefined;
+
+    if (cleanIdem) {
+      const existing = this.idempotencyIndex.get(`${workspaceId}:${cleanIdem}`);
+      if (existing && existing.expiresAtMs > nowMs) {
+        const existingEnv = this.envelopes.get(this.composeKey(workspaceId, existing.id));
+        if (existingEnv) {
+          return {
+            id: existing.id,
+            deduplicated: true,
+            meta: existingEnv.meta,
+          };
+        }
+      }
+    }
+
+    const serialized = JSON.stringify(payload);
+    const byteSize = Buffer.byteLength(serialized, 'utf8');
+    if (byteSize > this.maxLeadPayloadBytes) {
+      throw new SpoolError(
+        413,
+        'SPOOL_PAYLOAD_TOO_LARGE',
+        `Inbound lead payload exceeds maximum allowed size (${this.maxLeadPayloadBytes} bytes).`
+      );
+    }
+
+    if (this.envelopes.size >= this.maxGlobalEntries) {
+      throw new SpoolError(
+        503,
+        'SPOOL_GLOBAL_CAPACITY',
+        'Temporary lead ingress relay is currently at capacity. Please try again shortly.'
+      );
+    }
+
+    const wsDepth = this.countWorkspaceActiveEntries(workspaceId, 'inbound_lead', nowMs);
+    if (wsDepth >= this.maxWorkspaceQueueDepth) {
+      throw new SpoolError(
+        429,
+        'SPOOL_WORKSPACE_CAP_EXCEEDED',
+        'Workspace temporary inbound lead queue capacity reached. Sync existing leads to BYOS to free space.'
+      );
+    }
+
+    const id = `inb_${nowMs}_${crypto.randomBytes(5).toString('hex')}`;
+    const expiresAtMs = nowMs + this.leadTtlMs;
+    const meta: SpoolEntryMeta = {
+      id,
+      kind: 'inbound_lead',
+      workspaceId,
+      status: 'pending',
+      retryCount: 0,
+      maxRetries: this.maxRetries,
+      idempotencyKey: cleanIdem,
+      payloadSha256: computeSha256Hex(serialized),
+      byteSize,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs,
+    };
+
+    const envelope = this.encryptPayload(payload, meta);
+    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    if (cleanIdem) {
+      this.idempotencyIndex.set(`${workspaceId}:${cleanIdem}`, {
+        id,
+        expiresAtMs,
+      });
+    }
+    await this.persistEnvelope(envelope);
+
+    return { id, deduplicated: false, meta };
+  }
+
+  public async drainInboundLeads(
+    workspaceId: string,
+    options: { limit?: number; includeLeased?: boolean; nowMs?: number } = {}
+  ): Promise<Array<{ id: string; meta: SpoolEntryMeta; payload: StagedInboundLeadPayload }>> {
+    await this.ensureDirs();
+    const nowMs = options.nowMs ?? Date.now();
+    await this.purgeExpired(nowMs);
+
+    const cleanWsId = sanitizePathSegment(workspaceId);
+    const limit = Math.max(1, Math.min(100, options.limit ?? 50));
+    const includeLeased = options.includeLeased ?? true;
+    const out: Array<{ id: string; meta: SpoolEntryMeta; payload: StagedInboundLeadPayload }> = [];
+
+    for (const env of this.envelopes.values()) {
+      if (out.length >= limit) break;
+      if (env.meta.workspaceId !== cleanWsId || env.meta.kind !== 'inbound_lead') continue;
+      if (env.meta.status === 'dlq') continue;
+      if (!includeLeased && env.meta.status === 'leased') continue;
+      try {
+        const payload = this.decryptPayload<StagedInboundLeadPayload>(env);
+        env.meta.status = 'leased';
+        env.meta.updatedAtMs = nowMs;
+        await this.persistEnvelope(env);
+        out.push({ id: env.meta.id, meta: { ...env.meta }, payload });
+      } catch {
+        // Corrupt entry moved to DLQ
+        env.meta.status = 'dlq';
+        env.meta.lastError = 'Decryption or integrity check failed.';
+        env.meta.updatedAtMs = nowMs;
+        await this.persistEnvelope(env);
+      }
+    }
+
+    return out;
+  }
+
+  public async ackInboundLead(
+    workspaceId: string,
+    leadId: string,
+    verifiedSha256?: string
+  ): Promise<{ deleted: boolean }> {
+    await this.ensureDirs();
+    const key = this.composeKey(workspaceId, leadId);
+    const env = this.envelopes.get(key);
+    if (!env || env.meta.kind !== 'inbound_lead') {
+      return { deleted: false };
+    }
+    if (verifiedSha256 && env.meta.payloadSha256 !== verifiedSha256) {
+      throw new SpoolError(
+        409,
+        'ACK_CHECKSUM_MISMATCH',
+        'BYOS verification checksum mismatch; keeping staged payload.'
+      );
+    }
+    this.envelopes.delete(key);
+    if (env.meta.idempotencyKey) {
+      this.idempotencyIndex.delete(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`);
+    }
+    await this.removeEnvelopeFile(env.meta.workspaceId, env.meta.id);
+    return { deleted: true };
+  }
+
+  public async nackInboundLead(
+    workspaceId: string,
+    leadId: string,
+    errorReason: string,
+    nowMs = Date.now()
+  ): Promise<{ status: SpoolEntryStatus; retryCount: number }> {
+    await this.ensureDirs();
+    const key = this.composeKey(workspaceId, leadId);
+    const env = this.envelopes.get(key);
+    if (!env || env.meta.kind !== 'inbound_lead') {
+      throw new SpoolError(404, 'SPOOL_ENTRY_NOT_FOUND', 'Staged lead not found.');
+    }
+    env.meta.retryCount += 1;
+    env.meta.lastError = sanitizeExternalText(errorReason, 300) || 'BYOS delivery failed';
+    env.meta.updatedAtMs = nowMs;
+    env.meta.status = env.meta.retryCount >= env.meta.maxRetries ? 'dlq' : 'pending';
+    await this.persistEnvelope(env);
+    return {
+      status: env.meta.status,
+      retryCount: env.meta.retryCount,
+    };
+  }
+
+  public async listDeadLetterLeads(workspaceId: string): Promise<SpoolEntryMeta[]> {
+    await this.ensureDirs();
+    const cleanWsId = sanitizePathSegment(workspaceId);
+    const out: SpoolEntryMeta[] = [];
+    for (const env of this.envelopes.values()) {
+      if (
+        env.meta.workspaceId === cleanWsId &&
+        env.meta.kind === 'inbound_lead' &&
+        env.meta.status === 'dlq'
+      ) {
+        out.push({ ...env.meta });
+      }
+    }
+    return out;
+  }
+
+  public async listDlqEntries(workspaceId: string): Promise<SpoolEntryMeta[]> {
+    return this.listDeadLetterLeads(workspaceId);
+  }
+
+  public async purgeWorkspace(workspaceId: string): Promise<{ deletedCount: number }> {
+    await this.ensureDirs();
+    const cleanWsId = sanitizePathSegment(workspaceId);
+    let deletedCount = 0;
+
+    for (const [key, env] of this.envelopes.entries()) {
+      if (env.meta.workspaceId === cleanWsId) {
+        this.envelopes.delete(key);
+        if (env.meta.idempotencyKey) {
+          this.idempotencyIndex.delete(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`);
+        }
+        await this.removeEnvelopeFile(env.meta.workspaceId, env.meta.id);
+        deletedCount += 1;
+      }
+    }
+
+    for (const [docKey, form] of this.formsIndex.entries()) {
+      if (form.workspaceId === cleanWsId) {
+        this.formsIndex.delete(docKey);
+        if (this.persistToDisk) {
+          await fs.unlink(this.formFilePath(cleanWsId, form.formId)).catch(() => undefined);
+        }
+        deletedCount += 1;
+      }
+    }
+
+    return { deletedCount };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Encrypted Bounded-TTL Ephemeral Transfer / Share Staging
+  // ---------------------------------------------------------------------------
+
+  public async stageTransferPayload(
+    payload: StagedTransferPayload,
+    options: { nowMs?: number; ttlMs?: number } = {}
+  ): Promise<{ id: string; payloadSha256: string; meta: SpoolEntryMeta }> {
+    await this.ensureDirs();
+    const nowMs = options.nowMs ?? Date.now();
+    await this.purgeExpired(nowMs);
+
+    const workspaceId = sanitizePathSegment(payload.workspaceId);
+    const serialized = JSON.stringify(payload);
+    const byteSize = Buffer.byteLength(serialized, 'utf8');
+    if (byteSize > this.maxTransferPayloadBytes) {
+      throw new SpoolError(
+        413,
+        'TRANSFER_PAYLOAD_TOO_LARGE',
+        `Transfer staging payload exceeds limit (${this.maxTransferPayloadBytes} bytes).`
+      );
+    }
+
+    const id = sanitizePathSegment(payload.transferId);
+    const payloadSha256 = payload.payloadSha256 || computeSha256Hex(JSON.stringify(payload.record));
+    const normalizedPayload: StagedTransferPayload = {
+      ...payload,
+      workspaceId,
+      transferId: id,
+      payloadSha256,
+    };
+
+    const meta: SpoolEntryMeta = {
+      id,
+      kind: 'transfer_stage',
+      workspaceId,
+      status: 'pending',
+      retryCount: 0,
+      maxRetries: this.maxRetries,
+      payloadSha256,
+      byteSize,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs: nowMs + (options.ttlMs ?? this.transferTtlMs),
+    };
+
+    const envelope = this.encryptPayload(normalizedPayload, meta);
+    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    await this.persistEnvelope(envelope);
+    return { id, payloadSha256, meta };
+  }
+
+  public async readStagedTransfer(
+    workspaceId: string,
+    transferId: string,
+    callerUid: string,
+    nowMs = Date.now()
+  ): Promise<{ meta: SpoolEntryMeta; payload: StagedTransferPayload }> {
+    await this.ensureDirs();
+    await this.purgeExpired(nowMs);
+
+    const key = this.composeKey(workspaceId, transferId);
+    const env = this.envelopes.get(key);
+    if (!env || env.meta.kind !== 'transfer_stage') {
+      throw new SpoolError(404, 'TRANSFER_STAGE_NOT_FOUND', 'Staged transfer payload not found or expired.');
+    }
+    const payload = this.decryptPayload<StagedTransferPayload>(env);
+    if (payload.senderUid !== callerUid && payload.recipientUid !== callerUid) {
+      throw new SpoolError(
+        403,
+        'TRANSFER_PARTICIPANT_REQUIRED',
+        'Forbidden: only the sender or designated recipient may access this staged payload.'
+      );
+    }
+    return { meta: { ...env.meta }, payload };
+  }
+
+  public async ackAndDeleteTransfer(
+    workspaceId: string,
+    transferId: string,
+    verifiedSha256?: string
+  ): Promise<{ deleted: boolean }> {
+    await this.ensureDirs();
+    const key = this.composeKey(workspaceId, transferId);
+    const env = this.envelopes.get(key);
+    if (!env || env.meta.kind !== 'transfer_stage') {
+      return { deleted: false };
+    }
+    if (verifiedSha256) {
+      const payload = this.decryptPayload<StagedTransferPayload>(env);
+      if (payload.payloadSha256 !== verifiedSha256 && env.meta.payloadSha256 !== verifiedSha256) {
+        throw new SpoolError(
+          409,
+          'TRANSFER_CHECKSUM_MISMATCH',
+          'Destination BYOS SHA-256 verification failed; staged transfer preserved.'
+        );
+      }
+    }
+    this.envelopes.delete(key);
+    await this.removeEnvelopeFile(env.meta.workspaceId, env.meta.id);
+    return { deleted: true };
+  }
+
+  public getMetrics(nowMs = Date.now()): {
+    totalEntries: number;
+    inboundLeadsPending: number;
+    inboundLeadsDlq: number;
+    transferStagesActive: number;
+    formDefinitionsCount: number;
+  } {
+    let inboundLeadsPending = 0;
+    let inboundLeadsDlq = 0;
+    let transferStagesActive = 0;
+    for (const env of this.envelopes.values()) {
+      if (env.meta.expiresAtMs <= nowMs) continue;
+      if (env.meta.kind === 'inbound_lead') {
+        if (env.meta.status === 'dlq') inboundLeadsDlq += 1;
+        else inboundLeadsPending += 1;
+      } else if (env.meta.kind === 'transfer_stage') {
+        transferStagesActive += 1;
+      }
+    }
+    return {
+      totalEntries: this.envelopes.size,
+      inboundLeadsPending,
+      inboundLeadsDlq,
+      transferStagesActive,
+      formDefinitionsCount: this.formsIndex.size,
+    };
+  }
+
+  public reset(): void {
+    this.envelopes.clear();
+    this.idempotencyIndex.clear();
+    this.formsIndex.clear();
+  }
+}
+
+export const defaultEncryptedSpool = new EncryptedTtlSpool();

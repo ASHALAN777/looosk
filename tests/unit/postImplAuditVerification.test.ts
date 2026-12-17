@@ -271,10 +271,10 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
     const root = process.cwd();
     const hookSrc = fs.readFileSync(path.join(root, 'src/hooks/useCrmData.ts'), 'utf8');
 
-    // Verify independent useEffect hooks exist per paginated collection (`pageLimits.companies`, `pageLimits.deals`, etc.)
-    const limitDepMatches =
-      hookSrc.match(/\[crmListenerReady,\s*activeWorkspaceId,\s*pageLimits\.[a-zA-Z]+/g) || [];
-    expect(limitDepMatches.length).toBeGreaterThanOrEqual(5);
+    // Strict BYOS architecture: Zero CRM collection listeners in Firestore.
+    // Partition engine and local working cache manage record pagination without Firestore read amplification.
+    expect(hookSrc).toContain('byosPartitionEngine');
+    expect(hookSrc).toContain('createPartitionedStorageProvider');
 
     // Simulate baseline listener & one-shot getDocs read count vs loadMoreCollection('deals')
     const collections = [

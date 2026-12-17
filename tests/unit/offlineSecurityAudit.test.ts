@@ -223,9 +223,8 @@ describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readines
 
     const hookSrc = fs.readFileSync(path.join(root, 'src/hooks/useCrmData.ts'), 'utf8');
     const snapshotCount = (hookSrc.match(/\bonSnapshot\(/g) || []).length;
-    expect(snapshotCount).toBeGreaterThanOrEqual(8);
-    expect(hookSrc).toContain('pageLimits.companies');
-    expect(hookSrc).toContain('pageLimits.deals');
+    // Strict BYOS architecture: Zero CRM collection listeners in Firestore (< 5 minimal SaaS metadata listeners)
+    expect(snapshotCount).toBeLessThan(8);
     expect(hookSrc).toContain('clearAllExternalByosTokens()');
     expect(hookSrc).toContain('clearAllLocalFolderHandles()');
     expect(hookSrc).toContain('clearVaultMemoryCache()');

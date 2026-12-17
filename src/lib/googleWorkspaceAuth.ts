@@ -5,7 +5,12 @@ import {
   reauthenticateWithPopup,
   signInWithPopup,
 } from 'firebase/auth';
-import { auth, createGoogleWorkspaceProvider, isFirebaseConfigured } from './firebase';
+import {
+  auth,
+  createGoogleDriveByosProvider,
+  createGoogleGmailProvider,
+  isFirebaseConfigured,
+} from './firebase';
 import { getAuthRequestHeaders } from './authHeaders';
 import { launchOAuthPopup } from './oauthPopup';
 
@@ -13,6 +18,7 @@ interface InMemoryGoogleTokenState {
   accessToken: string;
   expiresAtMs: number;
   connectedEmail: string | null;
+  grantedScopes: Array<'drive' | 'gmail'>;
 }
 
 const EXPIRY_BUFFER_MS = 60_000;
@@ -50,7 +56,8 @@ export function bindGoogleAuthToFirebaseUser(): void {
 export function setInMemoryGoogleToken(
   accessToken: string,
   expiresInSec = 3500,
-  connectedEmail: string | null = auth?.currentUser?.email ?? null
+  connectedEmail: string | null = auth?.currentUser?.email ?? null,
+  grantedScopes: Array<'drive' | 'gmail'> = ['drive']
 ): void {
   const clean = accessToken.trim();
   if (!clean) {
@@ -62,6 +69,7 @@ export function setInMemoryGoogleToken(
     accessToken: clean,
     expiresAtMs: Date.now() + safeTtlMs,
     connectedEmail,
+    grantedScopes,
   };
   notifyListeners();
 }
@@ -88,6 +96,7 @@ export function getGoogleWorkspaceConnectionInfo(): {
   expired: boolean;
   email: string | null;
   expiresAtMs: number | null;
+  grantedScopes: Array<'drive' | 'gmail'>;
 } {
   if (!tokenState) {
     return {
@@ -95,6 +104,7 @@ export function getGoogleWorkspaceConnectionInfo(): {
       expired: false,
       email: null,
       expiresAtMs: null,
+      grantedScopes: [],
     };
   }
   return {
@@ -102,11 +112,12 @@ export function getGoogleWorkspaceConnectionInfo(): {
     expired: isGoogleTokenExpired(),
     email: tokenState.connectedEmail,
     expiresAtMs: tokenState.expiresAtMs,
+    grantedScopes: tokenState.grantedScopes,
   };
 }
 
 /**
- * Initiates client-side OAuth consent strictly for drive.file, gmail.send, and gmail.readonly
+ * Initiates least-privilege client-side OAuth consent strictly for Google Drive BYOS (drive.file)
  * and stores the resulting short-lived access token exclusively in module memory.
  */
 export async function connectGoogleWorkspace(): Promise<{
@@ -117,7 +128,7 @@ export async function connectGoogleWorkspace(): Promise<{
     throw new Error('Firebase client environment variables (VITE_FIREBASE_*) are not configured.');
   }
   bindGoogleAuthToFirebaseUser();
-  const provider = createGoogleWorkspaceProvider();
+  const provider = createGoogleDriveByosProvider();
   const currentUser = auth.currentUser;
 
   const result = currentUser
@@ -130,11 +141,45 @@ export async function connectGoogleWorkspace(): Promise<{
   const accessToken = credential?.accessToken;
   if (!accessToken) {
     throw new Error(
-      'Google did not return a Workspace access token. Please allow Drive & Gmail access in the popup.'
+      'Google did not return a Drive access token. Please allow Drive access in the popup.'
     );
   }
   const email = result.user.email ?? currentUser?.email ?? null;
-  setInMemoryGoogleToken(accessToken, 3500, email);
+  setInMemoryGoogleToken(accessToken, 3500, email, ['drive']);
+  return { accessToken, email };
+}
+
+/**
+ * Separate opt-in consent strictly for optional Gmail outreach actions (gmail.send / gmail.readonly).
+ */
+export async function connectGoogleGmail(): Promise<{
+  accessToken: string;
+  email: string | null;
+}> {
+  if (!isFirebaseConfigured || !auth) {
+    throw new Error('Firebase client environment variables (VITE_FIREBASE_*) are not configured.');
+  }
+  bindGoogleAuthToFirebaseUser();
+  const provider = createGoogleGmailProvider();
+  const currentUser = auth.currentUser;
+
+  const result = currentUser
+    ? await reauthenticateWithPopup(currentUser, provider).catch(async () =>
+        signInWithPopup(auth, provider)
+      )
+    : await signInWithPopup(auth, provider);
+
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const accessToken = credential?.accessToken;
+  if (!accessToken) {
+    throw new Error(
+      'Google did not return a Gmail access token. Please allow Gmail access in the popup.'
+    );
+  }
+  const email = result.user.email ?? currentUser?.email ?? null;
+  const existingScopes = tokenState?.grantedScopes ?? [];
+  const mergedScopes: Array<'drive' | 'gmail'> = Array.from(new Set([...existingScopes, 'gmail']));
+  setInMemoryGoogleToken(accessToken, 3500, email, mergedScopes);
   return { accessToken, email };
 }
 

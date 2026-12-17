@@ -71,6 +71,12 @@ const COMPLETE_TITLES: Record<NavSection, string> = {
   scheduler: 'Meeting Scheduler',
   files: 'BYOS Files & Contracts',
   reports: 'Sales & Funnel Reports',
+  'team-overview': 'Team Hub · Overview',
+  'team-members': 'Team Hub · Members & Invitations',
+  'team-roles': 'Team Hub · Roles & Permissions',
+  'team-collaboration': 'Team Hub · Lead & Deal Collaboration',
+  'team-performance': 'Team Hub · Performance & Revenue',
+  'team-settings': 'Team Hub · Activity & Settings',
   feedback: 'User Feedback & Bug Bounty',
   billing: 'Pricing & Billing',
   settings: 'Settings',
@@ -88,6 +94,12 @@ const SIMPLE_TITLES: Record<NavSection, string> = {
   scheduler: 'Booking Links',
   files: 'Files',
   reports: 'Reports',
+  'team-overview': 'Team Overview',
+  'team-members': 'Members & Invites',
+  'team-roles': 'Roles & Permissions',
+  'team-collaboration': 'Team Collaboration',
+  'team-performance': 'Performance',
+  'team-settings': 'Team Settings',
   feedback: 'Feedback',
   billing: 'Pricing & Billing',
   settings: 'Settings',
@@ -373,40 +385,56 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <span className="hidden 2xl:inline">Local Cache</span>
                 </span>
               )
-            ) : syncStatus === 'needs-reconnect' || syncStatus === 'error' ? (
+            ) : syncStatus === 'needs-reconnect' ||
+              syncStatus === 'error' ||
+              syncStatus === 'conflict' ||
+              syncStatus === 'read-only' ||
+              syncStatus === 'quota-exceeded' ? (
               <button
                 type="button"
                 data-testid="topbar-sync-reconnect"
                 data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                 onClick={onReconnectStorage}
                 title={
-                  hasUnsyncedChanges
-                    ? 'Unsaved local changes are queued in IndexedDB. Keep this tab open and reconnect storage to finish syncing.'
-                    : `Reconnect ${
-                        storageProvider === 'google-drive'
-                          ? 'Google Drive'
-                          : storageProvider === 'onedrive'
-                            ? 'OneDrive'
-                            : storageProvider === 'dropbox'
-                              ? 'Dropbox'
-                              : 'Folder'
-                      }`
+                  syncStatus === 'conflict'
+                    ? 'BYOS sync conflict detected — open Storage Settings or retry sync.'
+                    : syncStatus === 'read-only'
+                      ? 'BYOS storage permission is read-only — grant write access.'
+                      : syncStatus === 'quota-exceeded'
+                        ? 'Storage quota exceeded — free space or export JSON.'
+                        : hasUnsyncedChanges
+                          ? 'Unsaved local changes are queued in IndexedDB. Keep this tab open and reconnect storage to finish syncing.'
+                          : `Reconnect ${
+                              storageProvider === 'google-drive'
+                                ? 'Google Drive'
+                                : storageProvider === 'onedrive'
+                                  ? 'OneDrive'
+                                  : storageProvider === 'dropbox'
+                                    ? 'Dropbox'
+                                    : 'Folder'
+                            }`
                 }
                 className="h-9 px-2 2xl:px-2.5 bg-amber-50 border border-amber-300 hover:bg-amber-100 text-amber-900 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <CloudOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                 <span className="hidden 2xl:inline">
-                  {syncStatus === 'error'
-                    ? 'Sync Retry'
-                    : `Reconnect ${
-                        storageProvider === 'google-drive'
-                          ? 'Drive'
-                          : storageProvider === 'onedrive'
-                            ? 'OneDrive'
-                            : storageProvider === 'dropbox'
-                              ? 'Dropbox'
-                              : 'Folder'
-                      }`}
+                  {syncStatus === 'conflict'
+                    ? 'Sync Conflict'
+                    : syncStatus === 'read-only'
+                      ? 'Read-Only Folder'
+                      : syncStatus === 'quota-exceeded'
+                        ? 'Storage Full'
+                        : syncStatus === 'error'
+                          ? 'Sync Retry'
+                          : `Reconnect ${
+                              storageProvider === 'google-drive'
+                                ? 'Drive'
+                                : storageProvider === 'onedrive'
+                                  ? 'OneDrive'
+                                  : storageProvider === 'dropbox'
+                                    ? 'Dropbox'
+                                    : 'Folder'
+                            }`}
                 </span>
               </button>
             ) : syncStatus === 'syncing' || (hasUnsyncedChanges && (!syncStatus || syncStatus === 'idle' || syncStatus === 'saved')) ? (

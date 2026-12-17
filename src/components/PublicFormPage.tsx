@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
-import { doc, getDoc } from 'firebase/firestore';
-import { db, isFirebaseConfigured } from '../lib/firebase';
 import {
   normalizeFormFields,
   sanitizeHexColor,
@@ -32,7 +30,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
 
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Load public form definition (unauthenticated API with Firestore client fallback)
+  // Load public form definition strictly via server-side non-Firestore stripped definitions endpoint
   useEffect(() => {
     let cancelled = false;
 
@@ -63,37 +61,7 @@ export const PublicFormPage: React.FC<PublicFormPageProps> = ({ workspaceId, for
           return;
         }
       } catch {
-        // Fallback to direct Firestore public_forms document read below
-      }
-
-      if (isFirebaseConfigured && db) {
-        try {
-          const snap = await getDoc(doc(db, 'public_forms', `${workspaceId}_${formId}`));
-          if (snap.exists() && snap.data()?.active === true) {
-            const data = snap.data() as Record<string, unknown>;
-            if (!cancelled) {
-              setFormDoc({
-                workspaceId: String(data.workspaceId || workspaceId),
-                formId: String(data.formId || formId),
-                title: String(data.title || 'Contact Form'),
-                subtitle: String(data.subtitle || ''),
-                brandColor: sanitizeHexColor(data.brandColor),
-                logoUrl: validateHttpsImageUrl(data.logoUrl),
-                buttonText: String(data.buttonText || 'Submit'),
-                thankYouMessage: String(
-                  data.thankYouMessage ||
-                    'Thanks for reaching out! We have received your inquiry.'
-                ),
-                fields: normalizeFormFields(data.fields),
-                active: true,
-              });
-              setLoading(false);
-              return;
-            }
-          }
-        } catch {
-          // Ignore and show not found below
-        }
+        // Handled cleanly below
       }
 
       if (!cancelled) {

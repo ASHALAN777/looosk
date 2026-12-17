@@ -30,19 +30,32 @@ export interface LocalVaultFileRecord {
 }
 
 const DB_NAME = 'kestrel_crm_byos_v1';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const STORE_NAME = 'workspaces';
 const FILES_STORE_NAME = 'byos_files';
 const SYNC_QUEUE_STORE = 'sync_queue';
 const CONFLICTS_STORE = 'conflict_copies';
+const LOCAL_HANDLES_STORE = 'local_handles';
+const PARTITION_CACHE_STORE = 'partition_cache';
 
 const MAX_MEMORY_FILE_CACHE_BYTES = 25 * 1024 * 1024;
 const MAX_CONFLICT_COPIES_PER_WORKSPACE = 10;
+
+export interface PartitionCacheEntry {
+  cacheKey: string;
+  workspaceKey: string;
+  relativePath: string;
+  content: string;
+  versionToken?: string;
+  cachedAt: string;
+}
 
 const memoryFallback = new Map<string, CachedWorkspaceRecord>();
 const fileMemoryFallback = new Map<string, LocalVaultFileRecord>();
 const syncQueueMemoryFallback = new Map<string, SyncQueueOperation>();
 const conflictMemoryFallback = new Map<string, ConflictCopyRecord>();
+const localHandlesMemoryFallback = new Map<string, FileSystemDirectoryHandle>();
+const partitionCacheMemoryFallback = new Map<string, PartitionCacheEntry>();
 
 type QuotaListener = (status: StorageQuotaStatus) => void;
 const quotaListeners = new Set<QuotaListener>();
@@ -68,6 +81,49 @@ export function getStorageQuotaStatus(): StorageQuotaStatus {
   return lastQuotaStatus;
 }
 
+export async function evictRebuildableCaches(workspaceKey?: string): Promise<number> {
+  let evicted = 0;
+  for (const [key, entry] of partitionCacheMemoryFallback.entries()) {
+    if (!workspaceKey || entry.workspaceKey === workspaceKey) {
+      partitionCacheMemoryFallback.delete(key);
+      evicted += 1;
+    }
+  }
+  clearVaultMemoryCache(workspaceKey);
+
+  if (hasIndexedDb()) {
+    try {
+      const db = await openDatabase();
+      if (db.objectStoreNames.contains(PARTITION_CACHE_STORE)) {
+        await new Promise<void>((resolve) => {
+          const tx = db.transaction(PARTITION_CACHE_STORE, 'readwrite');
+          const store = tx.objectStore(PARTITION_CACHE_STORE);
+          if (!workspaceKey) {
+            const req = store.clear();
+            req.onsuccess = () => resolve();
+            req.onerror = () => resolve();
+          } else {
+            const idx = store.index('by_workspace');
+            const req = idx.getAllKeys(IDBKeyRange.only(workspaceKey));
+            req.onsuccess = () => {
+              const keys = (req.result || []) as IDBValidKey[];
+              for (const k of keys) {
+                store.delete(k);
+                evicted += 1;
+              }
+              resolve();
+            };
+            req.onerror = () => resolve();
+          }
+        });
+      }
+    } catch {
+      // Best-effort cache eviction only; never touches pending sync_queue or dirty workspace records
+    }
+  }
+  return evicted;
+}
+
 function notifyQuotaError(err: unknown): void {
   const isQuota =
     (err instanceof DOMException &&
@@ -76,10 +132,11 @@ function notifyQuotaError(err: unknown): void {
         err.code === 22)) ||
     (err instanceof Error && /quota|storage full|exceeded/i.test(err.message));
   if (!isQuota) return;
+  void evictRebuildableCaches();
   lastQuotaStatus = {
     exceeded: true,
     message:
-      'Browser local storage quota was reached. Export a backup or remove large local vault files before storing more data offline.',
+      'Browser local storage quota was reached. Rebuildable caches were cleared safely without dropping queued sync edits.',
     occurredAt: new Date().toISOString(),
   };
   for (const listener of quotaListeners) {
@@ -130,6 +187,15 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(CONFLICTS_STORE)) {
         const conflictStore = db.createObjectStore(CONFLICTS_STORE, { keyPath: 'id' });
         conflictStore.createIndex('by_workspace', 'workspaceKey', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains(LOCAL_HANDLES_STORE)) {
+        db.createObjectStore(LOCAL_HANDLES_STORE, { keyPath: 'workspaceKey' });
+      }
+
+      if (!db.objectStoreNames.contains(PARTITION_CACHE_STORE)) {
+        const partStore = db.createObjectStore(PARTITION_CACHE_STORE, { keyPath: 'cacheKey' });
+        partStore.createIndex('by_workspace', 'workspaceKey', { unique: false });
       }
     };
     req.onblocked = () => {
@@ -585,6 +651,8 @@ export async function clearWorkspaceIndexedDbData(workspaceKey: string): Promise
   await clearCachedWorkspace(workspaceKey);
   await clearWorkspaceSyncOperations(workspaceKey);
   await clearWorkspaceConflicts(workspaceKey);
+  await clearLocalDirectoryHandle(workspaceKey);
+  await evictRebuildableCaches(workspaceKey);
   clearVaultMemoryCache(workspaceKey);
   const vaultFiles = await listVaultFiles(workspaceKey);
   for (const file of vaultFiles) {
@@ -592,4 +660,192 @@ export async function clearWorkspaceIndexedDbData(workspaceKey: string): Promise
       await deleteVaultFile(file.id);
     }
   }
+}
+
+// ---------- Persistent Local Directory Handles (File System Access API) ----------
+
+export async function saveLocalDirectoryHandle(
+  workspaceKey: string,
+  handle: FileSystemDirectoryHandle
+): Promise<void> {
+  if (!workspaceKey || !handle) return;
+  localHandlesMemoryFallback.set(workspaceKey, handle);
+  if (!hasIndexedDb()) return;
+  try {
+    await withStore(LOCAL_HANDLES_STORE, 'readwrite', (store) =>
+      store.put({ workspaceKey, handle, savedAt: new Date().toISOString() })
+    );
+  } catch (err) {
+    notifyQuotaError(err);
+  }
+}
+
+export async function loadLocalDirectoryHandle(
+  workspaceKey: string
+): Promise<FileSystemDirectoryHandle | null> {
+  if (!workspaceKey) return null;
+  const mem = localHandlesMemoryFallback.get(workspaceKey);
+  if (mem) return mem;
+  if (!hasIndexedDb()) return null;
+  try {
+    const rec = await withStore<{ workspaceKey: string; handle?: FileSystemDirectoryHandle } | undefined>(
+      LOCAL_HANDLES_STORE,
+      'readonly',
+      (store) => store.get(workspaceKey)
+    );
+    if (rec?.handle) {
+      localHandlesMemoryFallback.set(workspaceKey, rec.handle);
+      return rec.handle;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearLocalDirectoryHandle(workspaceKey: string): Promise<void> {
+  localHandlesMemoryFallback.delete(workspaceKey);
+  if (!hasIndexedDb()) return;
+  try {
+    await withStore(LOCAL_HANDLES_STORE, 'readwrite', (store) => store.delete(workspaceKey));
+  } catch {
+    // Non-fatal
+  }
+}
+
+// ---------- Rebuildable Partition Cache ----------
+
+export async function savePartitionCacheEntry(
+  workspaceKey: string,
+  relativePath: string,
+  content: string,
+  versionToken?: string
+): Promise<void> {
+  const entry: PartitionCacheEntry = {
+    cacheKey: `${workspaceKey}::${relativePath}`,
+    workspaceKey,
+    relativePath,
+    content,
+    versionToken,
+    cachedAt: new Date().toISOString(),
+  };
+  partitionCacheMemoryFallback.set(entry.cacheKey, entry);
+  if (!hasIndexedDb()) return;
+  try {
+    await withStore(PARTITION_CACHE_STORE, 'readwrite', (store) => store.put(entry));
+  } catch (err) {
+    notifyQuotaError(err);
+  }
+}
+
+export async function loadPartitionCacheEntry(
+  workspaceKey: string,
+  relativePath: string
+): Promise<PartitionCacheEntry | null> {
+  const cacheKey = `${workspaceKey}::${relativePath}`;
+  const mem = partitionCacheMemoryFallback.get(cacheKey);
+  if (mem) return mem;
+  if (!hasIndexedDb()) return null;
+  try {
+    const rec = await withStore<PartitionCacheEntry | undefined>(
+      PARTITION_CACHE_STORE,
+      'readonly',
+      (store) => store.get(cacheKey)
+    );
+    if (rec) {
+      partitionCacheMemoryFallback.set(cacheKey, rec);
+      return rec;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------- Dependency-Ordered Idempotent Sync Queue & Backoff Helpers ----------
+
+const ENTITY_DEPENDENCY_RANK: Record<SyncQueueOperation['entityType'], number> = {
+  workspace: 0,
+  teamMember: 1,
+  company: 1,
+  contact: 2,
+  campaign: 3,
+  automation: 3,
+  bookingLink: 3,
+  deal: 4,
+  quote: 5,
+  activity: 6,
+  auditLog: 7,
+  trash: 8,
+  snapshot: 9,
+};
+
+export function computeSyncRetryDelayMs(
+  retryCount: number,
+  baseDelayMs = 1500,
+  maxDelayMs = 60_000,
+  randomFn: () => number = Math.random
+): number {
+  const exp = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.max(0, retryCount)));
+  const jitter = Math.floor(exp * 0.25 * randomFn());
+  return Math.min(maxDelayMs, exp + jitter);
+}
+
+export async function enqueueIdempotentSyncOperation(
+  input: Omit<SyncQueueOperation, 'id' | 'createdAt' | 'retryCount' | 'status'> & {
+    idempotencyKey?: string;
+  }
+): Promise<SyncQueueOperation> {
+  const deterministicId =
+    input.idempotencyKey ||
+    `idem:${input.workspaceKey}:${input.entityType}:${input.recordId || 'global'}:${input.operation}`;
+  return enqueueSyncOperation({
+    ...input,
+    id: deterministicId,
+  });
+}
+
+export async function getDependencyOrderedSyncOperations(
+  workspaceKey: string
+): Promise<SyncQueueOperation[]> {
+  const ops = await getPendingSyncOperations(workspaceKey);
+  return ops.sort((a, b) => {
+    const rankDiff =
+      (ENTITY_DEPENDENCY_RANK[a.entityType] ?? 99) -
+      (ENTITY_DEPENDENCY_RANK[b.entityType] ?? 99);
+    if (rankDiff !== 0) return rankDiff;
+    return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+  });
+}
+
+export async function recordSyncOperationFailure(
+  id: string,
+  errorMessage: string,
+  options: { maxRetries?: number; nowMs?: number } = {}
+): Promise<SyncQueueOperation | null> {
+  const maxRetries = options.maxRetries ?? 8;
+  const nowMs = options.nowMs ?? Date.now();
+  let op = syncQueueMemoryFallback.get(id) ?? null;
+  if (!op && hasIndexedDb()) {
+    try {
+      op =
+        (await withStore<SyncQueueOperation | undefined>(SYNC_QUEUE_STORE, 'readonly', (store) =>
+          store.get(id)
+        )) ?? null;
+    } catch {
+      op = null;
+    }
+  }
+  if (!op) return null;
+  const nextRetry = op.retryCount + 1;
+  const exhausted = nextRetry >= maxRetries;
+  const delay = computeSyncRetryDelayMs(nextRetry - 1);
+  const updated: SyncQueueOperation = {
+    ...op,
+    retryCount: nextRetry,
+    status: exhausted ? 'failed' : 'pending',
+    lastError: errorMessage,
+    nextAttemptAt: exhausted ? undefined : new Date(nowMs + delay).toISOString(),
+  };
+  return updateSyncOperation(updated);
 }

@@ -16,6 +16,10 @@ service cloud.firestore {
       return code is string && code.size() >= 6 && code.size() <= 32 && code.matches('^[A-Z0-9_\\-]+$');
     }
 
+    function isValidSha256(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]{64}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -137,15 +141,6 @@ service cloud.firestore {
       return code is string && code.size() == 3 && code.matches('^[A-Z]{3}$');
     }
 
-    function isValidExchangeRateSnapshot(snap) {
-      return snap is map
-        && snap.keys().hasAll(['rateToBase', 'baseCurrency', 'capturedAt'])
-        && snap.keys().hasOnly(['rateToBase', 'baseCurrency', 'capturedAt'])
-        && isNum(snap.rateToBase) && snap.rateToBase > 0 && snap.rateToBase <= 100000000
-        && isValidCurrencyCode(snap.baseCurrency)
-        && snap.capturedAt is string && snap.capturedAt.size() >= 4 && snap.capturedAt.size() <= 40;
-    }
-
     // Master Admin Blueprint Validators
     function isValidLicense(data) {
       return data.keys().hasAll(['companyId', 'companyName', 'ownerEmail', 'plan', 'status', 'seatsLimit', 'notes', 'createdAt', 'updatedAt'])
@@ -195,10 +190,10 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
-    // Entity validation helpers
+    // Minimal SaaS Workspace Metadata Validator (zero CRM records or workspace config lists in Firestore)
     function isValidWorkspace(data) {
-      return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'dashboardLayout', 'seeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'monthlyGoal', 'interfaceMode', 'dashboardLayout', 'seeded', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
@@ -209,15 +204,6 @@ service cloud.firestore {
         && (!('baseCurrency' in data) || isValidCurrencyCode(data.baseCurrency))
         && isNum(data.monthlyGoal) && data.monthlyGoal >= 0 && data.monthlyGoal <= 1000000000
         && data.interfaceMode in ['simple', 'complete']
-        && data.customStages is list && data.customStages.size() <= 15
-        && (data.customStages.size() == 0 || data.customStages[0] is map)
-        && data.pipelines is list && data.pipelines.size() <= 8
-        && (data.pipelines.size() == 0 || data.pipelines[0] is map)
-        && data.customFields is list && data.customFields.size() <= 25
-        && (data.customFields.size() == 0 || data.customFields[0] is map)
-        && (!('serviceCatalog' in data) || (data.serviceCatalog is list && data.serviceCatalog.size() <= 50 && (data.serviceCatalog.size() == 0 || data.serviceCatalog[0] is map)))
-        && (!('savedViews' in data) || (data.savedViews is list && data.savedViews.size() <= 30 && (data.savedViews.size() == 0 || data.savedViews[0] is map)))
-        && (!('fileLinks' in data) || (data.fileLinks is list && data.fileLinks.size() <= 100 && (data.fileLinks.size() == 0 || data.fileLinks[0] is map)))
         && data.dashboardLayout is list && data.dashboardLayout.size() <= 10
         && (data.dashboardLayout.size() == 0 || (data.dashboardLayout[0] is string && data.dashboardLayout[0].size() <= 60))
         && data.seeded is bool
@@ -261,12 +247,6 @@ service cloud.firestore {
         && (!('baseCurrency' in changed) || isValidCurrencyCode(data.baseCurrency))
         && (!('monthlyGoal' in changed) || (isNum(data.monthlyGoal) && data.monthlyGoal >= 0 && data.monthlyGoal <= 1000000000))
         && (!('interfaceMode' in changed) || data.interfaceMode in ['simple', 'complete'])
-        && (!('customStages' in changed) || (data.customStages is list && data.customStages.size() <= 15 && (data.customStages.size() == 0 || data.customStages[0] is map)))
-        && (!('pipelines' in changed) || (data.pipelines is list && data.pipelines.size() <= 8 && (data.pipelines.size() == 0 || data.pipelines[0] is map)))
-        && (!('customFields' in changed) || (data.customFields is list && data.customFields.size() <= 25 && (data.customFields.size() == 0 || data.customFields[0] is map)))
-        && (!('serviceCatalog' in changed) || (data.serviceCatalog is list && data.serviceCatalog.size() <= 50 && (data.serviceCatalog.size() == 0 || data.serviceCatalog[0] is map)))
-        && (!('savedViews' in changed) || (data.savedViews is list && data.savedViews.size() <= 30 && (data.savedViews.size() == 0 || data.savedViews[0] is map)))
-        && (!('fileLinks' in changed) || (data.fileLinks is list && data.fileLinks.size() <= 100 && (data.fileLinks.size() == 0 || data.fileLinks[0] is map)))
         && (!('dashboardLayout' in changed) || (data.dashboardLayout is list && data.dashboardLayout.size() <= 10 && (data.dashboardLayout.size() == 0 || (data.dashboardLayout[0] is string && data.dashboardLayout[0].size() <= 60))))
         && (!('seeded' in changed) || data.seeded is bool)
         && (!('companyId' in changed) || isValidId(data.companyId))
@@ -292,280 +272,36 @@ service cloud.firestore {
         && (!('activatedLicenseKey' in changed) || (data.activatedLicenseKey is string && data.activatedLicenseKey.size() <= 64));
     }
 
-    function isValidCompany(data) {
-      return data.keys().hasAll(['ownerId', 'ownerName', 'name', 'domain', 'industry', 'size', 'annualRevenue', 'phone', 'city', 'country', 'accountType', 'notes', 'customValues', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerName', 'name', 'domain', 'industry', 'size', 'annualRevenue', 'phone', 'city', 'country', 'accountType', 'notes', 'customValues', 'deletedAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
-        && data.domain is string && data.domain.size() <= 160
-        && data.industry is string && data.industry.size() >= 1 && data.industry.size() <= 80
-        && data.size in ['1-10', '11-50', '51-200', '201-500', '500+']
-        && isNum(data.annualRevenue) && data.annualRevenue >= 0 && data.annualRevenue <= 10000000000
-        && data.phone is string && data.phone.size() <= 40
-        && data.city is string && data.city.size() <= 80
-        && data.country is string && data.country.size() <= 80
-        && data.accountType in ['Prospect', 'Customer', 'Partner', 'Former']
-        && data.notes is string && data.notes.size() <= 2000
-        && data.customValues is map && data.customValues.size() <= 25
-        && (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is string && data.deletedAt.size() <= 40))
+    function isValidCompanyCustomRole(data) {
+      return data.keys().hasAll(['id', 'companyId', 'name', 'permissions', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'companyId', 'name', 'description', 'permissions', 'createdByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.companyId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('description' in data) || (data.description is string && data.description.size() <= 240))
+        && data.permissions is list && data.permissions.size() <= 9
+        && !data.permissions.hasAny(['master_admin', 'admin_staff', 'company_admin', 'delete_workspace', 'manage_billing', 'transfer_workspace_ownership', 'manage_system_roles', 'cross_company_access', 'view_private_rep_workspaces'])
+        && (data.permissions.size() == 0 || (data.permissions[0] is string && data.permissions[0].size() <= 40))
+        && isValidId(data.createdByUid)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
     }
 
-    function isValidContact(data) {
-      return data.keys().hasAll(['ownerId', 'ownerName', 'firstName', 'lastName', 'email', 'phone', 'jobTitle', 'companyId', 'companyName', 'lifecycleStage', 'leadStatus', 'leadScore', 'source', 'tags', 'notes', 'lastContactedAt', 'customValues', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerName', 'firstName', 'lastName', 'email', 'phone', 'jobTitle', 'companyId', 'companyName', 'lifecycleStage', 'leadStatus', 'leadScore', 'source', 'tags', 'notes', 'lastContactedAt', 'customValues', 'deletedAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
-        && data.firstName is string && data.firstName.size() >= 1 && data.firstName.size() <= 80
-        && data.lastName is string && data.lastName.size() >= 1 && data.lastName.size() <= 80
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
-        && data.phone is string && data.phone.size() <= 40
-        && data.jobTitle is string && data.jobTitle.size() <= 120
-        && data.companyId is string && data.companyId.size() <= 128
-        && data.companyName is string && data.companyName.size() <= 160
-        && data.lifecycleStage in ['Subscriber', 'Lead', 'MQL', 'SQL', 'Opportunity', 'Customer']
-        && data.leadStatus in ['New', 'Attempted', 'Connected', 'Qualified', 'Unqualified']
-        && isNum(data.leadScore) && data.leadScore >= 0 && data.leadScore <= 100
-        && data.source in ['Inbound Form', 'Referral', 'Outbound', 'Organic Search', 'Social', 'Partner', 'Event']
-        && data.tags is list && data.tags.size() <= 10
-        && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() >= 1 && data.tags[0].size() <= 40))
-        && data.notes is string && data.notes.size() <= 2000
-        && data.lastContactedAt is string && data.lastContactedAt.size() <= 40
-        && data.customValues is map && data.customValues.size() <= 25
-        && (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is string && data.deletedAt.size() <= 40))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidDeal(data) {
-      return data.keys().hasAll(['ownerId', 'ownerName', 'pipelineId', 'title', 'companyId', 'companyName', 'contactId', 'contactName', 'value', 'stage', 'probability', 'status', 'priority', 'expectedCloseDate', 'source', 'lostReason', 'notes', 'customValues', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerName', 'pipelineId', 'title', 'companyId', 'companyName', 'contactId', 'contactName', 'value', 'currencyCode', 'exchangeRateSnapshot', 'stage', 'probability', 'status', 'priority', 'expectedCloseDate', 'source', 'lostReason', 'notes', 'customValues', 'deletedAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
-        && data.pipelineId is string && data.pipelineId.size() >= 1 && data.pipelineId.size() <= 128
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && data.companyId is string && data.companyId.size() <= 128
-        && data.companyName is string && data.companyName.size() <= 160
-        && data.contactId is string && data.contactId.size() <= 128
-        && data.contactName is string && data.contactName.size() <= 160
-        && isNum(data.value) && data.value >= 0 && data.value <= 1000000000
-        && (!('currencyCode' in data) || data.currencyCode == null || isValidCurrencyCode(data.currencyCode))
-        && (!('exchangeRateSnapshot' in data) || data.exchangeRateSnapshot == null || isValidExchangeRateSnapshot(data.exchangeRateSnapshot))
-        && data.stage is string && data.stage.size() >= 1 && data.stage.size() <= 80
-        && isNum(data.probability) && data.probability >= 0 && data.probability <= 100
-        && data.status in ['Open', 'Won', 'Lost']
-        && data.priority in ['Low', 'Medium', 'High']
-        && data.expectedCloseDate is string && data.expectedCloseDate.size() >= 4 && data.expectedCloseDate.size() <= 20
-        && data.source in ['Inbound Form', 'Referral', 'Outbound', 'Organic Search', 'Social', 'Partner', 'Event']
-        && data.lostReason is string && data.lostReason.size() <= 240
-        && data.notes is string && data.notes.size() <= 2000
-        && data.customValues is map && data.customValues.size() <= 25
-        && (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is string && data.deletedAt.size() <= 40))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidActivity(data) {
-      return data.keys().hasAll(['ownerId', 'ownerName', 'type', 'subject', 'body', 'status', 'priority', 'dueDate', 'outcome', 'contactId', 'contactName', 'companyId', 'companyName', 'dealId', 'dealTitle', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerName', 'type', 'subject', 'body', 'status', 'priority', 'dueDate', 'outcome', 'contactId', 'contactName', 'companyId', 'companyName', 'dealId', 'dealTitle', 'deletedAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
-        && data.type in ['Task', 'Call', 'Email', 'Meeting', 'Note', 'SMS', 'WhatsApp']
-        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 180
-        && data.body is string && data.body.size() <= 3000
-        && data.status in ['Open', 'Completed']
-        && data.priority in ['Low', 'Medium', 'High']
-        && data.dueDate is string && data.dueDate.size() >= 4 && data.dueDate.size() <= 20
-        && data.outcome is string && data.outcome.size() <= 160
-        && data.contactId is string && data.contactId.size() <= 128
-        && data.contactName is string && data.contactName.size() <= 160
-        && data.companyId is string && data.companyId.size() <= 128
-        && data.companyName is string && data.companyName.size() <= 160
-        && data.dealId is string && data.dealId.size() <= 128
-        && data.dealTitle is string && data.dealTitle.size() <= 160
-        && (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is string && data.deletedAt.size() <= 40))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidCampaign(data) {
-      return data.keys().hasAll(['ownerId', 'ownerName', 'kind', 'name', 'subject', 'body', 'status', 'sentCount', 'replyCount', 'conversionCount', 'mappedCustomFieldIds', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerName', 'kind', 'name', 'subject', 'body', 'status', 'sentCount', 'replyCount', 'conversionCount', 'mappedCustomFieldIds', 'formConfig', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
-        && data.kind in ['Email Template', 'Sequence', 'Lead Form', 'WhatsApp Template', 'SMS Template']
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
-        && data.subject is string && data.subject.size() <= 200
-        && data.body is string && data.body.size() <= 4000
-        && data.status in ['Draft', 'Active', 'Paused']
-        && isNum(data.sentCount) && data.sentCount >= 0 && data.sentCount <= 10000000
-        && isNum(data.replyCount) && data.replyCount >= 0 && data.replyCount <= 10000000
-        && isNum(data.conversionCount) && data.conversionCount >= 0 && data.conversionCount <= 10000000
-        && data.mappedCustomFieldIds is list && data.mappedCustomFieldIds.size() <= 10
-        && (data.mappedCustomFieldIds.size() == 0 || (data.mappedCustomFieldIds[0] is string && data.mappedCustomFieldIds[0].size() <= 64))
-        && (!('formConfig' in data) || (data.formConfig is map && data.formConfig.size() <= 5))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidQuote(data) {
-      return data.keys().hasAll(['ownerId', 'ownerName', 'number', 'kind', 'title', 'dealId', 'dealTitle', 'companyId', 'companyName', 'contactId', 'contactName', 'status', 'issueDate', 'dueDate', 'taxRate', 'discount', 'items', 'total', 'notes', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerName', 'number', 'kind', 'title', 'dealId', 'dealTitle', 'companyId', 'companyName', 'contactId', 'contactName', 'status', 'issueDate', 'dueDate', 'taxRate', 'discount', 'items', 'total', 'currencyCode', 'exchangeRateSnapshot', 'notes', 'deletedAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
-        && data.number is string && data.number.size() >= 1 && data.number.size() <= 40
-        && data.kind in ['Quote', 'Invoice']
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && data.dealId is string && data.dealId.size() <= 128
-        && data.dealTitle is string && data.dealTitle.size() <= 160
-        && data.companyId is string && data.companyId.size() <= 128
-        && data.companyName is string && data.companyName.size() <= 160
-        && data.contactId is string && data.contactId.size() <= 128
-        && data.contactName is string && data.contactName.size() <= 160
-        && data.status in ['Draft', 'Sent', 'Accepted', 'Paid', 'Overdue']
-        && data.issueDate is string && data.issueDate.size() >= 4 && data.issueDate.size() <= 20
-        && data.dueDate is string && data.dueDate.size() >= 4 && data.dueDate.size() <= 20
-        && isNum(data.taxRate) && data.taxRate >= 0 && data.taxRate <= 100
-        && isNum(data.discount) && data.discount >= 0 && data.discount <= 1000000000
-        && data.items is list && data.items.size() <= 25
-        && (data.items.size() == 0 || data.items[0] is map)
-        && isNum(data.total) && data.total >= 0 && data.total <= 1000000000
-        && (!('currencyCode' in data) || data.currencyCode == null || isValidCurrencyCode(data.currencyCode))
-        && (!('exchangeRateSnapshot' in data) || data.exchangeRateSnapshot == null || isValidExchangeRateSnapshot(data.exchangeRateSnapshot))
-        && data.notes is string && data.notes.size() <= 2000
-        && (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is string && data.deletedAt.size() <= 40))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidAutomation(data) {
-      return data.keys().hasAll(['ownerId', 'name', 'enabled', 'trigger', 'triggerValue', 'actionType', 'actionParam', 'runCount', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'enabled', 'trigger', 'triggerValue', 'actionType', 'actionParam', 'runCount', 'lastRunAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
-        && data.enabled is bool
-        && data.trigger in ['deal_stage_changed', 'lead_form_submitted', 'quote_paid', 'quote_accepted', 'deal_won', 'contact_created']
-        && data.triggerValue is string && data.triggerValue.size() <= 120
-        && data.actionType in ['create_task', 'send_template', 'bump_lead_score', 'create_invoice', 'mark_deal_won']
-        && data.actionParam is string && data.actionParam.size() <= 240
-        && isNum(data.runCount) && data.runCount >= 0 && data.runCount <= 10000000
-        && (!('lastRunAt' in data) || data.lastRunAt == null || (data.lastRunAt is string && data.lastRunAt.size() <= 40) || data.lastRunAt is timestamp)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidBookingLink(data) {
-      return data.keys().hasAll(['ownerId', 'slug', 'title', 'durationMinutes', 'locationOrUrl', 'availableDays', 'startHour', 'endHour', 'active', 'bookingsCount', 'customFieldIds', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'slug', 'title', 'durationMinutes', 'locationOrUrl', 'provider', 'externalUrl', 'ownerName', 'availableDays', 'startHour', 'endHour', 'active', 'bookingsCount', 'customFieldIds', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 80
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && isNum(data.durationMinutes) && data.durationMinutes >= 5 && data.durationMinutes <= 480
-        && data.locationOrUrl is string && data.locationOrUrl.size() <= 200
-        && (!('provider' in data) || data.provider in ['calcom', 'google_calendar', 'calendly', 'custom'])
-        && (!('externalUrl' in data) || (data.externalUrl is string && data.externalUrl.size() <= 500))
-        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 120))
-        && data.availableDays is list && data.availableDays.size() <= 7
-        && (data.availableDays.size() == 0 || (data.availableDays[0] is string && data.availableDays[0].size() <= 10))
-        && isNum(data.startHour) && data.startHour >= 0 && data.startHour <= 23
-        && isNum(data.endHour) && data.endHour >= 1 && data.endHour <= 24
-        && data.active is bool
-        && isNum(data.bookingsCount) && data.bookingsCount >= 0 && data.bookingsCount <= 10000000
-        && data.customFieldIds is list && data.customFieldIds.size() <= 10
-        && (data.customFieldIds.size() == 0 || (data.customFieldIds[0] is string && data.customFieldIds[0].size() <= 64))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidPublicForm(data) {
-      return data.keys().hasAll(['workspaceId', 'formId', 'title', 'subtitle', 'brandColor', 'buttonText', 'thankYouMessage', 'fields', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['workspaceId', 'formId', 'title', 'subtitle', 'brandColor', 'logoUrl', 'buttonText', 'thankYouMessage', 'fields', 'active', 'createdAt', 'updatedAt'])
+    function isValidTeamCoordination(data) {
+      return data.keys().hasAll(['id', 'kind', 'workspaceId', 'companyId', 'entityType', 'entityId', 'senderUid', 'recipientUid', 'status', 'payloadSha256', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'kind', 'workspaceId', 'companyId', 'entityType', 'entityId', 'senderUid', 'recipientUid', 'status', 'payloadSha256', 'expiresAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && data.kind in ['scoped_share', 'ownership_transfer']
         && isValidId(data.workspaceId)
-        && isValidId(data.formId)
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && data.subtitle is string && data.subtitle.size() <= 500
-        && data.brandColor is string && data.brandColor.size() == 7 && data.brandColor.matches('^#[0-9a-fA-F]{6}$')
-        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 400))
-        && data.buttonText is string && data.buttonText.size() >= 1 && data.buttonText.size() <= 60
-        && data.thankYouMessage is string && data.thankYouMessage.size() >= 1 && data.thankYouMessage.size() <= 400
-        && data.fields is list && data.fields.size() >= 1 && data.fields.size() <= 20
-        && (data.fields[0] is map)
-        && data.active is bool
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidInboundLeadQueueItem(data) {
-      return data.keys().hasAll(['workspaceId', 'formId', 'fullName', 'email', 'status', 'createdAt'])
-        && data.keys().hasOnly(['workspaceId', 'formId', 'formName', 'fullName', 'email', 'phone', 'companyName', 'message', 'fields', 'status', 'createdAt', 'updatedAt'])
-        && isValidId(data.workspaceId)
-        && isValidId(data.formId)
-        && (!('formName' in data) || (data.formName is string && data.formName.size() <= 160))
-        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 160
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
-        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
-        && (!('companyName' in data) || (data.companyName is string && data.companyName.size() <= 160))
-        && (!('message' in data) || (data.message is string && data.message.size() <= 3000))
-        && (!('fields' in data) || (data.fields is map && data.fields.size() <= 25))
-        && data.status in ['pending', 'processed', 'failed']
-        && data.createdAt is timestamp
-        && (!('updatedAt' in data) || data.updatedAt is timestamp);
-    }
-
-    function isValidOutboundWebhook(data) {
-      return data.keys().hasAll(['ownerId', 'name', 'url', 'enabled', 'events', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'url', 'enabled', 'events', 'signingSecret', 'lastStatus', 'lastTriggeredAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
-        && data.url is string && data.url.size() >= 8 && data.url.size() <= 500 && data.url.matches('^https://.*')
-        && data.enabled is bool
-        && data.events is list && data.events.size() <= 10
-        && (data.events.size() == 0 || (data.events[0] is string && data.events[0].size() <= 40))
-        && (!('signingSecret' in data) || (data.signingSecret is string && data.signingSecret.size() <= 160))
-        && (!('lastStatus' in data) || data.lastStatus == null || (isNum(data.lastStatus) && data.lastStatus >= 0 && data.lastStatus <= 999))
-        && (!('lastTriggeredAt' in data) || data.lastTriggeredAt == null || data.lastTriggeredAt is timestamp)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidWebhookDeliveryLog(data) {
-      return data.keys().hasAll(['webhookId', 'webhookName', 'event', 'url', 'statusCode', 'ok', 'latencyMs', 'responsePreview', 'createdAt'])
-        && data.keys().hasOnly(['webhookId', 'webhookName', 'event', 'url', 'statusCode', 'ok', 'latencyMs', 'responsePreview', 'createdAt'])
-        && isValidId(data.webhookId)
-        && data.webhookName is string && data.webhookName.size() >= 1 && data.webhookName.size() <= 120
-        && data.event is string && data.event.size() >= 1 && data.event.size() <= 60
-        && data.url is string && data.url.size() <= 500
-        && isNum(data.statusCode) && data.statusCode >= 0 && data.statusCode <= 999
-        && data.ok is bool
-        && isNum(data.latencyMs) && data.latencyMs >= 0 && data.latencyMs <= 120000
-        && data.responsePreview is string && data.responsePreview.size() <= 400
-        && data.createdAt is timestamp
-        && data.createdAt == request.time;
-    }
-
-    function isValidTeamMember(data) {
-      return data.keys().hasAll(['ownerId', 'name', 'email', 'role', 'monthlyQuota', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'name', 'email', 'role', 'systemRole', 'companyId', 'monthlyQuota', 'active', 'createdAt', 'updatedAt'])
-        && isValidId(data.ownerId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
-        && data.role in ['Owner', 'Manager', 'Sales Rep']
-        && (!('systemRole' in data) || data.systemRole in ['company_admin', 'company_staff'])
-        && (!('companyId' in data) || isValidId(data.companyId))
-        && isNum(data.monthlyQuota) && data.monthlyQuota >= 0 && data.monthlyQuota <= 100000000
-        && data.active is bool
+        && isValidId(data.companyId)
+        && data.entityType in ['contact', 'deal', 'company']
+        && isValidId(data.entityId)
+        && isValidId(data.senderUid)
+        && isValidId(data.recipientUid)
+        && data.status in ['initiated', 'staged', 'awaiting_destination_ack', 'destination_verified', 'pending', 'accepted', 'rejected', 'revoked', 'completed', 'failed', 'cancelled', 'expired']
+        && isValidSha256(data.payloadSha256)
+        && data.expiresAt is timestamp
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -578,8 +314,8 @@ service cloud.firestore {
         && data.ownerId == request.auth.uid
         && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 200
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
-        && data.action in ['USER_SIGNED_UP', 'USER_LOGGED_IN', 'WORKSPACE_CREATED', 'DEAL_DELETED', 'CONTACT_DELETED', 'COMPANY_DELETED', 'ACTIVITY_DELETED', 'QUOTE_DELETED', 'RECORD_RESTORED', 'RECORD_PURGED', 'CONTACTS_EXPORTED', 'BACKUP_EXPORTED', 'BACKUP_RESTORED', 'BULK_CONTACTS_IMPORTED', 'BULK_COMPANIES_IMPORTED', 'CONTACTS_MERGED', 'PLAN_REFUNDED', 'TEAM_MEMBER_INVITED', 'TEAM_MEMBER_REVOKED', 'TEAM_MEMBER_REMOVED', 'PASS_ACTIVATED', 'PASS_OVERRIDDEN', 'PASS_EXPIRED', 'BYOS_UPDATED', 'BYOK_UPDATED', 'SETTINGS_UPDATED', 'MASTER_PLAN_GRANTED', 'MASTER_PLAN_EXTENDED', 'MASTER_PLAN_SUSPENDED', 'MASTER_ACCOUNT_SUSPENDED', 'MASTER_ACCOUNT_REACTIVATED', 'OWNERSHIP_TRANSFERRED']
-        && data.entityType in ['account', 'deal', 'contact', 'company', 'activity', 'quote', 'workspace', 'backup', 'team', 'billing', 'settings']
+        && data.action in ['USER_SIGNED_UP', 'USER_LOGGED_IN', 'WORKSPACE_CREATED', 'PLAN_REFUNDED', 'TEAM_MEMBER_INVITED', 'TEAM_MEMBER_REVOKED', 'TEAM_MEMBER_REMOVED', 'PASS_ACTIVATED', 'PASS_OVERRIDDEN', 'PASS_EXPIRED', 'BYOS_UPDATED', 'BYOK_UPDATED', 'SETTINGS_UPDATED', 'MASTER_PLAN_GRANTED', 'MASTER_PLAN_EXTENDED', 'MASTER_PLAN_SUSPENDED', 'MASTER_ACCOUNT_SUSPENDED', 'MASTER_ACCOUNT_REACTIVATED', 'OWNERSHIP_TRANSFERRED']
+        && data.entityType in ['account', 'workspace', 'team', 'billing', 'settings']
         && data.entityId is string && data.entityId.size() <= 128
         && data.entityName is string && data.entityName.size() <= 200
         && data.metadata is map && data.metadata.size() <= 20
@@ -588,11 +324,12 @@ service cloud.firestore {
 
     function isValidStaffInvite(data) {
       return data.keys().hasAll(['code', 'email', 'companyId', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['code', 'email', 'companyId', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'email', 'companyId', 'systemRole', 'customRoleId', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
         && isValidInviteCode(data.code)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && isValidId(data.companyId)
         && data.systemRole == 'company_staff'
+        && (!('customRoleId' in data) || data.customRoleId == null || isValidId(data.customRoleId))
         && data.status in ['pending', 'accepted', 'revoked']
         && isValidId(data.invitedByUid)
         && data.invitedByEmail is string && data.invitedByEmail.size() >= 3 && data.invitedByEmail.size() <= 200
@@ -604,13 +341,14 @@ service cloud.firestore {
 
     function isValidInviteDirectoryEntry(data) {
       return data.keys().hasAll(['inviteDocId', 'code', 'workspaceId', 'companyId', 'email', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['inviteDocId', 'code', 'workspaceId', 'companyId', 'email', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'acceptedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['inviteDocId', 'code', 'workspaceId', 'companyId', 'email', 'systemRole', 'customRoleId', 'status', 'invitedByUid', 'invitedByEmail', 'acceptedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
         && isValidId(data.inviteDocId)
         && isValidInviteCode(data.code)
         && isValidId(data.workspaceId)
         && isValidId(data.companyId)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.systemRole == 'company_staff'
+        && (!('customRoleId' in data) || data.customRoleId == null || isValidId(data.customRoleId))
         && data.status in ['pending', 'accepted', 'revoked']
         && isValidId(data.invitedByUid)
         && data.invitedByEmail is string && data.invitedByEmail.size() >= 3 && data.invitedByEmail.size() <= 200
@@ -623,13 +361,14 @@ service cloud.firestore {
 
     function isValidWorkspaceMember(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'status', 'inviteCode', 'expiresAt', 'revokedAt', 'seatAccessState', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'customRoleId', 'status', 'inviteCode', 'expiresAt', 'revokedAt', 'seatAccessState', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && isValidId(data.workspaceId)
         && isValidId(data.companyId)
         && data.role in ['company_admin', 'company_staff']
+        && (!('customRoleId' in data) || data.customRoleId == null || isValidId(data.customRoleId))
         && data.status in ['active', 'suspended', 'revoked']
         && (!('inviteCode' in data) || isValidInviteCode(data.inviteCode))
         && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp)
@@ -908,7 +647,7 @@ service cloud.firestore {
       allow delete: if isMasterAdmin() || (isSignedIn() && isValidId(userId) && userId == request.auth.uid && resource != null);
     }
 
-    // Root workspace document (company_admin + company_staff scoped strictly by companyId/membership; master_admin has full access)
+    // Root workspace document (minimal SaaS identity/billing/mode metadata only; zero CRM business records)
     match /workspaces/{workspaceId} {
       allow get: if isPlatformOperator() || (
         isSignedIn() && isVerified() && isCallerStatusActive() && isValidId(workspaceId) && (
@@ -953,19 +692,15 @@ service cloud.firestore {
           isCompanyAdmin(workspaceId)
           && (!('suspended' in incoming()) || incoming().suspended == existing().get('suspended', false))
           && (
-            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'customStages', 'pipelines', 'customFields', 'serviceCatalog', 'savedViews', 'fileLinks', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'updatedAt'])) ||
+            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'updatedAt'])) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'defaultCountryCode', 'onboardingCompleted', 'aiEnabled', 'updatedAt']) ||
-            (existing().get('onboardingSetupCompleted', true) == false && incoming().onboardingSetupCompleted == true && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storageProvider', 'storageConnected', 'onboardingSetupCompleted', 'seeded', 'updatedAt'])) ||
-            (existing().get('seeded', false) == true && incoming().seeded == false && (!('fileLinks' in incoming().diff(existing()).affectedKeys()) || incoming().fileLinks.size() == 0) && incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'fileLinks', 'updatedAt']))
+            (existing().get('onboardingSetupCompleted', true) == false && incoming().onboardingSetupCompleted == true && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storageProvider', 'storageConnected', 'onboardingSetupCompleted', 'seeded', 'updatedAt']))
           )
         ) ||
         (
           isCompanyMember(workspaceId)
           && (!('suspended' in incoming()) || incoming().suspended == existing().get('suspended', false))
-          && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['interfaceMode', 'onboardingCompleted', 'updatedAt']) ||
-            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['interfaceMode', 'onboardingCompleted', 'savedViews', 'fileLinks', 'updatedAt']))
-          )
+          && incoming().diff(existing()).affectedKeys().hasOnly(['interfaceMode', 'onboardingCompleted', 'updatedAt'])
         )
       );
       allow delete: if isMasterAdmin() || isCompanyAdmin(workspaceId);
@@ -1010,6 +745,59 @@ service cloud.firestore {
         allow update, delete: if isMasterAdmin() || isCompanyAdmin(workspaceId);
       }
 
+      // Company-scoped custom roles (bounded strictly below company_admin & platform operators)
+      match /customRoles/{roleId} {
+        allow get: if isPlatformOperator() || (isValidId(roleId) && isCompanyMember(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
+        allow create: if isValidId(roleId)
+          && isValidCompanyCustomRole(incoming())
+          && incoming().companyId == workspaceId
+          && incoming().createdAt == request.time
+          && (isMasterAdmin() || (isCompanyAdmin(workspaceId) && incoming().createdByUid == request.auth.uid));
+        allow update: if isValidId(roleId)
+          && resource != null
+          && isValidCompanyCustomRole(incoming())
+          && incoming().companyId == existing().companyId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && (isMasterAdmin() || isCompanyAdmin(workspaceId));
+        allow delete: if isValidId(roleId) && resource != null && (isMasterAdmin() || isCompanyAdmin(workspaceId));
+      }
+
+      // Opaque Team Collaboration Coordination Metadata ONLY (zero CRM business payloads)
+      match /teamCoordination/{coordId} {
+        allow get: if isMasterAdmin() || (
+          isValidId(coordId) && isCompanyMember(workspaceId) && (
+            isCompanyAdmin(workspaceId) ||
+            (resource != null && (existing().senderUid == request.auth.uid || existing().recipientUid == request.auth.uid))
+          )
+        );
+        allow list: if isMasterAdmin() || isCompanyAdmin(workspaceId);
+        allow create: if isValidId(coordId)
+          && isValidTeamCoordination(incoming())
+          && incoming().workspaceId == workspaceId
+          && incoming().createdAt == request.time
+          && (isMasterAdmin() || (isCompanyMember(workspaceId) && incoming().senderUid == request.auth.uid));
+        allow update: if isValidId(coordId)
+          && resource != null
+          && isValidTeamCoordination(incoming())
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().companyId == existing().companyId
+          && incoming().senderUid == existing().senderUid
+          && incoming().recipientUid == existing().recipientUid
+          && incoming().payloadSha256 == existing().payloadSha256
+          && incoming().createdAt == existing().createdAt
+          && (
+            isMasterAdmin() ||
+            (
+              isCompanyMember(workspaceId)
+              && (existing().senderUid == request.auth.uid || existing().recipientUid == request.auth.uid || isCompanyAdmin(workspaceId))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(coordId) && resource != null && (isMasterAdmin() || isCompanyAdmin(workspaceId));
+      }
+
       match /auditLogs/{logId} {
         allow get: if isPlatformOperator() || (isValidId(logId) && isCompanyAdmin(workspaceId));
         allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
@@ -1031,157 +819,42 @@ service cloud.firestore {
         allow create, update, delete: if false;
       }
 
+      // Strict BYOS Boundary: ALL CRM business collections & queues strictly disabled in Firestore
       match /companies/{companyId} {
-        allow get: if isPlatformOperator() || (isValidId(companyId) && isCompanyMember(workspaceId));
-        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
-        allow create: if isValidId(companyId) && isValidCompany(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(companyId) && isValidCompany(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'name', 'domain', 'industry', 'size', 'annualRevenue', 'phone', 'city', 'country', 'accountType', 'notes', 'customValues', 'deletedAt', 'updatedAt'])
-        )));
-        allow delete: if isValidId(companyId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /contacts/{contactId} {
-        allow get: if isPlatformOperator() || (isValidId(contactId) && isCompanyMember(workspaceId));
-        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
-        allow create: if isValidId(contactId) && isValidContact(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(contactId) && isValidContact(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['lifecycleStage', 'leadStatus', 'leadScore', 'lastContactedAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'firstName', 'lastName', 'email', 'phone', 'jobTitle', 'companyId', 'companyName', 'lifecycleStage', 'leadStatus', 'leadScore', 'source', 'tags', 'notes', 'lastContactedAt', 'customValues', 'deletedAt', 'updatedAt'])
-        )));
-        allow delete: if isValidId(contactId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /deals/{dealId} {
-        allow get: if isPlatformOperator() || (isValidId(dealId) && isCompanyMember(workspaceId));
-        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
-        allow create: if isValidId(dealId) && isValidDeal(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(dealId) && isValidDeal(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
-          (
-            existing().status == 'Open' && (
-              incoming().diff(existing()).affectedKeys().hasOnly(['stage', 'probability', 'status', 'lostReason', 'updatedAt']) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'pipelineId', 'title', 'companyId', 'companyName', 'contactId', 'contactName', 'value', 'currencyCode', 'exchangeRateSnapshot', 'stage', 'probability', 'status', 'priority', 'expectedCloseDate', 'source', 'lostReason', 'notes', 'customValues', 'deletedAt', 'updatedAt'])
-            )
-          )
-        )));
-        allow delete: if isValidId(dealId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /activities/{activityId} {
-        allow get: if isPlatformOperator() || (isValidId(activityId) && isCompanyMember(workspaceId));
-        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
-        allow create: if isValidId(activityId) && isValidActivity(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(activityId) && isValidActivity(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
-          (
-            existing().status == 'Open' && (
-              (incoming().status == 'Completed' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'outcome', 'updatedAt'])) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['type', 'subject', 'body', 'status', 'priority', 'dueDate', 'outcome', 'contactId', 'contactName', 'companyId', 'companyName', 'dealId', 'dealTitle', 'deletedAt', 'updatedAt'])
-            )
-          )
-        )));
-        allow delete: if isValidId(activityId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /campaigns/{campaignId} {
-        allow get: if isMasterAdmin() || (isValidId(campaignId) && isCompanyMember(workspaceId));
-        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
-        allow create: if isValidId(campaignId) && isValidCampaign(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(campaignId) && isValidCampaign(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'sentCount', 'replyCount', 'conversionCount', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['kind', 'name', 'subject', 'body', 'status', 'sentCount', 'replyCount', 'conversionCount', 'mappedCustomFieldIds', 'formConfig', 'updatedAt'])
-        )));
-        allow delete: if isValidId(campaignId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /quotes/{quoteId} {
-        allow get: if isPlatformOperator() || (isValidId(quoteId) && isCompanyMember(workspaceId));
-        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
-        allow create: if isValidId(quoteId) && isValidQuote(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(quoteId) && isValidQuote(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['deletedAt', 'updatedAt']) ||
-          (
-            existing().status != 'Paid' && (
-              incoming().diff(existing()).affectedKeys().hasOnly(['kind', 'number', 'status', 'updatedAt']) ||
-              incoming().diff(existing()).affectedKeys().hasOnly(['number', 'kind', 'title', 'dealId', 'dealTitle', 'companyId', 'companyName', 'contactId', 'contactName', 'status', 'issueDate', 'dueDate', 'taxRate', 'discount', 'items', 'total', 'currencyCode', 'exchangeRateSnapshot', 'notes', 'deletedAt', 'updatedAt'])
-            )
-          )
-        )));
-        allow delete: if isValidId(quoteId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /automations/{automationId} {
-        allow get: if isMasterAdmin() || (isValidId(automationId) && isCompanyMember(workspaceId));
-        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
-        allow create: if isValidId(automationId) && isValidAutomation(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(automationId) && isValidAutomation(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'runCount', 'lastRunAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'enabled', 'trigger', 'triggerValue', 'actionType', 'actionParam', 'runCount', 'lastRunAt', 'updatedAt'])
-        )));
-        allow delete: if isValidId(automationId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /bookingLinks/{bookingId} {
-        allow get: if isMasterAdmin() || (isValidId(bookingId) && isCompanyMember(workspaceId));
-        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
-        allow create: if isValidId(bookingId) && isValidBookingLink(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(bookingId) && isValidBookingLink(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['active', 'bookingsCount', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['slug', 'title', 'durationMinutes', 'locationOrUrl', 'provider', 'externalUrl', 'ownerName', 'availableDays', 'startHour', 'endHour', 'active', 'bookingsCount', 'customFieldIds', 'updatedAt'])
-        )));
-        allow delete: if isValidId(bookingId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
-      // Public form inbound lead queue (write-only for active public forms; read/sync/delete strictly workspace members + master_admin)
       match /inbound_lead_queue/{leadId} {
-        allow get: if isMasterAdmin() || (isValidId(leadId) && isCompanyMember(workspaceId));
-        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
-        allow create: if isValidId(workspaceId)
-          && isValidId(leadId)
-          && isWorkspaceActive(workspaceId)
-          && isValidInboundLeadQueueItem(incoming())
-          && incoming().workspaceId == workspaceId
-          && incoming().status == 'pending'
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/public_forms/$(workspaceId + '_' + incoming().formId))
-          && get(/databases/$(database)/documents/public_forms/$(workspaceId + '_' + incoming().formId)).data.active == true;
-        allow update: if isValidId(leadId)
-          && isValidInboundLeadQueueItem(incoming())
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().formId == existing().formId
-          && incoming().createdAt == existing().createdAt
-          && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])));
-        allow delete: if isValidId(leadId) && (isMasterAdmin() || (isCompanyMember(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
-      // Outbound Webhooks & Delivery Logs — locked to company_admin + master_admin
       match /webhooks/{webhookId} {
-        allow get: if isMasterAdmin() || (isValidId(webhookId) && isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isMasterAdmin() || (isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow create: if isValidId(webhookId) && isValidOutboundWebhook(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update: if isValidId(webhookId) && isValidOutboundWebhook(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow delete: if isValidId(webhookId) && (isMasterAdmin() || (isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId)));
+        allow read, write: if false;
       }
-
       match /webhookLogs/{logId} {
-        allow get: if isMasterAdmin() || (isValidId(logId) && isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow list: if isMasterAdmin() || (isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId));
-        allow create: if isValidId(logId) && isValidWebhookDeliveryLog(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (isCompanyAdmin(workspaceId) && hasActiveWorkspacePass(workspaceId)));
-        allow update, delete: if isMasterAdmin() && isValidId(logId);
+        allow read, write: if false;
       }
-
-      // Team members & role management — locked to company_admin writes + master_admin
       match /teamMembers/{memberId} {
-        allow get: if isMasterAdmin() || (isValidId(memberId) && isCompanyMember(workspaceId));
-        allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
-        allow create: if isValidId(memberId) && isValidTeamMember(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || (incoming().ownerId == request.auth.uid && isCompanyAdmin(workspaceId)));
-        allow update: if isValidId(memberId) && isValidTeamMember(incoming()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isMasterAdmin() || (isCompanyAdmin(workspaceId) && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'role', 'systemRole', 'companyId', 'monthlyQuota', 'active', 'updatedAt'])
-        )));
-        allow delete: if isValidId(memberId) && (isMasterAdmin() || isCompanyAdmin(workspaceId));
+        allow read, write: if false;
       }
 
       // Staff invite links/codes — locked to company_admin + master_admin (plus single-use self-accept by matching email)
@@ -1215,32 +888,9 @@ service cloud.firestore {
       }
     }
 
-    // Public Lead Form configurations readable by exact document ID ({workspaceId}_{formId}; listing disabled; zero PII)
+    // Legacy Public Lead Forms path disabled in Firestore (stored in dedicated encrypted TTL spool outside Firestore)
     match /public_forms/{formDocId} {
-      allow list: if false;
-      allow get: if isValidId(formDocId) && resource != null && (
-        existing().active == true ||
-        (isSignedIn() && isVerified() && isCallerStatusActive() && isCompanyMember(existing().workspaceId))
-      );
-      allow create: if isValidId(formDocId)
-        && isValidPublicForm(incoming())
-        && formDocId == (incoming().workspaceId + '_' + incoming().formId)
-        && incoming().createdAt == request.time
-        && isCompanyMember(incoming().workspaceId)
-        && hasActiveWorkspacePass(incoming().workspaceId);
-      allow update: if isValidId(formDocId)
-        && resource != null
-        && isValidPublicForm(incoming())
-        && formDocId == (incoming().workspaceId + '_' + incoming().formId)
-        && incoming().workspaceId == existing().workspaceId
-        && incoming().formId == existing().formId
-        && incoming().createdAt == existing().createdAt
-        && isCompanyMember(incoming().workspaceId)
-        && hasActiveWorkspacePass(incoming().workspaceId);
-      allow delete: if isValidId(formDocId)
-        && resource != null
-        && isCompanyMember(existing().workspaceId)
-        && hasActiveWorkspacePass(existing().workspaceId);
+      allow read, write: if false;
     }
 
     // Backend-only Dodo webhook idempotency records (Admin SDK bypasses rules; zero client access)

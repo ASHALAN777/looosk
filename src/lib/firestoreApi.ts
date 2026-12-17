@@ -45,23 +45,11 @@ export interface FirestoreRouterOptions {
 const SUPPORTED_COLLECTIONS = new Set([
   'auditLogs',
   'payments',
-  'companies',
-  'contacts',
-  'deals',
-  'activities',
-  'campaigns',
-  'quotes',
-  'automations',
-  'bookingLinks',
-  'inbound_lead_queue',
-  'webhooks',
-  'webhookLogs',
-  'teamMembers',
   'inviteCodes',
   'members',
 ]);
 
-const PAID_CRM_COLLECTIONS = new Set([
+export const FORBIDDEN_BYOS_CRM_COLLECTIONS = new Set([
   'companies',
   'contacts',
   'deals',
@@ -71,30 +59,18 @@ const PAID_CRM_COLLECTIONS = new Set([
   'automations',
   'bookingLinks',
   'inbound_lead_queue',
+  'public_forms',
   'webhooks',
   'webhookLogs',
+  'teamMembers',
 ]);
 
-const READ_ONLY_UNPAID_CRM_COLLECTIONS = new Set([
-  'companies',
-  'contacts',
-  'deals',
-  'activities',
-  'campaigns',
-  'quotes',
-  'automations',
-  'bookingLinks',
-  'inbound_lead_queue',
-]);
+const PAID_CRM_COLLECTIONS = new Set<string>([]);
+const READ_ONLY_UNPAID_CRM_COLLECTIONS = new Set<string>([]);
 
 const ADMIN_OVERSIGHT_COLLECTIONS = new Set([
   'auditLogs',
   'payments',
-  'companies',
-  'contacts',
-  'deals',
-  'activities',
-  'quotes',
 ]);
 
 const INTERFACE_MODES = new Set(['simple', 'complete']);
@@ -313,18 +289,12 @@ export function validateEntityPayload(
       'currency',
       'monthlyGoal',
       'interfaceMode',
-      'customStages',
-      'pipelines',
-      'customFields',
       'dashboardLayout',
       'seeded',
     ];
     const allowed = [
       ...required,
       'baseCurrency',
-      'serviceCatalog',
-      'savedViews',
-      'fileLinks',
       'ownerUid',
       'companyId',
       'defaultCountryCode',
@@ -378,72 +348,6 @@ export function validateEntityPayload(
     }
     if ('interfaceMode' in payload && !INTERFACE_MODES.has(String(payload.interfaceMode))) {
       return { valid: false, status: 400, error: 'interfaceMode must be simple or complete.' };
-    }
-    if (
-      'customStages' in payload &&
-      (!Array.isArray(payload.customStages) || payload.customStages.length > 15)
-    ) {
-      return { valid: false, status: 400, error: 'customStages must be an array (max 15).' };
-    }
-    if ('pipelines' in payload && (!Array.isArray(payload.pipelines) || payload.pipelines.length > 8)) {
-      return { valid: false, status: 400, error: 'pipelines must be an array (max 8).' };
-    }
-    if (
-      'customFields' in payload &&
-      (!Array.isArray(payload.customFields) ||
-        payload.customFields.length > 25 ||
-        payload.customFields.some(
-          (f) =>
-            !isPlainObject(f) ||
-            !isStr(f.label, 1, 80) ||
-            !new Set(['contact', 'company', 'deal']).has(String(f.entity)) ||
-            !new Set(['text', 'number', 'currency', 'date', 'select', 'email', 'phone']).has(
-              String(f.type)
-            )
-        ))
-    ) {
-      return { valid: false, status: 400, error: 'customFields must be a valid array (max 25).' };
-    }
-    if (
-      'serviceCatalog' in payload &&
-      (!Array.isArray(payload.serviceCatalog) ||
-        payload.serviceCatalog.length > 50 ||
-        payload.serviceCatalog.some(
-          (item) =>
-            !isPlainObject(item) ||
-            !isStr(item.description, 1, 160) ||
-            !isNumInRange(item.unitPrice, 0, 1_000_000_000)
-        ))
-    ) {
-      return { valid: false, status: 400, error: 'serviceCatalog must be a valid array (max 50).' };
-    }
-    if (
-      'savedViews' in payload &&
-      (!Array.isArray(payload.savedViews) ||
-        payload.savedViews.length > 30 ||
-        payload.savedViews.some(
-          (v) =>
-            !isPlainObject(v) ||
-            !isStr(v.name, 1, 60) ||
-            !new Set(['contacts', 'companies', 'deals']).has(String(v.entity))
-        ))
-    ) {
-      return { valid: false, status: 400, error: 'savedViews must be a valid array (max 30).' };
-    }
-    if (
-      'fileLinks' in payload &&
-      (!Array.isArray(payload.fileLinks) ||
-        payload.fileLinks.length > 100 ||
-        payload.fileLinks.some(
-          (fl) =>
-            !isPlainObject(fl) ||
-            !isStr(fl.name, 1, 240) ||
-            !new Set(['google-drive', 'onedrive', 'dropbox', 'local-folder', 'demo-vault']).has(
-              String(fl.provider)
-            )
-        ))
-    ) {
-      return { valid: false, status: 400, error: 'fileLinks must be a valid array (max 100).' };
     }
     if (
       'dashboardLayout' in payload &&
@@ -1736,6 +1640,13 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       res.status(400).json({ error: 'Invalid workspaceId format.' });
       return;
     }
+    if (FORBIDDEN_BYOS_CRM_COLLECTIONS.has(collection)) {
+      res.status(403).json({
+        code: 'BYOS_ONLY_COLLECTION',
+        error: `Collection "${collection}" must be stored in your connected BYOS provider, never in Firestore.`,
+      });
+      return;
+    }
     if (!SUPPORTED_COLLECTIONS.has(collection)) {
       res.status(404).json({ error: `Unknown collection "${collection}".` });
       return;
@@ -1782,6 +1693,13 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       res.status(400).json({ error: 'Invalid workspaceId or docId format.' });
       return;
     }
+    if (FORBIDDEN_BYOS_CRM_COLLECTIONS.has(collection)) {
+      res.status(403).json({
+        code: 'BYOS_ONLY_COLLECTION',
+        error: `Collection "${collection}" must be stored in your connected BYOS provider, never in Firestore.`,
+      });
+      return;
+    }
     if (!SUPPORTED_COLLECTIONS.has(collection)) {
       res.status(404).json({ error: `Unknown collection "${collection}".` });
       return;
@@ -1826,6 +1744,13 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
     const { workspaceId, collection, docId } = req.params;
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(docId)) {
       res.status(400).json({ error: 'Invalid workspaceId or docId format.' });
+      return;
+    }
+    if (FORBIDDEN_BYOS_CRM_COLLECTIONS.has(collection)) {
+      res.status(403).json({
+        code: 'BYOS_ONLY_COLLECTION',
+        error: `Collection "${collection}" must be stored in your connected BYOS provider, never in Firestore.`,
+      });
       return;
     }
     if (!SUPPORTED_COLLECTIONS.has(collection)) {
@@ -1892,6 +1817,13 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
     const { workspaceId, collection, docId } = req.params;
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(docId)) {
       res.status(400).json({ error: 'Invalid workspaceId or docId format.' });
+      return;
+    }
+    if (FORBIDDEN_BYOS_CRM_COLLECTIONS.has(collection)) {
+      res.status(403).json({
+        code: 'BYOS_ONLY_COLLECTION',
+        error: `Collection "${collection}" must be stored in your connected BYOS provider, never in Firestore.`,
+      });
       return;
     }
     if (!SUPPORTED_COLLECTIONS.has(collection)) {
@@ -1973,6 +1905,13 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
     const { workspaceId, collection, docId } = req.params;
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(docId)) {
       res.status(400).json({ error: 'Invalid workspaceId or docId format.' });
+      return;
+    }
+    if (FORBIDDEN_BYOS_CRM_COLLECTIONS.has(collection)) {
+      res.status(403).json({
+        code: 'BYOS_ONLY_COLLECTION',
+        error: `Collection "${collection}" must be stored in your connected BYOS provider, never in Firestore.`,
+      });
       return;
     }
     if (!SUPPORTED_COLLECTIONS.has(collection)) {

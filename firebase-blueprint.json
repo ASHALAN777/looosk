@@ -2,7 +2,7 @@
   "entities": {
     "Workspace": {
       "title": "Workspace",
-      "description": "CRM workspace configuration, interface mode, multi-pipelines, custom fields, and dashboard layout.",
+      "description": "Minimal SaaS workspace identity, billing entitlement state, seat counts, UI mode, and BYOS provider pointer (zero CRM business records).",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -14,12 +14,6 @@
         "baseCurrency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
         "monthlyGoal": { "type": "number" },
         "interfaceMode": { "type": "string", "enum": ["simple", "complete"] },
-        "customStages": { "type": "array", "description": "Primary pipeline stages (max 15)." },
-        "pipelines": { "type": "array", "description": "Multiple named pipelines with stage configs (max 8)." },
-        "customFields": { "type": "array", "description": "User-defined custom fields across contacts, companies, and deals (max 25)." },
-        "serviceCatalog": { "type": "array", "description": "Workspace-shared reusable products and services catalog for quotes and invoices (max 50)." },
-        "savedViews": { "type": "array", "description": "Workspace saved custom filter views pinned above Contacts, Companies, and Deals (max 30)." },
-        "fileLinks": { "type": "array", "description": "Lightweight metadata links pointing to contracts and PDFs stored in the user's BYOS storage provider (max 100)." },
         "dashboardLayout": { "type": "array", "description": "Ordered dashboard widget IDs (max 10)." },
         "seeded": { "type": "boolean" },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -28,7 +22,7 @@
         "onboardingCompleted": { "type": "boolean" },
         "onboardingSetupCompleted": { "type": "boolean" },
         "teamSizeBand": { "type": "string", "enum": ["just-me", "2-5", "6-15", "15+"] },
-        "storageProvider": { "type": "string", "enum": ["google-drive", "onedrive", "dropbox", "local-folder"] },
+        "storageProvider": { "type": "string", "enum": ["none", "google-drive", "onedrive", "dropbox", "local-folder"] },
         "storageConnected": { "type": "boolean" },
         "staffVisibilityMode": { "type": "string", "enum": ["all", "assigned"] },
         "aiEnabled": { "type": "boolean" },
@@ -38,6 +32,8 @@
         "baseSeats": { "type": "number" },
         "extraSeats": { "type": "number" },
         "licenseExpiresAt": { "type": ["string", "null"], "format": "date-time" },
+        "licenseGraceEndsAt": { "type": ["string", "null"], "format": "date-time" },
+        "activeEntitlementId": { "type": ["string", "null"], "maxLength": 160 },
         "activatedAt": { "type": ["string", "null"], "format": "date-time" },
         "lastPaymentId": { "type": "string", "maxLength": 160 },
         "dodoSubscriptionId": { "type": "string", "maxLength": 160 },
@@ -45,7 +41,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["ownerId", "ownerEmail", "ownerName", "name", "industry", "currency", "monthlyGoal", "interfaceMode", "customStages", "pipelines", "customFields", "dashboardLayout", "seeded", "createdAt", "updatedAt"]
+      "required": ["ownerId", "ownerEmail", "ownerName", "name", "industry", "currency", "monthlyGoal", "interfaceMode", "dashboardLayout", "seeded", "createdAt", "updatedAt"]
     },
     "UserProfile": {
       "title": "UserProfile",
@@ -65,243 +61,19 @@
       },
       "required": ["uid", "email", "displayName", "providerId", "emailVerified", "defaultWorkspaceId", "createdAt", "updatedAt", "lastLoginAt"]
     },
-    "Company": {
-      "title": "Company",
-      "description": "B2B Account / Company record representing a customer or prospect organization.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "domain": { "type": "string", "maxLength": 160 },
-        "industry": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "size": { "type": "string", "enum": ["1-10", "11-50", "51-200", "201-500", "500+"] },
-        "annualRevenue": { "type": "number" },
-        "phone": { "type": "string", "maxLength": 40 },
-        "city": { "type": "string", "maxLength": 80 },
-        "country": { "type": "string", "maxLength": 80 },
-        "accountType": { "type": "string", "enum": ["Prospect", "Customer", "Partner", "Former"] },
-        "notes": { "type": "string", "maxLength": 2000 },
-        "customValues": { "type": "object" },
-        "deletedAt": { "type": ["string", "null"], "maxLength": 40 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "ownerName", "name", "domain", "industry", "size", "annualRevenue", "phone", "city", "country", "accountType", "notes", "customValues", "createdAt", "updatedAt"]
-    },
-    "Contact": {
-      "title": "Contact",
-      "description": "Lead or Contact person with lifecycle stages, lead scoring, and custom fields.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "firstName": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "lastName": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
-        "phone": { "type": "string", "maxLength": 40 },
-        "jobTitle": { "type": "string", "maxLength": 120 },
-        "companyId": { "type": "string", "maxLength": 128 },
-        "companyName": { "type": "string", "maxLength": 160 },
-        "lifecycleStage": { "type": "string", "enum": ["Subscriber", "Lead", "MQL", "SQL", "Opportunity", "Customer"] },
-        "leadStatus": { "type": "string", "enum": ["New", "Attempted", "Connected", "Qualified", "Unqualified"] },
-        "leadScore": { "type": "number" },
-        "source": { "type": "string", "enum": ["Inbound Form", "Referral", "Outbound", "Organic Search", "Social", "Partner", "Event"] },
-        "tags": { "type": "array" },
-        "notes": { "type": "string", "maxLength": 2000 },
-        "lastContactedAt": { "type": "string", "maxLength": 40 },
-        "customValues": { "type": "object" },
-        "deletedAt": { "type": ["string", "null"], "maxLength": 40 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "ownerName", "firstName", "lastName", "email", "phone", "jobTitle", "companyId", "companyName", "lifecycleStage", "leadStatus", "leadScore", "source", "tags", "notes", "lastContactedAt", "customValues", "createdAt", "updatedAt"]
-    },
-    "Deal": {
-      "title": "Deal",
-      "description": "Sales or onboarding pipeline Opportunity/Deal supporting multi-pipelines and custom fields.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "pipelineId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "companyId": { "type": "string", "maxLength": 128 },
-        "companyName": { "type": "string", "maxLength": 160 },
-        "contactId": { "type": "string", "maxLength": 128 },
-        "contactName": { "type": "string", "maxLength": 160 },
-        "value": { "type": "number" },
-        "currencyCode": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
-        "exchangeRateSnapshot": { "type": "object", "description": "Immutable FX snapshot ({ rateToBase, baseCurrency, capturedAt }) stored when deal currency differs from workspace baseCurrency." },
-        "stage": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "probability": { "type": "number" },
-        "status": { "type": "string", "enum": ["Open", "Won", "Lost"] },
-        "priority": { "type": "string", "enum": ["Low", "Medium", "High"] },
-        "expectedCloseDate": { "type": "string", "minLength": 4, "maxLength": 20 },
-        "source": { "type": "string", "enum": ["Inbound Form", "Referral", "Outbound", "Organic Search", "Social", "Partner", "Event"] },
-        "lostReason": { "type": "string", "maxLength": 240 },
-        "notes": { "type": "string", "maxLength": 2000 },
-        "customValues": { "type": "object" },
-        "deletedAt": { "type": ["string", "null"], "maxLength": 40 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "ownerName", "pipelineId", "title", "companyId", "companyName", "contactId", "contactName", "value", "stage", "probability", "status", "priority", "expectedCloseDate", "source", "lostReason", "notes", "customValues", "createdAt", "updatedAt"]
-    },
-    "Activity": {
-      "title": "Activity",
-      "description": "Tasks, calls, emails, meetings, notes, WhatsApp, and SMS touchpoints linked to CRM records.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "type": { "type": "string", "enum": ["Task", "Call", "Email", "Meeting", "Note", "SMS", "WhatsApp"] },
-        "subject": { "type": "string", "minLength": 1, "maxLength": 180 },
-        "body": { "type": "string", "maxLength": 3000 },
-        "status": { "type": "string", "enum": ["Open", "Completed"] },
-        "priority": { "type": "string", "enum": ["Low", "Medium", "High"] },
-        "dueDate": { "type": "string", "minLength": 4, "maxLength": 20 },
-        "outcome": { "type": "string", "maxLength": 160 },
-        "contactId": { "type": "string", "maxLength": 128 },
-        "contactName": { "type": "string", "maxLength": 160 },
-        "companyId": { "type": "string", "maxLength": 128 },
-        "companyName": { "type": "string", "maxLength": 160 },
-        "dealId": { "type": "string", "maxLength": 128 },
-        "dealTitle": { "type": "string", "maxLength": 160 },
-        "deletedAt": { "type": ["string", "null"], "maxLength": 40 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "ownerName", "type", "subject", "body", "status", "priority", "dueDate", "outcome", "contactId", "contactName", "companyId", "companyName", "dealId", "dealTitle", "createdAt", "updatedAt"]
-    },
-    "Campaign": {
-      "title": "Campaign",
-      "description": "Email/WhatsApp/SMS templates, sequences, and inbound lead capture forms with mapped custom fields.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "kind": { "type": "string", "enum": ["Email Template", "Sequence", "Lead Form", "WhatsApp Template", "SMS Template"] },
-        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "subject": { "type": "string", "maxLength": 200 },
-        "body": { "type": "string", "maxLength": 4000 },
-        "status": { "type": "string", "enum": ["Draft", "Active", "Paused"] },
-        "sentCount": { "type": "number" },
-        "replyCount": { "type": "number" },
-        "conversionCount": { "type": "number" },
-        "mappedCustomFieldIds": { "type": "array" },
-        "formConfig": { "type": "object", "description": "Drag-and-drop custom-branded lead form branding and field definitions." },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "ownerName", "kind", "name", "subject", "body", "status", "sentCount", "replyCount", "conversionCount", "mappedCustomFieldIds", "createdAt", "updatedAt"]
-    },
-    "Quote": {
-      "title": "Quote",
-      "description": "Itemized Quotes, Proposals, and Invoices linked to Deals and Accounts.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "number": { "type": "string", "minLength": 1, "maxLength": 40 },
-        "kind": { "type": "string", "enum": ["Quote", "Invoice"] },
-        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "dealId": { "type": "string", "maxLength": 128 },
-        "dealTitle": { "type": "string", "maxLength": 160 },
-        "companyId": { "type": "string", "maxLength": 128 },
-        "companyName": { "type": "string", "maxLength": 160 },
-        "contactId": { "type": "string", "maxLength": 128 },
-        "contactName": { "type": "string", "maxLength": 160 },
-        "status": { "type": "string", "enum": ["Draft", "Sent", "Accepted", "Paid", "Overdue"] },
-        "issueDate": { "type": "string", "minLength": 4, "maxLength": 20 },
-        "dueDate": { "type": "string", "minLength": 4, "maxLength": 20 },
-        "taxRate": { "type": "number" },
-        "discount": { "type": "number" },
-        "items": { "type": "array" },
-        "total": { "type": "number" },
-        "currencyCode": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
-        "exchangeRateSnapshot": { "type": "object", "description": "Immutable FX snapshot ({ rateToBase, baseCurrency, capturedAt }) stored when quote or invoice currency differs from workspace baseCurrency." },
-        "notes": { "type": "string", "maxLength": 2000 },
-        "deletedAt": { "type": ["string", "null"], "maxLength": 40 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "ownerName", "number", "kind", "title", "dealId", "dealTitle", "companyId", "companyName", "contactId", "contactName", "status", "issueDate", "dueDate", "taxRate", "discount", "items", "total", "notes", "createdAt", "updatedAt"]
-    },
-    "AutomationRule": {
-      "title": "AutomationRule",
-      "description": "Visual no-code workflow rules triggered by CRM events.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "enabled": { "type": "boolean" },
-        "trigger": { "type": "string", "enum": ["deal_stage_changed", "lead_form_submitted", "quote_paid", "quote_accepted", "deal_won", "contact_created"] },
-        "triggerValue": { "type": "string", "maxLength": 120 },
-        "actionType": { "type": "string", "enum": ["create_task", "send_template", "bump_lead_score", "create_invoice", "mark_deal_won"] },
-        "actionParam": { "type": "string", "maxLength": 240 },
-        "runCount": { "type": "number" },
-        "lastRunAt": { "type": ["string", "null"], "maxLength": 40 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "name", "enabled", "trigger", "triggerValue", "actionType", "actionParam", "runCount", "createdAt", "updatedAt"]
-    },
-    "BookingLink": {
-      "title": "BookingLink",
-      "description": "Shareable meeting scheduler link configuration.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "slug": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "durationMinutes": { "type": "number" },
-        "locationOrUrl": { "type": "string", "maxLength": 200 },
-        "provider": { "type": "string", "enum": ["calcom", "google_calendar", "calendly", "custom"] },
-        "externalUrl": { "type": "string", "maxLength": 500 },
-        "ownerName": { "type": "string", "maxLength": 120 },
-        "availableDays": { "type": "array" },
-        "startHour": { "type": "number" },
-        "endHour": { "type": "number" },
-        "active": { "type": "boolean" },
-        "bookingsCount": { "type": "number" },
-        "customFieldIds": { "type": "array" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "slug", "title", "durationMinutes", "locationOrUrl", "availableDays", "startHour", "endHour", "active", "bookingsCount", "customFieldIds", "createdAt", "updatedAt"]
-    },
-    "TeamMember": {
-      "title": "TeamMember",
-      "description": "Sales rep or team collaborator configured in the small business workspace.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
-        "role": { "type": "string", "enum": ["Owner", "Manager", "Sales Rep"] },
-        "systemRole": { "type": "string", "enum": ["company_admin", "company_staff"] },
-        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "monthlyQuota": { "type": "number" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "name", "email", "role", "monthlyQuota", "active", "createdAt", "updatedAt"]
-    },
     "AuditLogEntry": {
       "title": "AuditLogEntry",
-      "description": "Immutable security and compliance audit log entry recording sensitive user actions (deal deletion, contact export, backup restore, etc.).",
+      "description": "SaaS security and billing compliance audit log entry.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "actorEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
         "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "action": { "type": "string", "enum": ["USER_SIGNED_UP", "USER_LOGGED_IN", "WORKSPACE_CREATED", "DEAL_DELETED", "CONTACT_DELETED", "COMPANY_DELETED", "ACTIVITY_DELETED", "QUOTE_DELETED", "RECORD_RESTORED", "RECORD_PURGED", "CONTACTS_EXPORTED", "BACKUP_EXPORTED", "BACKUP_RESTORED", "BULK_CONTACTS_IMPORTED", "BULK_COMPANIES_IMPORTED", "CONTACTS_MERGED", "PLAN_REFUNDED", "TEAM_MEMBER_INVITED", "TEAM_MEMBER_REVOKED", "TEAM_MEMBER_REMOVED", "PASS_ACTIVATED", "PASS_EXPIRED", "BYOS_UPDATED", "BYOK_UPDATED", "SETTINGS_UPDATED", "MASTER_PLAN_GRANTED", "MASTER_PLAN_EXTENDED", "MASTER_PLAN_SUSPENDED", "MASTER_ACCOUNT_SUSPENDED", "MASTER_ACCOUNT_REACTIVATED", "OWNERSHIP_TRANSFERRED"] },
-        "entityType": { "type": "string", "enum": ["account", "deal", "contact", "company", "activity", "quote", "workspace", "backup", "team", "billing", "settings"] },
+        "action": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "maxLength": 40 },
         "entityId": { "type": "string", "maxLength": 128 },
         "entityName": { "type": "string", "maxLength": 200 },
-        "metadata": { "type": "object", "description": "Arbitrary sanitized key-value metadata regarding the action (secrets stripped)." },
+        "metadata": { "type": "object" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "actorEmail", "actorName", "action", "entityType", "entityId", "entityName", "metadata", "createdAt"]
@@ -337,7 +109,7 @@
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
         "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "storageProvider": { "type": "string", "enum": ["google-drive", "onedrive", "dropbox", "local-folder"] },
+        "storageProvider": { "type": "string", "enum": ["none", "google-drive", "onedrive", "dropbox", "local-folder"] },
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "userCount": { "type": "number" },
         "lastActiveAt": { "type": "string", "format": "date-time" },
@@ -362,7 +134,7 @@
     },
     "StaffInvite": {
       "title": "StaffInvite",
-      "description": "Single-use staff invitation code and link scoped to a company workspace (company_admin only).",
+      "description": "Single-use staff invitation code scoped to a company workspace.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 6, "maxLength": 32 },
@@ -380,7 +152,7 @@
     },
     "InviteDirectoryEntry": {
       "title": "InviteDirectoryEntry",
-      "description": "Indexed invite lookup record keyed by uppercase invite code for zero-index single-document redemption.",
+      "description": "Indexed invite lookup record keyed by uppercase invite code.",
       "type": "object",
       "properties": {
         "inviteDocId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -401,7 +173,7 @@
     },
     "WorkspaceMember": {
       "title": "WorkspaceMember",
-      "description": "Tenant membership record binding a verified user UID to a workspace with explicit role and active/suspended status.",
+      "description": "Tenant membership and custom role assignment metadata authorizing workspace access.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -410,6 +182,7 @@
         "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "role": { "type": "string", "enum": ["company_admin", "company_staff"] },
+        "customRoleId": { "type": ["string", "null"], "maxLength": 128 },
         "status": { "type": "string", "enum": ["active", "suspended", "revoked"] },
         "inviteCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
         "expiresAt": { "type": ["string", "null"], "format": "date-time" },
@@ -419,6 +192,39 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "displayName", "workspaceId", "companyId", "role", "status", "createdAt", "updatedAt"]
+    },
+    "CompanyCustomRole": {
+      "title": "CompanyCustomRole",
+      "description": "Company-scoped custom role definition strictly bounded below Company Owner and platform operator privileges.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 240 },
+        "permissions": { "type": "array" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyId", "name", "permissions", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "TeamCoordinationMetadata": {
+      "title": "TeamCoordinationMetadata",
+      "description": "Opaque collaboration and transfer state metadata (IDs, participant UIDs, state, SHA-256 hash, expiry; zero CRM business payloads).",
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["share", "transfer", "assignment"] },
+        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "payloadSha256": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["initiated", "staged", "awaiting_destination_ack", "destination_verified", "completed", "failed", "cancelled", "expired", "pending", "accepted", "rejected", "revoked"] },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["kind", "companyId", "senderUid", "recipientUid", "entityId", "payloadSha256", "status", "expiresAt", "createdAt", "updatedAt"]
     },
     "UserMembershipPointer": {
       "title": "UserMembershipPointer",
@@ -439,7 +245,7 @@
     },
     "PlatformAdminInvite": {
       "title": "PlatformAdminInvite",
-      "description": "Single-use invitation code granting delegated admin_staff access to the Platform Operations console (created and revoked exclusively by master_admin).",
+      "description": "Single-use invitation code granting delegated admin_staff access to the Platform Operations console.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
@@ -457,7 +263,7 @@
     },
     "PlatformAdminMember": {
       "title": "PlatformAdminMember",
-      "description": "Delegated admin_staff operator record authorizing operational access to the Platform Operations console without invite or delete rights.",
+      "description": "Delegated admin_staff operator record.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -519,84 +325,9 @@
       },
       "required": ["actorUid", "actorEmail", "action", "workspaceId", "createdAt"]
     },
-    "PublicForm": {
-      "title": "PublicForm",
-      "description": "Public-facing lead form configuration synced by workspace members for unauthenticated /f/:workspaceId/:formId rendering (zero PII).",
-      "type": "object",
-      "properties": {
-        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "formId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "subtitle": { "type": "string", "maxLength": 500 },
-        "brandColor": { "type": "string", "minLength": 7, "maxLength": 7 },
-        "logoUrl": { "type": "string", "maxLength": 400 },
-        "buttonText": { "type": "string", "minLength": 1, "maxLength": 60 },
-        "thankYouMessage": { "type": "string", "minLength": 1, "maxLength": 400 },
-        "fields": { "type": "array" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["workspaceId", "formId", "title", "subtitle", "brandColor", "buttonText", "thankYouMessage", "fields", "active", "createdAt", "updatedAt"]
-    },
-    "InboundLeadQueueItem": {
-      "title": "InboundLeadQueueItem",
-      "description": "Write-only inbound lead submission queue synced into Contacts and Open Deals by the workspace CRM session.",
-      "type": "object",
-      "properties": {
-        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "formId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "formName": { "type": "string", "maxLength": 160 },
-        "fullName": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
-        "phone": { "type": "string", "maxLength": 40 },
-        "companyName": { "type": "string", "maxLength": 160 },
-        "message": { "type": "string", "maxLength": 3000 },
-        "fields": { "type": "object" },
-        "status": { "type": "string", "enum": ["pending", "processed", "failed"] },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["workspaceId", "formId", "fullName", "email", "status", "createdAt"]
-    },
-    "OutboundWebhook": {
-      "title": "OutboundWebhook",
-      "description": "Outbound HTTPS webhook endpoint and optional HMAC signing secret managed by company_admin.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "url": { "type": "string", "minLength": 8, "maxLength": 500 },
-        "enabled": { "type": "boolean" },
-        "events": { "type": "array" },
-        "signingSecret": { "type": "string", "maxLength": 160 },
-        "lastStatus": { "type": ["number", "null"] },
-        "lastTriggeredAt": { "type": ["string", "null"], "format": "date-time" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "name", "url", "enabled", "events", "createdAt", "updatedAt"]
-    },
-    "WebhookDeliveryLog": {
-      "title": "WebhookDeliveryLog",
-      "description": "Append-only outbound webhook delivery attempt log.",
-      "type": "object",
-      "properties": {
-        "webhookId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "webhookName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "event": { "type": "string", "maxLength": 60 },
-        "url": { "type": "string", "maxLength": 500 },
-        "statusCode": { "type": "number" },
-        "ok": { "type": "boolean" },
-        "latencyMs": { "type": "number" },
-        "responsePreview": { "type": "string", "maxLength": 400 },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["webhookId", "webhookName", "event", "url", "statusCode", "ok", "latencyMs", "responsePreview", "createdAt"]
-    },
     "FeedbackReport": {
       "title": "FeedbackReport",
-      "description": "User-submitted bug report and optional isolated admin-review screenshot reference eligible for human-reviewed 30-day bug bounty pass reward.",
+      "description": "User-submitted bug report and optional isolated admin-review screenshot reference.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -627,63 +358,35 @@
     },
     "/workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/Workspace" },
-      "description": "Root workspace profile and customization settings owned by the authenticated user."
+      "description": "Minimal SaaS workspace metadata, entitlements, seats, UI mode, and BYOS provider pointer (zero CRM business records)."
     },
     "/workspaces/{workspaceId}/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLogEntry" },
-      "description": "Append-only security audit log entries readable strictly by Company Admin and Platform Operators."
+      "description": "Append-only SaaS billing & security audit logs."
     },
     "/workspaces/{workspaceId}/payments/{paymentId}": {
       "schema": { "$ref": "#/entities/PaymentRecord" },
-      "description": "Server-written billing transaction & refund ledger readable strictly by Company Admin and Platform Operators."
-    },
-    "/workspaces/{workspaceId}/companies/{companyId}": {
-      "schema": { "$ref": "#/entities/Company" },
-      "description": "Account / Company records scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/contacts/{contactId}": {
-      "schema": { "$ref": "#/entities/Contact" },
-      "description": "Lead and Contact records scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/deals/{dealId}": {
-      "schema": { "$ref": "#/entities/Deal" },
-      "description": "Sales and onboarding pipeline deals scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/activities/{activityId}": {
-      "schema": { "$ref": "#/entities/Activity" },
-      "description": "Tasks, calls, emails, meetings, WhatsApp, SMS, and notes scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/campaigns/{campaignId}": {
-      "schema": { "$ref": "#/entities/Campaign" },
-      "description": "Omnichannel templates, sequences, and inbound lead forms scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/quotes/{quoteId}": {
-      "schema": { "$ref": "#/entities/Quote" },
-      "description": "Quotes, proposals, and invoices scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/automations/{automationId}": {
-      "schema": { "$ref": "#/entities/AutomationRule" },
-      "description": "Visual workflow automation rules scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/bookingLinks/{bookingId}": {
-      "schema": { "$ref": "#/entities/BookingLink" },
-      "description": "Meeting scheduler links scoped to the workspace."
-    },
-    "/workspaces/{workspaceId}/teamMembers/{memberId}": {
-      "schema": { "$ref": "#/entities/TeamMember" },
-      "description": "Team members and quotas configured for the workspace (company_admin write only)."
-    },
-    "/workspaces/{workspaceId}/inviteCodes/{inviteId}": {
-      "schema": { "$ref": "#/entities/StaffInvite" },
-      "description": "Team invitation codes and links managed exclusively by company_admin."
+      "description": "Server-written billing transaction ledger."
     },
     "/workspaces/{workspaceId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/WorkspaceMember" },
       "description": "Verified active/suspended member records authorizing multi-tenant workspace access."
     },
+    "/workspaces/{workspaceId}/inviteCodes/{inviteId}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Team invitation codes managed exclusively by company_admin."
+    },
+    "/workspaces/{workspaceId}/customRoles/{roleId}": {
+      "schema": { "$ref": "#/entities/CompanyCustomRole" },
+      "description": "Company-scoped custom roles managed strictly by company_admin."
+    },
+    "/workspaces/{workspaceId}/teamCoordination/{coordId}": {
+      "schema": { "$ref": "#/entities/TeamCoordinationMetadata" },
+      "description": "Opaque collaboration and transfer state metadata (IDs, hashes, expiry; zero CRM payloads)."
+    },
     "/invite_directory/{inviteCode}": {
       "schema": { "$ref": "#/entities/InviteDirectoryEntry" },
-      "description": "Direct single-get invite lookup table keyed by uppercase invite code (no listing allowed)."
+      "description": "Direct single-get invite lookup table keyed by uppercase invite code."
     },
     "/user_memberships/{userUid}": {
       "schema": { "$ref": "#/entities/UserMembershipPointer" },
@@ -691,11 +394,11 @@
     },
     "/licenses/{licenseId}": {
       "schema": { "$ref": "#/entities/CompanyLicense" },
-      "description": "Master Admin license registry (admin == true custom claim only)."
+      "description": "Master Admin license registry."
     },
     "/tenants_registry/{tenantId}": {
       "schema": { "$ref": "#/entities/TenantRegistry" },
-      "description": "Master Admin tenant directory (admin == true custom claim only)."
+      "description": "Master Admin tenant directory."
     },
     "/system_announcements/{announcementId}": {
       "schema": { "$ref": "#/entities/SystemAnnouncement" },
@@ -703,7 +406,7 @@
     },
     "/platform_admin_invites/{inviteCode}": {
       "schema": { "$ref": "#/entities/PlatformAdminInvite" },
-      "description": "Single-use admin_staff invite registry managed strictly by master_admin."
+      "description": "Single-use admin_staff invite registry."
     },
     "/platform_admins/{adminUid}": {
       "schema": { "$ref": "#/entities/PlatformAdminMember" },
@@ -715,27 +418,11 @@
     },
     "/master_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/MasterAuditLogEntry" },
-      "description": "Server-written immutable Master Admin plan lifecycle & suspension log readable strictly by admin === true."
-    },
-    "/public_forms/{formDocId}": {
-      "schema": { "$ref": "#/entities/PublicForm" },
-      "description": "Public lead form configuration readable by direct form ID without authentication (enumeration disabled)."
-    },
-    "/workspaces/{workspaceId}/inbound_lead_queue/{leadId}": {
-      "schema": { "$ref": "#/entities/InboundLeadQueueItem" },
-      "description": "Write-only inbound lead submission queue synced to CRM Contacts and Deals."
-    },
-    "/workspaces/{workspaceId}/webhooks/{webhookId}": {
-      "schema": { "$ref": "#/entities/OutboundWebhook" },
-      "description": "Outbound HTTPS webhook destinations and signing secrets (company_admin only)."
-    },
-    "/workspaces/{workspaceId}/webhookLogs/{logId}": {
-      "schema": { "$ref": "#/entities/WebhookDeliveryLog" },
-      "description": "Append-only outbound webhook delivery logs (company_admin only)."
+      "description": "Server-written immutable Master Admin audit trail."
     },
     "/feedback_reports/{reportId}": {
       "schema": { "$ref": "#/entities/FeedbackReport" },
-      "description": "Isolated customer bug reports & bug bounty reviews stored separately from customer BYOS files."
+      "description": "Isolated customer bug reports & bug bounty reviews."
     }
   }
 }

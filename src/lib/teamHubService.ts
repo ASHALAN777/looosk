@@ -1,0 +1,1205 @@
+import crypto from 'node:crypto';
+import {
+  EncryptedTtlSpool,
+  SpoolError,
+  computeSha256Hex,
+  defaultEncryptedSpool,
+} from './encryptedTtlSpool.ts';
+import {
+  AuthoritativeSeatBreakdown,
+  BillingHttpError,
+  computeAuthoritativeSeatBreakdown,
+} from './dodoBilling.ts';
+import { sanitizeExternalText } from './sanitization.ts';
+
+export type CustomRolePermissionKey =
+  | 'view_team_overview'
+  | 'manage_leads'
+  | 'manage_deals'
+  | 'share_records'
+  | 'assign_leads'
+  | 'transfer_records'
+  | 'view_team_performance'
+  | 'view_team_activity'
+  | 'export_reports';
+
+export const ALLOWED_CUSTOM_ROLE_PERMISSIONS = new Set<CustomRolePermissionKey>([
+  'view_team_overview',
+  'manage_leads',
+  'manage_deals',
+  'share_records',
+  'assign_leads',
+  'transfer_records',
+  'view_team_performance',
+  'view_team_activity',
+  'export_reports',
+]);
+
+// Hard ceiling: custom roles may NEVER grant owner-level or platform-level capabilities
+export const FORBIDDEN_CUSTOM_ROLE_PERMISSIONS = new Set<string>([
+  'master_admin',
+  'admin_staff',
+  'company_admin',
+  'delete_workspace',
+  'manage_billing',
+  'transfer_workspace_ownership',
+  'manage_system_roles',
+  'cross_company_access',
+  'view_private_rep_workspaces',
+]);
+
+export interface CompanyCustomRole {
+  id: string;
+  companyId: string;
+  name: string;
+  description: string;
+  permissions: CustomRolePermissionKey[];
+  createdByUid: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamMemberDirectoryEntry {
+  uid: string;
+  email: string;
+  displayName: string;
+  workspaceId: string;
+  companyId: string;
+  systemRole: 'company_admin' | 'company_staff';
+  customRoleId?: string | null;
+  customRoleName?: string | null;
+  status: 'active' | 'suspended' | 'revoked';
+  joinedAt: string;
+  updatedAt: string;
+}
+
+export interface TeamInviteEntry {
+  id: string;
+  code: string;
+  email: string;
+  workspaceId: string;
+  companyId: string;
+  systemRole: 'company_staff';
+  customRoleId?: string | null;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+  invitedByUid: string;
+  invitedByEmail: string;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ShareStatus = 'pending' | 'accepted' | 'rejected' | 'revoked' | 'expired';
+
+export interface ScopedShareCoordination {
+  id: string;
+  workspaceId: string;
+  companyId: string;
+  entityType: 'contact' | 'deal' | 'company';
+  entityId: string;
+  entityLabel: string;
+  senderUid: string;
+  senderEmail: string;
+  recipientUid: string;
+  recipientEmail: string;
+  scope: 'single' | 'selected' | 'all';
+  shareFields: string[];
+  previewSummary: string;
+  payloadSha256: string;
+  status: ShareStatus;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LeadAssignmentRecord {
+  id: string;
+  workspaceId: string;
+  companyId: string;
+  leadId: string;
+  leadName: string;
+  leadEmail: string;
+  source: string;
+  mode: 'manual' | 'manager_selected' | 'round_robin';
+  assignedToUid: string | null;
+  assignedToEmail: string | null;
+  assignedByUid: string;
+  status: 'unassigned' | 'assigned' | 'acknowledged';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type OwnershipTransferStatus =
+  | 'initiated'
+  | 'staged'
+  | 'awaiting_destination_ack'
+  | 'destination_verified'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+export interface OwnershipTransferCoordination {
+  id: string;
+  workspaceId: string;
+  companyId: string;
+  entityType: 'contact' | 'deal' | 'company';
+  entityId: string;
+  entityLabel: string;
+  originalOwnerUid: string;
+  previousOwnerUid: string;
+  newOwnerUid: string;
+  newOwnerEmail: string;
+  initiatedByUid: string;
+  status: OwnershipTransferStatus;
+  stagedSha256: string;
+  destinationVerifiedSha256?: string | null;
+  failureReason?: string | null;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberRevenueAttestation {
+  uid: string;
+  displayName: string;
+  email: string;
+  workspaceId: string;
+  attributionRule: 'Closed-Won Deal Value';
+  closedWonValue: number;
+  closedWonCount: number;
+  openPipelineValue: number;
+  openDealsCount: number;
+  contactsCount: number;
+  activitiesCompletedCount: number;
+  updatedAt: string;
+}
+
+export interface TeamCallerContext {
+  uid: string;
+  email: string;
+  displayName?: string;
+  role: 'master_admin' | 'admin_staff' | 'company_admin' | 'company_staff';
+  companyId?: string;
+  isMaster?: boolean;
+}
+
+export interface WorkspaceTeamState {
+  workspace: {
+    id: string;
+    ownerId: string;
+    ownerEmail: string;
+    ownerName: string;
+    plan: string;
+    licenseStatus: string;
+    baseSeats: number;
+    extraSeats: number;
+    licenseExpiresAt: Date | null;
+    licenseGraceEndsAt: Date | null;
+    suspended: boolean;
+  };
+  members: Map<string, TeamMemberDirectoryEntry>;
+  invites: Map<string, TeamInviteEntry>;
+  customRoles: Map<string, CompanyCustomRole>;
+  shares: Map<string, ScopedShareCoordination>;
+  assignments: Map<string, LeadAssignmentRecord>;
+  transfers: Map<string, OwnershipTransferCoordination>;
+  attestations: Map<string, MemberRevenueAttestation>;
+  roundRobinEnabled: boolean;
+  roundRobinCursor: number;
+}
+
+function nowIso(now = new Date()): string {
+  return now.toISOString();
+}
+
+export class TeamHubService {
+  private readonly workspaces = new Map<string, WorkspaceTeamState>();
+  private readonly spool: EncryptedTtlSpool;
+
+  constructor(options: { spool?: EncryptedTtlSpool } = {}) {
+    this.spool = options.spool ?? defaultEncryptedSpool;
+  }
+
+  public reset(): void {
+    this.workspaces.clear();
+  }
+
+  public getOrSeedWorkspace(
+    workspaceId: string,
+    seed?: Partial<WorkspaceTeamState['workspace']>
+  ): WorkspaceTeamState {
+    let state = this.workspaces.get(workspaceId);
+    if (!state) {
+      const ownerId = seed?.ownerId || workspaceId;
+      const ownerEmail = (seed?.ownerEmail || 'owner@veylo-crm.local').toLowerCase();
+      const ownerName = seed?.ownerName || 'Workspace Owner';
+      state = {
+        workspace: {
+          id: workspaceId,
+          ownerId,
+          ownerEmail,
+          ownerName,
+          plan: seed?.plan || 'team',
+          licenseStatus: seed?.licenseStatus || 'active',
+          baseSeats: seed?.baseSeats ?? 5,
+          extraSeats: seed?.extraSeats ?? 0,
+          licenseExpiresAt: seed?.licenseExpiresAt ?? null,
+          licenseGraceEndsAt: seed?.licenseGraceEndsAt ?? null,
+          suspended: seed?.suspended ?? false,
+        },
+        members: new Map(),
+        invites: new Map(),
+        customRoles: new Map(),
+        shares: new Map(),
+        assignments: new Map(),
+        transfers: new Map(),
+        attestations: new Map(),
+        roundRobinEnabled: false,
+        roundRobinCursor: 0,
+      };
+      state.members.set(ownerId, {
+        uid: ownerId,
+        email: ownerEmail,
+        displayName: ownerName,
+        workspaceId,
+        companyId: workspaceId,
+        systemRole: 'company_admin',
+        status: 'active',
+        joinedAt: nowIso(),
+        updatedAt: nowIso(),
+      });
+      this.workspaces.set(workspaceId, state);
+    } else if (seed) {
+      state.workspace = {
+        ...state.workspace,
+        ...seed,
+      };
+    }
+    return state;
+  }
+
+  private assertCanReadWorkspace(state: WorkspaceTeamState, caller: TeamCallerContext): void {
+    if (caller.isMaster || caller.role === 'master_admin') return;
+    if (caller.role === 'admin_staff') {
+      throw new BillingHttpError(403, 'Platform support staff cannot access tenant Team Hub data.');
+    }
+    const isOwner = state.workspace.ownerId === caller.uid;
+    const member = state.members.get(caller.uid);
+    const sameCompany =
+      (caller.companyId === state.workspace.id &&
+        (caller.role === 'company_admin' || caller.role === 'company_staff')) ||
+      caller.uid === state.workspace.id;
+    if (!isOwner && (!member || member.status !== 'active') && !sameCompany) {
+      throw new BillingHttpError(403, 'Forbidden: cross-company or revoked access denied.');
+    }
+    if (member && member.status !== 'active') {
+      throw new BillingHttpError(403, 'Forbidden: your workspace membership is suspended or revoked.');
+    }
+  }
+
+  private assertCompanyAdmin(state: WorkspaceTeamState, caller: TeamCallerContext): void {
+    this.assertCanReadWorkspace(state, caller);
+    if (caller.isMaster || caller.role === 'master_admin') return;
+    const member = state.members.get(caller.uid);
+    const isOwner = state.workspace.ownerId === caller.uid;
+    const isCompanyAdmin =
+      caller.role === 'company_admin' &&
+      (caller.companyId === state.workspace.id || caller.uid === state.workspace.id || member?.systemRole === 'company_admin');
+    if (!isOwner && !isCompanyAdmin) {
+      throw new BillingHttpError(
+        403,
+        'Forbidden: only the Company Owner / Company Admin can manage roles, seats, or members.'
+      );
+    }
+  }
+
+  public getSeatBreakdown(workspaceId: string, caller: TeamCallerContext, now = new Date()): AuthoritativeSeatBreakdown {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    let activeStaffCount = 0;
+    let suspendedMembersCount = 0;
+    for (const m of state.members.values()) {
+      if (m.uid === state.workspace.ownerId) continue;
+      if (m.status === 'active') activeStaffCount += 1;
+      else if (m.status === 'suspended') suspendedMembersCount += 1;
+    }
+
+    let reservedPendingInvitesCount = 0;
+    for (const inv of state.invites.values()) {
+      const exp = new Date(inv.expiresAt).getTime();
+      if (inv.status === 'pending' && (!Number.isFinite(exp) || exp > now.getTime())) {
+        reservedPendingInvitesCount += 1;
+      }
+    }
+
+    return computeAuthoritativeSeatBreakdown({
+      workspace: state.workspace,
+      activeStaffCount,
+      reservedPendingInvitesCount,
+      suspendedMembersCount,
+      now,
+    });
+  }
+
+  public listMembersAndInvites(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    now = new Date()
+  ): {
+    members: TeamMemberDirectoryEntry[];
+    invites: TeamInviteEntry[];
+    seats: AuthoritativeSeatBreakdown;
+  } {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    const invites = Array.from(state.invites.values()).map((inv) => {
+      if (inv.status === 'pending' && new Date(inv.expiresAt).getTime() <= now.getTime()) {
+        return { ...inv, status: 'expired' as const };
+      }
+      return { ...inv };
+    });
+
+    const members = Array.from(state.members.values()).map((m) => ({
+      ...m,
+      customRoleName: m.customRoleId ? state.customRoles.get(m.customRoleId)?.name ?? null : null,
+    }));
+
+    return {
+      members,
+      invites,
+      seats: this.getSeatBreakdown(workspaceId, caller, now),
+    };
+  }
+
+  public createInvite(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    input: { email: string; customRoleId?: string | null },
+    now = new Date()
+  ): TeamInviteEntry {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+
+    const cleanEmail = sanitizeExternalText(input.email, 200).toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new BillingHttpError(400, 'Please enter a valid work email address.');
+    }
+
+    if (cleanEmail === state.workspace.ownerEmail.toLowerCase()) {
+      throw new BillingHttpError(409, 'This email already belongs to the Company Owner.');
+    }
+
+    for (const m of state.members.values()) {
+      if (m.email.toLowerCase() === cleanEmail && m.status === 'active') {
+        throw new BillingHttpError(409, `${cleanEmail} is already an active workspace member.`);
+      }
+    }
+
+    for (const inv of state.invites.values()) {
+      if (
+        inv.email.toLowerCase() === cleanEmail &&
+        inv.status === 'pending' &&
+        new Date(inv.expiresAt).getTime() > now.getTime()
+      ) {
+        throw new BillingHttpError(409, `A pending invitation already exists for ${cleanEmail}.`);
+      }
+    }
+
+    if (input.customRoleId) {
+      const role = state.customRoles.get(input.customRoleId);
+      if (!role || role.companyId !== state.workspace.id) {
+        throw new BillingHttpError(400, 'Selected custom role does not exist in this company.');
+      }
+    }
+
+    const seats = this.getSeatBreakdown(workspaceId, caller, now);
+    if (!seats.isPlanActive) {
+      throw new BillingHttpError(
+        403,
+        'Activate or renew your workspace plan before inviting team members.'
+      );
+    }
+    if (seats.availableSeats <= 0) {
+      throw new BillingHttpError(
+        403,
+        `Seat Limit Reached (${seats.activeMembersCount - 1} active staff + ${seats.reservedPendingInvitesCount} pending / ${seats.totalAllowedStaff} allowed staff seats).`
+      );
+    }
+
+    const id = `inv_${now.getTime()}_${crypto.randomBytes(3).toString('hex')}`;
+    const code = `VY-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const created: TeamInviteEntry = {
+      id,
+      code,
+      email: cleanEmail,
+      workspaceId,
+      companyId: workspaceId,
+      systemRole: 'company_staff',
+      customRoleId: input.customRoleId ?? null,
+      status: 'pending',
+      invitedByUid: caller.uid,
+      invitedByEmail: caller.email.toLowerCase(),
+      expiresAt,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+    state.invites.set(id, created);
+    return { ...created };
+  }
+
+  public revokeInvite(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    inviteId: string,
+    now = new Date()
+  ): TeamInviteEntry {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+    const existing = state.invites.get(inviteId);
+    if (!existing) {
+      throw new BillingHttpError(404, 'Invitation not found.');
+    }
+    if (existing.status !== 'pending') {
+      throw new BillingHttpError(409, `Cannot revoke an invitation with status "${existing.status}".`);
+    }
+    existing.status = 'revoked';
+    existing.updatedAt = now.toISOString();
+    return { ...existing };
+  }
+
+  public acceptInvite(
+    workspaceId: string,
+    code: string,
+    joiningUser: { uid: string; email: string; displayName?: string },
+    now = new Date()
+  ): TeamMemberDirectoryEntry {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    const cleanCode = code.trim().toUpperCase();
+    const cleanEmail = joiningUser.email.trim().toLowerCase();
+    const inv = Array.from(state.invites.values()).find((i) => i.code === cleanCode);
+    if (!inv) {
+      throw new BillingHttpError(404, 'Invite code not found.');
+    }
+    if (inv.email.toLowerCase() !== cleanEmail) {
+      throw new BillingHttpError(403, `This invite was issued for ${inv.email}.`);
+    }
+    if (inv.status !== 'pending') {
+      throw new BillingHttpError(409, 'This invite has already been redeemed or revoked.');
+    }
+    if (new Date(inv.expiresAt).getTime() <= now.getTime()) {
+      inv.status = 'expired';
+      throw new BillingHttpError(410, 'This invite code has expired.');
+    }
+
+    let activeStaff = 0;
+    for (const m of state.members.values()) {
+      if (m.uid !== state.workspace.ownerId && m.status === 'active') activeStaff += 1;
+    }
+    const seats = computeAuthoritativeSeatBreakdown({
+      workspace: state.workspace,
+      activeStaffCount: activeStaff,
+      reservedPendingInvitesCount: 0,
+      now,
+    });
+    if (activeStaff >= seats.totalAllowedStaff) {
+      throw new BillingHttpError(403, 'Seat Limit Reached: no free seats remain.');
+    }
+
+    inv.status = 'accepted';
+    inv.updatedAt = now.toISOString();
+    const member: TeamMemberDirectoryEntry = {
+      uid: joiningUser.uid,
+      email: cleanEmail,
+      displayName: sanitizeExternalText(joiningUser.displayName || cleanEmail.split('@')[0], 120),
+      workspaceId,
+      companyId: workspaceId,
+      systemRole: 'company_staff',
+      customRoleId: inv.customRoleId ?? null,
+      status: 'active',
+      joinedAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+    state.members.set(joiningUser.uid, member);
+    return { ...member };
+  }
+
+  public updateMember(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    memberUid: string,
+    patch: { status?: 'active' | 'suspended' | 'revoked'; customRoleId?: string | null },
+    now = new Date()
+  ): TeamMemberDirectoryEntry {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+
+    const member = state.members.get(memberUid);
+    if (!member) {
+      throw new BillingHttpError(404, 'Team member not found in this workspace.');
+    }
+    if (memberUid === state.workspace.ownerId && patch.status && patch.status !== 'active') {
+      throw new BillingHttpError(400, 'Cannot suspend or remove the Company Owner.');
+    }
+    if (patch.customRoleId !== undefined) {
+      if (patch.customRoleId !== null) {
+        const customRole = state.customRoles.get(patch.customRoleId);
+        if (!customRole || customRole.companyId !== workspaceId) {
+          throw new BillingHttpError(400, 'Invalid custom role ID for this company.');
+        }
+      }
+      member.customRoleId = patch.customRoleId;
+    }
+    if (patch.status) {
+      member.status = patch.status;
+    }
+    member.updatedAt = now.toISOString();
+    return {
+      ...member,
+      customRoleName: member.customRoleId
+        ? state.customRoles.get(member.customRoleId)?.name ?? null
+        : null,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Company-Scoped Custom Roles (Strict Ceiling Below Company Owner & Operators)
+  // ---------------------------------------------------------------------------
+
+  public listCustomRoles(workspaceId: string, caller: TeamCallerContext): CompanyCustomRole[] {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    return Array.from(state.customRoles.values()).map((r) => ({ ...r }));
+  }
+
+  public createOrUpdateCustomRole(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    input: {
+      id?: string;
+      name: string;
+      description?: string;
+      permissions: string[];
+    },
+    now = new Date()
+  ): CompanyCustomRole {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+
+    const cleanName = sanitizeExternalText(input.name, 80);
+    if (!cleanName) {
+      throw new BillingHttpError(400, 'Role name is required.');
+    }
+
+    for (const perm of input.permissions) {
+      if (FORBIDDEN_CUSTOM_ROLE_PERMISSIONS.has(perm)) {
+        throw new BillingHttpError(
+          403,
+          `Permission "${perm}" cannot be delegated via company custom roles.`
+        );
+      }
+      if (!ALLOWED_CUSTOM_ROLE_PERMISSIONS.has(perm as CustomRolePermissionKey)) {
+        throw new BillingHttpError(400, `Unsupported custom role permission "${perm}".`);
+      }
+    }
+
+    const dedupPerms = Array.from(new Set(input.permissions)) as CustomRolePermissionKey[];
+    const roleId = input.id?.trim() || `role_${crypto.randomBytes(4).toString('hex')}`;
+    const existing = state.customRoles.get(roleId);
+    if (existing && existing.companyId !== workspaceId) {
+      throw new BillingHttpError(403, 'Cross-company custom role modification forbidden.');
+    }
+
+    const role: CompanyCustomRole = {
+      id: roleId,
+      companyId: workspaceId,
+      name: cleanName,
+      description: sanitizeExternalText(input.description || '', 240),
+      permissions: dedupPerms,
+      createdByUid: existing?.createdByUid || caller.uid,
+      createdAt: existing?.createdAt || now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+    state.customRoles.set(roleId, role);
+    return { ...role };
+  }
+
+  public deleteCustomRole(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    roleId: string
+  ): { deleted: boolean } {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+    const existing = state.customRoles.get(roleId);
+    if (!existing) return { deleted: false };
+    state.customRoles.delete(roleId);
+    for (const m of state.members.values()) {
+      if (m.customRoleId === roleId) {
+        m.customRoleId = null;
+      }
+    }
+    return { deleted: true };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scoped Record Sharing (Encrypted Non-Firestore Staging + Private Data Isolation)
+  // ---------------------------------------------------------------------------
+
+  public async createScopedShares(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    input: {
+      entityType: 'contact' | 'deal' | 'company';
+      entityId: string;
+      entityLabel: string;
+      scope: 'single' | 'selected' | 'all';
+      recipientUids?: string[];
+      shareFields?: string[];
+      recordPayload: Record<string, unknown>;
+    },
+    now = new Date()
+  ): Promise<ScopedShareCoordination[]> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    const activeMembers = Array.from(state.members.values()).filter(
+      (m) => m.status === 'active' && m.uid !== caller.uid
+    );
+
+    let targets: TeamMemberDirectoryEntry[] = [];
+    if (input.scope === 'all') {
+      targets = activeMembers;
+    } else {
+      const requested = new Set(input.recipientUids || []);
+      targets = activeMembers.filter((m) => requested.has(m.uid));
+      if (input.scope === 'single' && targets.length > 1) {
+        targets = [targets[0]];
+      }
+    }
+
+    if (targets.length === 0) {
+      throw new BillingHttpError(400, 'Select at least one active teammate to share with.');
+    }
+
+    // Strict private-workspace isolation: strip private workspace notes unless explicitly selected and allowed
+    const allowedFields = (input.shareFields && input.shareFields.length > 0
+      ? input.shareFields
+      : ['id', 'title', 'firstName', 'lastName', 'email', 'phone', 'companyName', 'value', 'stage', 'status']
+    ).filter((f) => f !== 'privateWorkspaceNotes' && f !== 'internalOwnerOnlyNotes');
+
+    const filteredRecord: Record<string, unknown> = { id: input.entityId };
+    for (const key of allowedFields) {
+      if (key in input.recordPayload) {
+        filteredRecord[key] = input.recordPayload[key];
+      }
+    }
+    const payloadSha256 = computeSha256Hex(JSON.stringify(filteredRecord));
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    const created: ScopedShareCoordination[] = [];
+    for (const recipient of targets) {
+      const shareId = `shr_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`;
+      await this.spool.stageTransferPayload({
+        transferId: shareId,
+        workspaceId,
+        senderUid: caller.uid,
+        recipientUid: recipient.uid,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        payloadSha256,
+        record: filteredRecord,
+        stagedAt: now.toISOString(),
+      });
+
+      const coord: ScopedShareCoordination = {
+        id: shareId,
+        workspaceId,
+        companyId: workspaceId,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        entityLabel: sanitizeExternalText(input.entityLabel, 160) || input.entityId,
+        senderUid: caller.uid,
+        senderEmail: caller.email.toLowerCase(),
+        recipientUid: recipient.uid,
+        recipientEmail: recipient.email.toLowerCase(),
+        scope: input.scope,
+        shareFields: allowedFields,
+        previewSummary: sanitizeExternalText(
+          `${input.entityType.toUpperCase()}: ${input.entityLabel} (${allowedFields.length} fields shared)`,
+          200
+        ),
+        payloadSha256,
+        status: 'pending',
+        expiresAt,
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+      };
+      state.shares.set(shareId, coord);
+      created.push({ ...coord });
+    }
+    return created;
+  }
+
+  public listScopedShares(
+    workspaceId: string,
+    caller: TeamCallerContext
+  ): ScopedShareCoordination[] {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    const out: ScopedShareCoordination[] = [];
+    for (const share of state.shares.values()) {
+      // Only sender, recipient, or company_admin governance view sees coordination metadata (not other reps' private workspace payloads)
+      if (
+        share.senderUid === caller.uid ||
+        share.recipientUid === caller.uid ||
+        caller.role === 'company_admin' ||
+        caller.isMaster
+      ) {
+        out.push({ ...share });
+      }
+    }
+    return out;
+  }
+
+  public async actOnScopedShare(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    shareId: string,
+    action: 'accept' | 'reject' | 'revoke' | 'preview',
+    now = new Date()
+  ): Promise<{ coordination: ScopedShareCoordination; record?: Record<string, unknown> }> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    const share = state.shares.get(shareId);
+    if (!share) {
+      throw new BillingHttpError(404, 'Shared record coordination entry not found.');
+    }
+
+    if (action === 'preview' || action === 'accept' || action === 'reject') {
+      if (share.recipientUid !== caller.uid) {
+        throw new BillingHttpError(
+          403,
+          'Forbidden: only the designated recipient may preview, accept, or reject this share.'
+        );
+      }
+    }
+    if (action === 'revoke') {
+      if (share.senderUid !== caller.uid && caller.role !== 'company_admin' && !caller.isMaster) {
+        throw new BillingHttpError(403, 'Forbidden: only the sender or Company Admin may revoke.');
+      }
+    }
+
+    if (action === 'preview') {
+      try {
+        const staged = await this.spool.readStagedTransfer(workspaceId, shareId, caller.uid);
+        return { coordination: { ...share }, record: staged.payload.record };
+      } catch (err) {
+        if (err instanceof SpoolError) {
+          throw new BillingHttpError(err.status, err.message);
+        }
+        throw err;
+      }
+    }
+
+    if (share.status !== 'pending') {
+      throw new BillingHttpError(409, `Share is already in state "${share.status}".`);
+    }
+
+    if (action === 'accept') {
+      const staged = await this.spool.readStagedTransfer(workspaceId, shareId, caller.uid);
+      await this.spool.ackAndDeleteTransfer(workspaceId, shareId, share.payloadSha256);
+      share.status = 'accepted';
+      share.updatedAt = now.toISOString();
+      return { coordination: { ...share }, record: staged.payload.record };
+    }
+
+    await this.spool.ackAndDeleteTransfer(workspaceId, shareId);
+    share.status = action === 'reject' ? 'rejected' : 'revoked';
+    share.updatedAt = now.toISOString();
+    return { coordination: { ...share } };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lead Assignment & Optional Owner-Enabled Round-Robin
+  // ---------------------------------------------------------------------------
+
+  public getAssignmentSettings(
+    workspaceId: string,
+    caller: TeamCallerContext
+  ): { roundRobinEnabled: boolean; roundRobinCursor: number; assignments: LeadAssignmentRecord[] } {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    return {
+      roundRobinEnabled: state.roundRobinEnabled,
+      roundRobinCursor: state.roundRobinCursor,
+      assignments: Array.from(state.assignments.values()).map((a) => ({ ...a })),
+    };
+  }
+
+  public setRoundRobinEnabled(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    enabled: boolean
+  ): { roundRobinEnabled: boolean } {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+    state.roundRobinEnabled = Boolean(enabled);
+    return { roundRobinEnabled: state.roundRobinEnabled };
+  }
+
+  public assignLead(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    input: {
+      leadId: string;
+      leadName: string;
+      leadEmail: string;
+      source?: string;
+      mode: 'manual' | 'manager_selected' | 'round_robin';
+      assigneeUid?: string;
+    },
+    now = new Date()
+  ): LeadAssignmentRecord {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    const activePool = Array.from(state.members.values()).filter((m) => m.status === 'active');
+    if (activePool.length === 0) {
+      throw new BillingHttpError(400, 'No active team members available for assignment.');
+    }
+
+    let targetMember: TeamMemberDirectoryEntry | undefined;
+    if (input.mode === 'round_robin') {
+      if (!state.roundRobinEnabled) {
+        throw new BillingHttpError(
+          403,
+          'Round-Robin assignment is disabled. Company Owner must enable it in Team Settings.'
+        );
+      }
+      const idx = state.roundRobinCursor % activePool.length;
+      targetMember = activePool[idx];
+      state.roundRobinCursor = (state.roundRobinCursor + 1) % activePool.length;
+    } else {
+      if (input.mode === 'manager_selected' && caller.role !== 'company_admin' && !caller.isMaster) {
+        throw new BillingHttpError(403, 'Only Company Admin / Manager may perform manager-selected assignment.');
+      }
+      const uid = input.assigneeUid || caller.uid;
+      targetMember = activePool.find((m) => m.uid === uid);
+      if (!targetMember) {
+        throw new BillingHttpError(400, 'Selected assignee is not an active workspace member.');
+      }
+    }
+
+    const id = `asg_${sanitizeExternalText(input.leadId, 64)}`;
+    const record: LeadAssignmentRecord = {
+      id,
+      workspaceId,
+      companyId: workspaceId,
+      leadId: sanitizeExternalText(input.leadId, 128),
+      leadName: sanitizeExternalText(input.leadName, 160),
+      leadEmail: sanitizeExternalText(input.leadEmail, 200).toLowerCase(),
+      source: sanitizeExternalText(input.source || 'Inbound Form', 80),
+      mode: input.mode,
+      assignedToUid: targetMember.uid,
+      assignedToEmail: targetMember.email,
+      assignedByUid: caller.uid,
+      status: 'assigned',
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+    state.assignments.set(id, record);
+    return { ...record };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Recoverable Ownership Transfers (Multi-Stage + SHA-256 Destination ACK)
+  // ---------------------------------------------------------------------------
+
+  public listTransfers(
+    workspaceId: string,
+    caller: TeamCallerContext
+  ): OwnershipTransferCoordination[] {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    return Array.from(state.transfers.values())
+      .filter(
+        (t) =>
+          t.previousOwnerUid === caller.uid ||
+          t.newOwnerUid === caller.uid ||
+          caller.role === 'company_admin' ||
+          caller.isMaster
+      )
+      .map((t) => ({ ...t }));
+  }
+
+  public async initiateOwnershipTransfer(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    input: {
+      entityType: 'contact' | 'deal' | 'company';
+      entityId: string;
+      entityLabel: string;
+      originalOwnerUid?: string;
+      newOwnerUid: string;
+      recordPayload: Record<string, unknown>;
+    },
+    now = new Date()
+  ): Promise<OwnershipTransferCoordination> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    const targetMember = state.members.get(input.newOwnerUid);
+    if (!targetMember || targetMember.status !== 'active') {
+      throw new BillingHttpError(400, 'Destination owner must be an active member of this company.');
+    }
+    if (input.newOwnerUid === caller.uid) {
+      throw new BillingHttpError(400, 'Cannot transfer ownership to yourself.');
+    }
+
+    // Prevent duplicate concurrent active transfer for same record
+    for (const existing of state.transfers.values()) {
+      if (
+        existing.entityId === input.entityId &&
+        (existing.status === 'initiated' ||
+          existing.status === 'staged' ||
+          existing.status === 'awaiting_destination_ack' ||
+          existing.status === 'destination_verified')
+      ) {
+        throw new BillingHttpError(
+          409,
+          `An active ownership transfer (${existing.id}) is already in progress for record ${input.entityId}.`
+        );
+      }
+    }
+
+    const transferId = `txf_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`;
+    const transferRecord = {
+      ...input.recordPayload,
+      id: input.entityId,
+      originalOwnerId: input.originalOwnerUid || String(input.recordPayload.ownerId || caller.uid),
+      previousOwnerId: caller.uid,
+      ownerId: input.newOwnerUid,
+      ownerName: targetMember.displayName,
+    };
+    const stagedSha256 = computeSha256Hex(JSON.stringify(transferRecord));
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    await this.spool.stageTransferPayload({
+      transferId,
+      workspaceId,
+      senderUid: caller.uid,
+      recipientUid: input.newOwnerUid,
+      entityType: input.entityType,
+      entityId: input.entityId,
+      payloadSha256: stagedSha256,
+      record: transferRecord,
+      stagedAt: now.toISOString(),
+    });
+
+    const coord: OwnershipTransferCoordination = {
+      id: transferId,
+      workspaceId,
+      companyId: workspaceId,
+      entityType: input.entityType,
+      entityId: input.entityId,
+      entityLabel: sanitizeExternalText(input.entityLabel, 160) || input.entityId,
+      originalOwnerUid: input.originalOwnerUid || String(input.recordPayload.ownerId || caller.uid),
+      previousOwnerUid: caller.uid,
+      newOwnerUid: input.newOwnerUid,
+      newOwnerEmail: targetMember.email,
+      initiatedByUid: caller.uid,
+      status: 'awaiting_destination_ack',
+      stagedSha256,
+      expiresAt,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+    state.transfers.set(transferId, coord);
+    return { ...coord };
+  }
+
+  public async pullStagedTransferForDestination(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    transferId: string
+  ): Promise<{ coordination: OwnershipTransferCoordination; record: Record<string, unknown> }> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    const coord = state.transfers.get(transferId);
+    if (!coord) {
+      throw new BillingHttpError(404, 'Transfer record not found.');
+    }
+    if (coord.newOwnerUid !== caller.uid && caller.role !== 'company_admin' && !caller.isMaster) {
+      throw new BillingHttpError(403, 'Forbidden: only the destination owner may pull staged payload.');
+    }
+    const staged = await this.spool.readStagedTransfer(workspaceId, transferId, caller.uid);
+    return { coordination: { ...coord }, record: staged.payload.record };
+  }
+
+  public async verifyAndCommitTransfer(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    transferId: string,
+    input: {
+      destinationChecksumSha256: string;
+      simulateFailureReason?: string;
+    },
+    now = new Date()
+  ): Promise<OwnershipTransferCoordination> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    const coord = state.transfers.get(transferId);
+    if (!coord) {
+      throw new BillingHttpError(404, 'Transfer coordination entry not found.');
+    }
+    if (coord.newOwnerUid !== caller.uid && !caller.isMaster) {
+      throw new BillingHttpError(
+        403,
+        'Only the destination owner workspace can attest BYOS receipt and commit this transfer.'
+      );
+    }
+    if (coord.status !== 'awaiting_destination_ack' && coord.status !== 'staged') {
+      throw new BillingHttpError(
+        409,
+        `Transfer cannot be committed from status "${coord.status}".`
+      );
+    }
+
+    if (input.simulateFailureReason) {
+      coord.status = 'failed';
+      coord.failureReason = sanitizeExternalText(input.simulateFailureReason, 240);
+      coord.updatedAt = now.toISOString();
+      return { ...coord };
+    }
+
+    if (input.destinationChecksumSha256.trim().toLowerCase() !== coord.stagedSha256.toLowerCase()) {
+      coord.status = 'failed';
+      coord.destinationVerifiedSha256 = input.destinationChecksumSha256.trim();
+      coord.failureReason =
+        'Destination BYOS SHA-256 verification failed. Source record preserved intact.';
+      coord.updatedAt = now.toISOString();
+      throw new BillingHttpError(409, coord.failureReason);
+    }
+
+    coord.destinationVerifiedSha256 = input.destinationChecksumSha256.trim();
+    coord.status = 'destination_verified';
+    await this.spool.ackAndDeleteTransfer(workspaceId, transferId, coord.stagedSha256);
+    coord.status = 'completed';
+    coord.failureReason = null;
+    coord.updatedAt = now.toISOString();
+    return { ...coord };
+  }
+
+  public async cancelTransfer(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    transferId: string,
+    now = new Date()
+  ): Promise<OwnershipTransferCoordination> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    const coord = state.transfers.get(transferId);
+    if (!coord) {
+      throw new BillingHttpError(404, 'Transfer not found.');
+    }
+    if (
+      coord.previousOwnerUid !== caller.uid &&
+      coord.newOwnerUid !== caller.uid &&
+      caller.role !== 'company_admin' &&
+      !caller.isMaster
+    ) {
+      throw new BillingHttpError(403, 'Forbidden: cannot cancel another member transfer.');
+    }
+    if (coord.status === 'completed') {
+      throw new BillingHttpError(409, 'Completed transfers cannot be cancelled.');
+    }
+    await this.spool.ackAndDeleteTransfer(workspaceId, transferId);
+    coord.status = 'cancelled';
+    coord.updatedAt = now.toISOString();
+    return { ...coord };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Verifiable Aggregate Performance & Revenue Attribution (Zero Private Leaks)
+  // ---------------------------------------------------------------------------
+
+  public recordMemberAttestation(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    metrics: {
+      closedWonValue: number;
+      closedWonCount: number;
+      openPipelineValue: number;
+      openDealsCount: number;
+      contactsCount: number;
+      activitiesCompletedCount: number;
+    },
+    now = new Date()
+  ): MemberRevenueAttestation {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    const member = state.members.get(caller.uid);
+    const att: MemberRevenueAttestation = {
+      uid: caller.uid,
+      displayName: member?.displayName || caller.displayName || caller.email.split('@')[0],
+      email: caller.email.toLowerCase(),
+      workspaceId,
+      attributionRule: 'Closed-Won Deal Value',
+      closedWonValue: Math.max(0, Number(metrics.closedWonValue) || 0),
+      closedWonCount: Math.max(0, Math.floor(Number(metrics.closedWonCount) || 0)),
+      openPipelineValue: Math.max(0, Number(metrics.openPipelineValue) || 0),
+      openDealsCount: Math.max(0, Math.floor(Number(metrics.openDealsCount) || 0)),
+      contactsCount: Math.max(0, Math.floor(Number(metrics.contactsCount) || 0)),
+      activitiesCompletedCount: Math.max(
+        0,
+        Math.floor(Number(metrics.activitiesCompletedCount) || 0)
+      ),
+      updatedAt: now.toISOString(),
+    };
+    state.attestations.set(caller.uid, att);
+    return { ...att };
+  }
+
+  public getTeamPerformanceSummary(
+    workspaceId: string,
+    caller: TeamCallerContext
+  ): {
+    attributionRule: 'Closed-Won Deal Value';
+    totalClosedWonValue: number;
+    totalOpenPipelineValue: number;
+    totalClosedWonDeals: number;
+    members: MemberRevenueAttestation[];
+  } {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+
+    const members = Array.from(state.attestations.values())
+      .map((a) => ({ ...a }))
+      .sort((a, b) => b.closedWonValue - a.closedWonValue);
+
+    let totalClosedWonValue = 0;
+    let totalOpenPipelineValue = 0;
+    let totalClosedWonDeals = 0;
+    for (const m of members) {
+      totalClosedWonValue += m.closedWonValue;
+      totalOpenPipelineValue += m.openPipelineValue;
+      totalClosedWonDeals += m.closedWonCount;
+    }
+
+    return {
+      attributionRule: 'Closed-Won Deal Value',
+      totalClosedWonValue,
+      totalOpenPipelineValue,
+      totalClosedWonDeals,
+      members,
+    };
+  }
+}
+
+export const defaultTeamHubService = new TeamHubService();

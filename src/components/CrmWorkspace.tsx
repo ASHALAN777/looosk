@@ -76,6 +76,9 @@ const FilesView = lazyWithRetry(() =>
 const ReportsView = lazyWithRetry(() =>
   import('./ReportsView').then((m) => ({ default: m.ReportsView }))
 );
+const TeamHubView = lazyWithRetry(() =>
+  import('./TeamHubView').then((m) => ({ default: m.TeamHubView }))
+);
 const PricingBillingView = lazyWithRetry(() =>
   import('./PricingBillingView').then((m) => ({ default: m.PricingBillingView }))
 );
@@ -148,6 +151,12 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'quotes',
   'activities',
   'outreach',
+  'team-overview',
+  'team-members',
+  'team-roles',
+  'team-collaboration',
+  'team-performance',
+  'team-settings',
   'billing',
   'feedback',
   'settings',
@@ -165,6 +174,12 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'scheduler',
   'files',
   'reports',
+  'team-overview',
+  'team-members',
+  'team-roles',
+  'team-collaboration',
+  'team-performance',
+  'team-settings',
   'billing',
   'feedback',
   'settings',
@@ -243,6 +258,17 @@ export function CrmWorkspace() {
     conflictCopies,
     pendingSyncCount,
     storageQuotaWarning,
+    teamSettings,
+    teamNotifications,
+    teamActivity,
+    teamSeats,
+    teamDirectoryMembers,
+    teamCustomRoles,
+    teamShares,
+    leadAssignments,
+    ownershipTransfers,
+    teamPerformanceAttestations,
+    pendingLegacyMigration,
     actions,
   } = useCrmData({ isDemoMode: demoEntryActive });
 
@@ -941,6 +967,7 @@ export function CrmWorkspace() {
         }}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        unreadTeamNotifications={teamNotifications.filter((n) => !n.read).length}
       />
 
       <div className="flex-1 min-w-0 w-full flex flex-col">
@@ -1097,6 +1124,54 @@ export function CrmWorkspace() {
             {authError}
           </div>
         )}
+
+        {!demoEntryActive &&
+          !byosSyncPaused &&
+          (syncStatus === 'conflict' || syncStatus === 'read-only' || syncStatus === 'quota-exceeded') && (
+            <div
+              role="alert"
+              data-testid="byos-storage-alert-banner"
+              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+                <div className="min-w-0">
+                  <p className="font-semibold text-amber-950">
+                    {syncStatus === 'conflict'
+                      ? 'BYOS Sync Conflict Detected'
+                      : syncStatus === 'read-only'
+                        ? 'BYOS Storage Folder Is Read-Only'
+                        : 'BYOS or Browser Storage Quota Exceeded'}
+                  </p>
+                  <p className="text-amber-900 mt-0.5 leading-relaxed">
+                    {syncStatus === 'conflict'
+                      ? 'Remote storage changed concurrently. Local changes remain safely queued; inspect conflict copies or retry sync.'
+                      : syncStatus === 'read-only'
+                        ? 'Grant write permission to your selected folder or reconnect storage to resume automatic writes.'
+                        : storageQuotaWarning?.message ||
+                          'Free space in your storage provider or export a JSON backup.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleOpenSettingsTab('byos')}
+                  className="studio-press h-8 px-3 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  Open Storage Settings
+                </button>
+                <button
+                  type="button"
+                  disabled={retryingByosSync}
+                  onClick={() => void actions.retryByosSync()}
+                  className="studio-press h-8 px-3.5 bg-amber-900 hover:bg-amber-950 disabled:opacity-60 text-white font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  {retryingByosSync ? 'Retrying...' : 'Retry Sync'}
+                </button>
+              </div>
+            </div>
+          )}
 
         {!demoEntryActive && byosSyncPaused && (
           <div
@@ -1558,6 +1633,48 @@ export function CrmWorkspace() {
                         currency={currency}
                       />
                     )}
+
+                    {effectiveSection.startsWith('team-') && (
+                      <TeamHubView
+                        activeSection={
+                          effectiveSection as
+                            | 'team-overview'
+                            | 'team-members'
+                            | 'team-roles'
+                            | 'team-collaboration'
+                            | 'team-performance'
+                            | 'team-settings'
+                        }
+                        interfaceMode={interfaceMode}
+                        onSelectSection={handleSelectSection}
+                        workspace={workspace}
+                        accessContext={accessContext}
+                        billingSummary={billingSummary}
+                        workspaceMembers={workspaceMembers}
+                        inviteCodes={inviteCodes}
+                        teamMembers={teamMembers}
+                        teamDirectoryMembers={teamDirectoryMembers}
+                        teamCustomRoles={teamCustomRoles}
+                        teamShares={teamShares}
+                        leadAssignments={leadAssignments}
+                        ownershipTransfers={ownershipTransfers}
+                        teamSettings={teamSettings}
+                        teamNotifications={teamNotifications}
+                        teamActivity={teamActivity}
+                        teamSeats={teamSeats}
+                        teamPerformanceAttestations={teamPerformanceAttestations}
+                        contacts={contacts}
+                        deals={deals}
+                        companies={companies}
+                        actions={workspaceActions}
+                        currency={currency}
+                        isDemoMode={demoEntryActive}
+                        isAuthenticated={Boolean(user)}
+                        isPlanLocked={isPassLocked}
+                        onNavigateBilling={() => setActiveSection('billing')}
+                        onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                      />
+                    )}
                   </>
                 )}
             </Suspense>
@@ -1919,6 +2036,78 @@ export function CrmWorkspace() {
           </div>
         </div>
       )}
+      {pendingLegacyMigration &&
+        (pendingLegacyMigration.status === 'prompt' ||
+          pendingLegacyMigration.status === 'migrating') && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+            <div
+              className="fixed inset-0 bg-[#0B1120]/45"
+              onClick={() => {
+                if (pendingLegacyMigration.status !== 'migrating') {
+                  actions.dismissLegacyMigration();
+                }
+              }}
+              aria-hidden="true"
+            />
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Migrate Legacy BYOS File"
+              data-testid="legacy-migration-modal"
+              className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh]"
+            >
+              <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-2">
+                <h3 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+                  Legacy <span className="font-mono">{pendingLegacyMigration.legacyFileName}</span> Detected
+                </h3>
+              </div>
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-3 text-xs text-[#475569]">
+                <p className="leading-relaxed">
+                  We found an existing monolithic backup at{' '}
+                  <code className="font-mono text-[#0F172A]">{pendingLegacyMigration.sourcePath}</code>.
+                  Migrate non-destructively to Veylo&apos;s partitioned JSON layout (500 records / 512 KB per partition, rebuildable indexes, and journaled recovery). Your legacy file will remain untouched for safety.
+                </p>
+                {!pendingLegacyMigration.workspaceIdMatch && (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-900">
+                    Note: The legacy file&apos;s workspace ID differs from your active workspace. Review counts before migrating.
+                  </div>
+                )}
+                <div className="grid grid-cols-3 gap-2 p-3 bg-[#F8FAFC] border border-slate-200 rounded-lg font-mono text-[11px] text-[#0F172A]">
+                  <span>Contacts: {pendingLegacyMigration.recordCounts.contacts}</span>
+                  <span>Companies: {pendingLegacyMigration.recordCounts.companies}</span>
+                  <span>Deals: {pendingLegacyMigration.recordCounts.deals}</span>
+                  <span>Tasks: {pendingLegacyMigration.recordCounts.activities}</span>
+                  <span>Quotes: {pendingLegacyMigration.recordCounts.quotes}</span>
+                  <span>Campaigns: {pendingLegacyMigration.recordCounts.campaigns}</span>
+                </div>
+                {pendingLegacyMigration.error && (
+                  <p className="text-red-600 font-medium">{pendingLegacyMigration.error}</p>
+                )}
+              </div>
+              <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  disabled={pendingLegacyMigration.status === 'migrating'}
+                  onClick={() => actions.dismissLegacyMigration()}
+                  className="studio-press h-9 px-3.5 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  Remind Me Later
+                </button>
+                <button
+                  type="button"
+                  disabled={pendingLegacyMigration.status === 'migrating'}
+                  data-testid="legacy-migration-confirm-btn"
+                  onClick={() => void actions.runLegacyMigration()}
+                  className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {pendingLegacyMigration.status === 'migrating'
+                    ? 'Migrating Partitions...'
+                    : 'Migrate to Partitioned JSON'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
     </div>
   );
 }

@@ -82,35 +82,23 @@ describe('BYOS File Manager adapter & Sample Demo Vault fallback', () => {
     await expect(fetchCrmFileBlob(link)).rejects.toThrow();
   });
 });
+import { sanitizeCustomFields } from '../../src/hooks/useCrmData';
 
 describe('Blueprint Validation for Custom Fields & Soft Delete', () => {
   it('accepts currency, email, and phone custom field types in workspaces', () => {
-    const res = validateEntityPayload(
-      'workspaces',
-      {
-        customFields: [
-          { id: 'cf_1', entity: 'deal', label: 'ARR Value', type: 'currency', options: [] },
-          { id: 'cf_2', entity: 'contact', label: 'Billing Email', type: 'email', options: [] },
-          { id: 'cf_3', entity: 'company', label: 'Support Line', type: 'phone', options: [] },
-        ],
-      },
-      'user_a_uid',
-      'update'
-    );
-    expect(res.valid).toBe(true);
+    const res = sanitizeCustomFields([
+      { id: 'cf_1', entity: 'deal', label: 'ARR Value', type: 'currency', options: [] },
+      { id: 'cf_2', entity: 'contact', label: 'Billing Email', type: 'email', options: [] },
+      { id: 'cf_3', entity: 'company', label: 'Support Line', type: 'phone', options: [] },
+    ]);
+    expect(res.map((f) => f.type)).toEqual(['currency', 'email', 'phone']);
   });
 
-  it('rejects unsupported custom field types in workspaces', () => {
-    const res = validateEntityPayload(
-      'workspaces',
-      {
-        customFields: [
-          { id: 'cf_bad', entity: 'deal', label: 'Bad Type', type: 'formula', options: [] },
-        ],
-      },
-      'user_a_uid',
-      'update'
-    );
-    expect(res).toMatchObject({ valid: false, status: 400 });
+  it('rejects unsupported custom field types in workspaces by falling back to text', () => {
+    const res = sanitizeCustomFields([
+      { id: 'cf_bad', entity: 'deal', label: 'Bad Type', type: 'formula' as unknown as 'text', options: [] },
+    ]);
+    expect(res[0].type).toBe('text');
   });
 });
+
