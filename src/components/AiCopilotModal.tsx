@@ -43,6 +43,8 @@ interface AiCopilotModalProps {
   actions: CrmActions;
   crmContextSummary?: string;
   aiLocked?: boolean;
+  aiEnabled?: boolean;
+  onOpenAiSettings?: () => void;
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
   onClose: () => void;
@@ -128,6 +130,8 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   actions,
   crmContextSummary,
   aiLocked = false,
+  aiEnabled = true,
+  onOpenAiSettings,
   isDemoMode = false,
   onRequireAuth,
   onClose,
@@ -158,7 +162,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   const [chatMessages, setChatMessages] = useState<ChatUiMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
-  const [includeCrmContext, setIncludeCrmContext] = useState(true);
+  const [includeCrmContext, setIncludeCrmContext] = useState(false);
   const [serverCapabilities, setServerCapabilities] = useState<{
     geminiConfigured: boolean;
     customApiConfigured: boolean;
@@ -360,13 +364,14 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       ? !hasByokKey && !serverCapabilities.geminiConfigured
       : !hasByokKey && !serverCapabilities.customApiConfigured
     : !hasByokKey && aiLocked;
+  const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
   const effectiveAiLocked = isDemoMode
     ? false
-    : Boolean((!hasByokKey && (aiLocked || serverCapabilities?.byokRequired)) || modelMissingKey);
+    : Boolean(aiDisabledByOptIn || (!hasByokKey && (aiLocked || serverCapabilities?.byokRequired)) || modelMissingKey);
 
   const handleSendChat = async (overridePrompt?: string) => {
     const promptText = (overridePrompt ?? chatInput).trim();
-    if (effectiveAiLocked || !promptText || chatLoading) return;
+    if (aiDisabledByOptIn || effectiveAiLocked || !promptText || chatLoading) return;
 
     setError(null);
     const userMsg: ChatUiMessage = {
@@ -1051,6 +1056,27 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       >
                         Sign up to use your own API key
                       </button>
+                    </div>
+                  ) : aiDisabledByOptIn ? (
+                    <div
+                      data-testid="ai-copilot-disabled-notice"
+                      className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        <strong>AI Features Disabled:</strong> Opt in to BYOK AI &amp; CRM data sharing in Settings before sending prompts or CRM context to an AI provider.
+                      </span>
+                      {onOpenAiSettings && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenAiSettings();
+                          }}
+                          className="font-semibold underline text-amber-900 hover:text-amber-950 cursor-pointer shrink-0"
+                        >
+                          Enable in Settings
+                        </button>
+                      )}
                     </div>
                   ) : (
                     effectiveAiLocked && (

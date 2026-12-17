@@ -240,6 +240,9 @@ export function CrmWorkspace() {
     byosSyncPaused,
     byosSyncPausedReason,
     retryingByosSync,
+    conflictCopies,
+    pendingSyncCount,
+    storageQuotaWarning,
     actions,
   } = useCrmData({ isDemoMode: demoEntryActive });
 
@@ -541,7 +544,8 @@ export function CrmWorkspace() {
     };
   }, []);
 
-  const effectiveWorkspaceAiLocked = !hasByokKey && aiLocked;
+  const workspaceAiEnabled = demoEntryActive || Boolean(workspace?.aiEnabled);
+  const effectiveWorkspaceAiLocked = (!hasByokKey && aiLocked) || (!demoEntryActive && !workspaceAiEnabled);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -909,7 +913,7 @@ export function CrmWorkspace() {
   }
 
   return (
-    <div className="min-h-screen w-full overflow-x-clip bg-[#F8FAFC] flex">
+    <div className="min-h-screen w-full overflow-x-clip bg-light-background dark:bg-dark-background text-light-on-surface dark:text-dark-on-surface flex">
       <Sidebar
         activeSection={effectiveSection}
         interfaceMode={interfaceMode}
@@ -1275,6 +1279,9 @@ export function CrmWorkspace() {
                   byosSyncPaused={byosSyncPaused}
                   byosSyncPausedReason={byosSyncPausedReason}
                   retryingByosSync={retryingByosSync}
+                  conflictCopies={conflictCopies}
+                  pendingSyncCount={pendingSyncCount}
+                  storageQuotaWarning={storageQuotaWarning}
                   onRetryByosSync={actions.retryByosSync}
                   activeStorageProvider={activeStorageProvider}
                   activeEmailProvider={activeEmailProvider}
@@ -1323,6 +1330,8 @@ export function CrmWorkspace() {
                       setAiCopilotOpen(true);
                     }}
                     aiLocked={effectiveWorkspaceAiLocked}
+                    aiEnabled={workspaceAiEnabled}
+                    onOpenAiSettings={() => handleOpenSettingsTab('byok')}
                     isDemoMode={demoEntryActive}
                     onRequireAuth={requireAuthForDemo}
                     billingSummary={billingSummary}
@@ -1452,6 +1461,8 @@ export function CrmWorkspace() {
                         defaultCountryCode={defaultCountryCode}
                         activeEmailProvider={activeEmailProvider}
                         aiLocked={effectiveWorkspaceAiLocked}
+                        aiEnabled={workspaceAiEnabled}
+                        onOpenAiSettings={() => handleOpenSettingsTab('byok')}
                         isDemoMode={demoEntryActive}
                         onRequireAuth={requireAuthForDemo}
                       />
@@ -1636,6 +1647,8 @@ export function CrmWorkspace() {
             activeStorageProvider={activeStorageProvider}
             fileLinks={workspace?.fileLinks || []}
             aiLocked={effectiveWorkspaceAiLocked}
+            aiEnabled={workspaceAiEnabled}
+            onOpenAiSettings={() => handleOpenSettingsTab('byok')}
             isDemoMode={demoEntryActive}
             onRequireAuth={requireAuthForDemo}
           />
@@ -1648,6 +1661,8 @@ export function CrmWorkspace() {
             actions={actions}
             crmContextSummary={`Workspace: ${workspace?.name || 'Veylo CRM'} (${currency}). Contacts: ${contacts.length}, Companies: ${companies.length}, Open Deals: ${deals.filter((d) => d.status === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => d.status === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => a.status === 'Open').length}.`}
             aiLocked={effectiveWorkspaceAiLocked}
+            aiEnabled={workspaceAiEnabled}
+            onOpenAiSettings={() => handleOpenSettingsTab('byok')}
             isDemoMode={demoEntryActive}
             onRequireAuth={requireAuthForDemo}
             onClose={() => setAiCopilotOpen(false)}

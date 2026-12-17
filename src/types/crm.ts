@@ -545,6 +545,7 @@ export interface Workspace {
   lastPaymentId?: string;
   dodoSubscriptionId?: string;
   activatedLicenseKey?: string;
+  aiEnabled?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -949,6 +950,7 @@ export interface WorkspaceBackupSnapshot {
   schemaVersion: 1;
   exportedAt: string;
   workspace: {
+    id?: string;
     name: string;
     industry: string;
     currency: CurrencyCode;
@@ -967,6 +969,7 @@ export interface WorkspaceBackupSnapshot {
     storageProvider?: StorageProviderId;
     storageConnected?: boolean;
     staffVisibilityMode?: 'all' | 'assigned';
+    aiEnabled?: boolean;
   };
   companies: Array<Omit<Company, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
   contacts: Array<Omit<Contact, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
@@ -978,4 +981,50 @@ export interface WorkspaceBackupSnapshot {
   bookingLinks: Array<Omit<BookingLink, 'ownerId' | 'createdAt' | 'updatedAt'>>;
   teamMembers: Array<Omit<TeamMember, 'ownerId' | 'createdAt' | 'updatedAt'>>;
 }
+
+export type SyncQueueOpStatus = 'pending' | 'syncing' | 'failed';
+
+export interface SyncQueueOperation {
+  id: string;
+  workspaceKey: string;
+  entityType:
+    | 'company'
+    | 'contact'
+    | 'deal'
+    | 'activity'
+    | 'campaign'
+    | 'quote'
+    | 'automation'
+    | 'bookingLink'
+    | 'auditLog'
+    | 'workspace'
+    | 'trash'
+    | 'snapshot';
+  operation: 'create' | 'update' | 'delete' | 'restore' | 'purge' | 'sync';
+  recordId?: string;
+  payload?: Record<string, unknown>;
+  createdAt: string;
+  retryCount: number;
+  status: SyncQueueOpStatus;
+  lastError?: string;
+  nextAttemptAt?: string;
+}
+
+export interface ConflictCopyRecord {
+  id: string;
+  workspaceKey: string;
+  source: 'local' | 'remote';
+  reason: string;
+  savedAt: string;
+  localUpdatedAt?: string;
+  remoteUpdatedAt?: string;
+  snapshot: WorkspaceBackupSnapshot;
+}
+
+export interface StorageQuotaStatus {
+  exceeded: boolean;
+  message?: string;
+  occurredAt?: string;
+}
+
 

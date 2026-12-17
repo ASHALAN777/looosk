@@ -382,9 +382,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-3 sm:p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         {interfaceMode === 'complete' ? (
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+          <div className="flex flex-wrap items-center gap-1 p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md self-start">
             {(
               [
                 { id: 'All', label: 'All Contacts' },
@@ -401,10 +401,10 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   setSegment(tab.id);
                   setActiveViewId(null);
                 }}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   segment === tab.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
+                    : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
                 }`}
               >
                 {tab.label}
@@ -412,20 +412,20 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             ))}
           </div>
         ) : (
-          <div className="text-sm font-medium text-slate-700 font-mono tabular-nums">
+          <div className="text-sm font-medium text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums">
             {filtered.length} {filtered.length === 1 ? 'person' : 'people'}
           </div>
         )}
 
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative flex-1 sm:flex-initial min-w-[180px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search name, email, company..."
-              className="h-9 pl-8 pr-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 w-full sm:w-56"
+              className="h-8 sm:h-9 pl-8 pr-3 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 w-full sm:w-56"
             />
           </div>
 
@@ -433,7 +433,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             type="button"
             onClick={() => setImportOpen(true)}
             data-testid="contacts-open-csv-import"
-            className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>Smart Import CSV</span>
@@ -443,7 +443,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             <button
               type="button"
               onClick={handleExportCSV}
-              className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Export CSV</span>
@@ -453,7 +453,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           <button
             type="button"
             onClick={onNewContact}
-            className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8 sm:h-9 px-3.5 bg-light-primary dark:bg-dark-primary hover:brightness-110 text-light-on-primary dark:text-dark-on-primary text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4" />
             <span>Add Contact</span>
@@ -644,7 +644,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         </div>
       )}
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md overflow-hidden">
         <VirtualizedTable
           items={filtered}
           getRowKey={(c) => c.id}
@@ -653,31 +653,31 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           resetScrollKey={`${segment}:${debouncedQuery}:${tagFilter}:${interfaceMode}`}
           dataTestId="contacts-virtualized-table"
           header={
-            <tr className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+            <tr className="bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant text-xs font-label text-light-on-surface-variant dark:text-dark-on-surface-variant">
               <th className="py-2.5 px-3 w-10">
                 <input
                   type="checkbox"
                   checked={allFilteredSelected}
                   onChange={toggleSelectAll}
                   aria-label="Select all contacts"
-                  className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  className="w-4 h-4 rounded-sm border-light-outline dark:border-dark-outline text-light-primary dark:text-dark-primary focus:ring-1 focus:ring-blue-500 cursor-pointer"
                 />
               </th>
-              <th className="py-2.5 px-4">Contact</th>
-              <th className="py-2.5 px-4">Company &amp; Role</th>
+              <th className="py-2.5 px-4 font-medium">Contact</th>
+              <th className="py-2.5 px-4 font-medium">Company &amp; Role</th>
               {interfaceMode === 'simple' ? (
                 <>
-                  <th className="py-2.5 px-4">Phone</th>
-                  <th className="py-2.5 px-4">Stage</th>
-                  <th className="py-2.5 px-4">Last Contacted</th>
+                  <th className="py-2.5 px-4 font-medium">Phone</th>
+                  <th className="py-2.5 px-4 font-medium">Stage</th>
+                  <th className="py-2.5 px-4 font-medium">Last Contacted</th>
                 </>
               ) : (
                 <>
-                  <th className="py-2.5 px-4">Lifecycle</th>
-                  <th className="py-2.5 px-4">Lead Status</th>
-                  <th className="py-2.5 px-4 text-right">Score</th>
-                  <th className="py-2.5 px-4">Source</th>
-                  <th className="py-2.5 px-4">Last Contacted</th>
+                  <th className="py-2.5 px-4 font-medium">Lifecycle</th>
+                  <th className="py-2.5 px-4 font-medium">Lead Status</th>
+                  <th className="py-2.5 px-4 font-medium text-right">Score</th>
+                  <th className="py-2.5 px-4 font-medium">Source</th>
+                  <th className="py-2.5 px-4 font-medium">Last Contacted</th>
                 </>
               )}
             </tr>

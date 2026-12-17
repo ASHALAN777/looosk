@@ -10,6 +10,7 @@ import {
   clearInMemoryGoogleToken,
   setInMemoryGoogleToken,
 } from '../../src/lib/googleWorkspaceAuth';
+import { setClientAuthContext } from '../../src/lib/authHeaders';
 import {
   DRIVE_FOLDER_NAME,
   DRIVE_WORKSPACE_FILE_NAME,
@@ -926,5 +927,62 @@ describe('IndexedDB Cache & Multi-Cloud BYOS Storage Adapters', () => {
     clearInMemoryGoogleToken();
     externalTokenStore.setOneDriveToken(null);
     externalTokenStore.setDropboxToken(null);
+  });
+
+  it('silently retries Google Drive sync on 401 by refreshing from /api/byos/google/token without popups', async () => {
+    setInMemoryGoogleToken('stale-gd-tok', 3500, 'owner@acme.test');
+    let refreshedCalled = false;
+    const retryFetch = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const urlStr = decodeURIComponent(String(url));
+      const headers = (init?.headers || {}) as Record<string, string>;
+      if (urlStr.includes('/api/byos/google/token')) {
+        refreshedCalled = true;
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            accessToken: 'fresh-gd-tok',
+            expiresIn: 3600,
+            email: 'owner@acme.test',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (headers.Authorization === 'Bearer stale-gd-tok') {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      if (headers.Authorization === 'Bearer fresh-gd-tok') {
+        if (urlStr.includes(`name='${DRIVE_FOLDER_NAME}'`)) {
+          return new Response(
+            JSON.stringify({ files: [{ id: 'folder_refresh_1', name: DRIVE_FOLDER_NAME }] }),
+            { status: 200 }
+          );
+        }
+        if (urlStr.includes(`name='${DRIVE_WORKSPACE_FILE_NAME}'`)) {
+          return new Response(JSON.stringify({ files: [] }), { status: 200 });
+        }
+        if (urlStr.includes('uploadType=multipart')) {
+          return new Response(
+            JSON.stringify({ id: 'file_refresh_1', modifiedTime: '2026-12-16T10:00:00.000Z' }),
+            { status: 200 }
+          );
+        }
+      }
+      return new Response('Unauthorized', { status: 401 });
+    });
+
+    setClientAuthContext({
+      workspaceId: 'ws_refresh_1',
+      getToken: async () => 'firebase-id-tok',
+    });
+    try {
+      const gdrive = createGoogleDriveStorageProvider(retryFetch as unknown as typeof fetch);
+      const saved = await gdrive.saveWorkspace(makeSnapshot('Silent Refresh'));
+      expect(refreshedCalled).toBe(true);
+      expect(saved.remoteFileId).toBe('file_refresh_1');
+      expect(gdrive.getSyncStatus()).toBe('saved');
+    } finally {
+      setClientAuthContext({ workspaceId: null, getToken: null });
+      clearInMemoryGoogleToken();
+    }
   });
 });

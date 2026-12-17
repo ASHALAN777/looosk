@@ -46,6 +46,7 @@ import { requestDodoCheckoutSession } from '../lib/clientCheckout';
 import { IndustryBlueprint } from '../lib/blueprints';
 import { setClientAuthContext } from '../lib/authHeaders';
 import { clearByokApiKey } from '../lib/byokKeyMemory';
+import { disconnectOutlookEmail, setSmtpRuntimeConfig } from '../lib/emailProviders';
 import { canOperateMasterConsole, isMasterAdminSession } from '../lib/adminConfig';
 import {
   OperationType,
@@ -59,11 +60,23 @@ import {
 import {
   bindGoogleAuthToFirebaseUser,
   clearInMemoryGoogleToken,
+  getValidGoogleToken,
+  refreshGoogleDriveAccessToken,
 } from '../lib/googleWorkspaceAuth';
 import {
   clearCachedWorkspace,
+  clearStorageQuotaWarning,
+  clearVaultMemoryCache,
+  clearWorkspaceConflicts,
+  clearWorkspaceIndexedDbData,
+  clearWorkspaceSyncOperations,
+  deleteConflictCopy,
+  enqueueSyncOperation,
+  getPendingSyncOperations,
+  listConflictCopies,
   loadCachedWorkspace,
   markWorkspaceSynced,
+  onStorageQuotaChange,
 } from '../lib/indexedDbStore';
 import { getDemoVaultInitialLinks } from '../lib/demoVault';
 import {
@@ -90,8 +103,11 @@ import {
   StorageLoadResult,
   StorageProvider,
   attachUnsavedChangesGuard,
+  clearAllExternalByosTokens,
+  clearAllLocalFolderHandles,
   createAutoSyncController,
   createStorageProvider,
+  resolveRemotePullWithConflictCopy,
 } from '../lib/storageProviders';
 import {
   buildPublicFormDocPayload,
@@ -115,6 +131,7 @@ import {
   CURRENCIES,
   Campaign,
   Company,
+  ConflictCopyRecord,
   Contact,
   CrmFileLink,
   CurrencyCode,
@@ -148,6 +165,8 @@ import {
   ServiceCatalogItem,
   StaffInvite,
   StorageProviderId,
+  StorageQuotaStatus,
+  SyncQueueOperation,
   SyncStatus,
   TEAM_ROLES,
   TeamMember,
@@ -679,6 +698,7 @@ export interface CrmActions {
         | 'storageProvider'
         | 'storageConnected'
         | 'staffVisibilityMode'
+        | 'aiEnabled'
       >
     >
   ) => Promise<void>;
@@ -885,7 +905,10 @@ export interface CrmActions {
   syncEntitlements: () => Promise<void>;
   refreshWorkspaceBilling: () => Promise<void>;
   transferOwnership: (newOwnerUid: string) => Promise<void>;
-  deleteWorkspace: () => Promise<void>;
+  restoreConflictCopy: (id: string) => Promise<void>;
+  dismissConflictCopy: (id: string) => Promise<void>;
+  dismissStorageQuotaWarning: () => void;
+  deleteWorkspace: (options?: { deleteAuthAccount?: boolean }) => Promise<void>;
 }
 
 const LOCAL_STORAGE_KEY = 'kestrel_crm_local_v1';
@@ -1061,6 +1084,54 @@ function saveLocalState(state: ReturnType<typeof createDefaultLocalState>) {
   }
 }
 
+function loadLocalState(): ReturnType<typeof createEmptyWorkspaceState> | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.workspace) {
+      return null;
+    }
+    const toDate = (val: unknown) => (val ? new Date(val as string | number) : new Date());
+    const ws: Workspace = {
+      ...parsed.workspace,
+      createdAt: toDate(parsed.workspace.createdAt),
+      updatedAt: toDate(parsed.workspace.updatedAt),
+      licenseExpiresAt: parsed.workspace.licenseExpiresAt ? toDate(parsed.workspace.licenseExpiresAt) : null,
+      licenseGraceEndsAt: parsed.workspace.licenseGraceEndsAt ? toDate(parsed.workspace.licenseGraceEndsAt) : null,
+      activatedAt: parsed.workspace.activatedAt ? toDate(parsed.workspace.activatedAt) : null,
+    };
+    const hydrateList = <T extends Record<string, any>>(list: unknown): T[] => {
+      if (!Array.isArray(list)) return [];
+      return list.map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        const res: Record<string, any> = { ...item };
+        if ('createdAt' in res && res.createdAt) res.createdAt = toDate(res.createdAt);
+        if ('updatedAt' in res && res.updatedAt) res.updatedAt = toDate(res.updatedAt);
+        if ('date' in res && res.date) res.date = toDate(res.date);
+        if ('dueDate' in res && res.dueDate) res.dueDate = toDate(res.dueDate);
+        if ('expectedCloseDate' in res && res.expectedCloseDate) res.expectedCloseDate = toDate(res.expectedCloseDate);
+        return res as T;
+      });
+    };
+    return {
+      workspace: ws,
+      companies: hydrateList<Company>(parsed.companies),
+      contacts: hydrateList<Contact>(parsed.contacts),
+      deals: hydrateList<Deal>(parsed.deals),
+      activities: hydrateList<Activity>(parsed.activities),
+      campaigns: hydrateList<Campaign>(parsed.campaigns),
+      quotes: hydrateList<Quote>(parsed.quotes),
+      bookingLinks: hydrateList<BookingLink>(parsed.bookingLinks),
+      teamMembers: hydrateList<TeamMember>(parsed.teamMembers),
+    };
+  } catch (err) {
+    console.warn('Failed to parse local CRM state from localStorage:', err);
+    return null;
+  }
+}
+
 function getSnapshotFingerprint(snapshot: WorkspaceBackupSnapshot): string {
   return JSON.stringify({
     schemaVersion: snapshot.schemaVersion,
@@ -1079,9 +1150,11 @@ function getSnapshotFingerprint(snapshot: WorkspaceBackupSnapshot): string {
 
 export function useCrmData(options?: { isDemoMode?: boolean }) {
   const isDemoMode = Boolean(options?.isDemoMode);
-  const [initialLocal] = useState(() =>
-    isDemoMode ? createDefaultDemoState() : createEmptyWorkspaceState()
-  );
+  const [initialLocal] = useState(() => {
+    if (isDemoMode) return createDefaultDemoState();
+    const saved = loadLocalState();
+    return saved ?? createEmptyWorkspaceState();
+  });
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -1133,6 +1206,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [byosSyncPaused, setByosSyncPaused] = useState(false);
   const [byosSyncPausedReason, setByosSyncPausedReason] = useState<string | null>(null);
   const [retryingByosSync, setRetryingByosSync] = useState(false);
+  const [conflictCopies, setConflictCopies] = useState<ConflictCopyRecord[]>([]);
+  const [pendingSyncCount, setPendingSyncCount] = useState(0);
+  const [storageQuotaWarning, setStorageQuotaWarning] = useState<StorageQuotaStatus>({
+    exceeded: false,
+  });
   const [pageLimits, setPageLimits] = useState({
     companies: 200,
     contacts: 200,
@@ -1155,7 +1233,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const bootstrapInFlightRef = useRef<{ uid: string; promise: Promise<string | null> } | null>(null);
   const bootstrappedUidRef = useRef<string | null>(null);
 
-  const hasUnsyncedChanges = hasByosUnsyncedChanges || hasFirestoreUnsyncedChanges;
+  const hasUnsyncedChanges =
+    hasByosUnsyncedChanges || hasFirestoreUnsyncedChanges || pendingSyncCount > 0;
 
   const effectiveClaims = useMemo<Record<string, unknown> | null>(() => {
     if (!tokenClaims && !membershipRole && !activeWorkspaceId) return null;
@@ -1298,7 +1377,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setMembershipRole(null);
       setPlatformOperatorRole(null);
       bootstrappedUidRef.current = null;
-      const local = isDemoMode ? createDefaultDemoState() : createEmptyWorkspaceState();
+      const local = isDemoMode ? createDefaultDemoState() : (loadLocalState() ?? createEmptyWorkspaceState());
       setWorkspace(local.workspace);
       setCompanies(local.companies);
       setContacts(local.contacts);
@@ -1380,7 +1459,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         setReadyWorkspaceId(null);
         setMembershipRole(null);
         setPlatformOperatorRole(null);
-        const local = isDemoMode ? createDefaultDemoState() : createEmptyWorkspaceState();
+        const local = isDemoMode ? createDefaultDemoState() : (loadLocalState() ?? createEmptyWorkspaceState());
         setWorkspace(local.workspace);
         setCompanies(local.companies);
         setContacts(local.contacts);
@@ -2406,6 +2485,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             storageProvider: resolvedStorageProvider,
             storageConnected: isExplicitStorageConnected,
             staffVisibilityMode: data.staffVisibilityMode === 'assigned' ? 'assigned' : 'all',
+            aiEnabled: Boolean(data.aiEnabled),
             suspended: Boolean(data.suspended),
             plan: normalizeLegacyOrTierPlan(data.plan),
             licenseStatus:
@@ -2572,27 +2652,27 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     entitlements,
   ]);
 
-  // Attach CRM read listeners for authenticated workspaces (writes remain blocked while unpaid)
-  useEffect(() => {
-    if (isDemoMode || !authReady || !user || !activeWorkspaceId || readyWorkspaceId !== activeWorkspaceId) {
-      return;
-    }
-
-    const wsId = activeWorkspaceId;
-    const handleCrmSnapshotError = (err: unknown, op: OperationType, targetPath: string) => {
+  const handleCrmSnapshotError = useCallback(
+    (err: unknown, op: OperationType, targetPath: string) => {
       if (isTransientOfflineError(err)) {
         setSyncStatus('offline-queued');
         return;
       }
       handleFirestoreError(err, op, targetPath);
-    };
+    },
+    []
+  );
 
+  const crmListenerReady =
+    !isDemoMode && authReady && Boolean(userUid) && Boolean(activeWorkspaceId) && readyWorkspaceId === activeWorkspaceId;
+
+  // Independent per-collection Firestore listeners so loadMoreCollection on one table never tears down all 8 listeners
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const companiesPath = `workspaces/${wsId}/companies`;
-    const unsubCompanies = onSnapshot(
-      query(
-        collection(db, 'workspaces', wsId, 'companies'),
-        limit(pageLimits.companies)
-      ),
+    return onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'companies'), limit(pageLimits.companies)),
       (snap) => {
         const list = snap.docs
           .map((d) => {
@@ -2622,13 +2702,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, companiesPath)
     );
+  }, [crmListenerReady, activeWorkspaceId, pageLimits.companies, handleCrmSnapshotError]);
 
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const contactsPath = `workspaces/${wsId}/contacts`;
-    const unsubContacts = onSnapshot(
-      query(
-        collection(db, 'workspaces', wsId, 'contacts'),
-        limit(pageLimits.contacts)
-      ),
+    return onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'contacts'), limit(pageLimits.contacts)),
       (snap) => {
         const list = snap.docs
           .map((d) => {
@@ -2662,13 +2743,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, contactsPath)
     );
+  }, [crmListenerReady, activeWorkspaceId, pageLimits.contacts, handleCrmSnapshotError]);
 
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const dealsPath = `workspaces/${wsId}/deals`;
-    const unsubDeals = onSnapshot(
-      query(
-        collection(db, 'workspaces', wsId, 'deals'),
-        limit(pageLimits.deals)
-      ),
+    return onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'deals'), limit(pageLimits.deals)),
       (snap) => {
         const list = snap.docs
           .map((d) => {
@@ -2710,13 +2792,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, dealsPath)
     );
+  }, [crmListenerReady, activeWorkspaceId, pageLimits.deals, handleCrmSnapshotError]);
 
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const activitiesPath = `workspaces/${wsId}/activities`;
-    const unsubActivities = onSnapshot(
-      query(
-        collection(db, 'workspaces', wsId, 'activities'),
-        limit(pageLimits.activities)
-      ),
+    return onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'activities'), limit(pageLimits.activities)),
       (snap) => {
         const list = snap.docs
           .map((d) => {
@@ -2748,9 +2831,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, activitiesPath)
     );
+  }, [crmListenerReady, activeWorkspaceId, pageLimits.activities, handleCrmSnapshotError]);
 
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const campaignsPath = `workspaces/${wsId}/campaigns`;
-    const unsubCampaigns = onSnapshot(
+    return onSnapshot(
       query(collection(db, 'workspaces', wsId, 'campaigns'), limit(150)),
       (snap) => {
         const list = snap.docs
@@ -2783,13 +2870,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, campaignsPath)
     );
+  }, [crmListenerReady, activeWorkspaceId, handleCrmSnapshotError]);
 
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const quotesPath = `workspaces/${wsId}/quotes`;
-    const unsubQuotes = onSnapshot(
-      query(
-        collection(db, 'workspaces', wsId, 'quotes'),
-        limit(pageLimits.quotes)
-      ),
+    return onSnapshot(
+      query(collection(db, 'workspaces', wsId, 'quotes'), limit(pageLimits.quotes)),
       (snap) => {
         const list = snap.docs
           .map((d) => {
@@ -2831,9 +2919,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, quotesPath)
     );
+  }, [crmListenerReady, activeWorkspaceId, pageLimits.quotes, handleCrmSnapshotError]);
 
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const bookingsPath = `workspaces/${wsId}/bookingLinks`;
-    const unsubBookings = onSnapshot(
+    return onSnapshot(
       query(collection(db, 'workspaces', wsId, 'bookingLinks'), limit(100)),
       (snap) => {
         const list = snap.docs
@@ -2874,9 +2966,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, bookingsPath)
     );
+  }, [crmListenerReady, activeWorkspaceId, handleCrmSnapshotError]);
 
+  useEffect(() => {
+    if (!crmListenerReady || !activeWorkspaceId) return;
+    const wsId = activeWorkspaceId;
     const teamPath = `workspaces/${wsId}/teamMembers`;
-    const unsubTeam = onSnapshot(
+    return onSnapshot(
       query(collection(db, 'workspaces', wsId, 'teamMembers'), limit(100)),
       (snap) => {
         const list = snap.docs
@@ -2899,18 +2995,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       (err) => handleCrmSnapshotError(err, OperationType.LIST, teamPath)
     );
-
-    return () => {
-      unsubCompanies();
-      unsubContacts();
-      unsubDeals();
-      unsubActivities();
-      unsubCampaigns();
-      unsubQuotes();
-      unsubBookings();
-      unsubTeam();
-    };
-  }, [authReady, user, activeWorkspaceId, readyWorkspaceId, pageLimits, isDemoMode]);
+  }, [crmListenerReady, activeWorkspaceId, handleCrmSnapshotError]);
 
   // Automatic cleanup check: wipe any legacy seeded/mock records or demo-vault links from real cloud accounts
   useEffect(() => {
@@ -2969,7 +3054,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (cancelled || !workspaceHasPaidAccess) return;
       try {
         for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
-          const snap = await getDocs(collection(db, 'workspaces', wsId, subcol));
+          const snap = await getDocs(query(collection(db, 'workspaces', wsId, subcol), limit(500)));
           const toDelete = snap.docs.filter((d) => isSeededRecord(subcol, d.id, d.data()));
           for (let i = 0; i < toDelete.length; i += 400) {
             const batch = writeBatch(db);
@@ -3246,14 +3331,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     fetchPaymentsOnce,
   ]);
 
-  // Subscribe to pending inbound public form queue submissions
+  // Subscribe to pending inbound public form queue submissions ONLY when workspace has an active paid pass
   useEffect(() => {
     if (
       isDemoMode ||
       !authReady ||
-      !user ||
+      !userUid ||
       !activeWorkspaceId ||
-      readyWorkspaceId !== activeWorkspaceId
+      readyWorkspaceId !== activeWorkspaceId ||
+      !workspaceHasPaidAccess
     ) {
       setPendingQueueItems([]);
       return;
@@ -3290,7 +3376,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
     );
     return () => unsubQueue();
-  }, [isDemoMode, authReady, user, activeWorkspaceId, readyWorkspaceId]);
+  }, [isDemoMode, authReady, userUid, activeWorkspaceId, readyWorkspaceId, workspaceHasPaidAccess]);
 
   const ownerName = clampString(
     user?.displayName || user?.email?.split('@')[0] || 'Workspace Owner',
@@ -3306,6 +3392,60 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       return pipelines.find((p) => p.id === pipelineId)?.stages || stages;
     },
     [pipelines, stages]
+  );
+
+  const runOfflineSafeFirestoreWrite = useCallback(
+    async (params: {
+      entityType: SyncQueueOperation['entityType'];
+      operation: SyncQueueOperation['operation'];
+      recordId: string;
+      path: string;
+      opType: OperationType;
+      execute: () => Promise<void>;
+      onLocalFallback?: () => void;
+    }) => {
+      const offlineNow = typeof navigator !== 'undefined' && !navigator.onLine;
+      const wsKey = activeWorkspaceId || user?.uid || 'local';
+      if (offlineNow) {
+        params.onLocalFallback?.();
+        await enqueueSyncOperation({
+          workspaceKey: wsKey,
+          entityType: params.entityType,
+          operation: params.operation,
+          recordId: params.recordId,
+          payload: { path: params.path },
+        });
+        setPendingSyncCount((c) => c + 1);
+        setHasFirestoreUnsyncedChanges(true);
+        setSyncStatus('offline-queued');
+        void params.execute().catch((err) => {
+          if (!isTransientOfflineError(err)) {
+            handleFirestoreError(err, params.opType, params.path);
+          }
+        });
+        return;
+      }
+      try {
+        await params.execute();
+      } catch (err) {
+        if (isTransientOfflineError(err)) {
+          params.onLocalFallback?.();
+          await enqueueSyncOperation({
+            workspaceKey: wsKey,
+            entityType: params.entityType,
+            operation: params.operation,
+            recordId: params.recordId,
+            payload: { path: params.path },
+          });
+          setPendingSyncCount((c) => c + 1);
+          setHasFirestoreUnsyncedChanges(true);
+          setSyncStatus('offline-queued');
+          return;
+        }
+        handleFirestoreError(err, params.opType, params.path);
+      }
+    },
+    [activeWorkspaceId, user?.uid]
   );
 
   const recordAuditLog = useCallback<CrmActions['recordAuditLog']>(
@@ -3328,7 +3468,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         metadata: sanitizedMetadata,
       };
 
-      if (!user) {
+      const appendAuditLocal = () => {
         setAuditLogs((prev) => [
           {
             id,
@@ -3336,32 +3476,33 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             createdAt: new Date(),
           },
           ...prev,
-        ].slice(0, 100));
+        ].slice(0, Math.max(100, pageLimits.auditLogs)));
+      };
+
+      if (!user) {
+        appendAuditLocal();
         return;
       }
 
       const wsId = activeWorkspaceId || user.uid;
       const logPath = `workspaces/${wsId}/auditLogs/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'auditLogs', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-        });
-        setAuditLogs((prev) =>
-          [
-            {
-              id,
-              ...payload,
-              createdAt: new Date(),
-            },
-            ...prev,
-          ].slice(0, Math.max(100, pageLimits.auditLogs))
-        );
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, logPath);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'auditLog',
+        operation: 'create',
+        recordId: id,
+        path: logPath,
+        opType: OperationType.CREATE,
+        onLocalFallback: appendAuditLocal,
+        execute: async () => {
+          await setDoc(doc(db, 'workspaces', wsId, 'auditLogs', id), {
+            ...payload,
+            createdAt: serverTimestamp(),
+          });
+          appendAuditLocal();
+        },
+      });
     },
-    [user, activeWorkspaceId, ownerName, pageLimits.auditLogs]
+    [user, activeWorkspaceId, ownerName, pageLimits.auditLogs, runOfflineSafeFirestoreWrite]
   );
 
   const redeemInviteCode = useCallback<CrmActions['redeemInviteCode']>(
@@ -3590,6 +3731,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     setPlatformOperatorRole(null);
     autoSyncRef.current?.destroy();
     clearInMemoryGoogleToken();
+    clearAllExternalByosTokens();
+    disconnectOutlookEmail();
+    setSmtpRuntimeConfig(null);
+    clearAllLocalFolderHandles();
+    clearVaultMemoryCache();
     clearByokApiKey();
     await fetch('/api/master/session', { method: 'DELETE' }).catch(() => undefined);
     const currentUid = isFirebaseConfigured && auth ? auth.currentUser?.uid : undefined;
@@ -3688,21 +3834,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           return;
         }
         const path = `workspaces/${wsId}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId), {
-            ...staffPatch,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          if (isTransientOfflineError(err)) {
-            setSyncStatus('offline-queued');
-            setWorkspace((prev) =>
-              prev ? { ...prev, ...staffPatch, updatedAt: new Date() } : prev
-            );
-            return;
-          }
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        const applyStaffLocal = () => {
+          setWorkspace((prev) =>
+            prev ? { ...prev, ...staffPatch, updatedAt: new Date() } : prev
+          );
+        };
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'workspace',
+          operation: 'update',
+          recordId: wsId,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyStaffLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId), {
+              ...staffPatch,
+              updatedAt: serverTimestamp(),
+            }),
+        });
         return;
       }
 
@@ -3807,6 +3956,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         updatePayload.staffVisibilityMode =
           patch.staffVisibilityMode === 'assigned' ? 'assigned' : 'all';
       }
+      if (patch.aiEnabled !== undefined) {
+        updatePayload.aiEnabled = Boolean(patch.aiEnabled);
+        if (!patch.aiEnabled) {
+          clearByokApiKey();
+        }
+      }
 
       if (Object.keys(updatePayload).length === 0) {
         return;
@@ -3862,55 +4017,59 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         typeof updatePayload.storageProvider === 'string'
           ? updatePayload.storageProvider
           : workspace.storageProvider ?? activeStorageProvider;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId), {
-          ...updatePayload,
-          updatedAt: serverTimestamp(),
+      const applyWorkspaceLocal = () => {
+        setWorkspace((prev) =>
+          prev
+            ? {
+                ...prev,
+                ...(updatePayload as Partial<Workspace>),
+                updatedAt: new Date(),
+              }
+            : prev
+        );
+      };
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'workspace',
+        operation: 'update',
+        recordId: wsId,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyWorkspaceLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId), {
+            ...updatePayload,
+            updatedAt: serverTimestamp(),
+          }),
+      });
+      if (patch.storageProvider !== undefined && patch.storageProvider !== workspace.storageProvider) {
+        void recordAuditLog({
+          action: 'BYOS_UPDATED',
+          entityType: 'settings',
+          entityId: effectiveStorageProvider,
+          entityName: `Storage provider set to ${effectiveStorageProvider}`,
+          metadata: { storageProvider: effectiveStorageProvider },
         });
-        if (patch.storageProvider !== undefined && patch.storageProvider !== workspace.storageProvider) {
-          void recordAuditLog({
-            action: 'BYOS_UPDATED',
-            entityType: 'settings',
-            entityId: effectiveStorageProvider,
-            entityName: `Storage provider set to ${effectiveStorageProvider}`,
-            metadata: { storageProvider: effectiveStorageProvider },
-          });
-        } else if (
-          patch.name !== undefined ||
-          patch.currency !== undefined ||
-          patch.baseCurrency !== undefined ||
-          patch.monthlyGoal !== undefined ||
-          patch.staffVisibilityMode !== undefined ||
-          patch.pipelines !== undefined ||
-          patch.customStages !== undefined ||
-          patch.customFields !== undefined
-        ) {
-          void recordAuditLog({
-            action: 'SETTINGS_UPDATED',
-            entityType: 'settings',
-            entityId: wsId,
-            entityName: effectiveName,
-            metadata: { changedKeys: Object.keys(patch).join(', ') },
-          });
-        }
-      } catch (err) {
-        if (isTransientOfflineError(err)) {
-          setSyncStatus('offline-queued');
-          setWorkspace((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  ...(updatePayload as Partial<Workspace>),
-                  updatedAt: new Date(),
-                }
-              : prev
-          );
-          return;
-        }
-        handleFirestoreError(err, OperationType.UPDATE, path);
+      } else if (
+        patch.name !== undefined ||
+        patch.currency !== undefined ||
+        patch.baseCurrency !== undefined ||
+        patch.monthlyGoal !== undefined ||
+        patch.staffVisibilityMode !== undefined ||
+        patch.pipelines !== undefined ||
+        patch.customStages !== undefined ||
+        patch.customFields !== undefined ||
+        patch.aiEnabled !== undefined
+      ) {
+        void recordAuditLog({
+          action: 'SETTINGS_UPDATED',
+          entityType: 'settings',
+          entityId: wsId,
+          entityName: effectiveName,
+          metadata: { changedKeys: Object.keys(patch).join(', ') },
+        });
       }
     },
-    [user, activeWorkspaceId, workspace, activeStorageProvider, accessContext, assertActivePaidPlan, recordAuditLog]
+    [user, activeWorkspaceId, workspace, activeStorageProvider, accessContext, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite]
   );
 
   const setInterfaceMode = useCallback<CrmActions['setInterfaceMode']>(
@@ -3999,29 +4158,37 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         notes: clampString(input.notes, FIELD_LIMITS.notes),
         customValues: sanitizeCustomValues(input.customValues),
       };
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setCompanies((prev) =>
           [...prev, { id, ...payload, createdAt: now, updatedAt: now }].sort((a, b) =>
             a.name.localeCompare(b.name)
           )
         );
+      };
+      if (!user) {
+        applyLocal();
         return id;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/companies/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'companies', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return id;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'company',
+        operation: 'create',
+        recordId: id,
+        path,
+        opType: OperationType.CREATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          setDoc(doc(db, 'workspaces', wsId, 'companies', id), {
+            ...payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+      });
+      return id;
     },
-    [user, activeWorkspaceId, ownerName]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const updateCompany = useCallback<CrmActions['updateCompany']>(
@@ -4047,24 +4214,32 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         notes: clampString(patch.notes ?? existing.notes, FIELD_LIMITS.notes),
         customValues: sanitizeCustomValues(patch.customValues ?? existing.customValues),
       };
-      if (!user) {
+      const applyLocal = () => {
         setCompanies((prev) =>
           prev.map((c) => (c.id === id ? { ...c, ...updatedFields, updatedAt: new Date() } : c))
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/companies/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'companies', id), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'company',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId, 'companies', id), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          }),
+      });
     },
-    [user, activeWorkspaceId, companies]
+    [user, activeWorkspaceId, companies, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const deleteCompany = useCallback<CrmActions['deleteCompany']>(
@@ -4075,21 +4250,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const companyName = target.name || id;
       const deletedAt = new Date().toISOString();
 
-      if (!user) {
+      const applyLocal = () => {
         setCompanies((prev) =>
           prev.map((c) => (c.id === id ? { ...c, deletedAt, updatedAt: new Date() } : c))
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/companies/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'companies', id), {
-            deletedAt,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'company',
+          operation: 'delete',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'companies', id), {
+              deletedAt,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
 
       await recordAuditLog({
@@ -4104,7 +4287,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         },
       });
     },
-    [user, activeWorkspaceId, companies, recordAuditLog]
+    [user, activeWorkspaceId, companies, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite]
   );
 
   const createActivity = useCallback<CrmActions['createActivity']>(
@@ -4128,29 +4311,37 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         dealId: clampString(input.dealId, 128),
         dealTitle: clampString(input.dealTitle, FIELD_LIMITS.title),
       };
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setActivities((prev) =>
           [{ id, ...payload, createdAt: now, updatedAt: now }, ...prev].sort((a, b) =>
             a.dueDate.localeCompare(b.dueDate)
           )
         );
+      };
+      if (!user) {
+        applyLocal();
         return id;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/activities/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'activities', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return id;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'activity',
+        operation: 'create',
+        recordId: id,
+        path,
+        opType: OperationType.CREATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          setDoc(doc(db, 'workspaces', wsId, 'activities', id), {
+            ...payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+      });
+      return id;
     },
-    [user, activeWorkspaceId, ownerName]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const updateContact = useCallback<CrmActions['updateContact']>(
@@ -4192,24 +4383,32 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         lastContactedAt: clampString(patch.lastContactedAt ?? existing.lastContactedAt, 40),
         customValues: sanitizeCustomValues(patch.customValues ?? existing.customValues),
       };
-      if (!user) {
+      const applyLocal = () => {
         setContacts((prev) =>
           prev.map((c) => (c.id === id ? { ...c, ...updatedFields, updatedAt: new Date() } : c))
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/contacts/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'contacts', id), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'contact',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId, 'contacts', id), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          }),
+      });
     },
-    [user, activeWorkspaceId, contacts]
+    [user, activeWorkspaceId, contacts, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const createQuote = useCallback<CrmActions['createQuote']>(
@@ -4262,25 +4461,33 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         ...(fxSnapshot ? { exchangeRateSnapshot: fxSnapshot } : {}),
         notes: clampString(input.notes, FIELD_LIMITS.notes),
       };
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setQuotes((prev) => [{ id, ...payload, createdAt: now, updatedAt: now }, ...prev]);
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/quotes/${id}`;
-        try {
-          await setDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
-            ...payload,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'quote',
+          operation: 'create',
+          recordId: id,
+          path,
+          opType: OperationType.CREATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            setDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
+              ...payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
       return id;
     },
-    [user, activeWorkspaceId, ownerName, workspace?.baseCurrency, workspace?.currency, assertActivePaidPlan]
+    [user, activeWorkspaceId, ownerName, workspace?.baseCurrency, workspace?.currency, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const createContact = useCallback<CrmActions['createContact']>(
@@ -4313,25 +4520,33 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         lastContactedAt: clampString(input.lastContactedAt || todayISO(), 40),
         customValues: sanitizeCustomValues(input.customValues),
       };
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setContacts((prev) => [{ id, ...payload, createdAt: now, updatedAt: now }, ...prev]);
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/contacts/${id}`;
-        try {
-          await setDoc(doc(db, 'workspaces', wsId, 'contacts', id), {
-            ...payload,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'contact',
+          operation: 'create',
+          recordId: id,
+          path,
+          opType: OperationType.CREATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            setDoc(doc(db, 'workspaces', wsId, 'contacts', id), {
+              ...payload,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
       return id;
     },
-    [user, activeWorkspaceId, ownerName, assertActivePaidPlan]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const deleteContact = useCallback<CrmActions['deleteContact']>(
@@ -4342,21 +4557,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const fullName = `${target.firstName} ${target.lastName}`.trim() || id;
       const deletedAt = new Date().toISOString();
 
-      if (!user) {
+      const applyLocal = () => {
         setContacts((prev) =>
           prev.map((c) => (c.id === id ? { ...c, deletedAt, updatedAt: new Date() } : c))
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/contacts/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'contacts', id), {
-            deletedAt,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'contact',
+          operation: 'delete',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'contacts', id), {
+              deletedAt,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
 
       await recordAuditLog({
@@ -4372,7 +4595,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         },
       });
     },
-    [user, activeWorkspaceId, contacts, recordAuditLog]
+    [user, activeWorkspaceId, contacts, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite]
   );
 
   const importContactsBulk = useCallback<CrmActions['importContactsBulk']>(
@@ -4380,12 +4603,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       assertActivePaidPlan('import contacts');
       if (rows.length === 0) return 0;
       const sliced = rows.slice(0, 500);
-      let importedCount = 0;
-      if (!user) {
-        const now = new Date();
-        const created: Contact[] = sliced.map((row) => ({
-          id: generateRecordId('cnt'),
-          ownerId: 'local',
+      const now = new Date();
+      const prepared = sliced.map((row) => {
+        const id = generateRecordId('cnt');
+        const tags = (row.tags || [])
+          .map((t) => clampString(t, FIELD_LIMITS.tag))
+          .filter(Boolean)
+          .slice(0, FIELD_LIMITS.maxTags);
+        const fields = {
+          ownerId: user?.uid || 'local',
           ownerName,
           firstName: clampString(row.firstName, FIELD_LIMITS.firstName) || 'Imported',
           lastName: clampString(row.lastName, FIELD_LIMITS.lastName) || 'Lead',
@@ -4398,58 +4624,49 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           leadStatus: row.leadStatus,
           leadScore: Math.max(0, Math.min(100, Math.round(Number(row.leadScore) || 35))),
           source: row.source,
-          tags: (row.tags || [])
-            .map((t) => clampString(t, FIELD_LIMITS.tag))
-            .filter(Boolean)
-            .slice(0, FIELD_LIMITS.maxTags),
+          tags,
           notes: clampString(row.notes, FIELD_LIMITS.notes),
           lastContactedAt: todayISO(),
           customValues: sanitizeCustomValues(row.customValues),
+        };
+        return { id, fields };
+      });
+      const applyLocal = () => {
+        const created: Contact[] = prepared.map(({ id, fields }) => ({
+          id,
+          ...fields,
           createdAt: now,
           updatedAt: now,
         }));
         setContacts((prev) => [...created, ...prev]);
-        importedCount = sliced.length;
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
-        try {
-          for (let i = 0; i < sliced.length; i += 400) {
-            const batch = writeBatch(db);
-            for (const row of sliced.slice(i, i + 400)) {
-              const id = generateRecordId('cnt');
-              const tags = (row.tags || [])
-                .map((t) => clampString(t, FIELD_LIMITS.tag))
-                .filter(Boolean)
-                .slice(0, FIELD_LIMITS.maxTags);
-              batch.set(doc(db, 'workspaces', wsId, 'contacts', id), {
-                ownerId: user.uid,
-                ownerName,
-                firstName: clampString(row.firstName, FIELD_LIMITS.firstName) || 'Imported',
-                lastName: clampString(row.lastName, FIELD_LIMITS.lastName) || 'Lead',
-                email: clampString(row.email, FIELD_LIMITS.email) || 'lead@example.com',
-                phone: clampString(row.phone, FIELD_LIMITS.phone),
-                jobTitle: clampString(row.jobTitle, FIELD_LIMITS.jobTitle),
-                companyId: clampString(row.companyId, 128),
-                companyName: clampString(row.companyName, FIELD_LIMITS.companyName),
-                lifecycleStage: row.lifecycleStage,
-                leadStatus: row.leadStatus,
-                leadScore: Math.max(0, Math.min(100, Math.round(Number(row.leadScore) || 35))),
-                source: row.source,
-                tags,
-                notes: clampString(row.notes, FIELD_LIMITS.notes),
-                lastContactedAt: todayISO(),
-                customValues: sanitizeCustomValues(row.customValues),
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'contact',
+          operation: 'create',
+          recordId: `bulk_import_${prepared.length}`,
+          path: `workspaces/${wsId}/contacts/import`,
+          opType: OperationType.WRITE,
+          onLocalFallback: applyLocal,
+          execute: async () => {
+            for (let i = 0; i < prepared.length; i += 400) {
+              const batch = writeBatch(db);
+              for (const item of prepared.slice(i, i + 400)) {
+                batch.set(doc(db, 'workspaces', wsId, 'contacts', item.id), {
+                  ...item.fields,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+              await batch.commit();
             }
-            await batch.commit();
-          }
-          importedCount = sliced.length;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `workspaces/${wsId}/contacts/import`);
-        }
+          },
+        });
       }
+      const importedCount = prepared.length;
 
       if (importedCount > 0) {
         await recordAuditLog({
@@ -4466,7 +4683,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       return importedCount;
     },
-    [user, activeWorkspaceId, ownerName, recordAuditLog]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite]
   );
 
   const importCompaniesBulk = useCallback<CrmActions['importCompaniesBulk']>(
@@ -4474,13 +4691,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       assertActivePaidPlan('import companies');
       if (rows.length === 0) return 0;
       const sliced = rows.slice(0, 500);
-      let importedCount = 0;
-
-      if (!user) {
-        const now = new Date();
-        const created: Company[] = sliced.map((row) => ({
-          id: generateRecordId('cmp'),
-          ownerId: 'local',
+      const now = new Date();
+      const prepared = sliced.map((row) => {
+        const id = generateRecordId('cmp');
+        const fields = {
+          ownerId: user?.uid || 'local',
           ownerName,
           name: clampString(row.name, FIELD_LIMITS.companyName) || 'Untitled Company',
           domain: clampString(row.domain, FIELD_LIMITS.domain),
@@ -4493,43 +4708,46 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           accountType: row.accountType,
           notes: clampString(row.notes, FIELD_LIMITS.notes),
           customValues: sanitizeCustomValues(row.customValues),
+        };
+        return { id, fields };
+      });
+      const applyLocal = () => {
+        const created: Company[] = prepared.map(({ id, fields }) => ({
+          id,
+          ...fields,
           createdAt: now,
           updatedAt: now,
         }));
         setCompanies((prev) => [...created, ...prev].sort((a, b) => a.name.localeCompare(b.name)));
-        importedCount = sliced.length;
+      };
+
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
-        try {
-          for (let i = 0; i < sliced.length; i += 400) {
-            const batch = writeBatch(db);
-            for (const row of sliced.slice(i, i + 400)) {
-              const id = generateRecordId('cmp');
-              batch.set(doc(db, 'workspaces', wsId, 'companies', id), {
-                ownerId: user.uid,
-                ownerName,
-                name: clampString(row.name, FIELD_LIMITS.companyName) || 'Untitled Company',
-                domain: clampString(row.domain, FIELD_LIMITS.domain),
-                industry: clampString(row.industry, FIELD_LIMITS.industry) || 'General',
-                size: row.size,
-                annualRevenue: Math.max(0, Math.min(10000000000, Number(row.annualRevenue) || 0)),
-                phone: clampString(row.phone, FIELD_LIMITS.phone),
-                city: clampString(row.city, FIELD_LIMITS.cityCountry),
-                country: clampString(row.country, FIELD_LIMITS.cityCountry),
-                accountType: row.accountType,
-                notes: clampString(row.notes, FIELD_LIMITS.notes),
-                customValues: sanitizeCustomValues(row.customValues),
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'company',
+          operation: 'create',
+          recordId: `bulk_import_${prepared.length}`,
+          path: `workspaces/${wsId}/companies/import`,
+          opType: OperationType.WRITE,
+          onLocalFallback: applyLocal,
+          execute: async () => {
+            for (let i = 0; i < prepared.length; i += 400) {
+              const batch = writeBatch(db);
+              for (const item of prepared.slice(i, i + 400)) {
+                batch.set(doc(db, 'workspaces', wsId, 'companies', item.id), {
+                  ...item.fields,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
+              await batch.commit();
             }
-            await batch.commit();
-          }
-          importedCount = sliced.length;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `workspaces/${wsId}/companies/import`);
-        }
+          },
+        });
       }
+      const importedCount = prepared.length;
 
       if (importedCount > 0) {
         await recordAuditLog({
@@ -4546,7 +4764,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       return importedCount;
     },
-    [user, activeWorkspaceId, ownerName, recordAuditLog]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite]
   );
 
   const loadMoreCollection = useCallback<CrmActions['loadMoreCollection']>((target) => {
@@ -4605,23 +4823,31 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         notes: clampString(input.notes, FIELD_LIMITS.notes),
         customValues: sanitizeCustomValues(input.customValues),
       };
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setDeals((prev) => [{ id, ...payload, createdAt: now, updatedAt: now }, ...prev]);
+      };
+      if (!user) {
+        applyLocal();
         return id;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/deals/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'deals', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return id;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'deal',
+        operation: 'create',
+        recordId: id,
+        path,
+        opType: OperationType.CREATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          setDoc(doc(db, 'workspaces', wsId, 'deals', id), {
+            ...payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+      });
+      return id;
     },
     [
       user,
@@ -4632,6 +4858,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       workspace?.baseCurrency,
       workspace?.currency,
       assertActivePaidPlan,
+      runOfflineSafeFirestoreWrite,
     ]
   );
 
@@ -4723,7 +4950,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (nextFx !== undefined) {
         updatedFields.exchangeRateSnapshot = nextFx;
       }
-      if (!user) {
+      const applyLocal = () => {
         setDeals((prev) =>
           prev.map((d) =>
             d.id === id
@@ -4736,17 +4963,25 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : d
           )
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/deals/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'deals', id), {
-            ...updatedFields,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'deal',
+          operation: 'update',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'deals', id), {
+              ...updatedFields,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
     },
     [
@@ -4759,6 +4994,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       workspace?.baseCurrency,
       workspace?.currency,
       assertActivePaidPlan,
+      runOfflineSafeFirestoreWrite,
     ]
   );
 
@@ -4778,7 +5014,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const status = getStageStatus(safeStage, targetStages);
       const probability = getStageProbability(safeStage, targetStages);
       const nextReason = clampString(lostReason || existing.lostReason, FIELD_LIMITS.lostReason);
-      if (!user) {
+      const applyLocal = () => {
         setDeals((prev) =>
           prev.map((d) =>
             d.id === id
@@ -4793,20 +5029,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : d
           )
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/deals/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'deals', id), {
-            stage: safeStage,
-            probability,
-            status,
-            lostReason: nextReason,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'deal',
+          operation: 'update',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'deals', id), {
+              stage: safeStage,
+              probability,
+              status,
+              lostReason: nextReason,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
     },
     [
@@ -4817,6 +5061,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       accessContext,
       workspace?.staffVisibilityMode,
       assertActivePaidPlan,
+      runOfflineSafeFirestoreWrite,
     ]
   );
 
@@ -4859,21 +5104,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const dealTitle = target.title || id;
       const deletedAt = new Date().toISOString();
 
-      if (!user) {
+      const applyLocal = () => {
         setDeals((prev) =>
           prev.map((d) => (d.id === id ? { ...d, deletedAt, updatedAt: new Date() } : d))
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/deals/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'deals', id), {
-            deletedAt,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'deal',
+          operation: 'delete',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'deals', id), {
+              deletedAt,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
 
       await recordAuditLog({
@@ -4890,7 +5143,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         },
       });
     },
-    [user, activeWorkspaceId, deals, recordAuditLog, accessContext, workspace?.staffVisibilityMode]
+    [user, activeWorkspaceId, deals, assertActivePaidPlan, recordAuditLog, accessContext, workspace?.staffVisibilityMode, runOfflineSafeFirestoreWrite]
   );
 
   const completeActivity = useCallback<CrmActions['completeActivity']>(
@@ -4905,7 +5158,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         return;
       }
       const safeOutcome = clampString(outcome || 'Completed', FIELD_LIMITS.outcome);
-      if (!user) {
+      const applyLocal = () => {
         setActivities((prev) =>
           prev.map((a) =>
             a.id === id
@@ -4913,21 +5166,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : a
           )
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/activities/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'activities', id), {
-          status: 'Completed',
-          outcome: safeOutcome,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'activity',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId, 'activities', id), {
+            status: 'Completed',
+            outcome: safeOutcome,
+            updatedAt: serverTimestamp(),
+          }),
+      });
     },
-    [user, activeWorkspaceId, activities, accessContext, workspace?.staffVisibilityMode]
+    [user, activeWorkspaceId, activities, accessContext, workspace?.staffVisibilityMode, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const updateActivity = useCallback<CrmActions['updateActivity']>(
@@ -4967,24 +5228,32 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         dealId: clampString(patch.dealId ?? existing.dealId, 128),
         dealTitle: clampString(patch.dealTitle ?? existing.dealTitle, FIELD_LIMITS.title),
       };
-      if (!user) {
+      const applyLocal = () => {
         setActivities((prev) =>
           prev.map((a) => (a.id === id ? { ...a, ...updatedFields, updatedAt: new Date() } : a))
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/activities/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'activities', id), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'activity',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId, 'activities', id), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          }),
+      });
     },
-    [user, activeWorkspaceId, activities, accessContext, workspace?.staffVisibilityMode]
+    [user, activeWorkspaceId, activities, accessContext, workspace?.staffVisibilityMode, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const deleteActivity = useCallback<CrmActions['deleteActivity']>(
@@ -4996,21 +5265,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         return;
       }
       const deletedAt = new Date().toISOString();
-      if (!user) {
+      const applyLocal = () => {
         setActivities((prev) =>
           prev.map((a) => (a.id === id ? { ...a, deletedAt, updatedAt: new Date() } : a))
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/activities/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'activities', id), {
-            deletedAt,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'activity',
+          operation: 'delete',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'activities', id), {
+              deletedAt,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
       await recordAuditLog({
         action: 'ACTIVITY_DELETED',
@@ -5023,11 +5300,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         },
       });
     },
-    [user, activeWorkspaceId, activities, accessContext, workspace?.staffVisibilityMode, recordAuditLog]
+    [user, activeWorkspaceId, activities, accessContext, workspace?.staffVisibilityMode, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite]
   );
 
   const syncPublicFormForCampaign = useCallback(
     async (wsId: string, campaign: Campaign) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return;
+      }
       const ref = doc(db, 'public_forms', `${wsId}_${campaign.id}`);
       if (campaign.kind !== 'Lead Form') {
         await deleteDoc(ref).catch(() => undefined);
@@ -5084,33 +5364,42 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           : [],
         ...(cleanFormConfig ? { formConfig: cleanFormConfig } : {}),
       };
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setCampaigns((prev) => [{ id, ...payload, createdAt: now, updatedAt: now }, ...prev]);
+      };
+      if (!user) {
+        applyLocal();
         return id;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/campaigns/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'campaigns', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        if (input.kind === 'Lead Form') {
-          await syncPublicFormForCampaign(wsId, {
-            id,
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'campaign',
+        operation: 'create',
+        recordId: id,
+        path,
+        opType: OperationType.CREATE,
+        onLocalFallback: applyLocal,
+        execute: async () => {
+          await setDoc(doc(db, 'workspaces', wsId, 'campaigns', id), {
             ...payload,
-            createdAt: new Date(),
-            updatedAt: new Date(),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           });
-        }
-        return id;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+          if (input.kind === 'Lead Form') {
+            await syncPublicFormForCampaign(wsId, {
+              id,
+              ...payload,
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            });
+          }
+        },
+      });
+      return id;
     },
-    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, syncPublicFormForCampaign]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, syncPublicFormForCampaign, runOfflineSafeFirestoreWrite]
   );
 
   const updateCampaign = useCallback<CrmActions['updateCampaign']>(
@@ -5151,7 +5440,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (nextFormConfig) {
         updatedFields.formConfig = nextFormConfig;
       }
-      if (!user) {
+      const applyLocal = () => {
         setCampaigns((prev) =>
           prev.map((c) =>
             c.id === id
@@ -5164,45 +5453,63 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : c
           )
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/campaigns/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'campaigns', id), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        });
-        await syncPublicFormForCampaign(wsId, {
-          ...existing,
-          ...(updatedFields as Partial<Campaign>),
-          id,
-          ...(nextFormConfig ? { formConfig: nextFormConfig } : {}),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'campaign',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: async () => {
+          await updateDoc(doc(db, 'workspaces', wsId, 'campaigns', id), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          });
+          await syncPublicFormForCampaign(wsId, {
+            ...existing,
+            ...(updatedFields as Partial<Campaign>),
+            id,
+            ...(nextFormConfig ? { formConfig: nextFormConfig } : {}),
+          });
+        },
+      });
     },
-    [user, activeWorkspaceId, campaigns, assertActivePaidPlan, syncPublicFormForCampaign]
+    [user, activeWorkspaceId, campaigns, assertActivePaidPlan, syncPublicFormForCampaign, runOfflineSafeFirestoreWrite]
   );
 
   const deleteCampaign = useCallback<CrmActions['deleteCampaign']>(
     async (id) => {
       assertActivePaidPlan('delete campaigns');
-      if (!user) {
+      const applyLocal = () => {
         setCampaigns((prev) => prev.filter((c) => c.id !== id));
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/campaigns/${id}`;
-      try {
-        await deleteDoc(doc(db, 'workspaces', wsId, 'campaigns', id));
-        await deleteDoc(doc(db, 'public_forms', `${wsId}_${id}`)).catch(() => undefined);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'campaign',
+        operation: 'delete',
+        recordId: id,
+        path,
+        opType: OperationType.DELETE,
+        onLocalFallback: applyLocal,
+        execute: async () => {
+          await deleteDoc(doc(db, 'workspaces', wsId, 'campaigns', id));
+          await deleteDoc(doc(db, 'public_forms', `${wsId}_${id}`)).catch(() => undefined);
+        },
+      });
     },
-    [user, activeWorkspaceId, assertActivePaidPlan]
+    [user, activeWorkspaceId, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const sendTemplateToContact = useCallback<CrmActions['sendTemplateToContact']>(
@@ -5580,7 +5887,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (nextFx !== undefined) {
         updatedFields.exchangeRateSnapshot = nextFx;
       }
-      if (!user) {
+      const applyLocal = () => {
         setQuotes((prev) =>
           prev.map((q) =>
             q.id === id
@@ -5593,20 +5900,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : q
           )
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/quotes/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'quote',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          }),
+      });
     },
-    [user, activeWorkspaceId, quotes, workspace?.baseCurrency, workspace?.currency, assertActivePaidPlan]
+    [user, activeWorkspaceId, quotes, workspace?.baseCurrency, workspace?.currency, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const updateQuoteStatus = useCallback<CrmActions['updateQuoteStatus']>(
@@ -5614,26 +5929,34 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       assertActivePaidPlan('update quote status');
       const existing = quotes.find((q) => q.id === id);
       if (!existing || existing.status === 'Paid') return;
-      if (!user) {
+      const applyLocal = () => {
         setQuotes((prev) =>
           prev.map((q) => (q.id === id ? { ...q, status, updatedAt: new Date() } : q))
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/quotes/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
-            kind: existing.kind,
-            number: existing.number,
-            status,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'quote',
+          operation: 'update',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
+              kind: existing.kind,
+              number: existing.number,
+              status,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
     },
-    [user, activeWorkspaceId, quotes, assertActivePaidPlan]
+    [user, activeWorkspaceId, quotes, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const convertQuoteToInvoice = useCallback<CrmActions['convertQuoteToInvoice']>(
@@ -5644,7 +5967,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const nextNum = existing.number.startsWith('QT-')
         ? existing.number.replace('QT-', 'INV-')
         : `INV-${Math.floor(2000 + Math.random() * 7999)}`;
-      if (!user) {
+      const applyLocal = () => {
         setQuotes((prev) =>
           prev.map((q) =>
             q.id === id
@@ -5652,22 +5975,30 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : q
           )
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/quotes/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
-          kind: 'Invoice',
-          number: nextNum,
-          status: 'Sent',
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'quote',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
+            kind: 'Invoice',
+            number: nextNum,
+            status: 'Sent',
+            updatedAt: serverTimestamp(),
+          }),
+      });
     },
-    [user, activeWorkspaceId, quotes]
+    [user, activeWorkspaceId, quotes, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const deleteQuote = useCallback<CrmActions['deleteQuote']>(
@@ -5676,21 +6007,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const existing = quotes.find((q) => q.id === id);
       if (!existing || existing.deletedAt) return;
       const deletedAt = new Date().toISOString();
-      if (!user) {
+      const applyLocal = () => {
         setQuotes((prev) =>
           prev.map((q) => (q.id === id ? { ...q, deletedAt, updatedAt: new Date() } : q))
         );
+      };
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const path = `workspaces/${wsId}/quotes/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
-            deletedAt,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'quote',
+          operation: 'delete',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, 'quotes', id), {
+              deletedAt,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
       await recordAuditLog({
         action: 'QUOTE_DELETED',
@@ -5704,7 +6043,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         },
       });
     },
-    [user, activeWorkspaceId, quotes, recordAuditLog]
+    [user, activeWorkspaceId, quotes, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite]
   );
 
   const restoreRecord = useCallback<CrmActions['restoreRecord']>(
@@ -5742,7 +6081,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         entityName = item.title || item.number || id;
       }
 
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         if (entityType === 'contact') {
           setContacts((prev) => prev.map((c) => (c.id === id ? { ...c, deletedAt: null, updatedAt: now } : c)));
@@ -5755,18 +6094,27 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         } else if (entityType === 'quote') {
           setQuotes((prev) => prev.map((q) => (q.id === id ? { ...q, deletedAt: null, updatedAt: now } : q)));
         }
+      };
+
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const colName = colMap[entityType];
         const path = `workspaces/${wsId}/${colName}/${id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', wsId, colName, id), {
-            deletedAt: null,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType,
+          operation: 'update',
+          recordId: id,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId, colName, id), {
+              deletedAt: null,
+              updatedAt: serverTimestamp(),
+            }),
+        });
       }
 
       await recordAuditLog({
@@ -5786,7 +6134,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       quotes,
       accessContext,
       workspace?.staffVisibilityMode,
+      assertActivePaidPlan,
       recordAuditLog,
+      runOfflineSafeFirestoreWrite,
     ]
   );
 
@@ -5819,21 +6169,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         entityName = quotes.find((q) => q.id === id)?.title || id;
       }
 
-      if (!user) {
+      const applyLocal = () => {
         if (entityType === 'contact') setContacts((prev) => prev.filter((c) => c.id !== id));
         else if (entityType === 'company') setCompanies((prev) => prev.filter((c) => c.id !== id));
         else if (entityType === 'deal') setDeals((prev) => prev.filter((d) => d.id !== id));
         else if (entityType === 'activity') setActivities((prev) => prev.filter((a) => a.id !== id));
         else if (entityType === 'quote') setQuotes((prev) => prev.filter((q) => q.id !== id));
+      };
+
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
         const colName = colMap[entityType];
         const path = `workspaces/${wsId}/${colName}/${id}`;
-        try {
-          await deleteDoc(doc(db, 'workspaces', wsId, colName, id));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, path);
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType,
+          operation: 'delete',
+          recordId: id,
+          path,
+          opType: OperationType.DELETE,
+          onLocalFallback: applyLocal,
+          execute: () => deleteDoc(doc(db, 'workspaces', wsId, colName, id)),
+        });
       }
 
       await recordAuditLog({
@@ -5853,7 +6211,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       quotes,
       accessContext,
       workspace?.staffVisibilityMode,
+      assertActivePaidPlan,
       recordAuditLog,
+      runOfflineSafeFirestoreWrite,
     ]
   );
 
@@ -5885,7 +6245,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       trashedQuoteIds.length;
     if (totalCount === 0) return;
 
-    if (!user) {
+    const applyLocal = () => {
       const cmpSet = new Set(trashedCompanyIds);
       const cntSet = new Set(trashedContactIds);
       const dealSet = new Set(trashedDealIds);
@@ -5896,6 +6256,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setDeals((prev) => prev.filter((d) => !dealSet.has(d.id)));
       setActivities((prev) => prev.filter((a) => !actSet.has(a.id)));
       setQuotes((prev) => prev.filter((q) => !qtSet.has(q.id)));
+    };
+
+    if (!user) {
+      applyLocal();
     } else {
       const wsId = activeWorkspaceId || user.uid;
       const refs = [
@@ -5905,17 +6269,23 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         ...trashedActivityIds.map((id) => doc(db, 'workspaces', wsId, 'activities', id)),
         ...trashedQuoteIds.map((id) => doc(db, 'workspaces', wsId, 'quotes', id)),
       ];
-      for (let i = 0; i < refs.length; i += 400) {
-        const batch = writeBatch(db);
-        for (const ref of refs.slice(i, i + 400)) {
-          batch.delete(ref);
-        }
-        try {
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `workspaces/${wsId}/emptyTrash`);
-        }
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'workspace',
+        operation: 'delete',
+        recordId: `trash_${totalCount}`,
+        path: `workspaces/${wsId}/emptyTrash`,
+        opType: OperationType.DELETE,
+        onLocalFallback: applyLocal,
+        execute: async () => {
+          for (let i = 0; i < refs.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const ref of refs.slice(i, i + 400)) {
+              batch.delete(ref);
+            }
+            await batch.commit();
+          }
+        },
+      });
     }
 
     await recordAuditLog({
@@ -5935,7 +6305,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     quotes,
     accessContext,
     workspace?.staffVisibilityMode,
+    assertActivePaidPlan,
     recordAuditLog,
+    runOfflineSafeFirestoreWrite,
   ]);
 
   const bulkUpdateContacts = useCallback<CrmActions['bulkUpdateContacts']>(
@@ -5948,7 +6320,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const targets = contacts.filter((c) => idSet.has(c.id) && !c.deletedAt);
       if (targets.length === 0) return;
 
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setContacts((prev) =>
           prev.map((c) => {
@@ -5965,29 +6337,39 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             };
           })
         );
+      };
+
+      if (!user) {
+        applyLocal();
         return;
       }
 
       const wsId = activeWorkspaceId || user.uid;
-      for (let i = 0; i < targets.length; i += 400) {
-        const batch = writeBatch(db);
-        for (const c of targets.slice(i, i + 400)) {
-          const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
-          if (patch.lifecycleStage) updateData.lifecycleStage = patch.lifecycleStage;
-          if (cleanOwner) updateData.ownerName = cleanOwner;
-          if (cleanTag) {
-            updateData.tags = Array.from(new Set([...c.tags, cleanTag])).slice(0, FIELD_LIMITS.maxTags);
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'contact',
+        operation: 'update',
+        recordId: `bulk_update_${targets.length}`,
+        path: `workspaces/${wsId}/contacts/bulk`,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: async () => {
+          for (let i = 0; i < targets.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const c of targets.slice(i, i + 400)) {
+              const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
+              if (patch.lifecycleStage) updateData.lifecycleStage = patch.lifecycleStage;
+              if (cleanOwner) updateData.ownerName = cleanOwner;
+              if (cleanTag) {
+                updateData.tags = Array.from(new Set([...c.tags, cleanTag])).slice(0, FIELD_LIMITS.maxTags);
+              }
+              batch.update(doc(db, 'workspaces', wsId, 'contacts', c.id), updateData);
+            }
+            await batch.commit();
           }
-          batch.update(doc(db, 'workspaces', wsId, 'contacts', c.id), updateData);
-        }
-        try {
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `workspaces/${wsId}/contacts/bulk`);
-        }
-      }
+        },
+      });
     },
-    [user, activeWorkspaceId, contacts]
+    [user, activeWorkspaceId, contacts, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const bulkUpdateCompanies = useCallback<CrmActions['bulkUpdateCompanies']>(
@@ -5999,7 +6381,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const targets = companies.filter((c) => idSet.has(c.id) && !c.deletedAt);
       if (targets.length === 0) return;
 
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setCompanies((prev) =>
           prev.map((c) =>
@@ -6013,26 +6395,36 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : c
           )
         );
+      };
+
+      if (!user) {
+        applyLocal();
         return;
       }
 
       const wsId = activeWorkspaceId || user.uid;
-      for (let i = 0; i < targets.length; i += 400) {
-        const batch = writeBatch(db);
-        for (const c of targets.slice(i, i + 400)) {
-          const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
-          if (patch.accountType) updateData.accountType = patch.accountType;
-          if (cleanOwner) updateData.ownerName = cleanOwner;
-          batch.update(doc(db, 'workspaces', wsId, 'companies', c.id), updateData);
-        }
-        try {
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `workspaces/${wsId}/companies/bulk`);
-        }
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'company',
+        operation: 'update',
+        recordId: `bulk_update_${targets.length}`,
+        path: `workspaces/${wsId}/companies/bulk`,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: async () => {
+          for (let i = 0; i < targets.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const c of targets.slice(i, i + 400)) {
+              const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
+              if (patch.accountType) updateData.accountType = patch.accountType;
+              if (cleanOwner) updateData.ownerName = cleanOwner;
+              batch.update(doc(db, 'workspaces', wsId, 'companies', c.id), updateData);
+            }
+            await batch.commit();
+          }
+        },
+      });
     },
-    [user, activeWorkspaceId, companies]
+    [user, activeWorkspaceId, companies, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const bulkUpdateDeals = useCallback<CrmActions['bulkUpdateDeals']>(
@@ -6052,7 +6444,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       );
       if (targets.length === 0) return;
 
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setDeals((prev) =>
           prev.map((d) => {
@@ -6080,31 +6472,41 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             };
           })
         );
+      };
+
+      if (!user) {
+        applyLocal();
         return;
       }
 
       const wsId = activeWorkspaceId || user.uid;
-      for (let i = 0; i < targets.length; i += 400) {
-        const batch = writeBatch(db);
-        for (const d of targets.slice(i, i + 400)) {
-          const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
-          if (cleanStage) {
-            const nextStages = getPipelineStages(d.pipelineId);
-            updateData.stage = cleanStage;
-            updateData.probability = getStageProbability(cleanStage, nextStages);
-            updateData.status = getStageStatus(cleanStage, nextStages);
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'deal',
+        operation: 'update',
+        recordId: `bulk_update_${targets.length}`,
+        path: `workspaces/${wsId}/deals/bulk`,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: async () => {
+          for (let i = 0; i < targets.length; i += 400) {
+            const batch = writeBatch(db);
+            for (const d of targets.slice(i, i + 400)) {
+              const updateData: Record<string, unknown> = { updatedAt: serverTimestamp() };
+              if (cleanStage) {
+                const nextStages = getPipelineStages(d.pipelineId);
+                updateData.stage = cleanStage;
+                updateData.probability = getStageProbability(cleanStage, nextStages);
+                updateData.status = getStageStatus(cleanStage, nextStages);
+              }
+              if (cleanOwner) updateData.ownerName = cleanOwner;
+              batch.update(doc(db, 'workspaces', wsId, 'deals', d.id), updateData);
+            }
+            await batch.commit();
           }
-          if (cleanOwner) updateData.ownerName = cleanOwner;
-          batch.update(doc(db, 'workspaces', wsId, 'deals', d.id), updateData);
-        }
-        try {
-          await batch.commit();
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `workspaces/${wsId}/deals/bulk`);
-        }
-      }
+        },
+      });
     },
-    [user, activeWorkspaceId, deals, accessContext, workspace?.staffVisibilityMode, getPipelineStages]
+    [user, activeWorkspaceId, deals, accessContext, workspace?.staffVisibilityMode, getPipelineStages, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const bulkMoveToTrash = useCallback<CrmActions['bulkMoveToTrash']>(
@@ -6133,7 +6535,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (targetIds.length === 0) return;
       const targetSet = new Set(targetIds);
 
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         if (entityType === 'contact') {
           setContacts((prev) =>
@@ -6148,22 +6550,32 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             prev.map((d) => (targetSet.has(d.id) ? { ...d, deletedAt, updatedAt: now } : d))
           );
         }
+      };
+
+      if (!user) {
+        applyLocal();
       } else {
         const wsId = activeWorkspaceId || user.uid;
-        for (let i = 0; i < targetIds.length; i += 400) {
-          const batch = writeBatch(db);
-          for (const id of targetIds.slice(i, i + 400)) {
-            batch.update(doc(db, 'workspaces', wsId, colName, id), {
-              deletedAt,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          try {
-            await batch.commit();
-          } catch (err) {
-            handleFirestoreError(err, OperationType.UPDATE, `workspaces/${wsId}/${colName}/bulkTrash`);
-          }
-        }
+        await runOfflineSafeFirestoreWrite({
+          entityType,
+          operation: 'delete',
+          recordId: `bulk_trash_${targetIds.length}`,
+          path: `workspaces/${wsId}/${colName}/bulkTrash`,
+          opType: OperationType.UPDATE,
+          onLocalFallback: applyLocal,
+          execute: async () => {
+            for (let i = 0; i < targetIds.length; i += 400) {
+              const batch = writeBatch(db);
+              for (const id of targetIds.slice(i, i + 400)) {
+                batch.update(doc(db, 'workspaces', wsId, colName, id), {
+                  deletedAt,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+              await batch.commit();
+            }
+          },
+        });
       }
 
       await recordAuditLog({
@@ -6187,7 +6599,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       deals,
       accessContext,
       workspace?.staffVisibilityMode,
+      assertActivePaidPlan,
       recordAuditLog,
+      runOfflineSafeFirestoreWrite,
     ]
   );
 
@@ -6305,25 +6719,33 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         bookingsCount: 0,
         customFieldIds: (input.customFieldIds || []).slice(0, 10),
       };
-      if (!user) {
+      const applyLocal = () => {
         const now = new Date();
         setBookingLinks((prev) => [{ id, ...payload, createdAt: now, updatedAt: now }, ...prev]);
+      };
+      if (!user) {
+        applyLocal();
         return id;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/bookingLinks/${id}`;
-      try {
-        await setDoc(doc(db, 'workspaces', wsId, 'bookingLinks', id), {
-          ...payload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        return id;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'bookingLink',
+        operation: 'create',
+        recordId: id,
+        path,
+        opType: OperationType.CREATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          setDoc(doc(db, 'workspaces', wsId, 'bookingLinks', id), {
+            ...payload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+      });
+      return id;
     },
-    [user, activeWorkspaceId, ownerName, assertActivePaidPlan]
+    [user, activeWorkspaceId, ownerName, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const updateBookingLink = useCallback<CrmActions['updateBookingLink']>(
@@ -6368,42 +6790,57 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         bookingsCount: Math.max(0, Number(patch.bookingsCount ?? existing.bookingsCount) || 0),
         customFieldIds: (patch.customFieldIds ?? existing.customFieldIds).slice(0, 10),
       };
-      if (!user) {
+      const applyLocal = () => {
         setBookingLinks((prev) =>
           prev.map((b) => (b.id === id ? { ...b, ...updatedFields, updatedAt: new Date() } : b))
         );
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/bookingLinks/${id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', wsId, 'bookingLinks', id), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'bookingLink',
+        operation: 'update',
+        recordId: id,
+        path,
+        opType: OperationType.UPDATE,
+        onLocalFallback: applyLocal,
+        execute: () =>
+          updateDoc(doc(db, 'workspaces', wsId, 'bookingLinks', id), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          }),
+      });
     },
-    [user, activeWorkspaceId, bookingLinks, ownerName, assertActivePaidPlan]
+    [user, activeWorkspaceId, bookingLinks, ownerName, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const deleteBookingLink = useCallback<CrmActions['deleteBookingLink']>(
     async (id) => {
       assertActivePaidPlan('delete booking links');
-      if (!user) {
+      const applyLocal = () => {
         setBookingLinks((prev) => prev.filter((b) => b.id !== id));
+      };
+      if (!user) {
+        applyLocal();
         return;
       }
       const wsId = activeWorkspaceId || user.uid;
       const path = `workspaces/${wsId}/bookingLinks/${id}`;
-      try {
-        await deleteDoc(doc(db, 'workspaces', wsId, 'bookingLinks', id));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      await runOfflineSafeFirestoreWrite({
+        entityType: 'bookingLink',
+        operation: 'delete',
+        recordId: id,
+        path,
+        opType: OperationType.DELETE,
+        onLocalFallback: applyLocal,
+        execute: () => deleteDoc(doc(db, 'workspaces', wsId, 'bookingLinks', id)),
+      });
     },
-    [user, activeWorkspaceId]
+    [user, activeWorkspaceId, assertActivePaidPlan, runOfflineSafeFirestoreWrite]
   );
 
   const bookMeetingSlot = useCallback<CrmActions['bookMeetingSlot']>(
@@ -7065,12 +7502,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       schemaVersion: 1,
       exportedAt: new Date().toISOString(),
       workspace: {
+        id: workspace?.id,
         name: workspace?.name || 'Veylo CRM',
         industry: workspace?.industry || 'B2B & Local Services',
         currency: workspace?.baseCurrency || workspace?.currency || 'USD',
         baseCurrency: workspace?.baseCurrency || workspace?.currency || 'USD',
         monthlyGoal: workspace?.monthlyGoal ?? 35000,
         interfaceMode: workspace?.interfaceMode || 'complete',
+        aiEnabled: Boolean(workspace?.aiEnabled),
         customStages: workspace?.customStages || DEFAULT_PIPELINE_STAGES,
         pipelines: workspace?.pipelines || DEFAULT_PIPELINES,
         customFields: workspace?.customFields || DEFAULT_CUSTOM_FIELDS,
@@ -7173,6 +7612,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         savedViews: sanitizeSavedViews(snap.workspace.savedViews),
         fileLinks: sanitizeFileLinks(snap.workspace.fileLinks),
         dashboardLayout: sanitizeDashboardLayout(snap.workspace.dashboardLayout),
+        ...(snap.workspace.aiEnabled !== undefined
+          ? { aiEnabled: Boolean(snap.workspace.aiEnabled) }
+          : {}),
       };
 
       const uid = user?.uid || 'local';
@@ -7514,6 +7956,50 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   const workspaceKey = activeWorkspaceId || user?.uid || 'local';
 
+  useEffect(() => {
+    return onStorageQuotaChange((status) => {
+      setStorageQuotaWarning(status);
+    });
+  }, []);
+
+  const refreshConflictCopies = useCallback(async () => {
+    if (isDemoMode) {
+      setConflictCopies([]);
+      setPendingSyncCount(0);
+      return;
+    }
+    const [conflicts, queued] = await Promise.all([
+      listConflictCopies(workspaceKey).catch(() => []),
+      getPendingSyncOperations(workspaceKey).catch(() => []),
+    ]);
+    setConflictCopies(conflicts);
+    setPendingSyncCount(queued.length);
+  }, [isDemoMode, workspaceKey]);
+
+  useEffect(() => {
+    void refreshConflictCopies();
+  }, [refreshConflictCopies]);
+
+  const restoreConflictCopy = useCallback<CrmActions['restoreConflictCopy']>(
+    async (id) => {
+      const target = conflictCopies.find((c) => c.id === id);
+      if (!target) return;
+      await restoreWorkspaceBackup(target.snapshot);
+      await deleteConflictCopy(id);
+      setConflictCopies((prev) => prev.filter((c) => c.id !== id));
+    },
+    [conflictCopies, restoreWorkspaceBackup]
+  );
+
+  const dismissConflictCopy = useCallback<CrmActions['dismissConflictCopy']>(async (id) => {
+    await deleteConflictCopy(id);
+    setConflictCopies((prev) => prev.filter((c) => c.id !== id));
+  }, []);
+
+  const dismissStorageQuotaWarning = useCallback<CrmActions['dismissStorageQuotaWarning']>(() => {
+    clearStorageQuotaWarning();
+  }, []);
+
   const flushFirestorePendingWrites = useCallback(async () => {
     if (!user) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -7532,6 +8018,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     if (byosManaged) {
       try {
         await waitForPendingWrites(db);
+        await clearWorkspaceSyncOperations(workspaceKey);
+        setPendingSyncCount(0);
         setHasFirestoreUnsyncedChanges(false);
       } catch {
         setHasFirestoreUnsyncedChanges(true);
@@ -7541,6 +8029,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
     try {
       await waitForPendingWrites(db);
+      await clearWorkspaceSyncOperations(workspaceKey);
+      setPendingSyncCount(0);
       setHasFirestoreUnsyncedChanges(false);
 
       const cached = await loadCachedWorkspace(workspaceKey);
@@ -7562,6 +8052,39 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }
   }, [user, activeStorageProvider, workspace?.storageConnected, workspaceKey]);
 
+  // Silently hydrate Google Drive access_token from server-side encrypted refresh_token on page reload
+  const googleSilentRefreshKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      isDemoMode ||
+      !authReady ||
+      !user ||
+      !workspace?.storageConnected ||
+      activeStorageProvider !== 'google-drive' ||
+      getValidGoogleToken()
+    ) {
+      return;
+    }
+    const key = `${user.uid}:${workspace.id}`;
+    if (googleSilentRefreshKeyRef.current === key) return;
+    googleSilentRefreshKeyRef.current = key;
+
+    let cancelled = false;
+    void refreshGoogleDriveAccessToken()
+      .then(() => {
+        if (cancelled) return;
+        hadConnectedByosRef.current = true;
+        setSyncTarget('byos');
+        setSyncStatus('saved');
+      })
+      .catch(() => {
+        // Non-fatal: user has not completed server-side offline consent yet or revoked access
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemoMode, authReady, user, workspace?.id, workspace?.storageConnected, activeStorageProvider]);
+
   // Initialize active BYOS StorageProvider + 5s debounced IndexedDB AutoSyncController (disabled in Demo Mode)
   useEffect(() => {
     autoSyncRef.current?.destroy();
@@ -7576,7 +8099,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       storageProviderRef.current?.id === activeStorageProvider
         ? storageProviderRef.current
         : null;
-    const provider = existingSameProvider ?? createStorageProvider(activeStorageProvider);
+    const provider =
+      existingSameProvider ?? createStorageProvider(activeStorageProvider, fetch, workspaceKey);
     storageProviderRef.current = provider;
     if (provider.isConnected() && activeStorageProvider !== 'none') {
       hadConnectedByosRef.current = true;
@@ -7604,6 +8128,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       },
       onUnsyncedChange: (dirty) => {
         setHasByosUnsyncedChanges(dirty);
+      },
+      onConflictSaved: (conflict) => {
+        setConflictCopies((prev) => [conflict, ...prev.filter((c) => c.id !== conflict.id)]);
       },
     });
     autoSyncRef.current = controller;
@@ -7675,7 +8202,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      if (hasFirestoreUnsyncedChanges || hasByosUnsyncedChanges) {
+      if (hasFirestoreUnsyncedChanges || hasByosUnsyncedChanges || pendingSyncCount > 0) {
         void flushFirestorePendingWrites();
       }
     };
@@ -7685,7 +8212,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       window.removeEventListener('online', handleOnlineOrVisible);
       document.removeEventListener('visibilitychange', handleOnlineOrVisible);
     };
-  }, [user, hasFirestoreUnsyncedChanges, hasByosUnsyncedChanges, flushFirestorePendingWrites]);
+  }, [user, hasFirestoreUnsyncedChanges, hasByosUnsyncedChanges, pendingSyncCount, flushFirestorePendingWrites]);
 
   const setStorageProvider = useCallback<CrmActions['setStorageProvider']>(
     (id) => {
@@ -7693,7 +8220,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         throw new Error('Only Company Admins can switch the primary storage provider.');
       }
       setActiveStorageProvider(id);
-      const isNowConnected = id !== 'none' && createStorageProvider(id).isConnected();
+      const isNowConnected = id !== 'none' && createStorageProvider(id, fetch, workspaceKey).isConnected();
       if (workspace) {
         void updateWorkspace({
           storageProvider: id,
@@ -7701,7 +8228,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         });
       }
     },
-    [accessContext, workspace, updateWorkspace]
+    [accessContext, workspace, updateWorkspace, workspaceKey]
   );
 
   const connectStorageProvider = useCallback<CrmActions['connectStorageProvider']>(
@@ -7714,7 +8241,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const provider =
         storageProviderRef.current?.id === id
           ? storageProviderRef.current
-          : createStorageProvider(id);
+          : createStorageProvider(id, fetch, workspaceKey);
       await provider.connect(options);
       storageProviderRef.current = provider;
       hadConnectedByosRef.current = true;
@@ -7746,18 +8273,45 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       try {
         const cached = await loadCachedWorkspace(workspaceKey);
-        if (remote.snapshot && (!cached || !cached.dirty)) {
-          baselineSnapshotRef.current = null;
-          await restoreWorkspaceBackup(remote.snapshot);
-          await markWorkspaceSynced({
+        if (remote.snapshot) {
+          const resolution = await resolveRemotePullWithConflictCopy({
             workspaceKey,
-            syncedRevision: cached?.localRevision || 1,
-            activeProviderId: id,
-            remoteFileId: remote.remoteFileId,
-            remoteUpdatedAt: remote.remoteUpdatedAt,
+            localRecord: cached,
+            remoteResult: remote,
           });
-          setHasByosUnsyncedChanges(false);
-          setSyncStatus('saved');
+          if (resolution.conflictRecord) {
+            setConflictCopies((prev) => [
+              resolution.conflictRecord!,
+              ...prev.filter((c) => c.id !== resolution.conflictRecord!.id),
+            ]);
+          }
+          if (
+            resolution.action === 'loaded-remote' ||
+            resolution.action === 'conflict-remote-kept'
+          ) {
+            baselineSnapshotRef.current = null;
+            await restoreWorkspaceBackup(resolution.snapshot || remote.snapshot);
+            await markWorkspaceSynced({
+              workspaceKey,
+              syncedRevision: cached?.localRevision || 1,
+              activeProviderId: id,
+              remoteFileId: remote.remoteFileId,
+              remoteUpdatedAt: remote.remoteUpdatedAt,
+            });
+            setHasByosUnsyncedChanges(false);
+            setSyncStatus('saved');
+          } else {
+            const saved = await provider.saveWorkspace(buildSnapshotPure());
+            await markWorkspaceSynced({
+              workspaceKey,
+              syncedRevision: cached?.localRevision || 1,
+              activeProviderId: id,
+              remoteFileId: saved.remoteFileId,
+              remoteUpdatedAt: saved.remoteUpdatedAt,
+            });
+            setHasByosUnsyncedChanges(false);
+            setSyncStatus('saved');
+          }
         } else if (cached?.dirty || hasByosUnsyncedChanges) {
           if (autoSyncRef.current && id === activeStorageProvider) {
             await autoSyncRef.current.flushNow();
@@ -7774,7 +8328,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             setSyncStatus('saved');
           }
         } else {
-          // Remote snapshot is strictly null (no existing file in Veylo_CRM_Data) -> safe to initialize
+          // Remote snapshot is strictly null -> initialize isolated workspace file
           const saved = await provider.saveWorkspace(buildSnapshotPure());
           await markWorkspaceSynced({
             workspaceKey,
@@ -7814,7 +8368,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const provider =
         storageProviderRef.current?.id === activeStorageProvider
           ? storageProviderRef.current
-          : createStorageProvider(activeStorageProvider);
+          : createStorageProvider(activeStorageProvider, fetch, workspaceKey);
       storageProviderRef.current = provider;
       if (!provider.isConnected()) {
         await provider.connect();
@@ -7827,17 +8381,44 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       const cached = await loadCachedWorkspace(workspaceKey);
       if (remote.snapshot) {
-        baselineSnapshotRef.current = null;
-        await restoreWorkspaceBackup(remote.snapshot);
-        await markWorkspaceSynced({
+        const resolution = await resolveRemotePullWithConflictCopy({
           workspaceKey,
-          syncedRevision: cached?.localRevision || 1,
-          activeProviderId: activeStorageProvider,
-          remoteFileId: remote.remoteFileId,
-          remoteUpdatedAt: remote.remoteUpdatedAt,
+          localRecord: cached,
+          remoteResult: remote,
         });
-        setHasByosUnsyncedChanges(false);
-        setSyncStatus('saved');
+        if (resolution.conflictRecord) {
+          setConflictCopies((prev) => [
+            resolution.conflictRecord!,
+            ...prev.filter((c) => c.id !== resolution.conflictRecord!.id),
+          ]);
+        }
+        if (
+          resolution.action === 'loaded-remote' ||
+          resolution.action === 'conflict-remote-kept'
+        ) {
+          baselineSnapshotRef.current = null;
+          await restoreWorkspaceBackup(resolution.snapshot || remote.snapshot);
+          await markWorkspaceSynced({
+            workspaceKey,
+            syncedRevision: cached?.localRevision || 1,
+            activeProviderId: activeStorageProvider,
+            remoteFileId: remote.remoteFileId,
+            remoteUpdatedAt: remote.remoteUpdatedAt,
+          });
+          setHasByosUnsyncedChanges(false);
+          setSyncStatus('saved');
+        } else {
+          const saved = await provider.saveWorkspace(buildSnapshotPure());
+          await markWorkspaceSynced({
+            workspaceKey,
+            syncedRevision: cached?.localRevision || 1,
+            activeProviderId: activeStorageProvider,
+            remoteFileId: saved.remoteFileId,
+            remoteUpdatedAt: saved.remoteUpdatedAt,
+          });
+          setHasByosUnsyncedChanges(false);
+          setSyncStatus('saved');
+        }
       } else {
         const saved = await provider.saveWorkspace(buildSnapshotPure());
         await markWorkspaceSynced({
@@ -7878,7 +8459,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const provider =
         storageProviderRef.current?.id === id
           ? storageProviderRef.current
-          : createStorageProvider(id);
+          : createStorageProvider(id, fetch, workspaceKey);
       await provider.disconnect();
       hadConnectedByosRef.current = false;
       byosSyncPausedRef.current = false;
@@ -7892,78 +8473,125 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setSyncTarget('firestore');
       setSyncStatus('idle');
     },
-    [accessContext, workspace, updateWorkspace]
+    [accessContext, workspace, updateWorkspace, workspaceKey]
   );
 
   const setEmailProvider = useCallback<CrmActions['setEmailProvider']>((id) => {
     setActiveEmailProvider(id);
   }, []);
 
-  const deleteWorkspace = useCallback<CrmActions['deleteWorkspace']>(async () => {
-    if (!canDeleteWorkspace(accessContext)) {
-      throw new Error('Only Company Admins can delete the workspace.');
-    }
-    autoSyncRef.current?.destroy();
-    hadConnectedByosRef.current = false;
-    setHasByosUnsyncedChanges(false);
-    setHasFirestoreUnsyncedChanges(false);
-    await clearCachedWorkspace(workspaceKey);
-    clearInMemoryGoogleToken();
+  const deleteWorkspace = useCallback<CrmActions['deleteWorkspace']>(
+    async (options) => {
+      if (!canDeleteWorkspace(accessContext)) {
+        throw new Error('Only Company Admins can delete the workspace.');
+      }
+      autoSyncRef.current?.destroy();
+      hadConnectedByosRef.current = false;
+      setHasByosUnsyncedChanges(false);
+      setHasFirestoreUnsyncedChanges(false);
+      setPendingSyncCount(0);
+      setConflictCopies([]);
+      await clearWorkspaceIndexedDbData(workspaceKey);
+      clearInMemoryGoogleToken();
+      clearAllExternalByosTokens();
+      disconnectOutlookEmail();
+      setSmtpRuntimeConfig(null);
+      clearAllLocalFolderHandles();
+      clearByokApiKey();
 
-    if (!user) {
+      if (!user) {
+        try {
+          window.localStorage.removeItem(LOCAL_STORAGE_KEY);
+        } catch {
+          // ignore storage errors
+        }
+        const fresh = createEmptyWorkspaceState();
+        setWorkspace(fresh.workspace);
+        setCompanies(fresh.companies);
+        setContacts(fresh.contacts);
+        setDeals(fresh.deals);
+        setActivities(fresh.activities);
+        setCampaigns(fresh.campaigns);
+        setQuotes(fresh.quotes);
+        setBookingLinks(fresh.bookingLinks);
+        setTeamMembers(fresh.teamMembers);
+        setAuditLogs([]);
+        setPayments([]);
+        setEntitlements([]);
+        return;
+      }
+
+      const wsId = activeWorkspaceId || user.uid;
+      let serverDeleted = false;
+      try {
+        const idToken = await user.getIdToken();
+        const resp = await fetch('/api/account/delete', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            workspaceId: wsId,
+            deleteAuthAccount: Boolean(options?.deleteAuthAccount),
+          }),
+        });
+        if (resp.ok) {
+          serverDeleted = true;
+        }
+      } catch {
+        // Fall through to client deletion when API is unreachable
+      }
+
+      if (!serverDeleted) {
+        const subcollections = [
+          'companies',
+          'contacts',
+          'deals',
+          'activities',
+          'campaigns',
+          'quotes',
+          'automations',
+          'bookingLinks',
+          'webhooks',
+          'inbound_lead_queue',
+          'teamMembers',
+          'members',
+          'inviteCodes',
+        ];
+        for (const colName of subcollections) {
+          try {
+            const snap = await getDocs(collection(db, 'workspaces', wsId, colName));
+            const docs = snap.docs;
+            for (let i = 0; i < docs.length; i += 400) {
+              const batch = writeBatch(db);
+              for (const d of docs.slice(i, i + 400)) {
+                batch.delete(d.ref);
+              }
+              await batch.commit();
+            }
+          } catch {
+            // ignore individual subcollection deletion errors
+          }
+        }
+        await deleteDoc(doc(db, 'workspaces', wsId)).catch(() => undefined);
+        await deleteDoc(doc(db, 'users', user.uid)).catch(() => undefined);
+        await deleteDoc(doc(db, 'user_memberships', user.uid)).catch(() => undefined);
+        if (options?.deleteAuthAccount && typeof user.delete === 'function') {
+          await user.delete().catch(() => undefined);
+        }
+      }
+
+      clearCachedOnboardingState(user.uid);
       try {
         window.localStorage.removeItem(LOCAL_STORAGE_KEY);
       } catch {
         // ignore storage errors
       }
-      const fresh = createEmptyWorkspaceState();
-      setWorkspace(fresh.workspace);
-      setCompanies(fresh.companies);
-      setContacts(fresh.contacts);
-      setDeals(fresh.deals);
-      setActivities(fresh.activities);
-      setCampaigns(fresh.campaigns);
-      setQuotes(fresh.quotes);
-      setBookingLinks(fresh.bookingLinks);
-      setTeamMembers(fresh.teamMembers);
-      setAuditLogs([]);
-      setPayments([]);
-      setEntitlements([]);
-      return;
-    }
-
-    const wsId = activeWorkspaceId || user.uid;
-    const subcollections = [
-      'companies',
-      'contacts',
-      'deals',
-      'activities',
-      'campaigns',
-      'quotes',
-      'automations',
-      'bookingLinks',
-      'webhooks',
-      'inbound_lead_queue',
-      'teamMembers',
-      'inviteCodes',
-      'auditLogs',
-      'entitlements',
-    ];
-    for (const colName of subcollections) {
-      const snap = await getDocs(collection(db, 'workspaces', wsId, colName));
-      const docs = snap.docs;
-      for (let i = 0; i < docs.length; i += 400) {
-        const batch = writeBatch(db);
-        for (const d of docs.slice(i, i + 400)) {
-          batch.delete(d.ref);
-        }
-        await batch.commit();
-      }
-    }
-    await deleteDoc(doc(db, 'workspaces', wsId));
-    clearCachedOnboardingState(user.uid);
-    await firebaseSignOut(auth);
-  }, [accessContext, workspaceKey, activeWorkspaceId, user]);
+      await firebaseSignOut(auth).catch(() => undefined);
+    },
+    [accessContext, workspaceKey, activeWorkspaceId, user]
+  );
 
   const refreshWorkspaceBilling = useCallback<CrmActions['refreshWorkspaceBilling']>(async () => {
     if (!user) return;
@@ -8364,6 +8992,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       syncEntitlements,
       refreshWorkspaceBilling,
       transferOwnership,
+      restoreConflictCopy,
+      dismissConflictCopy,
+      dismissStorageQuotaWarning,
       deleteWorkspace,
     }),
     [
@@ -8449,6 +9080,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       syncEntitlements,
       refreshWorkspaceBilling,
       transferOwnership,
+      restoreConflictCopy,
+      dismissConflictCopy,
+      dismissStorageQuotaWarning,
       deleteWorkspace,
     ]
   );
@@ -8545,6 +9179,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     syncStatus,
     syncTarget,
     hasUnsyncedChanges,
+    conflictCopies,
+    pendingSyncCount,
+    storageQuotaWarning,
     byosSyncPaused,
     byosSyncPausedReason,
     retryingByosSync,

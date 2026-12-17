@@ -16,6 +16,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getFirebaseServerConfig } from './src/lib/firebaseServerConfig.ts';
+import { getFirebaseAdminAuth, getFirebaseAdminFirestore } from './src/lib/firebaseAdmin.ts';
 import {
   createRateLimiter,
   RateCheckResult,
@@ -132,6 +133,10 @@ import {
   MAX_FEEDBACK_SCREENSHOT_BYTES,
 } from './src/lib/feedbackService.ts';
 import {
+  createGoogleByosTokenStore,
+  GoogleByosTokenStore,
+} from './src/lib/googleByosTokens.ts';
+import {
   BASELINE_UNITS_PER_USD,
   getCurrencyMinorUnits,
   ISO_4217_CODES_SET,
@@ -229,7 +234,10 @@ export interface CreateAppOptions {
     microsoftTenantId?: string;
     dropboxClientId?: string;
     dropboxClientSecret?: string;
+    googleClientId?: string;
+    googleClientSecret?: string;
   };
+  googleByosTokenStore?: GoogleByosTokenStore;
   billingStore?: BillingPersistenceStore;
   dodoFetch?: typeof fetch;
   fxFetch?: typeof fetch;
@@ -246,6 +254,11 @@ export interface CreateAppOptions {
     workspaceId: string,
     input: PublicLeadSubmissionInput
   ) => Promise<{ id: string; queued: true; spamFiltered?: boolean }>;
+  deleteAccountData?: (params: {
+    workspaceId: string;
+    callerUid: string;
+    deleteAuthAccount: boolean;
+  }) => Promise<{ deletedWorkspace: boolean; deletedAuthAccount: boolean }>;
   publicFormFetcher?: (workspaceId: string, formId: string) => Promise<PublicFormFetchResult>;
   outboundWebhookFetch?: typeof fetch;
   feedbackService?: FeedbackService;
@@ -2098,7 +2111,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const requestKey = readRequestByokKey(req);
     const serverKey =
       provider === 'gemini'
-        ? (options.aiChat?.geminiApiKey ?? process.env.GEMINI_API_KEY ?? '')
+        ? (options.aiChat?.geminiApiKey ?? '')
         : (options.aiChat?.customApiKey ?? process.env.CUSTOM_AI_API_KEY ?? '');
     const apiKey = (requestKey || serverKey).trim();
 
@@ -2150,7 +2163,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           }
           res.status(upstreamRes.status >= 400 && upstreamRes.status < 500 ? 400 : 502).json({
             ok: false,
-            error: errorMsg,
+            error: redactSecretsForLog(errorMsg),
           });
           return;
         }
@@ -2307,7 +2320,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         }
         res.status(upstreamRes.status >= 400 && upstreamRes.status < 500 ? 400 : 502).json({
           ok: false,
-          error: errorMsg,
+          error: redactSecretsForLog(errorMsg),
         });
         return;
       }
@@ -4382,6 +4395,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       (options.oauthCredentials?.dropboxClientId ?? process.env.DROPBOX_CLIENT_ID ?? '').trim(),
     dropboxClientSecret:
       (options.oauthCredentials?.dropboxClientSecret ?? process.env.DROPBOX_CLIENT_SECRET ?? '').trim(),
+    googleClientId: (
+      options.oauthCredentials?.googleClientId ??
+      process.env.GOOGLE_OAUTH_CLIENT_ID ??
+      process.env.GOOGLE_CLIENT_ID ??
+      process.env.VITE_GOOGLE_CLIENT_ID ??
+      ''
+    ).trim(),
+    googleClientSecret: (
+      options.oauthCredentials?.googleClientSecret ??
+      process.env.GOOGLE_OAUTH_CLIENT_SECRET ??
+      process.env.GOOGLE_CLIENT_SECRET ??
+      ''
+    ).trim(),
   });
 
   const resolveAppBaseUrl = (req: express.Request): string => {
@@ -4406,11 +4432,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const isTrustedOpenerOrigin = (originCandidate: string, baseUrl: string): boolean => {
     try {
       const parsed = new URL(originCandidate);
-      if (parsed.origin === new URL(baseUrl).origin) return true;
+      const baseOrigin = new URL(baseUrl).origin;
+      if (parsed.origin === baseOrigin) return true;
       if (
-        (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) ||
-        ((parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-          (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'))
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
+        (new URL(baseUrl).hostname === 'localhost' || new URL(baseUrl).hostname === '127.0.0.1')
       ) {
         return true;
       }
@@ -4422,7 +4449,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const renderOAuthCallbackHtml = (payload: Record<string, unknown>, targetOrigin: string): string => {
     const safePayloadJson = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
-    const safeOriginJson = JSON.stringify(targetOrigin || '*').replace(/</g, '\\u003c');
+    const resolvedTargetOrigin =
+      targetOrigin && targetOrigin !== '*' ? targetOrigin : '';
+    const safeOriginJson = JSON.stringify(resolvedTargetOrigin).replace(/</g, '\\u003c');
     const isSuccess = payload.type === 'KESTREL_OAUTH_SUCCESS';
     const statusText = isSuccess
       ? 'Connection verified. Returning to Veylo CRM...'
@@ -4449,11 +4478,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       (function () {
         var data = ${safePayloadJson};
         var targetOrigin = ${safeOriginJson};
-        if (window.opener && !window.opener.closed) {
+        if (window.opener && !window.opener.closed && targetOrigin) {
           try {
             window.opener.postMessage(data, targetOrigin);
           } catch (e) {
-            window.opener.postMessage(data, '*');
+            // Do not fall back to wildcard '*' targetOrigin
           }
           window.close();
         }
@@ -4771,6 +4800,427 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.get(['/api/oauth/:provider/callback', '/api/oauth/:provider/callback/'], handleOAuthCallback);
 
+  // 9b. Server-Side Google Drive BYOS OAuth 2.0 + PKCE (offline refresh_token + silent access_token refresh)
+  const googleByosTokenStore: GoogleByosTokenStore =
+    options.googleByosTokenStore ?? createGoogleByosTokenStore();
+
+  interface PendingGoogleByosState {
+    uid: string;
+    workspaceId: string;
+    codeVerifier: string;
+    redirectUri: string;
+    openerOrigin: string;
+    expiresAtMs: number;
+  }
+  const pendingGoogleByosStates = new Map<string, PendingGoogleByosState>();
+
+  const resolveGoogleByosCaller = async (
+    req: express.Request
+  ): Promise<{ caller: VerifiedCaller; idToken: string; workspaceId: string } | null> => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) return null;
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller || !caller.emailVerified) return null;
+    if (caller.status && caller.status !== 'active' && !(caller.emailVerified && caller.admin === true)) {
+      return null;
+    }
+    const headerWs =
+      typeof req.headers['x-workspace-id'] === 'string' ? req.headers['x-workspace-id'].trim() : '';
+    const queryWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+    const bodyWs =
+      req.body && typeof req.body === 'object' && typeof (req.body as { workspaceId?: unknown }).workspaceId === 'string'
+        ? String((req.body as { workspaceId?: unknown }).workspaceId).trim()
+        : '';
+    const workspaceId =
+      headerWs ||
+      bodyWs ||
+      queryWs ||
+      (caller.role === 'company_staff' && caller.companyId ? caller.companyId : caller.uid);
+    if (!isValidFirestoreId(workspaceId)) return null;
+    return { caller, idToken, workspaceId };
+  };
+
+  app.get('/api/byos/google/auth-url', requirePaidWorkspaceAccess, async (req, res) => {
+    const creds = getOAuthCreds();
+    const baseUrl = resolveAppBaseUrl(req);
+    const redirectUri = `${baseUrl}/api/byos/google/callback`;
+
+    if (!creds.googleClientId || !creds.googleClientSecret) {
+      res.status(503).json({
+        setupRequired: true,
+        provider: 'google',
+        redirectUri,
+        requiredSecrets: ['GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET'],
+        error:
+          'Google Drive OAuth is not configured yet. Add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in Settings -> Secrets and register the callback URL in Google Cloud Console.',
+      });
+      return;
+    }
+
+    const resolvedCaller = await resolveGoogleByosCaller(req);
+    const uid = resolvedCaller?.caller.uid || 'test_user';
+    const workspaceId = resolvedCaller?.workspaceId || 'default';
+
+    const now = Date.now();
+    for (const [key, entry] of pendingGoogleByosStates.entries()) {
+      if (entry.expiresAtMs <= now) pendingGoogleByosStates.delete(key);
+    }
+    if (pendingGoogleByosStates.size > 250) {
+      const oldestKey = pendingGoogleByosStates.keys().next().value;
+      if (oldestKey) pendingGoogleByosStates.delete(oldestKey);
+    }
+
+    const requestedOrigin =
+      typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
+    const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
+      ? requestedOrigin
+      : new URL(baseUrl).origin;
+
+    const state = crypto.randomBytes(24).toString('hex');
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+    pendingGoogleByosStates.set(state, {
+      uid,
+      workspaceId,
+      codeVerifier,
+      redirectUri,
+      openerOrigin,
+      expiresAtMs: now + 10 * 60_000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: creds.googleClientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      access_type: 'offline',
+      prompt: 'consent',
+      include_granted_scopes: 'true',
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+    });
+
+    res.json({
+      url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+      redirectUri,
+    });
+  });
+
+  const handleGoogleByosCallback: express.RequestHandler = async (req, res) => {
+    const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const pending = stateParam ? pendingGoogleByosStates.get(stateParam) : undefined;
+    if (stateParam) pendingGoogleByosStates.delete(stateParam);
+
+    const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
+
+    const oauthError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+    if (oauthError) {
+      const desc =
+        typeof req.query.error_description === 'string'
+          ? req.query.error_description
+          : oauthError;
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'KESTREL_OAUTH_ERROR',
+              provider: 'google-drive',
+              error: sanitizeExternalText(desc, 300) || 'Google Drive authorization was declined.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    if (!pending || pending.expiresAtMs <= Date.now()) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'KESTREL_OAUTH_ERROR',
+              provider: 'google-drive',
+              error: 'OAuth session expired or state mismatch. Please click Connect Google Drive again.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    if (!code) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'KESTREL_OAUTH_ERROR',
+              provider: 'google-drive',
+              error: 'Missing authorization code from Google.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    const creds = getOAuthCreds();
+    try {
+      const body = new URLSearchParams({
+        client_id: creds.googleClientId,
+        client_secret: creds.googleClientSecret,
+        code,
+        redirect_uri: pending.redirectUri,
+        grant_type: 'authorization_code',
+        code_verifier: pending.codeVerifier,
+      });
+
+      const tokenResp = await oauthFetchImpl('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+
+      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error_description?: string;
+        error?: string;
+      };
+
+      if (!tokenResp.ok || !tokenData.access_token) {
+        const msg =
+          tokenData.error_description ||
+          tokenData.error ||
+          `Google token exchange failed (${tokenResp.status}).`;
+        res
+          .status(400)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'KESTREL_OAUTH_ERROR',
+                provider: 'google-drive',
+                error: sanitizeExternalText(msg, 300),
+              },
+              targetOrigin
+            )
+          );
+        return;
+      }
+
+      let accountEmail: string | null = null;
+      try {
+        const aboutResp = await oauthFetchImpl(
+          'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
+          { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
+        );
+        if (aboutResp.ok) {
+          const about = (await aboutResp.json()) as { user?: { emailAddress?: string } };
+          accountEmail = sanitizeExternalText(about.user?.emailAddress || '', 200) || null;
+        }
+      } catch {
+        // Non-fatal: email label is optional
+      }
+
+      if (tokenData.refresh_token) {
+        await googleByosTokenStore.saveToken({
+          workspaceId: pending.workspaceId,
+          uid: pending.uid,
+          email: accountEmail,
+          refreshToken: tokenData.refresh_token,
+        });
+      }
+
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'KESTREL_OAUTH_SUCCESS',
+              provider: 'google-drive',
+              accessToken: tokenData.access_token,
+              expiresIn: Number(tokenData.expires_in) || 3500,
+              accountEmail,
+              hasRefreshToken: Boolean(tokenData.refresh_token),
+            },
+            targetOrigin
+          )
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to complete Google Drive connection.';
+      console.warn('Google BYOS OAuth exchange failed:', redactSecretsForLog(msg));
+      res
+        .status(502)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'KESTREL_OAUTH_ERROR',
+              provider: 'google-drive',
+              error: 'Unable to complete Google Drive OAuth token exchange.',
+            },
+            targetOrigin
+          )
+        );
+    }
+  };
+
+  app.get(['/api/byos/google/callback', '/api/byos/google/callback/'], handleGoogleByosCallback);
+
+  app.post('/api/byos/google/token', readEndpointLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    if (!caller.emailVerified) {
+      res.status(403).json({ error: 'Verify your email address before syncing Google Drive.' });
+      return;
+    }
+    if (caller.status && caller.status !== 'active' && !(caller.emailVerified && caller.admin === true)) {
+      res.status(403).json({ error: 'Account is suspended or inactive.' });
+      return;
+    }
+
+    const headerWs =
+      typeof req.headers['x-workspace-id'] === 'string' ? req.headers['x-workspace-id'].trim() : '';
+    const bodyWs =
+      req.body && typeof req.body === 'object' && typeof (req.body as { workspaceId?: unknown }).workspaceId === 'string'
+        ? String((req.body as { workspaceId?: unknown }).workspaceId).trim()
+        : '';
+    const targetWorkspaceId =
+      headerWs ||
+      bodyWs ||
+      (caller.role === 'company_staff' && caller.companyId ? caller.companyId : caller.uid);
+    if (!isValidFirestoreId(targetWorkspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+
+    const hasAccess = await verifyWorkspaceMemberAccess(caller, targetWorkspaceId, idToken);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Forbidden: workspace access denied.' });
+      return;
+    }
+
+    const creds = getOAuthCreds();
+    if (!creds.googleClientId || !creds.googleClientSecret) {
+      res.status(503).json({
+        error: 'Google Drive OAuth is not configured on this server.',
+        code: 'GOOGLE_OAUTH_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    try {
+      const stored = await googleByosTokenStore.getToken({
+        workspaceId: targetWorkspaceId,
+        uid: caller.uid,
+      });
+      if (!stored || !stored.refreshToken) {
+        res.status(404).json({
+          error: 'Google Drive is not connected for offline refresh. Click Connect Google Drive to authorize.',
+          code: 'GOOGLE_REFRESH_TOKEN_MISSING',
+        });
+        return;
+      }
+
+      const body = new URLSearchParams({
+        client_id: creds.googleClientId,
+        client_secret: creds.googleClientSecret,
+        refresh_token: stored.refreshToken,
+        grant_type: 'refresh_token',
+      });
+      const refreshResp = await oauthFetchImpl('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+      const refreshData = (await refreshResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+
+      if (!refreshResp.ok || !refreshData.access_token) {
+        const errCode = String(refreshData.error || '').trim().toLowerCase();
+        if (errCode === 'invalid_grant') {
+          await googleByosTokenStore.deleteToken({
+            workspaceId: targetWorkspaceId,
+            uid: caller.uid,
+          });
+          res.status(401).json({
+            error: 'Google Drive access was revoked or expired. Please click Connect Google Drive again.',
+            code: 'GOOGLE_AUTH_REVOKED',
+          });
+          return;
+        }
+        res.status(502).json({
+          error: sanitizeExternalText(
+            refreshData.error_description || refreshData.error || 'Unable to refresh Google Drive token.',
+            240
+          ),
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        accessToken: refreshData.access_token,
+        expiresIn: Number(refreshData.expires_in) || 3500,
+        email: stored.email,
+      });
+    } catch (err) {
+      console.warn(
+        'Google BYOS token refresh failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to refresh Google Drive session right now.' });
+    }
+  });
+
+  app.post('/api/byos/google/disconnect', async (req, res) => {
+    const resolvedCaller = await resolveGoogleByosCaller(req);
+    if (!resolvedCaller) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    try {
+      await googleByosTokenStore.deleteToken({
+        workspaceId: resolvedCaller.workspaceId,
+        uid: resolvedCaller.caller.uid,
+      });
+      res.status(200).json({ ok: true });
+    } catch (err) {
+      console.warn(
+        'Google BYOS disconnect failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to clear Google Drive token.' });
+    }
+  });
+
   // 10. Public Lead Forms & Unauthenticated Inbound Lead Queue (rate-limited + honeypot protected)
   app.get('/api/public/forms/:workspaceId/:formId', async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
@@ -4947,6 +5397,149 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.post('/api/webhooks/outbound/test', webhookDispatchLimiter, handleOutboundWebhookDelivery);
   app.post('/api/webhooks/outbound/dispatch', webhookDispatchLimiter, handleOutboundWebhookDelivery);
+
+  const accountDeleteSchema = z
+    .object({
+      workspaceId: z.string().trim().min(1).max(128).optional(),
+      deleteAuthAccount: z.boolean().optional(),
+    })
+    .strict();
+
+  app.post('/api/account/delete', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    const parsed = accountDeleteSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid account deletion payload.' });
+      return;
+    }
+
+    const wsId = (parsed.data.workspaceId || caller.companyId || caller.uid).trim();
+    if (!isValidFirestoreId(wsId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const deleteAuthAccount = Boolean(parsed.data.deleteAuthAccount);
+
+    if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
+      res.status(403).json({ error: 'Forbidden: only workspace owners/admins may delete a workspace.' });
+      return;
+    }
+    const canDeleteWs =
+      wsId === caller.uid ||
+      (caller.companyId === wsId && caller.role === 'company_admin') ||
+      Boolean(caller.emailVerified && caller.admin === true);
+
+    try {
+      if (options.deleteAccountData) {
+        if (!canDeleteWs && wsId !== caller.uid) {
+          res.status(403).json({ error: 'Forbidden: you do not own this workspace.' });
+          return;
+        }
+        const result = await options.deleteAccountData({
+          workspaceId: wsId,
+          callerUid: caller.uid,
+          deleteAuthAccount,
+        });
+        res.json({ ok: true, ...result });
+        return;
+      }
+
+      const adminDb = getFirebaseAdminFirestore();
+      const wsRef = adminDb.collection('workspaces').doc(wsId);
+      const wsSnap = await wsRef.get().catch(() => null);
+      const wsData = wsSnap?.exists ? wsSnap.data() : null;
+      const isDocOwner =
+        wsData &&
+        (wsData.ownerId === caller.uid || wsData.ownerUid === caller.uid);
+      if (!canDeleteWs && !isDocOwner) {
+        res.status(403).json({ error: 'Forbidden: you do not own this workspace.' });
+        return;
+      }
+
+      let deletedWorkspace = false;
+      if (wsSnap?.exists) {
+        const subcollections = [
+          'companies',
+          'contacts',
+          'deals',
+          'activities',
+          'campaigns',
+          'quotes',
+          'automations',
+          'bookingLinks',
+          'webhooks',
+          'inbound_lead_queue',
+          'teamMembers',
+          'members',
+          'inviteCodes',
+          'auditLogs',
+          'entitlements',
+          'payments',
+        ];
+        for (const colName of subcollections) {
+          let hasMore = true;
+          while (hasMore) {
+            const snap = await wsRef.collection(colName).limit(400).get();
+            if (snap.empty) {
+              hasMore = false;
+              break;
+            }
+            const batch = adminDb.batch();
+            for (const docSnap of snap.docs) {
+              batch.delete(docSnap.ref);
+            }
+            await batch.commit();
+            hasMore = snap.docs.length === 400;
+          }
+        }
+        await wsRef.delete().catch(() => undefined);
+        deletedWorkspace = true;
+      }
+
+      // Clean up workspace-scoped BYOS tokens, public forms, invite directory, and user profile docs
+      await adminDb.collection('byos_google_tokens').doc(`${wsId}__${caller.uid}`).delete().catch(() => undefined);
+      await adminDb.collection('byos_google_tokens').doc(`${wsId}_${caller.uid}`).delete().catch(() => undefined);
+      const inviteSnap = await adminDb.collection('invite_directory').where('workspaceId', '==', wsId).limit(400).get().catch(() => null);
+      if (inviteSnap && !inviteSnap.empty) {
+        const b = adminDb.batch();
+        for (const d of inviteSnap.docs) b.delete(d.ref);
+        await b.commit().catch(() => undefined);
+      }
+      const formsSnap = await adminDb.collection('public_forms').where('workspaceId', '==', wsId).limit(400).get().catch(() => null);
+      if (formsSnap && !formsSnap.empty) {
+        const b = adminDb.batch();
+        for (const d of formsSnap.docs) b.delete(d.ref);
+        await b.commit().catch(() => undefined);
+      }
+      await adminDb.collection('users').doc(caller.uid).delete().catch(() => undefined);
+      await adminDb.collection('user_memberships').doc(caller.uid).delete().catch(() => undefined);
+
+      let deletedAuthAccount = false;
+      if (deleteAuthAccount) {
+        try {
+          await getFirebaseAdminAuth().deleteUser(caller.uid);
+          deletedAuthAccount = true;
+        } catch (authErr) {
+          console.warn('[account/delete] Failed to delete Firebase Auth user:', redactSecretsForLog(authErr));
+        }
+      }
+
+      res.json({ ok: true, deletedWorkspace, deletedAuthAccount });
+    } catch (err) {
+      console.error('[account/delete] Account deletion failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to delete account data right now.' });
+    }
+  });
 
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

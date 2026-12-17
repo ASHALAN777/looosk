@@ -352,9 +352,6 @@ export function toCalendarEmbedSrc(url: string, provider: BookingProvider): stri
     if (provider === 'calcom' && !parsed.searchParams.has('embed')) {
       parsed.searchParams.set('embed', 'true');
     }
-    if (provider === 'calendly' && !parsed.searchParams.has('hide_gdpr_banner')) {
-      parsed.searchParams.set('hide_gdpr_banner', '1');
-    }
     return parsed.toString();
   } catch {
     return url;
