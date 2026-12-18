@@ -29,6 +29,7 @@ import {
   isDemoVaultFileLink,
   isSeededRecord,
 } from './seededCleanup.ts';
+import { AI_CREDIT_PACKS, type AiPackId } from './aiCredits.ts';
 
 export class BillingHttpError extends Error {
   status: number;
@@ -234,6 +235,9 @@ export interface DodoWebhookMetadata {
   billingCategory?: string;
   overrideCurrentPass?: string | boolean;
   targetEntitlementId?: string;
+  aiPackId?: string;
+  targetUserId?: string;
+  requestsGranted?: string | number;
 }
 
 export interface DodoWebhookPayload {
@@ -674,6 +678,17 @@ export function resolvePackUsdCents(
   const cleanTier = String(tier || '').trim().toLowerCase();
   const cleanAddon = String(addonType || '').trim().toLowerCase();
 
+  if (cleanAddon === 'ai_credits') {
+    const rawPack = String(metadata.aiPackId || '').trim().toLowerCase() as AiPackId;
+    const pack = AI_CREDIT_PACKS[rawPack];
+    if (pack) {
+      const priceNum = Number(pack.defaultPriceUsd);
+      if (Number.isFinite(priceNum) && priceNum > 0) return Math.round(priceNum * 100);
+    }
+    const parsed = Math.round(Number(rawTotalAmount) || 0);
+    return parsed > 0 ? parsed : 500;
+  }
+
   if (cleanAddon === 'extra_seats') {
     const seats = Math.max(
       1,
@@ -1078,7 +1093,100 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           if (normalizedEvent === 'payment.succeeded' || normalizedEvent === 'subscription.active') {
             const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
 
-            if (addonType === 'extra_seats') {
+            if (addonType === 'ai_credits') {
+              const rawPackId = String(metadata.aiPackId || '').trim().toLowerCase() as AiPackId;
+              const packCfg = AI_CREDIT_PACKS[rawPackId];
+              const targetUid = String(metadata.targetUserId || metadata.purchaserUid || ownerId).trim();
+              const baseReq = packCfg ? packCfg.requests : Math.max(1, Math.floor(Number(metadata.requestsGranted) || 0));
+              const bonusReq = packCfg ? packCfg.bonusRequests : 0;
+              const totalReq = Math.max(1, baseReq + bonusReq);
+              const paidCents = resolvePackUsdCents(
+                'custom',
+                'ai_credits',
+                metadata,
+                Number(payload.data?.total_amount) || 0
+              );
+
+              const targetWalletRef = wsRef.collection('ai_wallets').doc(targetUid);
+              const targetWalletSnap = await tx.get(targetWalletRef);
+              const prevWal = targetWalletSnap.exists ? targetWalletSnap.data() || {} : {};
+              const nextRemaining =
+                Math.max(0, Math.floor(Number(prevWal.purchasedRemaining) || 0)) + totalReq;
+              const nextTotalPurchased =
+                Math.max(0, Math.floor(Number(prevWal.totalPurchased) || 0)) + totalReq;
+
+              tx.set(
+                targetWalletRef,
+                {
+                  workspaceId,
+                  uid: targetUid,
+                  purchasedRemaining: nextRemaining,
+                  totalPurchased: nextTotalPurchased,
+                  totalUsed: Math.max(0, Math.floor(Number(prevWal.totalUsed) || 0)),
+                  aiAccessEnabled: prevWal.aiAccessEnabled !== false,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+
+              const ledgerId = `led_buy_${webhookId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)}`;
+              tx.set(wsRef.collection('ai_credit_ledger').doc(ledgerId), {
+                id: ledgerId,
+                workspaceId,
+                uid: targetUid,
+                type: 'purchase',
+                bucket: 'user_wallet',
+                delta: totalReq,
+                balanceAfter: nextRemaining,
+                referenceId: paymentIdStr,
+                actorUid: String(metadata.purchaserUid || ownerId).slice(0, 128),
+                reason: `${packCfg?.name || 'AI Request Pack'} (+${totalReq} requests)`,
+                createdAtMs: now.getTime(),
+                createdAt: FieldValue.serverTimestamp(),
+              });
+
+              const paymentDocId = `pay_ai_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+              tx.set(wsRef.collection('payments').doc(paymentDocId), {
+                id: paymentDocId,
+                workspaceId,
+                companyId,
+                paymentId: paymentIdStr,
+                webhookId,
+                kind: 'ai_credits',
+                addonType: 'ai_credits',
+                aiPackId: rawPackId || 'custom',
+                targetUserId: targetUid,
+                tier: normalizeLegacyOrTierPlan(wsData.plan),
+                planName: `${packCfg?.name || 'Veylo AI Request Pack'} (+${totalReq} requests)`,
+                amountCents: paidCents,
+                currency: 'USD',
+                status: 'succeeded',
+                seatsGranted: 0,
+                extraSeatsGranted: 0,
+                requestsGranted: totalReq,
+                daysGranted: 0,
+                createdAt: FieldValue.serverTimestamp(),
+              });
+
+              tx.set(db.collection('master_audit_logs').doc(), {
+                actorUid: String(metadata.purchaserUid || ownerId).slice(0, 128),
+                actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
+                action: 'AI_CREDITS_PURCHASED',
+                targetType: 'billing',
+                targetId: workspaceId,
+                workspaceId,
+                summary: `Purchased ${packCfg?.name || 'AI Request Pack'} (+${totalReq} requests) for ${targetUid}`,
+                metadata: sanitizeAuditMetadata({
+                  addonType: 'ai_credits',
+                  aiPackId: rawPackId || 'custom',
+                  targetUserId: targetUid,
+                  requestsGranted: totalReq,
+                  bonusRequests: bonusReq,
+                  paymentId: paymentIdStr,
+                }),
+                createdAt: FieldValue.serverTimestamp(),
+              });
+            } else if (addonType === 'extra_seats') {
               const seatsToAdd = Math.max(
                 1,
                 Math.floor(Number(metadata.extraSeatsToAdd ?? metadata.seatsToAdd) || 5)

@@ -1,40 +1,31 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   FileText,
-  Lock,
   MessageSquare,
   Mic,
   Plus,
   Send,
   Sparkles,
   Square,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
-import { getAiAuthRequestHeaders } from '../lib/authHeaders';
-import { useByokApiKey } from '../lib/byokKeyMemory';
 import {
-  AiChatModelConfig,
-  AiModelCapability,
-  AiModelProvider,
-  BUILT_IN_AI_MODELS,
-  BUILT_IN_SPEECH_MODELS,
-  ChatTurnMessage,
-  getActiveAiSelection,
-  loadSavedCustomModels,
-  loadSelectedModelId,
-  loadSelectedSpeechModelId,
-  saveCustomModels,
-  saveSelectedModelId,
-  saveSelectedSpeechModelId,
-  validateCustomModelInput,
-} from '../lib/aiModels';
-import { Company, PipelineDefinition, PriorityLevel } from '../types/crm';
+  AiJobError,
+  AiJobStatusResponse,
+  AiStatusResponse,
+  cancelAiJob,
+  fetchAiStatus,
+  formatAiTaskBalanceText,
+  submitAndPollAiJob,
+} from '../lib/aiJobClient';
+import { ChatTurnMessage, VEYLO_AI_BRAND_NAME } from '../lib/aiModels';
+import { Company, PipelineDefinition, PriorityLevel, WorkspaceMember } from '../types/crm';
 import { offsetDaysISO, todayISO } from '../utils/formatters';
-import { ByokSessionKeyPanel } from './ByokSessionKeyPanel';
+import { AiProgressPanel } from './AiProgressPanel';
+import { AiTopUpModal } from './AiTopUpModal';
 import { SelectedRecord } from './RecordDetailDrawer';
 
 interface AiCopilotModalProps {
@@ -44,6 +35,9 @@ interface AiCopilotModalProps {
   crmContextSummary?: string;
   aiLocked?: boolean;
   aiEnabled?: boolean;
+  isAdmin?: boolean;
+  currentUid?: string;
+  workspaceMembers?: WorkspaceMember[];
   onOpenAiSettings?: () => void;
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
@@ -83,7 +77,6 @@ interface ExtractedPayload {
 
 interface ChatUiMessage extends ChatTurnMessage {
   id: string;
-  modelLabel?: string;
 }
 
 type CaptureMode = 'chat' | 'text' | 'voice' | 'photo';
@@ -129,53 +122,37 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   companies,
   actions,
   crmContextSummary,
-  aiLocked = false,
   aiEnabled = true,
+  isAdmin = false,
+  currentUid = '',
+  workspaceMembers = [],
   onOpenAiSettings,
   isDemoMode = false,
   onRequireAuth,
   onClose,
   onCreated,
 }) => {
-  const { hasKey: hasByokKey } = useByokApiKey();
   const [captureMode, setCaptureMode] = useState<CaptureMode>('chat');
-
-  // Custom AI Chat & Model Registry State
-  const [customModels, setCustomModels] = useState<AiChatModelConfig[]>(() =>
-    loadSavedCustomModels({ isDemoMode })
-  );
-  const [selectedModelId, setSelectedModelId] = useState<string>(() =>
-    loadSelectedModelId({ isDemoMode })
-  );
-  const [selectedSpeechModelId, setSelectedSpeechModelId] = useState<string>(() =>
-    loadSelectedSpeechModelId({ isDemoMode })
-  );
-  const [showAddModelForm, setShowAddModelForm] = useState(false);
-  const [newModelLabel, setNewModelLabel] = useState('');
-  const [newModelId, setNewModelId] = useState('');
-  const [newModelProvider, setNewModelProvider] = useState<AiModelProvider>('custom-api');
-  const [newModelCapability, setNewModelCapability] = useState<AiModelCapability>('general');
-  const [newModelEndpointUrl, setNewModelEndpointUrl] = useState('');
-  const [newModelSystemPrompt, setNewModelSystemPrompt] = useState('');
-  const [modelFormError, setModelFormError] = useState<string | null>(null);
+  const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [showTopUp, setShowTopUp] = useState(false);
 
   const [chatMessages, setChatMessages] = useState<ChatUiMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
-  const [includeCrmContext, setIncludeCrmContext] = useState(false);
-  const [serverCapabilities, setServerCapabilities] = useState<{
-    geminiConfigured: boolean;
-    customApiConfigured: boolean;
-    customApiHasDefaultUrl: boolean;
-    byokRequired: boolean;
-  } | null>(null);
+  const [includeCrmContext, setIncludeCrmContext] = useState(true);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
-  // CRM Extraction State
+  const [activeProgress, setActiveProgress] = useState<AiJobStatusResponse | null>(null);
+  const [activeJobLabel, setActiveJobLabel] = useState<string>('');
+  const [cancelling, setCancelling] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+
   const [rawText, setRawText] = useState('');
   const [extracting, setExtracting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [needsTopUp, setNeedsTopUp] = useState(false);
   const [extracted, setExtracted] = useState<ExtractedPayload | null>(null);
   const [selectedPipelineId, setSelectedPipelineId] = useState(
     pipelines[0]?.id || 'pipe_sales'
@@ -202,178 +179,91 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   audioUrlRef.current = audioUrl;
   imageUrlRef.current = imageUrl;
 
-  const generalCustomModels = useMemo(
-    () => customModels.filter((m) => m.capability !== 'speech'),
-    [customModels]
-  );
-
-  const speechCustomModels = useMemo(
-    () => customModels.filter((m) => m.capability === 'speech'),
-    [customModels]
-  );
-
-  const allModels = useMemo(
-    () => [...BUILT_IN_AI_MODELS, ...generalCustomModels],
-    [generalCustomModels]
-  );
-
-  const allSpeechModels = useMemo(
-    () => [...BUILT_IN_SPEECH_MODELS, ...speechCustomModels],
-    [speechCustomModels]
-  );
-
-  const activeModel = useMemo(
-    () => allModels.find((m) => m.id === selectedModelId) || allModels[0],
-    [allModels, selectedModelId]
-  );
-
-  const activeSpeechModel = useMemo(
-    () => allSpeechModels.find((m) => m.id === selectedSpeechModelId) || allSpeechModels[0],
-    [allSpeechModels, selectedSpeechModelId]
-  );
-
   const selectedPipeline =
     pipelines.find((p) => p.id === selectedPipelineId) || pipelines[0];
   const stageOptions = selectedPipeline?.stages || [];
 
-  const aiCapabilitiesFetchedRef = useRef(false);
+  const refreshStatus = async () => {
+    if (isDemoMode) return;
+    try {
+      const s = await fetchAiStatus();
+      setAiStatus(s);
+      setStatusError(null);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to check AI balance.');
+    }
+  };
+
   useEffect(() => {
-    if (aiCapabilitiesFetchedRef.current) return;
-    aiCapabilitiesFetchedRef.current = true;
-    let active = true;
-    fetch('/api/ai/models')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data && typeof data === 'object') {
-          setServerCapabilities({
-            geminiConfigured: Boolean(data.geminiConfigured),
-            customApiConfigured: Boolean(data.customApiConfigured),
-            customApiHasDefaultUrl: Boolean(data.customApiHasDefaultUrl),
-            byokRequired: Boolean(data.byokRequired),
-          });
-        }
-      })
-      .catch(() => {
-        // Ignore capability probe failures
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
+    void refreshStatus();
+  }, [isDemoMode]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatMessages, chatLoading]);
+  }, [chatMessages, chatLoading, activeProgress]);
 
   useEffect(() => {
     return () => {
-      if (timerRef.current) {
-        window.clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
-      if (mediaRecorderRef.current) {
-        mediaRecorderRef.current.ondataavailable = null;
-        mediaRecorderRef.current.onstop = null;
-        if (mediaRecorderRef.current.state !== 'inactive') {
-          try {
-            mediaRecorderRef.current.stop();
-          } catch {
-            // ignore stop errors on teardown
-          }
+      abortRef.current?.abort();
+      if (timerRef.current) window.clearInterval(timerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
         }
-        mediaRecorderRef.current = null;
       }
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
-        mediaStreamRef.current = null;
-      }
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = null;
-      }
-      if (imageUrlRef.current) {
-        URL.revokeObjectURL(imageUrlRef.current);
-        imageUrlRef.current = null;
-      }
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      if (imageUrlRef.current) URL.revokeObjectURL(imageUrlRef.current);
     };
   }, []);
 
-  const handleSelectModel = (modelConfigId: string) => {
-    setSelectedModelId(modelConfigId);
-    saveSelectedModelId(modelConfigId, { isDemoMode });
-    setError(null);
-  };
-
-  const handleSelectSpeechModel = (modelConfigId: string) => {
-    setSelectedSpeechModelId(modelConfigId);
-    saveSelectedSpeechModelId(modelConfigId, { isDemoMode });
-    setError(null);
-  };
-
-  const handleAddCustomModel = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isDemoMode) {
-      onRequireAuth?.('BYOK AI Model Configuration');
-      return;
-    }
-    setModelFormError(null);
-    const result = validateCustomModelInput({
-      label: newModelLabel,
-      modelId: newModelId,
-      provider: newModelProvider,
-      capability: newModelCapability,
-      endpointUrl: newModelProvider === 'custom-api' ? newModelEndpointUrl : undefined,
-      systemPrompt: newModelSystemPrompt,
-    });
-
-    if (!result.ok) {
-      setModelFormError(result.error);
-      return;
-    }
-
-    const updated = [...customModels, result.model];
-    setCustomModels(updated);
-    saveCustomModels(updated, { isDemoMode });
-    if (result.model.capability === 'speech') {
-      handleSelectSpeechModel(result.model.id);
-    } else {
-      handleSelectModel(result.model.id);
-    }
-    setNewModelLabel('');
-    setNewModelId('');
-    setNewModelCapability('general');
-    setNewModelEndpointUrl('');
-    setNewModelSystemPrompt('');
-    setShowAddModelForm(false);
-  };
-
-  const handleDeleteCustomModel = (modelConfigId: string) => {
-    const updated = customModels.filter((m) => m.id !== modelConfigId);
-    setCustomModels(updated);
-    saveCustomModels(updated, { isDemoMode });
-    if (selectedModelId === modelConfigId) {
-      handleSelectModel(BUILT_IN_AI_MODELS[0].id);
-    }
-    if (selectedSpeechModelId === modelConfigId) {
-      handleSelectSpeechModel(BUILT_IN_SPEECH_MODELS[0].id);
-    }
-  };
-
-  const modelMissingKey = serverCapabilities
-    ? activeModel.provider === 'gemini'
-      ? !hasByokKey && !serverCapabilities.geminiConfigured
-      : !hasByokKey && !serverCapabilities.customApiConfigured
-    : !hasByokKey && aiLocked;
+  const resolvedIsAdmin = aiStatus ? aiStatus.role === 'company_admin' : isAdmin;
+  const aiUnavailable = Boolean(!isDemoMode && aiStatus && !aiStatus.available);
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
-  const effectiveAiLocked = isDemoMode
-    ? false
-    : Boolean(aiDisabledByOptIn || (!hasByokKey && (aiLocked || serverCapabilities?.byokRequired)) || modelMissingKey);
+  const busy = chatLoading || extracting;
+
+  const handleCancelActiveJob = async () => {
+    if (!activeProgress?.jobId || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelAiJob(activeProgress.jobId);
+      abortRef.current?.abort();
+      setActiveProgress(null);
+      setChatLoading(false);
+      setExtracting(false);
+      await refreshStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not cancel request.');
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const handleSendChat = async (overridePrompt?: string) => {
     const promptText = (overridePrompt ?? chatInput).trim();
-    if (aiDisabledByOptIn || effectiveAiLocked || !promptText || chatLoading) return;
+    if (!promptText || busy || aiDisabledByOptIn || aiUnavailable) return;
 
     setError(null);
+    setNeedsTopUp(false);
+
+    if (isDemoMode) {
+      const userMsg: ChatUiMessage = {
+        id: `msg_${Date.now().toString(36)}_u`,
+        role: 'user',
+        content: promptText,
+      };
+      const assistantMsg: ChatUiMessage = {
+        id: `msg_${Date.now().toString(36)}_a`,
+        role: 'assistant',
+        content: `Sample ${VEYLO_AI_BRAND_NAME} Preview for "${promptText}":\n\n1. Top Priority: Review open deals in ${crmContextSummary || 'your active pipeline'}.\n2. Next Action: Send a concise value recap and propose a 15-minute review slot.\n\n(Sign in to use your workspace's Veylo AI requests.)`,
+      };
+      setChatMessages((prev) => [...prev, userMsg, assistantMsg]);
+      if (!overridePrompt) setChatInput('');
+      return;
+    }
+
     const userMsg: ChatUiMessage = {
       id: `msg_${Date.now().toString(36)}_u`,
       role: 'user',
@@ -382,48 +272,48 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
     const nextHistory = [...chatMessages, userMsg];
     setChatMessages(nextHistory);
     if (!overridePrompt) setChatInput('');
-
-    if (isDemoMode) {
-      const assistantMsg: ChatUiMessage = {
-        id: `msg_${Date.now().toString(36)}_a`,
-        role: 'assistant',
-        content: `Sample AI Demo Response for "${promptText}":\n\n1. Top Priority: Follow up with overdue/closing deals in your active pipeline (${crmContextSummary || 'Demo Pipeline'}).\n2. Next Action: Send a brief value recap and lock in a 15-minute review call.\n\n(Sign up for a free account to connect your own Gemini or custom API key for live AI responses.)`,
-        modelLabel: 'Sample AI Demo (Sign up for BYOK)',
-      };
-      setChatMessages((prev) => [...prev, assistantMsg]);
-      return;
-    }
     setChatLoading(true);
+    setActiveJobLabel('Assistant Reply');
+
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     try {
-      const headers = await getAiAuthRequestHeaders({ 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/chat', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          provider: activeModel.provider,
-          modelId: activeModel.modelId,
-          endpointUrl: activeModel.endpointUrl,
-          systemPrompt: activeModel.systemPrompt,
+      const outcome = await submitAndPollAiJob<{ reply?: string }>({
+        endpoint: '/api/ai/chat',
+        body: {
           crmContext: includeCrmContext ? crmContextSummary : undefined,
           messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
-        }),
+        },
+        signal: controller.signal,
+        onProgress: (st) => setActiveProgress(st),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data?.error || 'Unable to generate response from the selected AI model.');
-        return;
-      }
 
       const assistantMsg: ChatUiMessage = {
         id: `msg_${Date.now().toString(36)}_a`,
         role: 'assistant',
-        content: String(data.reply || ''),
-        modelLabel: `${activeModel.label} (${activeModel.modelId})`,
+        content: String(outcome.result?.reply || '').trim() || 'No response text returned.',
       };
       setChatMessages((prev) => [...prev, assistantMsg]);
-    } catch {
-      setError('Network error reaching AI chat service.');
+      setActiveProgress(null);
+      await refreshStatus();
+    } catch (err) {
+      // Preserve draft prompt in input on failure so user never loses text
+      if (!overridePrompt) {
+        setChatInput(promptText);
+      }
+      setChatMessages((prev) => prev.filter((m) => m.id !== userMsg.id));
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof AiJobError) {
+        setError(err.message);
+        if (err.status === 402 || err.code === 'INSUFFICIENT_AI_CREDITS') {
+          setNeedsTopUp(true);
+        }
+        if (err.job) setActiveProgress(err.job);
+      } else {
+        setError(err instanceof Error ? err.message : `Unable to reach ${VEYLO_AI_BRAND_NAME}.`);
+      }
+      await refreshStatus();
     } finally {
       setChatLoading(false);
     }
@@ -434,31 +324,23 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
-    if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
-      mediaStreamRef.current = null;
-    }
+    mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    mediaStreamRef.current = null;
   };
 
   const handleStartRecording = async () => {
     setError(null);
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setError('Live microphone recording is not supported in this browser. Upload an audio memo file instead.');
+      setError('Live microphone recording is unavailable in this browser. Upload an audio file instead.');
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       mediaStreamRef.current = stream;
-
-      const preferredTypes = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4',
-        'audio/ogg',
-      ];
-      const supportedType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
-      const recorder = supportedType
-        ? new MediaRecorder(stream, { mimeType: supportedType })
+      const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const mimeType = preferred.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
         : new MediaRecorder(stream);
 
       const chunks: BlobPart[] = [];
@@ -466,7 +348,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onstop = () => {
-        const mime = recorder.mimeType || supportedType || 'audio/webm';
+        const mime = recorder.mimeType || mimeType || 'audio/webm';
         const blob = new Blob(chunks, { type: mime });
         if (audioUrl) URL.revokeObjectURL(audioUrl);
         setAudioBlob(blob);
@@ -481,9 +363,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       setRecordSeconds(0);
       setRecording(true);
       recorder.start();
-      timerRef.current = window.setInterval(() => {
-        setRecordSeconds((s) => s + 1);
-      }, 1000);
+      timerRef.current = window.setInterval(() => setRecordSeconds((s) => s + 1), 1000);
     } catch {
       stopMicTracks();
       setRecording(false);
@@ -504,7 +384,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
     if (!file) return;
     setError(null);
     if (file.size > 8 * 1024 * 1024) {
-      setError('Audio file is over 8 MB. Please trim it under 8 MB before extracting.');
+      setError('Audio file is over 8 MB. Please trim it before extracting.');
       return;
     }
     if (audioUrl) URL.revokeObjectURL(audioUrl);
@@ -522,7 +402,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       return;
     }
     if (file.size > 8 * 1024 * 1024) {
-      setError('Image is over 8 MB. Please use a smaller photo or screenshot.');
+      setError('Image is over 8 MB. Please choose a smaller photo or screenshot.');
       return;
     }
     if (imageUrl) URL.revokeObjectURL(imageUrl);
@@ -534,9 +414,8 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
     const items = e.clipboardData?.items;
     if (!items) return;
     for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item.type.startsWith('image/')) {
-        const file = item.getAsFile();
+      if (items[i].type.startsWith('image/')) {
+        const file = items[i].getAsFile();
         if (file) {
           e.preventDefault();
           setCaptureMode('photo');
@@ -555,19 +434,20 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
         : Boolean(imageFile || rawText.trim());
 
   const handleExtract = async () => {
-    if (effectiveAiLocked || !canExtract) return;
+    if (!canExtract || busy || aiDisabledByOptIn || aiUnavailable) return;
+    setError(null);
+    setNeedsTopUp(false);
+
     if (isDemoMode) {
-      setError(null);
       setExtracted({
-        summary:
-          'Sample AI Demo Extraction — Previewed in memory without an API key. Sign up to connect your own Gemini/custom key.',
+        summary: 'Sample demo extraction — sign in to analyze live notes, voice memos, or photos.',
         contact: {
           firstName: 'Maya',
           lastName: 'Lin',
           email: 'maya@harborroasters.com',
           phone: '+1 206 555 0144',
           jobTitle: 'VP Operations',
-          notes: rawText.trim().slice(0, 240) || 'Captured from Sample AI Demo.',
+          notes: rawText.trim().slice(0, 240) || 'Captured from sample demo.',
         },
         company: {
           name: 'Harbor Roasters',
@@ -580,7 +460,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
           value: 14500,
           stage: stageOptions[0]?.stage || 'Discovery',
           priority: 'High',
-          notes: '6-month B2B wholesale portal & branding retainer (Sample AI Demo).',
+          notes: '6-month B2B wholesale portal & branding retainer.',
         },
         task: {
           subject: 'Send revised proposal to Harbor Roasters',
@@ -590,12 +470,21 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       });
       return;
     }
+
     setExtracting(true);
-    setError(null);
+    setActiveJobLabel(
+      captureMode === 'voice'
+        ? 'Voice Transcription & Capture'
+        : captureMode === 'photo'
+          ? 'Image CRM Extraction'
+          : 'Note Extraction'
+    );
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     try {
       let mediaBase64 = '';
       let mediaMimeType = '';
-
       if (captureMode === 'voice' && audioBlob) {
         mediaBase64 = await blobToBase64(audioBlob);
         mediaMimeType = audioMime || 'audio/webm';
@@ -604,39 +493,40 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
         mediaMimeType = imageFile.type || 'image/jpeg';
       }
 
-      const headers = await getAiAuthRequestHeaders({ 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/extract-crm', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
+      const outcome = await submitAndPollAiJob<ExtractedPayload>({
+        endpoint: '/api/ai/extract-crm',
+        body: {
           text: rawText.trim(),
           mediaBase64: mediaBase64 || undefined,
           mediaMimeType: mediaMimeType || undefined,
           stages: stageOptions.map((s) => s.stage),
-          aiModel: getActiveAiSelection({ isDemoMode }),
-        }),
+        },
+        signal: controller.signal,
+        onProgress: (st) => setActiveProgress(st),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data?.error || 'Failed to extract CRM records.');
-        return;
-      }
-      setExtracted(data as ExtractedPayload);
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = null;
-      }
-      if (imageUrlRef.current) {
-        URL.revokeObjectURL(imageUrlRef.current);
-        imageUrlRef.current = null;
-      }
+
+      setExtracted(outcome.result);
+      setActiveProgress(null);
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      if (imageUrlRef.current) URL.revokeObjectURL(imageUrlRef.current);
       setAudioBlob(null);
       setAudioUrl(null);
       setAudioLabel('');
       setImageFile(null);
       setImageUrl(null);
-    } catch {
-      setError('Network error reaching AI extraction service.');
+      await refreshStatus();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof AiJobError) {
+        setError(err.message);
+        if (err.status === 402 || err.code === 'INSUFFICIENT_AI_CREDITS') {
+          setNeedsTopUp(true);
+        }
+        if (err.job) setActiveProgress(err.job);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to extract CRM records.');
+      }
+      await refreshStatus();
     } finally {
       setExtracting(false);
     }
@@ -651,11 +541,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       let companyId = '';
       const companyName = extracted.company.name.trim();
       if (companyName) {
-        const existingCompany = companies.find(
+        const existing = companies.find(
           (c) => c.name.toLowerCase() === companyName.toLowerCase()
         );
-        companyId = existingCompany
-          ? existingCompany.id
+        companyId = existing
+          ? existing.id
           : await actions.createCompany({
               name: companyName,
               domain: extracted.company.domain || '',
@@ -688,7 +578,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
             ? 'Voice Memo'
             : captureMode === 'photo'
               ? 'Card / Screenshot'
-              : 'AI Extracted',
+              : 'Veylo AI',
         ],
         notes: extracted.contact.notes || extracted.summary,
         lastContactedAt: todayISO(),
@@ -706,9 +596,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
 
       const dealId = await actions.createDeal({
         pipelineId: selectedPipeline?.id || 'pipe_sales',
-        title:
-          extracted.deal.title ||
-          `${companyName || extracted.contact.firstName} Opportunity`,
+        title: extracted.deal.title || `${companyName || extracted.contact.firstName} Opportunity`,
         companyId,
         companyName,
         contactId,
@@ -732,9 +620,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
           body: extracted.task.body || extracted.summary,
           status: 'Open',
           priority,
-          dueDate: offsetDaysISO(
-            Math.max(0, Math.min(30, Number(extracted.task.daysFromToday) || 1))
-          ),
+          dueDate: offsetDaysISO(Math.max(0, Math.min(30, Number(extracted.task.daysFromToday) || 1))),
           outcome: '',
           contactId,
           contactName: `${extracted.contact.firstName} ${extracted.contact.lastName}`.trim(),
@@ -762,35 +648,51 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
       <div
         role="dialog"
-        aria-label="AI Copilot"
-        className="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]"
+        aria-label={VEYLO_AI_BRAND_NAME}
+        data-testid="veylo-ai-modal"
+        className="relative z-10 w-full max-w-2xl mx-2 sm:mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623] flex items-center justify-between gap-4">
+        {/* Header */}
+        <div className="shrink-0 px-5 py-3.5 border-b border-[#E2E8F0] dark:border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6] shrink-0" />
-            <h2 className="text-base font-semibold text-slate-900 dark:text-[#F8FAFC] font-display tracking-[-0.02em] truncate">
-              AI Copilot &amp; CRM Capture
+            <h2 className="text-base font-semibold font-display tracking-[-0.02em] truncate">
+              {VEYLO_AI_BRAND_NAME}
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close AI copilot"
-            className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#161F30] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
-          >
-            <X className="w-4 h-4" />
-          </button>
+
+          <div className="flex items-center gap-2">
+            {!isDemoMode && (
+              <button
+                type="button"
+                data-testid="ai-balance-btn"
+                onClick={() => setShowTopUp(true)}
+                className="px-2.5 py-1 text-[11px] font-mono tabular-nums font-medium rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-slate-800 dark:text-[#93C5FD] hover:border-[#2563EB]/40 cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <span>{formatAiTaskBalanceText(aiStatus)}</span>
+                {resolvedIsAdmin && <Plus className="w-3 h-3" />}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Veylo AI"
+              className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-[#F1F5F9] dark:hover:bg-[#161F30] rounded-[6px] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {!extracted ? (
           <>
-            {/* Sticky 4-Tab Copilot Mode Switcher */}
-            <div className="shrink-0 px-5 sm:px-6 pt-3 pb-3 border-b border-slate-200/80 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]">
-              <div className="studio-segmented flex flex-wrap items-center gap-1 w-fit">
+            {/* Mode Switcher */}
+            <div className="shrink-0 px-5 py-2.5 border-b border-[#E2E8F0] dark:border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
+              <div className="studio-segmented flex flex-wrap items-center gap-1">
                 {(
                   [
-                    { id: 'chat', label: 'AI Chat', icon: MessageSquare },
-                    { id: 'text', label: 'Text / Call Note', icon: FileText },
+                    { id: 'chat', label: 'Assistant', icon: MessageSquare },
+                    { id: 'text', label: 'Note Capture', icon: FileText },
                     { id: 'voice', label: 'Voice Memo', icon: Mic },
                     { id: 'photo', label: 'Photo / Card', icon: Camera },
                   ] as const
@@ -804,12 +706,13 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       data-testid={`ai-tab-${tab.id}`}
                       onClick={() => {
                         setError(null);
+                        setNeedsTopUp(false);
                         setCaptureMode(tab.id);
                       }}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-[6px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors studio-press ${
+                      className={`px-3 py-1.5 text-xs font-medium rounded-[6px] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
                         active
-                          ? 'bg-white dark:bg-[#161F30] text-slate-900 dark:text-[#F8FAFC] shadow-xs'
-                          : 'text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+                          ? 'bg-white dark:bg-[#161F30] text-slate-900 dark:text-[#F8FAFC]'
+                          : 'text-[#475569] dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
                       }`}
                     >
                       <Icon className="w-3.5 h-3.5" />
@@ -818,295 +721,118 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   );
                 })}
               </div>
-            </div>
-
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4 bg-white dark:bg-[#0F1623]">
 
               {captureMode === 'chat' && (
-                <div className="space-y-3" data-testid="ai-chat-panel">
-                  {/* Model Selector + Custom Model Trigger */}
-                  <div className="p-3.5 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label
-                        htmlFor="ai-chat-model-select"
-                        className="text-xs font-medium text-slate-700 dark:text-[#F8FAFC]"
-                      >
-                        Active Chat Model
-                      </label>
-                      <div className="flex items-center gap-2">
-                        {!activeModel.isBuiltIn && (
-                          <button
-                            type="button"
-                            data-testid="ai-delete-custom-model"
-                            onClick={() => handleDeleteCustomModel(activeModel.id)}
-                            className="px-2 py-1 text-xs font-medium text-[#DC2626] dark:text-[#FB7185] bg-red-50 dark:bg-[#4C0519]/60 border border-red-200 dark:border-[#FB7185]/40 hover:bg-red-100 dark:hover:bg-[#4C0519] rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
-                            title="Remove saved custom model"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>Remove</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          data-testid="ai-add-custom-model-toggle"
-                          onClick={() => {
-                            if (isDemoMode) {
-                              onRequireAuth?.('BYOK AI Model Configuration');
-                              return;
-                            }
-                            setModelFormError(null);
-                            setShowAddModelForm((prev) => !prev);
-                          }}
-                          className="px-2.5 py-1 text-xs font-medium text-[#1D4ED8] dark:text-[#93C5FD] bg-blue-50 dark:bg-[#0F1623] border border-blue-200/80 dark:border-[#1E293B] hover:bg-blue-100 dark:hover:bg-[#161F30] rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          <span>{showAddModelForm ? 'Cancel' : 'Add Custom Model'}</span>
-                        </button>
-                      </div>
-                    </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeCrmContext}
+                    onChange={(e) => setIncludeCrmContext(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-[#1E293B]"
+                  />
+                  <span>Use workspace summary</span>
+                </label>
+              )}
+            </div>
 
-                    <select
-                      id="ai-chat-model-select"
-                      data-testid="ai-chat-model-select"
-                      value={activeModel.id}
-                      onChange={(e) => handleSelectModel(e.target.value)}
-                      className="w-full h-9 px-3 text-xs font-medium bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6]"
+            {/* Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+              {isDemoMode && (
+                <div className="p-3 rounded-[8px] bg-blue-50/80 dark:bg-[#172554] border border-blue-200 dark:border-[#1E293B] text-xs text-blue-900 dark:text-[#93C5FD] flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong className="text-blue-950 dark:text-[#F8FAFC]">Preview Mode:</strong> Try sample prompts or note capture in memory.
+                  </span>
+                  {onRequireAuth && (
+                    <button
+                      type="button"
+                      onClick={() => onRequireAuth(VEYLO_AI_BRAND_NAME)}
+                      className="font-semibold underline cursor-pointer"
                     >
-                      <optgroup label="Built-in Gemini Models">
-                        {BUILT_IN_AI_MODELS.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label} — {m.modelId}
-                          </option>
-                        ))}
-                      </optgroup>
-                      {generalCustomModels.length > 0 && (
-                        <optgroup label="Your Custom AI Models">
-                          {generalCustomModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.label} ({m.provider === 'custom-api' ? 'Custom API' : 'Gemini'}) —{' '}
-                              {m.modelId}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                    </select>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-[#94A3B8]">
-                      <span>
-                        Provider:{' '}
-                        <strong className="text-slate-800 dark:text-[#F8FAFC]">
-                          {activeModel.provider === 'custom-api'
-                            ? activeModel.endpointUrl || 'Server CUSTOM_AI_API_URL'
-                            : 'Gemini (@google/genai)'}
-                        </strong>
-                      </span>
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-[#F8FAFC]">
-                        <input
-                          type="checkbox"
-                          checked={includeCrmContext}
-                          onChange={(e) => setIncludeCrmContext(e.target.checked)}
-                          className="rounded border-slate-300 dark:border-[#1E293B] dark:bg-[#0F1623] text-[#2563EB] focus:ring-[#2563EB]"
-                        />
-                        <span>Include CRM summary context</span>
-                      </label>
-                    </div>
-
-                    {showAddModelForm && (
-                      <form
-                        onSubmit={handleAddCustomModel}
-                        data-testid="ai-custom-model-form"
-                        className="pt-3 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-2.5"
-                      >
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          <div>
-                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              Display Name
-                            </label>
-                            <input
-                              type="text"
-                              required
-                              data-testid="custom-model-label-input"
-                              value={newModelLabel}
-                              onChange={(e) => setNewModelLabel(e.target.value)}
-                              placeholder="e.g. Llama 3.3 70B"
-                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              Model ID
-                            </label>
-                            <input
-                              type="text"
-                              required
-                              data-testid="custom-model-id-input"
-                              value={newModelId}
-                              onChange={(e) => setNewModelId(e.target.value)}
-                              placeholder="e.g. llama-3.3-70b-versatile or gpt-4o-mini"
-                              className="w-full h-8 px-2.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          <div>
-                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              Provider Type
-                            </label>
-                            <select
-                              data-testid="custom-model-provider-select"
-                              value={newModelProvider}
-                              onChange={(e) =>
-                                setNewModelProvider(e.target.value as AiModelProvider)
-                              }
-                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
-                            >
-                              <option value="custom-api">Custom OpenAI-Compatible API</option>
-                              <option value="gemini">Gemini (@google/genai)</option>
-                            </select>
-                          </div>
-
-                          <div>
-                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              Model Capability
-                            </label>
-                            <select
-                              data-testid="custom-model-capability-select"
-                              value={newModelCapability}
-                              onChange={(e) =>
-                                setNewModelCapability(e.target.value as AiModelCapability)
-                              }
-                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
-                            >
-                              <option value="general">Chat, Paste, Photo &amp; Drafts</option>
-                              <option value="speech">Speech-to-Text (Voice Memos)</option>
-                            </select>
-                          </div>
-                        </div>
-
-                        {newModelProvider === 'custom-api' && (
-                          <div>
-                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              HTTPS Base URL (optional if set on server)
-                            </label>
-                            <input
-                              type="url"
-                              data-testid="custom-model-endpoint-input"
-                              value={newModelEndpointUrl}
-                              onChange={(e) => setNewModelEndpointUrl(e.target.value)}
-                              placeholder="https://api.openai.com/v1"
-                              className="w-full h-8 px-2.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
-                            />
-                          </div>
-                        )}
-
-                        {newModelCapability === 'general' && (
-                          <div>
-                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
-                              Custom System Prompt (optional)
-                            </label>
-                            <input
-                              type="text"
-                              data-testid="custom-model-system-input"
-                              value={newModelSystemPrompt}
-                              onChange={(e) => setNewModelSystemPrompt(e.target.value)}
-                              placeholder="e.g. Respond with concise sales bullet points"
-                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
-                            />
-                          </div>
-                        )}
-
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {newModelProvider === 'custom-api'
-                            ? 'Uses your browser-RAM BYOK key (or optional server CUSTOM_AI_API_KEY).'
-                            : 'Uses your Gemini BYOK API key entered in this session (stored in browser RAM only).'}
-                        </p>
-
-                        {modelFormError && (
-                          <div className="p-2 bg-red-50 dark:bg-rose-950/60 border border-red-200 dark:border-rose-800 rounded-md text-xs text-red-700 dark:text-rose-200">
-                            {modelFormError}
-                          </div>
-                        )}
-
-                        <div className="flex justify-end gap-2">
-                          <button
-                            type="submit"
-                            data-testid="save-custom-model-button"
-                            className="px-3 py-1.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-md cursor-pointer studio-press"
-                          >
-                            Save &amp; Select Model
-                          </button>
-                        </div>
-                      </form>
-                    )}
-                  </div>
-
-                  {isDemoMode ? (
-                    <div
-                      data-testid="ai-copilot-demo-notice"
-                      className="p-3 bg-blue-50/80 dark:bg-[#172554] border border-blue-200 dark:border-[#1E293B] rounded-lg text-xs text-blue-900 dark:text-[#93C5FD] flex flex-wrap items-center justify-between gap-2"
-                    >
-                      <span>
-                        <strong className="text-blue-950 dark:text-[#F8FAFC]">Sample AI Demo Mode:</strong> Try starter prompts or paste sample notes to preview AI outputs in memory.
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onRequireAuth?.('BYOK AI Copilot API Keys')}
-                        className="font-semibold underline text-[#1D4ED8] dark:text-[#93C5FD] hover:text-blue-900 dark:hover:text-[#F8FAFC] cursor-pointer shrink-0"
-                      >
-                        Sign up to use your own API key
-                      </button>
-                    </div>
-                  ) : aiDisabledByOptIn ? (
-                    <div
-                      data-testid="ai-copilot-disabled-notice"
-                      className="p-3 bg-amber-50 dark:bg-[#451A03]/60 border border-amber-200 dark:border-[#FCD34D]/30 rounded-lg text-xs text-amber-950 dark:text-[#FCD34D] flex flex-wrap items-center justify-between gap-2"
-                    >
-                      <span>
-                        <strong className="text-amber-950 dark:text-[#FCD34D]">AI Features Disabled:</strong> Opt in to BYOK AI &amp; CRM data sharing in Settings before sending prompts or CRM context to an AI provider.
-                      </span>
-                      {onOpenAiSettings && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            onOpenAiSettings();
-                          }}
-                          className="font-semibold underline text-amber-900 dark:text-[#FCD34D] hover:text-amber-950 dark:hover:text-white cursor-pointer shrink-0"
-                        >
-                          Enable in Settings
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    effectiveAiLocked && (
-                      <div data-testid="ai-copilot-byok-lock">
-                        <ByokSessionKeyPanel
-                          compact
-                          providerLabel={
-                            activeModel.provider === 'custom-api' ? 'Custom AI' : 'Gemini'
-                          }
-                        />
-                      </div>
-                    )
+                      Sign in for live Veylo AI
+                    </button>
                   )}
+                </div>
+              )}
 
-                  {/* Chat Thread */}
-                  <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl bg-slate-50/50 dark:bg-[#090D16] min-h-[200px] p-3.5 space-y-3">
+              {aiDisabledByOptIn && (
+                <div className="p-3 rounded-[8px] bg-amber-50 dark:bg-[#451A03]/50 border border-amber-200 dark:border-[#FCD34D]/30 text-xs text-amber-950 dark:text-[#FCD34D] flex flex-wrap items-center justify-between gap-2">
+                  <span>Veylo AI is switched off in your workspace preferences.</span>
+                  {onOpenAiSettings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenAiSettings();
+                      }}
+                      className="font-semibold underline cursor-pointer"
+                    >
+                      Manage in Settings
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {aiUnavailable && (
+                <div className="p-3 rounded-[8px] bg-rose-50 dark:bg-[#4C0519]/40 border border-[#E11D48]/30 dark:border-[#FB7185]/30 text-xs text-[#E11D48] dark:text-[#FB7185]">
+                  {aiStatus?.globalPaused
+                    ? 'Veylo AI is temporarily paused for maintenance. No credit will be deducted.'
+                    : !aiStatus?.memberAiAccessEnabled
+                      ? 'Veylo AI access is disabled for your account. Contact your Company Admin.'
+                      : 'Veylo AI is currently disabled for this workspace.'}
+                </div>
+              )}
+
+              {statusError && !isDemoMode && (
+                <div className="p-2.5 rounded-[6px] border border-amber-200 dark:border-[#FCD34D]/30 bg-amber-50 dark:bg-[#451A03]/40 text-[11px] text-amber-900 dark:text-[#FCD34D]">
+                  {statusError}
+                </div>
+              )}
+
+              {/* Live 6-stage progress timeline */}
+              {activeProgress && (
+                <AiProgressPanel
+                  status={activeProgress}
+                  taskLabel={activeJobLabel}
+                  onCancel={() => void handleCancelActiveJob()}
+                  cancelling={cancelling}
+                />
+              )}
+
+              {error && (
+                <div
+                  data-testid="veylo-ai-error"
+                  className="p-3 rounded-[8px] border border-[#E11D48]/30 dark:border-[#FB7185]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185] flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>{error}</span>
+                  {needsTopUp && (
+                    <button
+                      type="button"
+                      onClick={() => setShowTopUp(true)}
+                      className="px-2.5 py-1 rounded-[6px] bg-[#2563EB] text-white font-medium cursor-pointer"
+                    >
+                      {resolvedIsAdmin ? 'Buy AI Requests' : 'View Balance Info'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* CHAT TAB */}
+              {captureMode === 'chat' && (
+                <div className="space-y-3" data-testid="ai-chat-panel">
+                  <div className="border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] bg-[#F8FAFC] dark:bg-[#090D16] min-h-[220px] max-h-[340px] overflow-y-auto p-3.5 space-y-3">
                     {chatMessages.length === 0 ? (
-                      <div className="min-h-[172px] flex flex-col justify-center items-center text-center px-4 space-y-3">
-                        <p className="text-xs text-slate-600 dark:text-[#94A3B8]">
-                          Ask <strong className="text-slate-900 dark:text-[#F8FAFC]">{activeModel.label}</strong> about
-                          your pipeline, outreach drafts, or objection handling.
+                      <div className="min-h-[190px] flex flex-col justify-center items-center text-center px-3 space-y-3">
+                        <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                          Ask <strong className="text-slate-900 dark:text-[#F8FAFC]">{VEYLO_AI_BRAND_NAME}</strong> about your pipeline, follow-ups, or deal strategy. Each request uses 1 AI credit.
                         </p>
                         <div className="flex flex-wrap justify-center gap-1.5">
                           {STARTER_PROMPTS.map((prompt) => (
                             <button
                               key={prompt}
                               type="button"
-                              disabled={effectiveAiLocked}
+                              disabled={busy || aiDisabledByOptIn || aiUnavailable}
                               onClick={() => void handleSendChat(prompt)}
-                              className="px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-[#F8FAFC] bg-slate-100 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-200 dark:hover:bg-[#1E293B] disabled:opacity-50 rounded-md cursor-pointer studio-press"
+                              className="px-2.5 py-1.5 text-[11px] font-medium rounded-[6px] bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] text-slate-700 dark:text-[#F8FAFC] hover:border-[#2563EB]/40 cursor-pointer disabled:opacity-50"
                             >
                               {prompt}
                             </button>
@@ -1120,121 +846,105 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                           className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
                         >
                           <div
-                            className={`max-w-[85%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
+                            className={`max-w-[85%] px-3 py-2 rounded-[8px] text-xs leading-relaxed whitespace-pre-wrap ${
                               msg.role === 'user'
                                 ? 'bg-[#2563EB] dark:bg-[#3B82F6] text-white'
-                                : 'bg-slate-100 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] text-slate-900 dark:text-[#F8FAFC]'
+                                : 'bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] text-slate-900 dark:text-[#F8FAFC]'
                             }`}
                           >
-                            {msg.modelLabel && (
-                              <span className="block text-[10px] font-mono text-slate-400 dark:text-[#94A3B8] mb-1">
-                                {msg.modelLabel}
-                              </span>
-                            )}
                             {msg.content}
                           </div>
                         </div>
                       ))
                     )}
-                    {chatLoading && (
-                      <div className="flex justify-start">
-                        <div className="px-3.5 py-2 bg-slate-100 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl text-xs text-slate-600 dark:text-[#94A3B8]">
-                          Generating reply with {activeModel.modelId}...
-                        </div>
-                      </div>
-                    )}
                     <div ref={chatEndRef} />
                   </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleSendChat();
+                    }}
+                    className="flex items-end gap-2"
+                  >
+                    <textarea
+                      rows={2}
+                      data-testid="ai-chat-input"
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSendChat();
+                        }
+                      }}
+                      placeholder="Ask Veylo AI anything about your sales workflow…"
+                      className="flex-1 px-3 py-2 text-xs studio-input rounded-[6px] resize-none"
+                    />
+                    <button
+                      type="submit"
+                      data-testid="ai-chat-send-btn"
+                      disabled={busy || !chatInput.trim() || aiDisabledByOptIn || aiUnavailable}
+                      className="h-10 px-3.5 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Send</span>
+                    </button>
+                  </form>
                 </div>
               )}
 
+              {/* TEXT NOTE TAB */}
               {captureMode === 'text' && (
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      Paste raw call notes, an email thread, or LinkedIn bio
-                    </label>
-                    <div className="flex items-center gap-2">
-                      {SAMPLE_NOTES.map((sample) => (
-                        <button
-                          key={sample.label}
-                          type="button"
-                          onClick={() => setRawText(sample.text)}
-                          className="px-2.5 py-1 text-xs font-medium text-[#1D4ED8] dark:text-blue-300 bg-blue-50 dark:bg-slate-800 border border-blue-200/80 dark:border-blue-700/70 hover:bg-blue-100 dark:hover:bg-slate-700 rounded-md whitespace-nowrap shrink-0 cursor-pointer studio-press"
-                        >
-                          Load: {sample.label}
-                        </button>
-                      ))}
-                    </div>
+                <div className="space-y-3" data-testid="ai-text-panel">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {SAMPLE_NOTES.map((sample) => (
+                      <button
+                        key={sample.label}
+                        type="button"
+                        onClick={() => setRawText(sample.text)}
+                        className="px-2.5 py-1 text-[11px] font-medium rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-slate-700 dark:text-[#F8FAFC] hover:border-[#2563EB]/40 cursor-pointer"
+                      >
+                        Load: {sample.label}
+                      </button>
+                    ))}
                   </div>
                   <textarea
                     rows={6}
+                    data-testid="ai-note-textarea"
                     value={rawText}
                     onChange={(e) => setRawText(e.target.value)}
-                    placeholder="Paste unstructured notes here — AI will automatically structure the Company, Contact, Deal, and Next Task..."
-                    className="w-full p-3 text-sm studio-input"
+                    placeholder="Paste raw call notes, emails, or meeting summaries. Veylo AI will draft a Contact, Company, Deal, and follow-up Task for your review before saving."
+                    className="w-full p-3 text-xs studio-input rounded-[6px] resize-y"
                   />
                 </div>
               )}
 
+              {/* VOICE TAB */}
               {captureMode === 'voice' && (
-                <div className="space-y-4">
-                  <div className="p-4 studio-card-subtle space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                          Record a quick recap after a call
-                        </p>
-                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                          Speak contact details, deal value, and next step naturally — {activeSpeechModel.label} transcribes &amp; structures everything.
-                        </p>
-                      </div>
-                      <span className="font-mono tabular-nums text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {formatTimer(recordSeconds)}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label htmlFor="voice-stt-select" className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                        Speech-to-Text Model:
-                      </label>
-                      <select
-                        id="voice-stt-select"
-                        data-testid="ai-speech-model-select"
-                        value={activeSpeechModel.id}
-                        onChange={(e) => handleSelectSpeechModel(e.target.value)}
-                        className="h-7 px-2 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
-                      >
-                        {allSpeechModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label} ({m.modelId})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2.5">
+                <div className="space-y-3" data-testid="ai-voice-panel">
+                  <div className="p-4 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F8FAFC] dark:bg-[#090D16] flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
                       {!recording ? (
                         <button
                           type="button"
-                          onClick={handleStartRecording}
-                          className="h-9 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                          onClick={() => void handleStartRecording()}
+                          className="px-3.5 py-2 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           <Mic className="w-3.5 h-3.5" />
-                          <span>{audioBlob ? 'Record Again' : 'Start Recording'}</span>
+                          <span>Record Memo</span>
                         </button>
                       ) : (
                         <button
                           type="button"
                           onClick={handleStopRecording}
-                          className="h-9 px-3.5 text-xs font-medium text-white bg-[#DC2626] hover:bg-red-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                          className="px-3.5 py-2 rounded-[6px] bg-[#E11D48] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                         >
                           <Square className="w-3.5 h-3.5" />
-                          <span>Stop Recording</span>
+                          <span>Stop ({formatTimer(recordSeconds)})</span>
                         </button>
                       )}
-
-                      <label className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press">
+                      <label className="px-3 py-2 rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-xs font-medium text-slate-700 dark:text-[#F8FAFC] inline-flex items-center gap-1.5 cursor-pointer">
                         <Upload className="w-3.5 h-3.5" />
                         <span>Upload Audio</span>
                         <input
@@ -1245,46 +955,26 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                         />
                       </label>
                     </div>
-
-                    {audioUrl && (
-                      <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5">
-                        <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-                          <span>Ready: {audioLabel}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (audioUrl) URL.revokeObjectURL(audioUrl);
-                              setAudioBlob(null);
-                              setAudioUrl(null);
-                              setAudioLabel('');
-                            }}
-                            className="text-[#DC2626] dark:text-rose-400 hover:underline cursor-pointer"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                        <audio controls src={audioUrl} className="w-full h-9" />
-                      </div>
+                    {audioLabel && (
+                      <span className="text-[11px] font-mono text-[#475569] dark:text-[#94A3B8] truncate max-w-[200px]">
+                        {audioLabel}
+                      </span>
                     )}
                   </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
-                      Optional extra context (e.g. spelling of a name or email)
-                    </label>
-                    <input
-                      type="text"
-                      value={rawText}
-                      onChange={(e) => setRawText(e.target.value)}
-                      placeholder="e.g. Company is Harbor Roasters, follow up next Tuesday"
-                      className="w-full h-9 px-3 text-xs studio-input"
-                    />
-                  </div>
+                  {audioUrl && <audio controls src={audioUrl} className="w-full" />}
+                  <textarea
+                    rows={3}
+                    value={rawText}
+                    onChange={(e) => setRawText(e.target.value)}
+                    placeholder="Optional extra context to include with your recording…"
+                    className="w-full p-2.5 text-xs studio-input rounded-[6px]"
+                  />
                 </div>
               )}
 
+              {/* PHOTO TAB */}
               {captureMode === 'photo' && (
-                <div className="space-y-4">
+                <div className="space-y-3" data-testid="ai-photo-panel">
                   <div
                     onDragOver={(e) => {
                       e.preventDefault();
@@ -1296,414 +986,216 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       setDragOver(false);
                       handleImageSelected(e.dataTransfer.files?.[0]);
                     }}
-                    className={`p-5 border border-dashed rounded-xl text-center space-y-2 transition-colors ${
+                    className={`p-5 rounded-[8px] border border-dashed text-center space-y-2 ${
                       dragOver
-                        ? 'border-[#2563EB] bg-blue-50/50 dark:bg-blue-950/40'
-                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60'
+                        ? 'border-[#2563EB] bg-blue-50/50 dark:bg-[#172554]/50'
+                        : 'border-[#E2E8F0] dark:border-[#1E293B] bg-[#F8FAFC] dark:bg-[#090D16]'
                     }`}
                   >
-                    {imageUrl && imageFile ? (
-                      <div className="space-y-3">
-                        <img
-                          src={imageUrl}
-                          alt="Uploaded card or screenshot preview"
-                          className="max-h-48 mx-auto rounded-lg border border-slate-200 dark:border-slate-700 object-contain bg-white dark:bg-slate-900"
-                        />
-                        <div className="flex items-center justify-center gap-3 text-xs text-slate-600 dark:text-slate-400">
-                          <span className="truncate max-w-xs">{imageFile.name}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (imageUrl) URL.revokeObjectURL(imageUrl);
-                              setImageFile(null);
-                              setImageUrl(null);
-                            }}
-                            className="text-[#DC2626] dark:text-rose-400 hover:underline cursor-pointer"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                      </div>
+                    {imageUrl ? (
+                      <img
+                        src={imageUrl}
+                        alt="Uploaded business card or note"
+                        className="max-h-48 mx-auto rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B]"
+                      />
                     ) : (
-                      <>
-                        <Camera className="w-6 h-6 text-slate-400 dark:text-slate-400 mx-auto" />
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                          Drop a business card photo, handwritten note, or chat screenshot
-                        </p>
-                        <p className="text-xs text-slate-600 dark:text-slate-400">
-                          You can also paste any screenshot directly here with Ctrl+V / Cmd+V.
-                        </p>
-                        <div className="pt-1">
-                          <label className="h-9 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press">
-                            <Upload className="w-3.5 h-3.5" />
-                            <span>Choose Image</span>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => handleImageSelected(e.target.files?.[0])}
-                            />
-                          </label>
-                        </div>
-                      </>
+                      <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                        Drop a business card photo or screenshot, paste from clipboard, or select a file.
+                      </p>
                     )}
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
-                      Optional note about this photo
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-xs font-medium cursor-pointer">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{imageFile ? 'Replace Image' : 'Choose Image'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => handleImageSelected(e.target.files?.[0])}
+                      />
                     </label>
-                    <input
-                      type="text"
-                      value={rawText}
-                      onChange={(e) => setRawText(e.target.value)}
-                      placeholder="e.g. Met at Austin trade show, wants $6k onboarding package"
-                      className="w-full h-9 px-3 text-xs studio-input"
-                    />
                   </div>
+                  <textarea
+                    rows={2}
+                    value={rawText}
+                    onChange={(e) => setRawText(e.target.value)}
+                    placeholder="Optional notes to combine with the image…"
+                    className="w-full p-2.5 text-xs studio-input rounded-[6px]"
+                  />
                 </div>
               )}
 
               {captureMode !== 'chat' && (
-                <>
-                  {isDemoMode ? (
-                    <div className="p-3 bg-blue-50/80 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/80 rounded-lg text-xs text-blue-900 dark:text-blue-200 flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        <strong>Sample AI Demo Mode:</strong> Load a sample note above and preview AI CRM extraction in memory.
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onRequireAuth?.('BYOK AI Copilot API Keys')}
-                        className="font-semibold underline text-[#1D4ED8] dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-100 cursor-pointer shrink-0"
-                      >
-                        Sign up to use your own API key
-                      </button>
-                    </div>
-                  ) : (
-                    effectiveAiLocked && (
-                      <ByokSessionKeyPanel
-                        compact
-                        providerLabel={
-                          activeModel.provider === 'custom-api' ? 'Custom AI' : 'Gemini'
-                        }
-                      />
-                    )
-                  )}
-
-                  {error && (
-                    <div className="p-3 bg-red-50 dark:bg-rose-950/60 border border-red-200 dark:border-rose-800 rounded-lg text-xs text-red-700 dark:text-rose-200">
-                      {error}
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
-
-            {/* Sticky Copilot Footer */}
-            {captureMode === 'chat' ? (
-              <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0F1623] space-y-2.5">
-                {error && (
-                  <div
-                    data-testid="ai-chat-error"
-                    className="p-2.5 bg-red-50 dark:bg-[#4C0519]/60 border border-red-200 dark:border-[#FB7185]/40 rounded-lg text-xs text-red-700 dark:text-[#FB7185]"
-                  >
-                    {error}
-                  </div>
-                )}
-                <div className="flex items-end gap-2">
-                  <textarea
-                    rows={2}
-                    data-testid="ai-chat-input"
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleSendChat();
-                      }
-                    }}
-                    placeholder={`Message ${activeModel.label}...`}
-                    className="flex-1 p-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-[#F8FAFC] placeholder:text-slate-400 dark:placeholder:text-[#94A3B8] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6] resize-none"
-                  />
-                  <button
-                    type="button"
-                    data-testid="ai-chat-send-button"
-                    disabled={effectiveAiLocked || chatLoading || !chatInput.trim()}
-                    onClick={() => void handleSendChat()}
-                    className="h-10 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
-                  >
-                    {effectiveAiLocked ? <Lock className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
-                    <span>{effectiveAiLocked ? 'BYOK Locked' : 'Send'}</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0F1623] flex flex-wrap items-center justify-between gap-3">
-                <span className="text-[11px] text-slate-600 dark:text-[#94A3B8] truncate">
-                  Extraction model: <strong className="text-slate-900 dark:text-[#F8FAFC]">{activeModel.label}</strong> ({activeModel.modelId})
-                </span>
-                <div className="flex justify-end gap-2.5 ml-auto">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={effectiveAiLocked || extracting || !canExtract}
-                    onClick={handleExtract}
-                    className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
-                  >
-                    {effectiveAiLocked ? <Lock className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
-                    <span>
-                      {effectiveAiLocked
-                        ? 'AI Locked (BYOK Required)'
-                        : extracting
-                          ? 'Extracting CRM Records...'
-                          : 'Extract CRM Records'}
-                    </span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </>
-        ) : (
-          <form onSubmit={handleCreateRecords} className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
-              <div className="p-3 bg-blue-50/80 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/80 rounded-lg text-xs text-blue-900 dark:text-blue-200">
-                <span className="font-semibold block mb-0.5">AI Summary</span>
-                {extracted.summary}
-              </div>
-
-              {error && (
-                <div className="p-3 bg-red-50 dark:bg-rose-950/60 border border-red-200 dark:border-rose-800 rounded-lg text-xs text-red-700 dark:text-rose-200">
-                  {error}
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="p-3 studio-card space-y-2">
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">Contact</span>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      required
-                      value={extracted.contact.firstName}
-                      onChange={(e) =>
-                        setExtracted({
-                          ...extracted,
-                          contact: { ...extracted.contact, firstName: e.target.value },
-                        })
-                      }
-                      className="h-8 px-2 text-xs studio-input"
-                      placeholder="First Name"
-                    />
-                    <input
-                      type="text"
-                      required
-                      value={extracted.contact.lastName}
-                      onChange={(e) =>
-                        setExtracted({
-                          ...extracted,
-                          contact: { ...extracted.contact, lastName: e.target.value },
-                        })
-                      }
-                      className="h-8 px-2 text-xs studio-input"
-                      placeholder="Last Name"
-                    />
-                  </div>
-                  <input
-                    type="email"
-                    required
-                    value={extracted.contact.email}
-                    onChange={(e) =>
-                      setExtracted({
-                        ...extracted,
-                        contact: { ...extracted.contact, email: e.target.value },
-                      })
-                    }
-                    className="w-full h-8 px-2 text-xs studio-input"
-                    placeholder="Email"
-                  />
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={extracted.contact.phone}
-                      onChange={(e) =>
-                        setExtracted({
-                          ...extracted,
-                          contact: { ...extracted.contact, phone: e.target.value },
-                        })
-                      }
-                      className="h-8 px-2 text-xs studio-input"
-                      placeholder="Phone"
-                    />
-                    <input
-                      type="text"
-                      value={extracted.contact.jobTitle}
-                      onChange={(e) =>
-                        setExtracted({
-                          ...extracted,
-                          contact: { ...extracted.contact, jobTitle: e.target.value },
-                        })
-                      }
-                      className="h-8 px-2 text-xs studio-input"
-                      placeholder="Job Title"
-                    />
-                  </div>
-                </div>
-
-                <div className="p-3 studio-card space-y-2">
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">Company</span>
-                  <input
-                    type="text"
-                    value={extracted.company.name}
-                    onChange={(e) =>
-                      setExtracted({
-                        ...extracted,
-                        company: { ...extracted.company, name: e.target.value },
-                      })
-                    }
-                    className="w-full h-8 px-2 text-xs studio-input"
-                    placeholder="Company Name"
-                  />
-                  <input
-                    type="text"
-                    value={extracted.company.domain}
-                    onChange={(e) =>
-                      setExtracted({
-                        ...extracted,
-                        company: { ...extracted.company, domain: e.target.value },
-                      })
-                    }
-                    className="w-full h-8 px-2 text-xs studio-input"
-                    placeholder="Domain"
-                  />
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={extracted.company.industry}
-                      onChange={(e) =>
-                        setExtracted({
-                          ...extracted,
-                          company: { ...extracted.company, industry: e.target.value },
-                        })
-                      }
-                      className="h-8 px-2 text-xs studio-input"
-                      placeholder="Industry"
-                    />
-                    <input
-                      type="text"
-                      value={extracted.company.city}
-                      onChange={(e) =>
-                        setExtracted({
-                          ...extracted,
-                          company: { ...extracted.company, city: e.target.value },
-                        })
-                      }
-                      className="h-8 px-2 text-xs studio-input"
-                      placeholder="City"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="p-3 studio-card space-y-2">
-                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">
-                  Deal &amp; Follow-Up Task
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-                  <input
-                    type="text"
-                    required
-                    value={extracted.deal.title}
-                    onChange={(e) =>
-                      setExtracted({
-                        ...extracted,
-                        deal: { ...extracted.deal, title: e.target.value },
-                      })
-                    }
-                    className="sm:col-span-2 h-8 px-2 text-xs studio-input"
-                    placeholder="Deal Title"
-                  />
-                  <input
-                    type="number"
-                    min={0}
-                    value={extracted.deal.value}
-                    onChange={(e) =>
-                      setExtracted({
-                        ...extracted,
-                        deal: { ...extracted.deal, value: Number(e.target.value) || 0 },
-                      })
-                    }
-                    className="h-8 px-2 text-xs font-mono tabular-nums studio-input"
-                  />
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#1E293B]">
                   <select
+                    aria-label="Target pipeline"
                     value={selectedPipelineId}
                     onChange={(e) => setSelectedPipelineId(e.target.value)}
-                    className="h-8 px-2 text-xs studio-input"
+                    className="h-9 px-3 text-xs studio-input rounded-[6px]"
                   >
                     {pipelines.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name}
+                        Pipeline: {p.name}
                       </option>
                     ))}
                   </select>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <select
-                    value={extracted.deal.stage}
-                    onChange={(e) =>
-                      setExtracted({
-                        ...extracted,
-                        deal: { ...extracted.deal, stage: e.target.value },
-                      })
-                    }
-                    className="h-8 px-2 text-xs studio-input"
+                  <button
+                    type="button"
+                    data-testid="ai-extract-btn"
+                    disabled={!canExtract || busy || aiDisabledByOptIn || aiUnavailable}
+                    onClick={() => void handleExtract()}
+                    className="h-9 px-4 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
-                    {stageOptions.map((s) => (
-                      <option key={s.id} value={s.stage}>
-                        Stage: {s.stage}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    value={extracted.task.subject}
-                    onChange={(e) =>
-                      setExtracted({
-                        ...extracted,
-                        task: { ...extracted.task, subject: e.target.value },
-                      })
-                    }
-                    className="h-8 px-2 text-xs studio-input"
-                    placeholder="Follow-up task subject"
-                  />
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>{extracting ? 'Processing…' : 'Extract for Review (1 credit)'}</span>
+                  </button>
                 </div>
+              )}
+            </div>
+          </>
+        ) : (
+          /* EXPLICIT REVIEW & EDIT BEFORE SAVING TO BYOS */
+          <form
+            onSubmit={handleCreateRecords}
+            data-testid="ai-extract-review"
+            className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4"
+          >
+            <div className="p-3 rounded-[8px] bg-[#F1F5F9] dark:bg-[#161F30] border border-[#E2E8F0] dark:border-[#1E293B] text-xs text-slate-700 dark:text-[#F8FAFC]">
+              <strong>Review before saving:</strong> {extracted.summary}
+            </div>
+
+            {error && (
+              <div className="p-2.5 rounded-[6px] border border-[#E11D48]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185]">
+                {error}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="p-3 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] space-y-2">
+                <p className="font-semibold text-slate-900 dark:text-[#F8FAFC]">Contact</p>
+                <input
+                  value={`${extracted.contact.firstName} ${extracted.contact.lastName}`.trim()}
+                  onChange={(e) => {
+                    const parts = e.target.value.split(/\s+/);
+                    setExtracted({
+                      ...extracted,
+                      contact: {
+                        ...extracted.contact,
+                        firstName: parts[0] || '',
+                        lastName: parts.slice(1).join(' '),
+                      },
+                    });
+                  }}
+                  placeholder="Full name"
+                  className="w-full h-8 px-2.5 studio-input rounded-[6px]"
+                />
+                <input
+                  value={extracted.contact.email}
+                  onChange={(e) =>
+                    setExtracted({
+                      ...extracted,
+                      contact: { ...extracted.contact, email: e.target.value },
+                    })
+                  }
+                  placeholder="Email"
+                  className="w-full h-8 px-2.5 studio-input rounded-[6px]"
+                />
+                <input
+                  value={extracted.contact.phone}
+                  onChange={(e) =>
+                    setExtracted({
+                      ...extracted,
+                      contact: { ...extracted.contact, phone: e.target.value },
+                    })
+                  }
+                  placeholder="Phone"
+                  className="w-full h-8 px-2.5 studio-input rounded-[6px]"
+                />
+              </div>
+
+              <div className="p-3 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] space-y-2">
+                <p className="font-semibold text-slate-900 dark:text-[#F8FAFC]">Company &amp; Deal</p>
+                <input
+                  value={extracted.company.name}
+                  onChange={(e) =>
+                    setExtracted({
+                      ...extracted,
+                      company: { ...extracted.company, name: e.target.value },
+                    })
+                  }
+                  placeholder="Company name"
+                  className="w-full h-8 px-2.5 studio-input rounded-[6px]"
+                />
+                <input
+                  value={extracted.deal.title}
+                  onChange={(e) =>
+                    setExtracted({
+                      ...extracted,
+                      deal: { ...extracted.deal, title: e.target.value },
+                    })
+                  }
+                  placeholder="Deal title"
+                  className="w-full h-8 px-2.5 studio-input rounded-[6px]"
+                />
+                <input
+                  type="number"
+                  value={extracted.deal.value}
+                  onChange={(e) =>
+                    setExtracted({
+                      ...extracted,
+                      deal: { ...extracted.deal, value: Number(e.target.value) || 0 },
+                    })
+                  }
+                  placeholder="Deal value"
+                  className="w-full h-8 px-2.5 font-mono tabular-nums studio-input rounded-[6px]"
+                />
               </div>
             </div>
 
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0F1623] flex items-center justify-between gap-3">
+            <div className="p-3 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] space-y-2 text-xs">
+              <p className="font-semibold text-slate-900 dark:text-[#F8FAFC]">Follow-up Task</p>
+              <input
+                value={extracted.task.subject}
+                onChange={(e) =>
+                  setExtracted({
+                    ...extracted,
+                    task: { ...extracted.task, subject: e.target.value },
+                  })
+                }
+                placeholder="Task subject"
+                className="w-full h-8 px-2.5 studio-input rounded-[6px]"
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-[#E2E8F0] dark:border-[#1E293B]">
               <button
                 type="button"
                 onClick={() => setExtracted(null)}
-                className="h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                className="px-3 py-2 text-xs font-medium text-[#475569] dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] cursor-pointer"
               >
-                Back to Capture
+                Back to edit
               </button>
               <button
                 type="submit"
                 disabled={importing}
-                className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                data-testid="ai-confirm-save-btn"
+                className="px-4 py-2 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium cursor-pointer disabled:opacity-50"
               >
-                {importing ? 'Saving All Records...' : 'Create Linked Records in 1 Click'}
+                {importing ? 'Saving to workspace…' : 'Confirm & Save to CRM'}
               </button>
             </div>
           </form>
         )}
       </div>
+
+      {showTopUp && (
+        <AiTopUpModal
+          isAdmin={resolvedIsAdmin}
+          currentUid={currentUid}
+          members={workspaceMembers}
+          packs={aiStatus?.packs}
+          onClose={() => setShowTopUp(false)}
+        />
+      )}
     </div>
   );
 };

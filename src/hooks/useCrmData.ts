@@ -60,7 +60,6 @@ import {
   syncRemoteByosFiles,
   uploadCrmAttachment,
 } from '../lib/byosFiles';
-import { clearByokApiKey } from '../lib/byokKeyMemory';
 import { disconnectOutlookEmail, setSmtpRuntimeConfig } from '../lib/emailProviders';
 import { canOperateMasterConsole, isMasterAdminSession } from '../lib/adminConfig';
 import {
@@ -1838,7 +1837,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setAuthUser(firebaseUser);
       setAuthReady(true);
       if (!firebaseUser) {
-        clearByokApiKey();
         bootstrappedUidRef.current = null;
       }
       if ((!isDemoMode || hasPendingOAuthRedirect()) && firebaseUser && firebaseUser.emailVerified) {
@@ -3864,7 +3862,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     void clearPreviewBlobCache();
     setAttachmentOrphans([]);
     setServerBrokerStatus({ connected: null, provider: null });
-    clearByokApiKey();
     await fetch('/api/master/session', { method: 'DELETE' }).catch(() => undefined);
     const currentUid = isFirebaseConfigured && auth ? auth.currentUser?.uid : undefined;
     if (currentUid) {
@@ -4079,7 +4076,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (patch.aiEnabled !== undefined) {
         updatePayload.aiEnabled = Boolean(patch.aiEnabled);
         if (!patch.aiEnabled) {
-          clearByokApiKey();
         }
       }
 
@@ -8333,7 +8329,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       disconnectOutlookEmail();
       setSmtpRuntimeConfig(null);
       clearAllLocalFolderHandles();
-      clearByokApiKey();
 
       if (!user) {
         try {

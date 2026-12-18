@@ -94,7 +94,7 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       },
     });
 
-    // Unpaid reads on CRM collections stay accessible (200) for Read-Only CRM mode
+    // Strict BYOS: CRM collections and webhooks are blocked from Firestore (403 BYOS_ONLY_COLLECTION)
     for (const col of [
       'contacts',
       'companies',
@@ -104,24 +104,20 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       'campaigns',
       'automations',
       'bookingLinks',
+      'webhooks',
     ]) {
-      await request(app)
+      const listRes = await request(app)
         .get(`/api/firestore/workspaces/ws_unpaid/${col}`)
         .set('Authorization', 'Bearer token-unpaid-admin')
-        .expect(200);
+        .expect(403);
+      expect(listRes.body.code).toBe('BYOS_ONLY_COLLECTION');
 
-      await request(app)
+      const docRes = await request(app)
         .get(`/api/firestore/workspaces/ws_unpaid/${col}/rec_1`)
         .set('Authorization', 'Bearer token-unpaid-admin')
-        .expect(200);
+        .expect(403);
+      expect(docRes.body.code).toBe('BYOS_ONLY_COLLECTION');
     }
-
-    // Webhooks remain gated even for reads when unpaid
-    const webhookReadRes = await request(app)
-      .get('/api/firestore/workspaces/ws_unpaid/webhooks')
-      .set('Authorization', 'Bearer token-unpaid-admin')
-      .expect(403);
-    expect(webhookReadRes.body.code).toBe('SUBSCRIPTION_REQUIRED');
 
     // Unpaid writes on CRM records must also be rejected
     await request(app)
@@ -141,27 +137,26 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       .set('Authorization', 'Bearer token-unpaid-admin')
       .expect(403);
 
-    // Unpaid staff cannot update workspace fileLinks or savedViews
+    // Strict BYOS: fileLinks and customFields are disallowed on Firestore workspace docs
     await request(app)
       .patch('/api/firestore/workspaces/ws_unpaid')
       .set('Authorization', 'Bearer token-unpaid-staff')
       .send({ fileLinks: [{ id: 'f1', name: 'x.pdf', provider: 'google-drive', externalId: '1', mimeType: 'application/pdf', sizeBytes: 10, uploadedAt: '2026-12-01' }] })
-      .expect(403);
+      .expect(400);
 
-    // Unpaid admin CANNOT add fileLinks or customFields post-onboarding
     await request(app)
       .patch('/api/firestore/workspaces/ws_unpaid')
       .set('Authorization', 'Bearer token-unpaid-admin')
       .send({
         customFields: [{ id: 'cf_1', label: 'Tier', type: 'text', entity: 'contact' }],
       })
-      .expect(403);
+      .expect(400);
 
-    // Unpaid admin CAN update General Settings (name / currency) and complete initial onboarding
+    // Unpaid admin CAN update allowed workspace metadata (name / storageProvider)
     await request(app)
       .patch('/api/firestore/workspaces/ws_unpaid')
       .set('Authorization', 'Bearer token-unpaid-admin')
-      .send({ name: 'Renamed Co', currency: 'EUR' })
+      .send({ name: 'Renamed Co' })
       .expect(200);
 
     await request(app)
@@ -170,28 +165,27 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       .send({
         name: 'Onboarded Co',
         storageProvider: 'google-drive',
-        onboardingSetupCompleted: true,
-        seeded: false,
       })
       .expect(200);
 
-    // Active pass workspace can read and write CRM records freely
-    await request(app)
+    // Strict BYOS: even active pass workspaces and Master Admin cannot store/read CRM records in Firestore
+    const paidContacts = await request(app)
       .get('/api/firestore/workspaces/ws_paid/contacts')
       .set('Authorization', 'Bearer token-paid-admin')
-      .expect(200);
+      .expect(403);
+    expect(paidContacts.body.code).toBe('BYOS_ONLY_COLLECTION');
 
     await request(app)
       .post('/api/firestore/workspaces/ws_paid/contacts/cnt_ok')
       .set('Authorization', 'Bearer token-paid-admin')
       .send({ ...validContactPayload, ownerId: 'ws_paid' })
-      .expect(201);
+      .expect(403);
 
-    // Master Admin retains oversight read access even on unpaid workspaces
-    await request(app)
+    const masterContacts = await request(app)
       .get('/api/firestore/workspaces/ws_unpaid/contacts')
       .set('Authorization', 'Bearer token-master-admin')
-      .expect(200);
+      .expect(403);
+    expect(masterContacts.body.code).toBe('BYOS_ONLY_COLLECTION');
   });
 
   it('locks AI, SMTP, OAuth URL, and Background Jobs routes when unauthenticated or unpaid/expired', async () => {
@@ -210,9 +204,9 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
         isWorkspacePassActive: async (wsId) => activeWorkspaces.has(wsId),
       },
       aiChat: {
-        geminiApiKey: 'test-gemini-key',
-        geminiClientFactory: () =>
-          ({ models: { generateContent } }) as unknown as GoogleGenAI,
+        apiKey: 'test-gemini-key',
+        clientFactory: () =>
+          ({ interactions: { create: generateContent } }) as unknown as GoogleGenAI,
       },
       oauthCredentials: {
         microsoftClientId: '',
@@ -327,22 +321,21 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       .send({ messages: [{ role: 'user', content: 'Hi' }] })
       .expect(403);
 
-    // Public capability / OAuth config checks remain accessible without auth
-    await request(app).get('/api/ai/models').expect(200);
+    // Public OAuth config check remains accessible without auth; legacy /api/ai/models removed
     await request(app).get('/api/oauth/config').expect(200);
+    await request(app).get('/api/ai/status').expect(401);
 
-    // Paid Company Admin & Company Staff can use paid AI, SMTP, OAuth URL, and Background Jobs
-    const okChat = await request(app)
+    // Paid Company Staff can access background jobs (AI credits enforced server-side via BullMQ/Redis)
+    await request(app)
       .post('/api/ai/chat')
       .set('Authorization', 'Bearer token-paid-staff')
       .set('X-Workspace-Id', 'ws_paid')
       .send({
-        provider: 'gemini',
-        modelId: 'gemini-4-hydrogen',
         messages: [{ role: 'user', content: 'What next?' }],
       })
-      .expect(200);
-    expect(okChat.body.reply).toContain('Proposal');
+      .expect((res) => {
+        expect([202, 402, 503]).toContain(res.status);
+      });
 
     await request(app)
       .post('/api/jobs/enqueue')

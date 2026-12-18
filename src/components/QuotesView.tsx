@@ -18,12 +18,14 @@ import {
   X,
 } from 'lucide-react';
 import { CrmActions, computeQuoteTotal } from '../hooks/useCrmData';
-import { getActiveAiSelection } from '../lib/aiModels';
-import { getAiAuthRequestHeaders } from '../lib/authHeaders';
-import { useByokApiKey } from '../lib/byokKeyMemory';
+import {
+  AiJobError,
+  AiJobStatusResponse,
+  submitAndPollAiJob,
+} from '../lib/aiJobClient';
 import { ByosConnectionState } from '../lib/byosFiles';
 import { createEmailProvider } from '../lib/emailProviders';
-import { ByokSessionKeyPanel } from './ByokSessionKeyPanel';
+import { AiProgressPanel } from './AiProgressPanel';
 import { RecordAttachmentsPanel } from './RecordAttachmentsPanel';
 import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
 import {
@@ -135,9 +137,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   isCompanyAdmin = true,
   onNavigateSettings,
 }) => {
-  const { hasKey: hasByokKey } = useByokApiKey();
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
-  const effectiveQuoteAiLocked = isDemoMode ? false : aiDisabledByOptIn || (!hasByokKey && aiLocked);
+  const effectiveQuoteAiLocked = isDemoMode ? false : aiDisabledByOptIn;
+  const [aiProgress, setAiProgress] = useState<AiJobStatusResponse | null>(null);
   const [filterTab, setFilterTab] = useState<FilterTab>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -458,32 +460,38 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     try {
       const matchedDeal = deals.find((d) => d.id === dealId);
       const matchedCompany = companies.find((c) => c.id === companyId);
-      const headers = await getAiAuthRequestHeaders({ 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/generate-quote', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          prompt: aiPrompt.trim(),
-          currency: quoteCurrency,
-          dealTitle: matchedDeal?.title || '',
-          clientName: matchedCompany?.name || '',
-          aiModel: getActiveAiSelection({ isDemoMode }),
-        }),
+      const isInvoice = kind === 'Invoice';
+      const outcome = await submitAndPollAiJob<{
+        title?: string;
+        notes?: string;
+        taxRate?: number;
+        items?: Array<{ description?: string; quantity?: number; unitPrice?: number }>;
+      }>({
+        endpoint: isInvoice ? '/api/ai/generate-invoice' : '/api/ai/generate-quote',
+        body: isInvoice
+          ? {
+              brief: aiPrompt.trim(),
+              currency: quoteCurrency,
+              clientName: matchedCompany?.name || '',
+            }
+          : {
+              prompt: aiPrompt.trim(),
+              currency: quoteCurrency,
+              dealTitle: matchedDeal?.title || '',
+              clientName: matchedCompany?.name || '',
+            },
+        onProgress: (st) => setAiProgress(st),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAiError(data?.error || 'Unable to generate quote items.');
-        return;
-      }
-      if (data.title && !title.trim()) setTitle(String(data.title));
-      else if (data.title) setTitle(String(data.title));
+      const data = outcome.result || {};
+      setAiProgress(null);
+      if (data.title) setTitle(String(data.title));
       if (data.notes) setNotes(String(data.notes));
       if (typeof data.taxRate === 'number' && !Number.isNaN(data.taxRate)) {
         setTaxRate(String(Math.max(0, Math.min(100, data.taxRate))));
       }
       if (Array.isArray(data.items) && data.items.length > 0) {
         setItems(
-          data.items.map((item: { description?: string; quantity?: number; unitPrice?: number }) => ({
+          data.items.map((item) => ({
             id: generateRecordId('qi'),
             description: String(item.description || 'Service Item'),
             quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
@@ -494,8 +502,17 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
           }))
         );
       }
-    } catch {
-      setAiError('Network error reaching AI quote generator.');
+    } catch (err) {
+      if (err instanceof AiJobError) {
+        setAiError(err.message);
+        if (err.job) setAiProgress(err.job);
+      } else {
+        setAiError(
+          err instanceof Error
+            ? err.message
+            : `Unable to generate ${kind === 'Invoice' ? 'invoice' : 'quote'} items.`
+        );
+      }
     } finally {
       setAiGenerating(false);
     }
@@ -1060,63 +1077,70 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   {isDemoMode ? (
                     <button
                       type="button"
-                      onClick={() => onRequireAuth?.('BYOK AI Quote Builder')}
+                      onClick={() => onRequireAuth?.(`Veylo AI ${kind} Builder`)}
                       className="text-[11px] font-semibold underline text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-100 cursor-pointer"
                     >
-                      Sample AI Demo · Sign up for BYOK
+                      Preview Mode · Sign in for live Veylo AI
                     </button>
                   ) : (
-                    effectiveQuoteAiLocked && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 bg-amber-100 dark:bg-amber-950/80 border border-amber-200 dark:border-amber-800 px-2 py-0.5 rounded">
-                        <Lock className="w-3 h-3" />
-                        <span>BYOK Required</span>
-                      </span>
-                    )
+                    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-[#94A3B8]">
+                      1 AI credit per draft
+                    </span>
                   )}
                 </div>
                 {aiDisabledByOptIn ? (
-                  <div className="p-2.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                    <span>AI quote generation is off until you enable BYOK AI in Settings.</span>
+                  <div className="p-2.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-[6px] text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                    <span>Veylo AI {kind.toLowerCase()} drafting is turned off in Settings.</span>
                     {onOpenAiSettings && (
                       <button
                         type="button"
                         onClick={onOpenAiSettings}
                         className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
                       >
-                        Enable in Settings
+                        Manage in Settings
                       </button>
                     )}
                   </div>
-                ) : !isDemoMode && effectiveQuoteAiLocked ? (
-                  <ByokSessionKeyPanel compact providerLabel="Gemini / Custom AI" />
                 ) : (
-                  <>
+                  <div className="space-y-2.5">
                     <div className="flex flex-col sm:flex-row gap-2">
                       <input
                         type="text"
                         value={aiPrompt}
                         onChange={(e) => setAiPrompt(e.target.value)}
-                        placeholder="e.g. 5-page website redesign + SEO migration + 2-month retainer for $4,500"
-                        className="flex-1 h-9 px-3 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-blue-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
+                        placeholder={
+                          kind === 'Invoice'
+                            ? 'e.g. Monthly retainer invoice: 20 hrs consulting @ $150, hosting $120, Net 15 terms'
+                            : 'e.g. 5-page website redesign + SEO migration + 2-month retainer for $4,500'
+                        }
+                        className="flex-1 h-9 px-3 text-xs studio-input rounded-[6px]"
                       />
                       <button
                         type="button"
+                        data-testid="ai-build-quote-invoice-btn"
                         disabled={aiGenerating || !aiPrompt.trim()}
                         onClick={handleGenerateAiQuote}
-                        className="h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        className="h-9 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-[6px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
                         <span>
                           {aiGenerating
-                            ? 'Building...'
+                            ? 'Building…'
                             : isDemoMode
-                              ? 'Preview Sample Items'
-                              : 'Build Items'}
+                              ? `Preview ${kind} Items`
+                              : `Build ${kind} (1 credit)`}
                         </span>
                       </button>
                     </div>
-                    {aiError && <p className="text-xs text-red-700 dark:text-rose-300">{aiError}</p>}
-                  </>
+                    {aiProgress && (
+                      <AiProgressPanel
+                        status={aiProgress}
+                        taskLabel={`AI ${kind} Builder`}
+                        compact
+                      />
+                    )}
+                    {aiError && <p className="text-xs text-[#E11D48] dark:text-[#FB7185]">{aiError}</p>}
+                  </div>
                 )}
               </div>
 

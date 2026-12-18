@@ -321,6 +321,96 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "userEmail", "workspaceId", "module", "description", "hasScreenshot", "status", "unreadByAdmin", "createdAt", "updatedAt"]
+    },
+    "AiWallet": {
+      "title": "AiWallet",
+      "description": "Individual purchased Veylo AI request wallet isolated per workspace member (never stores prompts or outputs).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "purchasedRemaining": { "type": "number" },
+        "totalPurchased": { "type": "number" },
+        "totalUsed": { "type": "number" },
+        "aiAccessEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "purchasedRemaining", "totalPurchased", "totalUsed", "aiAccessEnabled", "updatedAt"]
+    },
+    "AiReservation": {
+      "title": "AiReservation",
+      "description": "Server-managed state machine record for Veylo AI request reservation, queue execution, and outcome recovery.",
+      "type": "object",
+      "properties": {
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "taskType": { "type": "string", "maxLength": 64 },
+        "sourceBucket": { "type": "string", "enum": ["starter", "purchased", "demo"] },
+        "status": {
+          "type": "string",
+          "enum": [
+            "reserved",
+            "queued",
+            "processing",
+            "retry_pending",
+            "response_received",
+            "result_persisted",
+            "completed",
+            "refunded",
+            "cancelled",
+            "outcome_unknown"
+          ]
+        },
+        "providerDispatchStarted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["jobId", "workspaceId", "uid", "taskType", "sourceBucket", "status", "createdAt", "updatedAt"]
+    },
+    "AiCreditLedgerEntry": {
+      "title": "AiCreditLedgerEntry",
+      "description": "Append-only server-written ledger for workspace AI starter grants, purchases, consumptions, refunds, admin gifts, and audited reassignments.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 64 },
+        "bucket": { "type": "string", "enum": ["starter", "purchased"] },
+        "delta": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "referenceId": { "type": "string", "maxLength": 160 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "uid", "type", "bucket", "delta", "balanceAfter", "createdAt"]
+    },
+    "DepartureBatch": {
+      "title": "DepartureBatch",
+      "description": "Non-PII control state for resumable Team Member Departure & Strict BYOS reassignment batches.",
+      "type": "object",
+      "properties": {
+        "batchId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "departingUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 40 },
+        "manifestSha256": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["batchId", "workspaceId", "departingUid", "targetUid", "status", "createdAt", "updatedAt"]
+    },
+    "PlatformSetting": {
+      "title": "PlatformSetting",
+      "description": "Server-managed platform flags such as the global Veylo AI emergency pause kill switch.",
+      "type": "object",
+      "properties": {
+        "disabled": { "type": "boolean" },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updatedAt"]
     }
   },
   "firestore": {
@@ -383,6 +473,26 @@
     "/master_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/MasterAuditLogEntry" },
       "description": "Server-written immutable Master Admin audit trail."
+    },
+    "/workspaces/{workspaceId}/ai_wallets/{memberUid}": {
+      "schema": { "$ref": "#/entities/AiWallet" },
+      "description": "Isolated per-member purchased Veylo AI request wallet."
+    },
+    "/workspaces/{workspaceId}/ai_reservations/{jobId}": {
+      "schema": { "$ref": "#/entities/AiReservation" },
+      "description": "Server-written reservation state machine record for Veylo AI jobs."
+    },
+    "/workspaces/{workspaceId}/ai_credit_ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/AiCreditLedgerEntry" },
+      "description": "Immutable server-written audit ledger of AI credit grants, usage, refunds, gifts, and reassignments."
+    },
+    "/workspaces/{workspaceId}/departure_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/DepartureBatch" },
+      "description": "Non-PII control record for resumable team member departure reassignment batches."
+    },
+    "/platform_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSetting" },
+      "description": "Server-managed platform operational toggles such as the Veylo AI kill switch."
     },
     "/feedback_reports/{reportId}": {
       "schema": { "$ref": "#/entities/FeedbackReport" },

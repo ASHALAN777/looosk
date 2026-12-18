@@ -390,6 +390,7 @@ export type NavSection =
   | 'campaigns'
   | 'scheduler'
   | 'files'
+  | 'history'
   | 'reports'
   | 'team-overview'
   | 'team-members'

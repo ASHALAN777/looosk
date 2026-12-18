@@ -50,12 +50,33 @@ export interface StagedTransferPayload {
   stagedAt: string;
 }
 
+export interface StagedAiJobInputPayload {
+  jobId: string;
+  reservationId: string;
+  workspaceId: string;
+  ownerUid: string;
+  taskType: string;
+  body: Record<string, unknown>;
+  stagedAt: string;
+}
+
+export interface StagedAiJobResultPayload {
+  jobId: string;
+  reservationId: string;
+  workspaceId: string;
+  ownerUid: string;
+  taskType: string;
+  result: Record<string, unknown>;
+  persistedAt: string;
+}
+
 export type SpoolEntryStatus = 'pending' | 'leased' | 'dlq';
 
 export interface SpoolEntryMeta {
   id: string;
-  kind: 'inbound_lead' | 'transfer_stage';
+  kind: 'inbound_lead' | 'transfer_stage' | 'ai_job_input' | 'ai_job_result';
   workspaceId: string;
+  ownerUid?: string;
   status: SpoolEntryStatus;
   retryCount: number;
   maxRetries: number;
@@ -83,8 +104,11 @@ export interface EncryptedTtlSpoolOptions {
   persistToDisk?: boolean;
   leadTtlMs?: number;
   transferTtlMs?: number;
+  aiInputTtlMs?: number;
+  aiResultTtlMs?: number;
   maxLeadPayloadBytes?: number;
   maxTransferPayloadBytes?: number;
+  maxAiPayloadBytes?: number;
   maxWorkspaceQueueDepth?: number;
   maxGlobalEntries?: number;
   maxRetries?: number;
@@ -103,8 +127,11 @@ export class SpoolError extends Error {
 
 export const DEFAULT_LEAD_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 export const DEFAULT_TRANSFER_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+export const DEFAULT_AI_INPUT_TTL_MS = 30 * 60 * 1000; // 30 minutes
+export const DEFAULT_AI_RESULT_TTL_MS = 60 * 60 * 1000; // 60 minutes (safety TTL if unacknowledged)
 export const DEFAULT_MAX_LEAD_BYTES = 64 * 1024; // 64 KB
 export const DEFAULT_MAX_TRANSFER_BYTES = 512 * 1024; // 512 KB
+export const DEFAULT_MAX_AI_BYTES = 10 * 1024 * 1024; // 10 MB (validated media/audio/prompts)
 export const DEFAULT_MAX_WORKSPACE_DEPTH = 500;
 export const DEFAULT_MAX_GLOBAL_ENTRIES = 100_000;
 export const DEFAULT_MAX_RETRIES = 5;
@@ -158,8 +185,11 @@ export class EncryptedTtlSpool {
   private readonly spoolDir: string;
   private readonly leadTtlMs: number;
   private readonly transferTtlMs: number;
+  private readonly aiInputTtlMs: number;
+  private readonly aiResultTtlMs: number;
   private readonly maxLeadPayloadBytes: number;
   private readonly maxTransferPayloadBytes: number;
+  private readonly maxAiPayloadBytes: number;
   private readonly maxWorkspaceQueueDepth: number;
   private readonly maxGlobalEntries: number;
   private readonly maxRetries: number;
@@ -175,11 +205,15 @@ export class EncryptedTtlSpool {
     this.persistToDisk = options.persistToDisk ?? process.env.NODE_ENV !== 'test';
     this.spoolDir =
       options.spoolDir ||
+      process.env.VEYLO_SPOOL_DIR?.trim() ||
       path.join(os.tmpdir(), 'veylo-ttl-spool');
     this.leadTtlMs = options.leadTtlMs ?? DEFAULT_LEAD_TTL_MS;
     this.transferTtlMs = options.transferTtlMs ?? DEFAULT_TRANSFER_TTL_MS;
+    this.aiInputTtlMs = options.aiInputTtlMs ?? DEFAULT_AI_INPUT_TTL_MS;
+    this.aiResultTtlMs = options.aiResultTtlMs ?? DEFAULT_AI_RESULT_TTL_MS;
     this.maxLeadPayloadBytes = options.maxLeadPayloadBytes ?? DEFAULT_MAX_LEAD_BYTES;
     this.maxTransferPayloadBytes = options.maxTransferPayloadBytes ?? DEFAULT_MAX_TRANSFER_BYTES;
+    this.maxAiPayloadBytes = options.maxAiPayloadBytes ?? DEFAULT_MAX_AI_BYTES;
     this.maxWorkspaceQueueDepth = options.maxWorkspaceQueueDepth ?? DEFAULT_MAX_WORKSPACE_DEPTH;
     this.maxGlobalEntries = options.maxGlobalEntries ?? DEFAULT_MAX_GLOBAL_ENTRIES;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
@@ -317,6 +351,41 @@ export class EncryptedTtlSpool {
   private async removeEnvelopeFile(workspaceId: string, id: string): Promise<void> {
     if (!this.persistToDisk) return;
     await fs.unlink(this.entryFilePath(workspaceId, id)).catch(() => undefined);
+  }
+
+  /**
+   * Read-through lookup for cross-process sharing (e.g., web server + dedicated AI worker
+   * sharing VEYLO_SPOOL_DIR persistent volume).
+   */
+  private async loadEnvelopeByKey(
+    workspaceId: string,
+    id: string,
+    nowMs = Date.now()
+  ): Promise<EncryptedEnvelope | null> {
+    const key = this.composeKey(workspaceId, id);
+    const cached = this.envelopes.get(key);
+    if (cached) {
+      if (cached.meta.expiresAtMs <= nowMs) {
+        this.envelopes.delete(key);
+        await this.removeEnvelopeFile(workspaceId, id);
+        return null;
+      }
+      return cached;
+    }
+    if (!this.persistToDisk) return null;
+    try {
+      const fullPath = this.entryFilePath(workspaceId, id);
+      const raw = await fs.readFile(fullPath, 'utf8');
+      const env = JSON.parse(raw) as EncryptedEnvelope;
+      if (!env?.meta?.id || env.meta.expiresAtMs <= nowMs) {
+        await fs.unlink(fullPath).catch(() => undefined);
+        return null;
+      }
+      this.envelopes.set(key, env);
+      return env;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -749,16 +818,212 @@ export class EncryptedTtlSpool {
     return { deleted: true };
   }
 
+  // ---------------------------------------------------------------------------
+  // 4. Encrypted Bounded-TTL Veylo AI Job Inputs & Results
+  //    (shared between web server and dedicated worker via VEYLO_SPOOL_DIR)
+  // ---------------------------------------------------------------------------
+
+  public async stageAiJobInput(
+    payload: StagedAiJobInputPayload,
+    options: { nowMs?: number; ttlMs?: number } = {}
+  ): Promise<{ id: string; payloadSha256: string; meta: SpoolEntryMeta }> {
+    await this.ensureDirs();
+    const nowMs = options.nowMs ?? Date.now();
+    await this.purgeExpired(nowMs);
+
+    const workspaceId = sanitizePathSegment(payload.workspaceId);
+    const ownerUid = sanitizePathSegment(payload.ownerUid);
+    const id = `aiin_${sanitizePathSegment(payload.jobId)}`;
+
+    const serialized = JSON.stringify(payload);
+    const byteSize = Buffer.byteLength(serialized, 'utf8');
+    if (byteSize > this.maxAiPayloadBytes) {
+      throw new SpoolError(
+        413,
+        'AI_PAYLOAD_TOO_LARGE',
+        'Your request payload exceeds the maximum allowed size.'
+      );
+    }
+
+    const existing = await this.loadEnvelopeByKey(workspaceId, id, nowMs);
+    if (existing && existing.meta.kind === 'ai_job_input') {
+      return { id, payloadSha256: existing.meta.payloadSha256, meta: { ...existing.meta } };
+    }
+
+    const payloadSha256 = computeSha256Hex(serialized);
+    const meta: SpoolEntryMeta = {
+      id,
+      kind: 'ai_job_input',
+      workspaceId,
+      ownerUid,
+      status: 'pending',
+      retryCount: 0,
+      maxRetries: this.maxRetries,
+      idempotencyKey: payload.reservationId,
+      payloadSha256,
+      byteSize,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs: nowMs + (options.ttlMs ?? this.aiInputTtlMs),
+    };
+
+    const envelope = this.encryptPayload(
+      { ...payload, workspaceId, ownerUid },
+      meta
+    );
+    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    await this.persistEnvelope(envelope);
+    return { id, payloadSha256, meta: { ...meta } };
+  }
+
+  public async readAiJobInput(
+    workspaceId: string,
+    spoolId: string,
+    auth: { workerAuthorized: boolean },
+    nowMs = Date.now()
+  ): Promise<{ meta: SpoolEntryMeta; payload: StagedAiJobInputPayload }> {
+    if (!auth?.workerAuthorized) {
+      throw new SpoolError(
+        403,
+        'AI_INPUT_WORKER_ONLY',
+        'Forbidden: temporary AI job inputs are accessible only to authorized backend workers.'
+      );
+    }
+    await this.ensureDirs();
+    const env = await this.loadEnvelopeByKey(workspaceId, spoolId, nowMs);
+    if (!env || env.meta.kind !== 'ai_job_input') {
+      throw new SpoolError(
+        404,
+        'AI_INPUT_NOT_FOUND',
+        'Temporary AI request payload has expired or is no longer available.'
+      );
+    }
+    const payload = this.decryptPayload<StagedAiJobInputPayload>(env);
+    return { meta: { ...env.meta }, payload };
+  }
+
+  public async deleteAiJobInput(workspaceId: string, spoolId: string): Promise<{ deleted: boolean }> {
+    await this.ensureDirs();
+    const key = this.composeKey(workspaceId, spoolId);
+    const existed = this.envelopes.delete(key);
+    await this.removeEnvelopeFile(workspaceId, spoolId);
+    return { deleted: existed };
+  }
+
+  public async stageAiJobResult(
+    payload: StagedAiJobResultPayload,
+    options: { nowMs?: number; ttlMs?: number } = {}
+  ): Promise<{ id: string; payloadSha256: string; meta: SpoolEntryMeta }> {
+    await this.ensureDirs();
+    const nowMs = options.nowMs ?? Date.now();
+    await this.purgeExpired(nowMs);
+
+    const workspaceId = sanitizePathSegment(payload.workspaceId);
+    const ownerUid = sanitizePathSegment(payload.ownerUid);
+    const id = `aires_${sanitizePathSegment(payload.jobId)}`;
+
+    const serialized = JSON.stringify(payload);
+    const byteSize = Buffer.byteLength(serialized, 'utf8');
+    if (byteSize > this.maxAiPayloadBytes) {
+      throw new SpoolError(
+        413,
+        'AI_RESULT_TOO_LARGE',
+        'Generated response exceeds maximum temporary storage size.'
+      );
+    }
+
+    const payloadSha256 = computeSha256Hex(serialized);
+    const meta: SpoolEntryMeta = {
+      id,
+      kind: 'ai_job_result',
+      workspaceId,
+      ownerUid,
+      status: 'pending',
+      retryCount: 0,
+      maxRetries: 0,
+      idempotencyKey: payload.reservationId,
+      payloadSha256,
+      byteSize,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs: nowMs + (options.ttlMs ?? this.aiResultTtlMs),
+    };
+
+    const envelope = this.encryptPayload(
+      { ...payload, workspaceId, ownerUid },
+      meta
+    );
+    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    await this.persistEnvelope(envelope);
+    return { id, payloadSha256, meta: { ...meta } };
+  }
+
+  public async readAiJobResult(
+    workspaceId: string,
+    spoolId: string,
+    callerUid: string,
+    nowMs = Date.now()
+  ): Promise<{ meta: SpoolEntryMeta; payload: StagedAiJobResultPayload }> {
+    await this.ensureDirs();
+    const cleanWs = sanitizePathSegment(workspaceId);
+    const cleanCaller = sanitizePathSegment(callerUid);
+    const env = await this.loadEnvelopeByKey(cleanWs, spoolId, nowMs);
+    if (!env || env.meta.kind !== 'ai_job_result') {
+      throw new SpoolError(
+        404,
+        'AI_RESULT_NOT_FOUND',
+        'AI result has already been acknowledged or expired.'
+      );
+    }
+    if (env.meta.workspaceId !== cleanWs || env.meta.ownerUid !== cleanCaller) {
+      throw new SpoolError(
+        403,
+        'AI_RESULT_FORBIDDEN',
+        'Forbidden: you can only retrieve your own Veylo AI results.'
+      );
+    }
+    const payload = this.decryptPayload<StagedAiJobResultPayload>(env);
+    return { meta: { ...env.meta }, payload };
+  }
+
+  public async ackAndDeleteAiJobResult(
+    workspaceId: string,
+    spoolId: string,
+    callerUid: string
+  ): Promise<{ deleted: boolean }> {
+    await this.ensureDirs();
+    const cleanWs = sanitizePathSegment(workspaceId);
+    const cleanCaller = sanitizePathSegment(callerUid);
+    const env = await this.loadEnvelopeByKey(cleanWs, spoolId);
+    if (!env || env.meta.kind !== 'ai_job_result') {
+      return { deleted: false };
+    }
+    if (env.meta.workspaceId !== cleanWs || env.meta.ownerUid !== cleanCaller) {
+      throw new SpoolError(
+        403,
+        'AI_RESULT_FORBIDDEN',
+        'Forbidden: you can only acknowledge your own Veylo AI results.'
+      );
+    }
+    this.envelopes.delete(this.composeKey(cleanWs, spoolId));
+    await this.removeEnvelopeFile(cleanWs, spoolId);
+    return { deleted: true };
+  }
+
   public getMetrics(nowMs = Date.now()): {
     totalEntries: number;
     inboundLeadsPending: number;
     inboundLeadsDlq: number;
     transferStagesActive: number;
+    aiInputsActive: number;
+    aiResultsPendingAck: number;
     formDefinitionsCount: number;
   } {
     let inboundLeadsPending = 0;
     let inboundLeadsDlq = 0;
     let transferStagesActive = 0;
+    let aiInputsActive = 0;
+    let aiResultsPendingAck = 0;
     for (const env of this.envelopes.values()) {
       if (env.meta.expiresAtMs <= nowMs) continue;
       if (env.meta.kind === 'inbound_lead') {
@@ -766,6 +1031,10 @@ export class EncryptedTtlSpool {
         else inboundLeadsPending += 1;
       } else if (env.meta.kind === 'transfer_stage') {
         transferStagesActive += 1;
+      } else if (env.meta.kind === 'ai_job_input') {
+        aiInputsActive += 1;
+      } else if (env.meta.kind === 'ai_job_result') {
+        aiResultsPendingAck += 1;
       }
     }
     return {
@@ -773,6 +1042,8 @@ export class EncryptedTtlSpool {
       inboundLeadsPending,
       inboundLeadsDlq,
       transferStagesActive,
+      aiInputsActive,
+      aiResultsPendingAck,
       formDefinitionsCount: this.formsIndex.size,
     };
   }

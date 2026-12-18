@@ -14,11 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
-import { getActiveAiSelection } from '../lib/aiModels';
-import { getAiAuthRequestHeaders } from '../lib/authHeaders';
-import { useByokApiKey } from '../lib/byokKeyMemory';
+import {
+  AiJobError,
+  AiJobStatusResponse,
+  submitAndPollAiJob,
+} from '../lib/aiJobClient';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
-import { ByokSessionKeyPanel } from './ByokSessionKeyPanel';
+import { AiProgressPanel } from './AiProgressPanel';
 import {
   Activity,
   Contact,
@@ -104,9 +106,9 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 }) => {
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
   const pipelines = workspace?.pipelines || DEFAULT_PIPELINES;
-  const { hasKey: hasByokKey } = useByokApiKey();
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
-  const effectiveSimpleAiLocked = isDemoMode ? false : aiDisabledByOptIn || (!hasByokKey && aiLocked);
+  const effectiveSimpleAiLocked = isDemoMode ? false : aiDisabledByOptIn;
+  const [dumpProgress, setDumpProgress] = useState<AiJobStatusResponse | null>(null);
 
   const [quickTaskTitle, setQuickTaskTitle] = useState('');
   const [addingTask, setAddingTask] = useState(false);
@@ -460,11 +462,9 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       const availableStages = Array.from(
         new Set(pipelines.flatMap((p) => p.stages.map((s) => s.stage)))
       );
-      const headers = await getAiAuthRequestHeaders({ 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/batch-wrapup', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
+      const outcome = await submitAndPollAiJob<Record<string, unknown>>({
+        endpoint: '/api/ai/batch-wrapup',
+        body: {
           note: dumpText.trim(),
           openTasks: openTasks.slice(0, 25).map((t) => ({
             id: t.id,
@@ -481,14 +481,11 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             companyName: d.companyName,
           })),
           availableStages,
-          aiModel: getActiveAiSelection({ isDemoMode }),
-        }),
+        },
+        onProgress: (st) => setDumpProgress(st),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setDumpError(data?.error || 'Unable to parse your daily wrap-up.');
-        return;
-      }
+      const data = outcome.result || {};
+      setDumpProgress(null);
 
       const validTaskIds = new Set(openTasks.map((t) => t.id));
       const validDealIds = new Set(openDeals.map((d) => d.id));
@@ -496,15 +493,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       const plan: WrapupAiPlan = {
         summary: String(data.summary || 'Daily wrap-up parsed.'),
         tasksToComplete: Array.isArray(data.tasksToComplete)
-          ? data.tasksToComplete.filter((x: { taskId: string }) => validTaskIds.has(x.taskId))
+          ? (data.tasksToComplete as WrapupAiPlan['tasksToComplete']).filter((x) => validTaskIds.has(x.taskId))
           : [],
         tasksToReschedule: Array.isArray(data.tasksToReschedule)
-          ? data.tasksToReschedule.filter((x: { taskId: string }) => validTaskIds.has(x.taskId))
+          ? (data.tasksToReschedule as WrapupAiPlan['tasksToReschedule']).filter((x) => validTaskIds.has(x.taskId))
           : [],
         dealsToUpdate: Array.isArray(data.dealsToUpdate)
-          ? data.dealsToUpdate.filter((x: { dealId: string }) => validDealIds.has(x.dealId))
+          ? (data.dealsToUpdate as WrapupAiPlan['dealsToUpdate']).filter((x) => validDealIds.has(x.dealId))
           : [],
-        newTasks: Array.isArray(data.newTasks) ? data.newTasks : [],
+        newTasks: Array.isArray(data.newTasks) ? (data.newTasks as WrapupAiPlan['newTasks']) : [],
       };
 
       setDumpPlan(plan);
@@ -512,8 +509,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       setSelectedRescheduleIds(plan.tasksToReschedule.map((t) => t.taskId));
       setSelectedDealIds(plan.dealsToUpdate.map((d) => d.dealId));
       setSelectedNewTaskIdx(plan.newTasks.map((_, i) => i));
-    } catch {
-      setDumpError('Network error reaching AI wrap-up parser.');
+    } catch (err) {
+      if (err instanceof AiJobError) {
+        setDumpError(err.message);
+        if (err.job) setDumpProgress(err.job);
+      } else {
+        setDumpError(err instanceof Error ? err.message : 'Unable to parse your daily wrap-up.');
+      }
     } finally {
       setDumpLoading(false);
     }
@@ -1160,7 +1162,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Write a 2-sentence recap of your day — Gemini updates tasks &amp; deals for you
+                      Write a 2-sentence recap of your day — Veylo AI updates tasks &amp; deals for you
                     </label>
                     <button
                       type="button"
@@ -1197,23 +1199,21 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     </div>
                   ) : aiDisabledByOptIn ? (
                     <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                      <span>AI Wrap-Up is turned off. Enable BYOK AI &amp; data sharing in Settings to parse notes.</span>
+                      <span>Veylo AI Wrap-Up is turned off in Settings.</span>
                       {onOpenAiSettings && (
                         <button
                           type="button"
                           onClick={onOpenAiSettings}
                           className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
                         >
-                          Enable in Settings
+                          Manage in Settings
                         </button>
                       )}
                     </div>
-                  ) : (
-                    effectiveSimpleAiLocked && (
-                      <div data-testid="simple-ai-byok-lock">
-                        <ByokSessionKeyPanel compact providerLabel="Gemini / Custom AI" />
-                      </div>
-                    )
+                  ) : null}
+
+                  {dumpProgress && (
+                    <AiProgressPanel status={dumpProgress} taskLabel="Daily Wrap-Up" compact />
                   )}
 
                   <div className="flex justify-end">
@@ -1221,17 +1221,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                       type="button"
                       disabled={(!isDemoMode && effectiveSimpleAiLocked) || dumpLoading || !dumpText.trim()}
                       onClick={handleAnalyzeBrainDump}
-                      className="h-9 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-9 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-[6px] inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       {!isDemoMode && effectiveSimpleAiLocked ? <Lock className="w-3.5 h-3.5" /> : <Sparkles className="w-3.5 h-3.5" />}
                       <span>
-                        {!isDemoMode && effectiveSimpleAiLocked
-                          ? 'AI Locked (BYOK Required)'
-                          : dumpLoading
-                            ? 'Parsing Updates...'
-                            : isDemoMode
-                              ? 'Preview Sample AI Updates'
-                              : 'Preview CRM Updates'}
+                        {dumpLoading
+                          ? 'Processing Wrap-Up…'
+                          : isDemoMode
+                            ? 'Preview Sample Updates'
+                            : 'Preview CRM Updates (1 credit)'}
                       </span>
                     </button>
                   </div>

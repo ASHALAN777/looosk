@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Lock, Megaphone, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, Kanban, LayoutDashboard, Lock, Megaphone, Menu, RefreshCw, Sparkles, Users, X } from 'lucide-react';
 import {
   AuthViewMode,
   buildAuthUrl,
@@ -29,7 +29,6 @@ import { CrmActions, hasPendingOAuthRedirect, useCrmData } from '../hooks/useCrm
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { canOperateMasterConsole } from '../lib/adminConfig';
 import { filterVisibleFileLinksForCaller } from '../lib/byosAttachmentPolicy';
-import { useByokApiKey } from '../lib/byokKeyMemory';
 import { canManageTeam } from '../lib/rbac';
 import { DRIVE_FOLDER_NAME, DRIVE_WORKSPACE_FILE_NAME } from '../lib/storageProviders';
 import { downloadWorkspaceBackup } from '../utils/backup';
@@ -73,6 +72,9 @@ const SchedulerView = lazyWithRetry(() =>
 );
 const FilesView = lazyWithRetry(() =>
   import('./FilesView').then((m) => ({ default: m.FilesView }))
+);
+const HistoryView = lazyWithRetry(() =>
+  import('./HistoryView').then((m) => ({ default: m.HistoryView }))
 );
 const ReportsView = lazyWithRetry(() =>
   import('./ReportsView').then((m) => ({ default: m.ReportsView }))
@@ -149,8 +151,10 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'dashboard',
   'pipeline',
   'contacts',
+  'companies',
   'quotes',
   'activities',
+  'scheduler',
   'outreach',
   'team-overview',
   'team-members',
@@ -173,6 +177,7 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'campaigns',
   'scheduler',
   'files',
+  'history',
   'reports',
   'team-overview',
   'team-members',
@@ -308,14 +313,12 @@ export function CrmWorkspace() {
   const [quoteDealIdToCreate, setQuoteDealIdToCreate] = useState<string | null>(null);
   const [pendingBookingSnippet, setPendingBookingSnippet] = useState<string | null>(null);
   const [backupToast, setBackupToast] = useState<string | null>(null);
-  const [aiLocked, setAiLocked] = useState(false);
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
   const [driveConfirmOpen, setDriveConfirmOpen] = useState(false);
   const driveConfirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
   const [billingSuccessBanner, setBillingSuccessBanner] = useState(false);
   const announcementsFetchedRef = useRef(false);
-  const aiModelsFetchedRef = useRef(false);
   const checkoutReturnKeyRef = useRef<string | null>(null);
   const checkoutSyncedKeyRef = useRef<string | null>(null);
   const [apiAnnouncements, setApiAnnouncements] = useState<
@@ -554,29 +557,8 @@ export function CrmWorkspace() {
     }
   }, [isPassLocked, settingsTab]);
 
-  const { hasKey: hasByokKey } = useByokApiKey();
-
-  useEffect(() => {
-    if (aiModelsFetchedRef.current) return;
-    aiModelsFetchedRef.current = true;
-    let active = true;
-    fetch('/api/ai/models')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (active && data && typeof data === 'object') {
-          setAiLocked(Boolean(data.byokRequired));
-        }
-      })
-      .catch(() => {
-        // Ignore capability probe errors
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const workspaceAiEnabled = demoEntryActive || Boolean(workspace?.aiEnabled);
-  const effectiveWorkspaceAiLocked = (!hasByokKey && aiLocked) || (!demoEntryActive && !workspaceAiEnabled);
+  const workspaceAiEnabled = demoEntryActive || workspace?.aiEnabled !== false;
+  const effectiveWorkspaceAiLocked = !demoEntryActive && !workspaceAiEnabled;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1023,6 +1005,14 @@ export function CrmWorkspace() {
         onReplayWalkthrough={() => {
           if (!isPassLocked) setWalkthroughOpen(true);
         }}
+        onOpenAiCopilot={() => {
+          if (isPassLocked) {
+            setUpgradeModalOpen(true);
+            return;
+          }
+          setAiCopilotOpen(true);
+        }}
+        isCompanyAdmin={effectiveIsAdmin}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         unreadTeamNotifications={teamNotifications.filter((n) => !n.read).length}
@@ -1084,7 +1074,7 @@ export function CrmWorkspace() {
             setSelectedRecord({ kind: 'contact', id });
           }}
           onJumpToCompany={(id) => {
-            if (interfaceMode === 'complete') setActiveSection('companies');
+            setActiveSection('companies');
             setSelectedRecord({ kind: 'company', id });
           }}
           onJumpToDeal={(id) => {
@@ -1431,6 +1421,7 @@ export function CrmWorkspace() {
                   activeTab={settingsTab}
                   onTabChange={setSettingsTab}
                   onNavigateBilling={() => setActiveSection('billing')}
+                  onNavigatePipeline={() => setActiveSection('pipeline')}
                   onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
                   onLoadMoreAuditLogs={() => actions.loadMoreCollection('auditLogs')}
                   isDemoMode={demoEntryActive}
@@ -1706,6 +1697,18 @@ export function CrmWorkspace() {
                       />
                     )}
 
+                    {effectiveSection === 'history' && (
+                      <HistoryView
+                        workspaceId={workspace?.id || 'local'}
+                        contacts={contacts}
+                        companies={companies}
+                        deals={deals}
+                        activities={activities}
+                        quotes={quotes}
+                        onSelectRecord={(kind, id) => setSelectedRecord({ kind, id })}
+                      />
+                    )}
+
                     {effectiveSection.startsWith('team-') && (
                       <TeamHubView
                         activeSection={
@@ -1743,6 +1746,10 @@ export function CrmWorkspace() {
                         contacts={contacts}
                         deals={deals}
                         companies={companies}
+                        activities={activities}
+                        quotes={quotes}
+                        fileLinks={visibleFileLinks}
+                        byosConnected={Boolean(workspace?.storageConnected)}
                         actions={workspaceActions}
                         currency={currency}
                         isDemoMode={demoEntryActive}
@@ -1864,6 +1871,9 @@ export function CrmWorkspace() {
             crmContextSummary={`Workspace: ${workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')} (${currency}). Contacts: ${contacts.length}, Companies: ${companies.length}, Open Deals: ${deals.filter((d) => d.status === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => d.status === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => a.status === 'Open').length}.`}
             aiLocked={effectiveWorkspaceAiLocked}
             aiEnabled={workspaceAiEnabled}
+            isAdmin={effectiveIsAdmin}
+            currentUid={effectiveCurrentUid}
+            workspaceMembers={workspaceMembers}
             onOpenAiSettings={() => handleOpenSettingsTab('byok')}
             isDemoMode={demoEntryActive}
             onRequireAuth={requireAuthForDemo}
@@ -2085,7 +2095,7 @@ export function CrmWorkspace() {
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-2.5 bg-white dark:bg-slate-900">
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                <strong className="text-slate-900 dark:text-white">{demoLockFeature}</strong> is disabled inside the ephemeral Interactive Live Demo. Create a free cloud account to connect your own OAuth storage, SMTP/email providers, BYOK AI keys, billing, and team invites.
+                <strong className="text-slate-900 dark:text-white">{demoLockFeature}</strong> is disabled inside the ephemeral Interactive Live Demo. Create a free cloud account to connect your own OAuth storage, SMTP/email providers, Veylo AI credits, billing, and team invites.
               </p>
             </div>
             <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex flex-wrap items-center justify-end gap-2">
@@ -2193,6 +2203,72 @@ export function CrmWorkspace() {
             </div>
           </div>
         )}
+
+      {/* Compact Mobile Bottom Navigation */}
+      <nav
+        aria-label="Mobile quick navigation"
+        data-testid="mobile-bottom-nav"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-light-surface-container-lowest/95 dark:bg-dark-surface-container-lowest/95 backdrop-blur-sm border-t border-light-outline-variant dark:border-dark-outline-variant grid grid-cols-5 items-center px-1"
+      >
+        <button
+          type="button"
+          onClick={() => handleSelectSection('dashboard')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+            effectiveSection === 'dashboard'
+              ? 'text-light-primary dark:text-dark-primary font-semibold'
+              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
+          }`}
+        >
+          <LayoutDashboard className="w-4 h-4" />
+          <span>{interfaceMode === 'simple' ? 'Today' : 'Home'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleSelectSection('pipeline')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+            effectiveSection === 'pipeline'
+              ? 'text-light-primary dark:text-dark-primary font-semibold'
+              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
+          }`}
+        >
+          <Kanban className="w-4 h-4" />
+          <span>{interfaceMode === 'simple' ? 'Deals' : 'Pipeline'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            if (isPassLocked) {
+              setUpgradeModalOpen(true);
+              return;
+            }
+            setAiCopilotOpen(true);
+          }}
+          className="flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold text-light-primary dark:text-dark-primary cursor-pointer"
+        >
+          <Sparkles className="w-4 h-4" />
+          <span>Veylo AI</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleSelectSection('contacts')}
+          className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium cursor-pointer ${
+            effectiveSection === 'contacts'
+              ? 'text-light-primary dark:text-dark-primary font-semibold'
+              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
+          }`}
+        >
+          <Users className="w-4 h-4" />
+          <span>Contacts</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(true)}
+          className="flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant cursor-pointer"
+        >
+          <Menu className="w-4 h-4" />
+          <span>Menu</span>
+        </button>
+      </nav>
     </div>
   );
 }

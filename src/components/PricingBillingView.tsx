@@ -10,8 +10,10 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
   Users,
 } from 'lucide-react';
+import { AiTopUpModal } from './AiTopUpModal';
 import {
   BillingTierId,
   EntitlementBillingCategory,
@@ -171,6 +173,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   const [overrideConfirmId, setOverrideConfirmId] = useState<string | null>(null);
   const [overrideProcessingId, setOverrideProcessingId] = useState<string | null>(null);
   const [refreshingPasses, setRefreshingPasses] = useState(false);
+  const [showAiTopUp, setShowAiTopUp] = useState(false);
 
   const syncOnceForWsRef = useRef<string | null>(null);
   const checkoutInFlightRef = useRef(false);
@@ -1756,6 +1759,42 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             )}
           </section>
         </div>
+      )}
+
+      {isCompanyAdmin && (
+        <section
+          data-testid="billing-ai-packs-card"
+          className="bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] p-5 flex flex-wrap items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <Sparkles className="w-5 h-5 text-[#2563EB] dark:text-[#3B82F6] shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold font-display text-slate-900 dark:text-[#F8FAFC]">
+                Veylo AI Request Packs (One-Time Top-Ups)
+              </h3>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8] leading-relaxed">
+                Purchase non-expiring AI request packs ($5 / 100 · $10 / 250 +50 bonus · $15 / 400 +100 bonus) and assign them directly to your account or individual staff wallets.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="billing-open-ai-packs-btn"
+            onClick={() => setShowAiTopUp(true)}
+            className="h-9 px-4 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Buy AI Requests</span>
+          </button>
+        </section>
+      )}
+
+      {showAiTopUp && (
+        <AiTopUpModal
+          isAdmin={isCompanyAdmin}
+          currentUid={auth?.currentUser?.uid || ''}
+          onClose={() => setShowAiTopUp(false)}
+        />
       )}
     </div>
   );

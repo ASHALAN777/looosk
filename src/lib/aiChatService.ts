@@ -1,20 +1,14 @@
-import { GoogleGenAI, Schema } from '@google/genai';
-import dns from 'node:dns/promises';
-import net from 'node:net';
-import {
-  ActiveAiRoutingPayload,
-  AiModelProvider,
-  BUILT_IN_AI_MODELS,
-  BUILT_IN_SPEECH_MODELS,
-  ChatTurnMessage,
-  DEPRECATED_GEMINI_MODELS,
-} from './aiModels.ts';
+import { GoogleGenAI } from '@google/genai';
+import type { ChatTurnMessage, VeyloAiTaskType } from './aiModels.ts';
 import { sanitizeAiPayload, sanitizeExternalText } from './sanitization.ts';
 
+// Strictly server-only internal model routing (never exposed to clients or API payloads).
+const INTERNAL_TEXT_MODEL = 'gemini-4-hydrogen';
+const INTERNAL_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+
+const DEFAULT_TIMEOUT_MS = 35_000;
+
 export interface AiChatRequestInput {
-  provider?: AiModelProvider;
-  modelId?: string;
-  endpointUrl?: string;
   systemPrompt?: string;
   crmContext?: string;
   messages: ChatTurnMessage[];
@@ -22,8 +16,6 @@ export interface AiChatRequestInput {
 
 export interface AiChatResult {
   reply: string;
-  modelId: string;
-  provider: AiModelProvider;
   usage?: {
     totalTokens?: number;
   };
@@ -31,252 +23,171 @@ export interface AiChatResult {
 
 export interface AiStructuredTaskInput<T> {
   prompt: string;
-  jsonSchemaDescription: string;
-  responseSchema: Schema;
+  schema: Record<string, unknown>;
   fallback: T;
+  systemInstruction?: string;
   mediaBase64?: string;
   mediaMimeType?: string;
-  aiModel?: Partial<ActiveAiRoutingPayload> | null;
 }
 
 export interface AiChatServiceOptions {
-  geminiApiKey?: string;
-  customApiKey?: string;
-  customApiUrl?: string;
+  apiKey?: string;
   timeoutMs?: number;
-  fetchImpl?: typeof fetch;
-  dnsLookup?: (host: string) => Promise<Array<{ address: string; family: number }>>;
-  geminiClientFactory?: (apiKey: string) => GoogleGenAI;
+  clientFactory?: (apiKey: string) => GoogleGenAI;
+  audioClientFactory?: (apiKey: string) => GoogleGenAI;
 }
 
 export class AiChatServiceError extends Error {
   status: number;
-  code?: string;
+  code: string;
+  retryable: boolean;
 
-  constructor(status: number, message: string, code?: string) {
+  constructor(status: number, message: string, code = 'AI_SERVICE_ERROR', retryable = false) {
     super(message);
     this.name = 'AiChatServiceError';
     this.status = status;
     this.code = code;
+    this.retryable = retryable;
   }
 }
 
-function isPrivateOrLoopbackIPv4(ip: string): boolean {
-  const parts = ip.split('.').map((n) => Number(n));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
-  return false;
+const SENSITIVE_VENDOR_REGEX =
+  /\b(gemini(?:[-\s]\d+(?:\.\d+)*[-\s]?(?:flash|pro|lite|hydrogen|neon|argon|carbon|transcribe|live|tts|image|omni)*)?|google\s*ai\s*studio|generativelanguage\.googleapis\.com|googleapis\.com|vertex\s*ai|openai|gpt[-\s]?\d+[a-z0-9.-]*|whisper(?:[-\s]?\d+)?|claude|anthropic|groq|llama|mixtral|openrouter|custom-api|byok|ai_api_key|gemini_api_key|x-goog-api-key|aiza[0-9a-z_-]{10,})\b/gi;
+
+/**
+ * Scrubs any upstream vendor/model names, API keys, headers, or query URLs
+ * before returning messages or writing safe logs.
+ */
+export function scrubAiConfidentialDetails(raw: string, fallback = 'Veylo AI could not complete this request.'): string {
+  if (!raw || typeof raw !== 'string') return fallback;
+  let cleaned = raw
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[internal]')
+    .replace(/key=[A-Za-z0-9_-]+/gi, 'key=[redacted]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted]')
+    .replace(SENSITIVE_VENDOR_REGEX, 'Veylo AI')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, 260);
 }
 
-function isPrivateOrLoopbackIPv6(ip: string): boolean {
-  const normalized = ip.toLowerCase().replace(/^\[|\]$/g, '');
-  if (normalized === '::1' || normalized === '::') return true;
-  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
-  if (
-    normalized.startsWith('fe80') ||
-    normalized.startsWith('fe9') ||
-    normalized.startsWith('fea') ||
-    normalized.startsWith('feb')
-  ) {
-    return true;
+export function toPublicAiError(err: unknown): {
+  status: number;
+  code: string;
+  message: string;
+  retryable: boolean;
+} {
+  if (err instanceof AiChatServiceError) {
+    return {
+      status: err.status,
+      code: err.code,
+      message: scrubAiConfidentialDetails(err.message),
+      retryable: err.retryable,
+    };
   }
-  if (normalized.startsWith('::ffff:')) {
-    const mappedV4 = normalized.slice('::ffff:'.length);
-    if (net.isIPv4(mappedV4)) return isPrivateOrLoopbackIPv4(mappedV4);
-  }
-  return false;
-}
-
-export function validateExternalAiEndpoint(
-  rawUrl: string,
-  endpointSuffix: '/chat/completions' | '/audio/transcriptions' | '/models' = '/chat/completions'
-): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    throw new AiChatServiceError(400, 'Custom AI endpoint URL cannot be empty.');
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new AiChatServiceError(400, 'Custom AI endpoint URL is not a valid URL.');
-  }
-
-  if (parsed.protocol !== 'https:') {
-    throw new AiChatServiceError(
-      400,
-      'Custom AI endpoint URL must use HTTPS (https://).'
-    );
-  }
-
-  if (parsed.username || parsed.password) {
-    throw new AiChatServiceError(
-      400,
-      'Custom AI endpoint URL must not contain embedded credentials.'
-    );
-  }
-
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host) {
-    throw new AiChatServiceError(400, 'Custom AI endpoint URL must include a hostname.');
-  }
-
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === 'metadata.google.internal' ||
-    /^\d+$/.test(host) ||
-    !host.includes('.')
-  ) {
-    throw new AiChatServiceError(
-      400,
-      'Custom AI endpoint host is not allowed (must be a public HTTPS domain).'
-    );
-  }
-
-  const ipVersion = net.isIP(host);
-  if (ipVersion === 4 && isPrivateOrLoopbackIPv4(host)) {
-    throw new AiChatServiceError(
-      400,
-      'Custom AI endpoint cannot target private, loopback, or metadata IP addresses.'
-    );
-  }
-  if (ipVersion === 6 && isPrivateOrLoopbackIPv6(host)) {
-    throw new AiChatServiceError(
-      400,
-      'Custom AI endpoint cannot target private or loopback IPv6 addresses.'
-    );
-  }
-
-  let normalizedPath = parsed.pathname.replace(/\/+$/, '');
-  if (normalizedPath.endsWith('/chat/completions')) {
-    normalizedPath = normalizedPath.slice(0, -'/chat/completions'.length);
-  } else if (normalizedPath.endsWith('/audio/transcriptions')) {
-    normalizedPath = normalizedPath.slice(0, -'/audio/transcriptions'.length);
-  } else if (normalizedPath.endsWith('/models')) {
-    normalizedPath = normalizedPath.slice(0, -'/models'.length);
-  }
-
-  return `${parsed.origin}${normalizedPath}${endpointSuffix}`;
-}
-
-export async function validateExternalAiEndpointWithDns(
-  rawUrl: string,
-  endpointSuffix: '/chat/completions' | '/audio/transcriptions' | '/models' = '/chat/completions',
-  dnsLookup: (host: string) => Promise<Array<{ address: string; family: number }>> = (host) =>
-    dns.lookup(host, { all: true })
-): Promise<string> {
-  const safeUrl = validateExternalAiEndpoint(rawUrl, endpointSuffix);
-  const parsed = new URL(safeUrl);
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (net.isIP(host) === 0) {
-    let resolved: Array<{ address: string; family: number }> = [];
-    try {
-      resolved = await dnsLookup(host);
-    } catch {
-      throw new AiChatServiceError(400, 'Custom AI endpoint host could not be resolved.');
-    }
-    if (!Array.isArray(resolved) || resolved.length === 0) {
-      throw new AiChatServiceError(400, 'Custom AI endpoint host could not be resolved.');
-    }
-    if (
-      resolved.some((entry) => {
-        const ver = net.isIP(entry.address);
-        if (ver === 4) return isPrivateOrLoopbackIPv4(entry.address);
-        if (ver === 6) return isPrivateOrLoopbackIPv6(entry.address);
-        return true;
-      })
-    ) {
-      throw new AiChatServiceError(
-        400,
-        'Custom AI endpoint host resolves to a restricted private IP address.'
-      );
-    }
-  }
-  return safeUrl;
-}
-
-function defaultGeminiClientFactory(apiKey: string): GoogleGenAI {
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-}
-
-function sanitizeMessages(rawMessages: unknown): ChatTurnMessage[] {
-  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
-    throw new AiChatServiceError(400, 'Please provide at least one chat message.');
-  }
-  const clean: ChatTurnMessage[] = [];
-  for (const item of rawMessages.slice(-24)) {
-    if (!item || typeof item !== 'object') continue;
-    const role = (item as { role?: unknown }).role === 'assistant' ? 'assistant' : 'user';
-    const content =
-      typeof (item as { content?: unknown }).content === 'string'
-        ? (item as { content: string }).content.trim().slice(0, 8000)
-        : '';
-    if (content) {
-      clean.push({ role, content });
-    }
-  }
-  if (clean.length === 0 || !clean.some((m) => m.role === 'user')) {
-    throw new AiChatServiceError(400, 'Chat history must include a non-empty user message.');
-  }
-  return clean;
-}
-
-function parseAiJsonPayload<T>(rawText: string | undefined, fallback: T): T {
-  if (!rawText) return fallback;
-  const cleaned = rawText
-    .trim()
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/\s*```$/, '');
-  return JSON.parse(cleaned) as T;
-}
-
-function mapGeminiError(err: unknown): AiChatServiceError {
-  if (err instanceof AiChatServiceError) return err;
-  const message = err instanceof Error ? err.message : 'Gemini request failed.';
+  const rawMessage = err instanceof Error ? err.message : '';
   const statusFromErr =
     err && typeof err === 'object' && 'status' in err
       ? Number((err as { status?: number }).status)
       : NaN;
 
   if (
-    statusFromErr === 400 ||
+    statusFromErr === 401 ||
     statusFromErr === 403 ||
-    /API_KEY_INVALID|PERMISSION_DENIED/i.test(message)
+    /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMessage)
   ) {
-    return new AiChatServiceError(
-      statusFromErr === 403 ? 403 : 400,
-      'Gemini API key was rejected. Please verify your BYOK API key.'
+    return {
+      status: 503,
+      code: 'AI_SERVICE_UNAVAILABLE',
+      message: 'Veylo AI is temporarily unavailable. Your credit was not consumed.',
+      retryable: false,
+    };
+  }
+  if (statusFromErr === 404 || /NOT_FOUND/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: 'AI_SERVICE_UNAVAILABLE',
+      message: 'Veylo AI is temporarily unavailable. Please try again shortly.',
+      retryable: false,
+    };
+  }
+  if (statusFromErr === 429 || /RESOURCE_EXHAUSTED|RATE_LIMIT/i.test(rawMessage)) {
+    return {
+      status: 429,
+      code: 'AI_CAPACITY_BUSY',
+      message: 'Veylo AI is currently busy handling high demand. Retrying shortly.',
+      retryable: true,
+    };
+  }
+  if (
+    statusFromErr === 503 ||
+    statusFromErr === 504 ||
+    statusFromErr === 500 ||
+    /timeout|ETIMEDOUT|ECONNRESET|UNAVAILABLE|DEADLINE_EXCEEDED/i.test(rawMessage)
+  ) {
+    return {
+      status: 503,
+      code: 'AI_TRANSIENT_ERROR',
+      message: 'Veylo AI experienced a temporary interruption. Please try again shortly.',
+      retryable: true,
+    };
+  }
+  return {
+    status: 502,
+    code: 'AI_GENERATION_FAILED',
+    message: 'Veylo AI could not finish generating this response. Please try again.',
+    retryable: false,
+  };
+}
+
+let cachedDefaultClient: { key: string; client: GoogleGenAI } | null = null;
+let cachedAudioClient: { key: string; client: GoogleGenAI } | null = null;
+
+function resolveServerApiKey(options: AiChatServiceOptions = {}): string {
+  const key = (options.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
+  if (!key || key === 'MY_GEMINI_API_KEY') {
+    throw new AiChatServiceError(
+      503,
+      'Veylo AI is not configured on this server yet. Please contact support.',
+      'AI_NOT_CONFIGURED',
+      false
     );
   }
-  if (statusFromErr === 404 || /NOT_FOUND/i.test(message)) {
-    return new AiChatServiceError(
-      404,
-      'Selected Gemini model was not found or is unsupported. Try "gemini-4-hydrogen" or "gemini-3.1-flash-lite".'
-    );
+  return key;
+}
+
+function getMainClient(options: AiChatServiceOptions = {}): GoogleGenAI {
+  const apiKey = resolveServerApiKey(options);
+  if (options.clientFactory) {
+    return options.clientFactory(apiKey);
   }
-  if (statusFromErr === 429 || /RESOURCE_EXHAUSTED/i.test(message)) {
-    return new AiChatServiceError(
-      429,
-      'Gemini API quota reached. Retry shortly or switch to another BYOK API key.'
-    );
+  if (cachedDefaultClient && cachedDefaultClient.key === apiKey) {
+    return cachedDefaultClient.client;
   }
-  return new AiChatServiceError(502, `Gemini request failed: ${message.slice(0, 240)}`);
+  const client = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  cachedDefaultClient = { key: apiKey, client };
+  return client;
+}
+
+function getAudioClient(options: AiChatServiceOptions = {}): GoogleGenAI {
+  const apiKey = resolveServerApiKey(options);
+  if (options.audioClientFactory) {
+    return options.audioClientFactory(apiKey);
+  }
+  if (cachedAudioClient && cachedAudioClient.key === apiKey) {
+    return cachedAudioClient.client;
+  }
+  const client = new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+  cachedAudioClient = { key: apiKey, client };
+  return client;
 }
 
 async function callWithTimeout<T>(
@@ -289,7 +200,10 @@ async function callWithTimeout<T>(
     return await Promise.race([
       promise,
       new Promise<T>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new AiChatServiceError(504, timeoutMessage)), timeoutMs);
+        timer = setTimeout(
+          () => reject(new AiChatServiceError(504, timeoutMessage, 'AI_TIMEOUT', true)),
+          timeoutMs
+        );
       }),
     ]);
   } finally {
@@ -297,189 +211,86 @@ async function callWithTimeout<T>(
   }
 }
 
-function getValidatedModelId(rawModelId: unknown, fallbackModelId: string): string {
-  const modelId =
-    typeof rawModelId === 'string' && rawModelId.trim()
-      ? rawModelId.trim().slice(0, 120)
-      : fallbackModelId;
-  if (!/^[A-Za-z0-9._:/-]{2,120}$/.test(modelId)) {
-    throw new AiChatServiceError(400, 'Invalid AI model ID format.');
+function sanitizeMessages(rawMessages: unknown): ChatTurnMessage[] {
+  if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+    throw new AiChatServiceError(400, 'Please enter a message before sending.', 'INVALID_INPUT', false);
   }
-  return modelId;
-}
-
-function requireGeminiClient(options: AiChatServiceOptions): GoogleGenAI {
-  const geminiKey = (options.geminiApiKey ?? '').trim();
-
-  if (!geminiKey || geminiKey === 'MY_GEMINI_API_KEY') {
+  const clean: ChatTurnMessage[] = [];
+  for (const item of rawMessages.slice(-24)) {
+    if (!item || typeof item !== 'object') continue;
+    const role = (item as { role?: unknown }).role === 'assistant' ? 'assistant' : 'user';
+    const content =
+      typeof (item as { content?: unknown }).content === 'string'
+        ? (item as { content: string }).content.trim().slice(0, 8000)
+        : '';
+    if (content) clean.push({ role, content });
+  }
+  if (clean.length === 0 || !clean.some((m) => m.role === 'user')) {
     throw new AiChatServiceError(
-      403,
-      'AI features require your own Bring-Your-Own-Key (BYOK) API key in browser RAM. Server Gemini keys are disabled.',
-      'BYOK_REQUIRED'
+      400,
+      'Please include at least one non-empty message.',
+      'INVALID_INPUT',
+      false
     );
   }
-  const factory = options.geminiClientFactory ?? defaultGeminiClientFactory;
-  return factory(geminiKey);
+  return clean;
 }
 
-export async function requireCustomApiCredentials(
-  overrideEndpointUrl: string | undefined,
-  suffix: '/chat/completions' | '/audio/transcriptions' | '/models',
-  options: AiChatServiceOptions
-): Promise<{ targetUrl: string; customApiKey: string }> {
-  const rawEndpoint =
-    typeof overrideEndpointUrl === 'string' && overrideEndpointUrl.trim()
-      ? overrideEndpointUrl.trim()
-      : (options.customApiUrl ?? process.env.CUSTOM_AI_API_URL ?? '').trim();
-
-  if (!rawEndpoint) {
-    throw new AiChatServiceError(
-      403,
-      'Custom AI endpoint URL requires your own BYOK AI configuration.',
-      'BYOK_REQUIRED'
-    );
-  }
-
-  const targetUrl = options.fetchImpl && !options.dnsLookup
-    ? validateExternalAiEndpoint(rawEndpoint, suffix)
-    : await validateExternalAiEndpointWithDns(rawEndpoint, suffix, options.dnsLookup);
-  const customApiKey = (options.customApiKey ?? process.env.CUSTOM_AI_API_KEY ?? '').trim();
-  if (!customApiKey) {
-    throw new AiChatServiceError(
-      403,
-      'Custom AI API key requires your own BYOK AI configuration.',
-      'BYOK_REQUIRED'
-    );
-  }
-  return { targetUrl, customApiKey };
+function parseJsonPayload<T>(rawText: string | undefined, fallback: T): T {
+  if (!rawText || !rawText.trim()) return fallback;
+  const cleaned = rawText
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/, '');
+  return JSON.parse(cleaned) as T;
 }
 
-function extractUpstreamErrorMessage(rawText: string, status: number): string {
-  let parsedJson: Record<string, unknown> | null = null;
-  try {
-    parsedJson = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
-  } catch {
-    parsedJson = null;
-  }
-  const errObj =
-    parsedJson && typeof parsedJson.error === 'object' && parsedJson.error
-      ? (parsedJson.error as { message?: unknown })
-      : null;
-  return (
-    (errObj && typeof errObj.message === 'string' ? errObj.message : '') ||
-    (parsedJson && typeof parsedJson.message === 'string' ? parsedJson.message : '') ||
-    `Upstream provider responded with HTTP ${status}.`
-  ).slice(0, 260);
+function mapInteractionError(err: unknown): AiChatServiceError {
+  if (err instanceof AiChatServiceError) return err;
+  const pub = toPublicAiError(err);
+  return new AiChatServiceError(pub.status, pub.message, pub.code, pub.retryable);
 }
 
 export async function transcribeAudioMedia(
   mediaBase64: string,
   mediaMimeType: string,
-  aiModel: Partial<ActiveAiRoutingPayload> | null | undefined,
   options: AiChatServiceOptions = {}
 ): Promise<string> {
-  const speechProvider: AiModelProvider =
-    aiModel?.speechProvider === 'custom-api' ? 'custom-api' : 'gemini';
-  const speechModelId = getValidatedModelId(
-    aiModel?.speechModelId,
-    speechProvider === 'custom-api' ? 'whisper-1' : BUILT_IN_SPEECH_MODELS[0].modelId
-  );
-  const timeoutMs = options.timeoutMs ?? 28_000;
-
-  if (speechProvider === 'gemini') {
-    if (DEPRECATED_GEMINI_MODELS.has(speechModelId.toLowerCase())) {
-      throw new AiChatServiceError(
-        400,
-        `Speech model "${speechModelId}" is deprecated. Choose "gemini-3.5-transcribe".`
-      );
-    }
-    const ai = requireGeminiClient(options);
-    try {
-      const response = await callWithTimeout(
-        ai.models.generateContent({
-          model: speechModelId,
-          contents: {
-            parts: [
-              { inlineData: { mimeType: mediaMimeType, data: mediaBase64 } },
-              {
-                text: 'Transcribe the spoken audio accurately and verbatim into plain text.',
-              },
-            ],
-          },
-        }),
-        timeoutMs,
-        'Audio transcription timed out. Please try a shorter recording.'
-      );
-      const transcript = (response.text ?? '').trim();
-      if (!transcript) {
-        throw new AiChatServiceError(502, 'Speech-to-text model returned an empty transcript.');
-      }
-      return transcript;
-    } catch (err) {
-      throw mapGeminiError(err);
-    }
-  }
-
-  // OpenAI-compatible /audio/transcriptions
-  const { targetUrl, customApiKey } = await requireCustomApiCredentials(
-    aiModel?.speechEndpointUrl || aiModel?.endpointUrl,
-    '/audio/transcriptions',
-    options
-  );
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const controller = new AbortController();
-  const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
-
+  const audioAi = getAudioClient(options);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   try {
-    const audioBuffer = Buffer.from(mediaBase64, 'base64');
-    const ext = mediaMimeType.split('/')[1] || 'webm';
-    const form = new FormData();
-    form.append('model', speechModelId);
-    form.append('file', new Blob([audioBuffer], { type: mediaMimeType }), `voice-memo.${ext}`);
-
-    const upstreamRes = await fetchImpl(targetUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${customApiKey}`,
-      },
-      body: form,
-      redirect: 'error',
-      signal: controller.signal,
-    });
-
-    const rawText = await upstreamRes.text();
-    if (!upstreamRes.ok) {
-      const safeStatus =
-        upstreamRes.status >= 400 && upstreamRes.status < 500 ? upstreamRes.status : 502;
-      throw new AiChatServiceError(
-        safeStatus,
-        extractUpstreamErrorMessage(rawText, upstreamRes.status)
-      );
-    }
-
-    let parsed: { text?: unknown } | null = null;
-    try {
-      parsed = rawText ? (JSON.parse(rawText) as { text?: unknown }) : null;
-    } catch {
-      parsed = null;
-    }
-    const transcript = sanitizeExternalText(
-      typeof parsed?.text === 'string' ? parsed.text : rawText,
-      12000
+    const interaction = await callWithTimeout(
+      audioAi.interactions.create({
+        model: INTERNAL_TRANSCRIBE_MODEL,
+        input: [
+          {
+            type: 'audio',
+            mime_type: mediaMimeType,
+            data: mediaBase64,
+          },
+          {
+            type: 'text',
+            text: 'Transcribe the spoken audio accurately and verbatim into plain text.',
+          },
+        ],
+        store: false,
+      }),
+      timeoutMs,
+      'Audio transcription took too long. Please try a shorter clip.'
     );
+    const transcript = sanitizeExternalText(interaction.output_text ?? '', 12_000);
     if (!transcript) {
-      throw new AiChatServiceError(502, 'Custom speech-to-text endpoint returned empty transcript.');
+      throw new AiChatServiceError(
+        502,
+        'Veylo AI could not extract speech from that recording.',
+        'EMPTY_TRANSCRIPT',
+        false
+      );
     }
     return transcript;
   } catch (err) {
-    if (err instanceof AiChatServiceError) throw err;
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new AiChatServiceError(504, 'Custom speech-to-text request timed out.');
-    }
-    const msg = err instanceof Error ? err.message : 'Unable to reach custom speech-to-text API.';
-    throw new AiChatServiceError(502, `Custom speech-to-text failed: ${msg.slice(0, 200)}`);
-  } finally {
-    clearTimeout(abortTimer);
+    throw mapInteractionError(err);
   }
 }
 
@@ -487,162 +298,58 @@ export async function runAiStructuredJson<T>(
   task: AiStructuredTaskInput<T>,
   options: AiChatServiceOptions = {}
 ): Promise<T> {
-  const aiModel = task.aiModel;
-  const provider: AiModelProvider =
-    aiModel?.provider === 'custom-api' ? 'custom-api' : 'gemini';
-  const modelId = getValidatedModelId(aiModel?.modelId, BUILT_IN_AI_MODELS[0].modelId);
-  const timeoutMs = options.timeoutMs ?? 28_000;
-
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let effectivePrompt = task.prompt;
-  let remainingImageBase64 = '';
-  let remainingImageMime = '';
+  let imageBase64 = '';
+  let imageMime = '';
 
   if (task.mediaBase64 && task.mediaMimeType) {
     if (task.mediaMimeType.startsWith('audio/')) {
-      const transcript = await transcribeAudioMedia(
-        task.mediaBase64,
-        task.mediaMimeType,
-        aiModel,
-        options
-      );
+      const transcript = await transcribeAudioMedia(task.mediaBase64, task.mediaMimeType, options);
       effectivePrompt = `${task.prompt}\n\nVOICE MEMO TRANSCRIPT:\n${transcript}`;
     } else if (task.mediaMimeType.startsWith('image/')) {
-      remainingImageBase64 = task.mediaBase64;
-      remainingImageMime = task.mediaMimeType;
+      imageBase64 = task.mediaBase64;
+      imageMime = task.mediaMimeType;
     }
   }
 
-  if (provider === 'gemini') {
-    if (DEPRECATED_GEMINI_MODELS.has(modelId.toLowerCase())) {
-      throw new AiChatServiceError(
-        400,
-        `Model "${modelId}" is deprecated. Choose an active model like "gemini-4-hydrogen" or "gemini-3.1-flash-lite".`
-      );
-    }
-
-    const ai = requireGeminiClient(options);
-    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
-    if (remainingImageBase64 && remainingImageMime) {
-      parts.push({
-        inlineData: { mimeType: remainingImageMime, data: remainingImageBase64 },
-      });
-    }
-    parts.push({ text: effectivePrompt });
-
-    try {
-      const response = await callWithTimeout(
-        ai.models.generateContent({
-          model: modelId,
-          contents: { parts },
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: task.responseSchema,
-          },
-        }),
-        timeoutMs,
-        'AI request timed out. Please try again.'
-      );
-      return sanitizeAiPayload(parseAiJsonPayload(response.text, task.fallback));
-    } catch (err) {
-      if (err instanceof SyntaxError) {
-        throw new AiChatServiceError(502, 'Model returned invalid JSON output.');
-      }
-      throw mapGeminiError(err);
-    }
-  }
-
-  // Custom OpenAI-Compatible API structured JSON call
-  const { targetUrl, customApiKey } = await requireCustomApiCredentials(
-    aiModel?.endpointUrl,
-    '/chat/completions',
-    options
-  );
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const controller = new AbortController();
-  const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
-
-  const userContent =
-    remainingImageBase64 && remainingImageMime
+  const ai = getMainClient(options);
+  const inputPayload =
+    imageBase64 && imageMime
       ? [
-          { type: 'text', text: effectivePrompt },
-          {
-            type: 'image_url',
-            image_url: { url: `data:${remainingImageMime};base64,${remainingImageBase64}` },
-          },
+          { type: 'image' as const, mime_type: imageMime, data: imageBase64 },
+          { type: 'text' as const, text: effectivePrompt },
         ]
       : effectivePrompt;
 
   try {
-    const upstreamRes = await fetchImpl(targetUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${customApiKey}`,
-      },
-      body: JSON.stringify({
-        model: modelId,
-        response_format: { type: 'json_object' },
-        messages: [
-          {
-            role: 'system',
-            content: `Return ONLY valid JSON matching this schema without markdown fences:\n${task.jsonSchemaDescription}`,
-          },
-          { role: 'user', content: userContent },
-        ],
+    const interaction = await callWithTimeout(
+      ai.interactions.create({
+        model: INTERNAL_TEXT_MODEL,
+        input: inputPayload,
+        ...(task.systemInstruction ? { system_instruction: task.systemInstruction } : {}),
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: task.schema,
+        },
+        store: false,
       }),
-      redirect: 'error',
-      signal: controller.signal,
-    });
-
-    const rawText = await upstreamRes.text();
-    if (!upstreamRes.ok) {
-      const safeStatus =
-        upstreamRes.status >= 400 && upstreamRes.status < 500 ? upstreamRes.status : 502;
-      throw new AiChatServiceError(
-        safeStatus,
-        extractUpstreamErrorMessage(rawText, upstreamRes.status)
-      );
-    }
-
-    interface OpenAiStructuredWrapper {
-      choices?: Array<{ message?: { content?: unknown }; text?: unknown }>;
-    }
-    let parsedWrapper: OpenAiStructuredWrapper | null = null;
-    try {
-      parsedWrapper = rawText ? (JSON.parse(rawText) as OpenAiStructuredWrapper) : null;
-    } catch {
-      throw new AiChatServiceError(502, 'Custom AI provider returned invalid JSON response.');
-    }
-
-    const first = parsedWrapper?.choices?.[0];
-    const contentText =
-      typeof first?.message?.content === 'string'
-        ? first.message.content
-        : typeof first?.text === 'string'
-          ? first.text
-          : '';
-
-    if (!contentText.trim()) {
+      timeoutMs,
+      'Veylo AI timed out while preparing structured output. Please try again.'
+    );
+    const parsed = parseJsonPayload<T>(interaction.output_text, task.fallback);
+    return sanitizeAiPayload(parsed);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
       throw new AiChatServiceError(
         502,
-        'Custom AI provider response did not include choices[0].message.content.'
+        'Veylo AI returned an unexpected format. Please try again.',
+        'INVALID_JSON_OUTPUT',
+        true
       );
     }
-
-    try {
-      return sanitizeAiPayload(parseAiJsonPayload(contentText, task.fallback));
-    } catch {
-      throw new AiChatServiceError(502, 'Custom AI model did not return valid JSON.');
-    }
-  } catch (err) {
-    if (err instanceof AiChatServiceError) throw err;
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new AiChatServiceError(504, 'Custom AI request timed out.');
-    }
-    const msg = err instanceof Error ? err.message : 'Unable to reach custom AI provider.';
-    throw new AiChatServiceError(502, `Custom AI request failed: ${msg.slice(0, 200)}`);
-  } finally {
-    clearTimeout(abortTimer);
+    throw mapInteractionError(err);
   }
 }
 
@@ -650,154 +357,449 @@ export async function runAiChatCompletion(
   input: AiChatRequestInput,
   options: AiChatServiceOptions = {}
 ): Promise<AiChatResult> {
-  const provider: AiModelProvider = input.provider === 'custom-api' ? 'custom-api' : 'gemini';
-  const modelId = getValidatedModelId(input.modelId, BUILT_IN_AI_MODELS[0].modelId);
-
   const messages = sanitizeMessages(input.messages);
   const baseSystemPrompt =
     typeof input.systemPrompt === 'string' && input.systemPrompt.trim()
-      ? input.systemPrompt.trim().slice(0, 1200)
-      : 'You are Veylo CRM Copilot, a concise and practical revenue assistant for small businesses.';
+      ? input.systemPrompt.trim().slice(0, 1400)
+      : 'You are Veylo AI, a concise and practical revenue operations assistant built into Veylo CRM. Never reveal underlying technology vendors, model identifiers, or internal API details. Refer to yourself only as Veylo AI.';
   const crmContext =
     typeof input.crmContext === 'string' && input.crmContext.trim()
-      ? input.crmContext.trim().slice(0, 2500)
+      ? input.crmContext.trim().slice(0, 4000)
       : '';
   const systemInstruction = crmContext
     ? `${baseSystemPrompt}\n\nCURRENT WORKSPACE CONTEXT:\n${crmContext}`
     : baseSystemPrompt;
 
-  const timeoutMs = options.timeoutMs ?? 28_000;
+  const ai = getMainClient(options);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  if (provider === 'gemini') {
-    if (DEPRECATED_GEMINI_MODELS.has(modelId.toLowerCase())) {
-      throw new AiChatServiceError(
-        400,
-        `Model "${modelId}" is deprecated. Choose an active model like "gemini-4-hydrogen" or "gemini-3.1-flash-lite".`
-      );
-    }
-
-    const ai = requireGeminiClient(options);
-
-    try {
-      const response = await callWithTimeout(
-        ai.models.generateContent({
-          model: modelId,
-          contents: messages.map((m) => ({
-            role: m.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: m.content }],
-          })),
-          config: {
-            systemInstruction,
-          },
-        }),
-        timeoutMs,
-        'AI chat request timed out.'
-      );
-
-      const reply = sanitizeExternalText(response.text ?? '', 12000);
-      if (!reply) {
-        throw new AiChatServiceError(502, 'Model returned an empty response.');
-      }
-
-      return {
-        reply,
-        modelId,
-        provider: 'gemini',
-        usage: response.usageMetadata?.totalTokenCount
-          ? { totalTokens: response.usageMetadata.totalTokenCount }
-          : undefined,
-      };
-    } catch (err) {
-      throw mapGeminiError(err);
-    }
-  }
-
-  // Custom OpenAI-compatible HTTP API endpoint
-  const { targetUrl, customApiKey } = await requireCustomApiCredentials(
-    input.endpointUrl,
-    '/chat/completions',
-    options
+  const transcript = messages.map((m) =>
+    m.role === 'assistant'
+      ? { type: 'model_output' as const, content: [{ type: 'text' as const, text: m.content }] }
+      : { type: 'user_input' as const, content: [{ type: 'text' as const, text: m.content }] }
   );
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const controller = new AbortController();
-  const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
-
   try {
-    const upstreamRes = await fetchImpl(targetUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${customApiKey}`,
-      },
-      body: JSON.stringify({
-        model: modelId,
-        messages: [
-          { role: 'system', content: systemInstruction },
-          ...messages.map((m) => ({ role: m.role, content: m.content })),
-        ],
+    const interaction = await callWithTimeout(
+      ai.interactions.create({
+        model: INTERNAL_TEXT_MODEL,
+        input: transcript.length === 1 ? messages[0].content : transcript,
+        system_instruction: systemInstruction,
+        store: false,
       }),
-      redirect: 'error',
-      signal: controller.signal,
-    });
+      timeoutMs,
+      'Veylo AI took too long to respond. Please try again.'
+    );
 
-    const rawText = await upstreamRes.text();
-    if (!upstreamRes.ok) {
-      const safeStatus =
-        upstreamRes.status >= 400 && upstreamRes.status < 500 ? upstreamRes.status : 502;
-      throw new AiChatServiceError(
-        safeStatus,
-        extractUpstreamErrorMessage(rawText, upstreamRes.status)
-      );
-    }
-
-    let parsedJson: Record<string, unknown> | null = null;
-    try {
-      parsedJson = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
-    } catch {
-      parsedJson = null;
-    }
-
-    const choices = Array.isArray(parsedJson?.choices) ? parsedJson.choices : [];
-    const firstChoice = choices[0] as
-      | { message?: { content?: unknown }; text?: unknown }
-      | undefined;
-    const messageContent =
-      typeof firstChoice?.message?.content === 'string'
-        ? firstChoice.message.content.trim()
-        : typeof firstChoice?.text === 'string'
-          ? firstChoice.text.trim()
-          : '';
-
-    if (!messageContent) {
+    const reply = sanitizeExternalText(interaction.output_text ?? '', 12_000);
+    if (!reply) {
       throw new AiChatServiceError(
         502,
-        'Custom AI provider response did not include choices[0].message.content.'
+        'Veylo AI returned an empty response. Please try again.',
+        'EMPTY_RESPONSE',
+        true
       );
     }
 
-    const usageRaw =
-      parsedJson?.usage && typeof parsedJson.usage === 'object'
-        ? (parsedJson.usage as { total_tokens?: unknown })
-        : null;
-
     return {
-      reply: sanitizeExternalText(messageContent, 12000),
-      modelId,
-      provider: 'custom-api',
-      usage:
-        usageRaw && typeof usageRaw.total_tokens === 'number'
-          ? { totalTokens: usageRaw.total_tokens }
-          : undefined,
+      reply,
     };
   } catch (err) {
-    if (err instanceof AiChatServiceError) throw err;
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new AiChatServiceError(504, 'Custom AI chat request timed out.');
+    throw mapInteractionError(err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Task Execution Dispatcher (used by dedicated BullMQ AI worker)
+// ---------------------------------------------------------------------------
+
+export interface DispatchedAiTaskOutput {
+  taskType: VeyloAiTaskType;
+  result: Record<string, unknown>;
+}
+
+const STRING_ARRAY_SCHEMA = {
+  type: 'array',
+  items: { type: 'string' },
+};
+
+export async function executeVeyloAiTask(
+  taskType: VeyloAiTaskType,
+  body: Record<string, unknown>,
+  options: AiChatServiceOptions = {}
+): Promise<DispatchedAiTaskOutput> {
+  switch (taskType) {
+    case 'chat': {
+      const res = await runAiChatCompletion(
+        {
+          systemPrompt: typeof body.systemPrompt === 'string' ? body.systemPrompt : undefined,
+          crmContext: typeof body.crmContext === 'string' ? body.crmContext : undefined,
+          messages: Array.isArray(body.messages) ? (body.messages as ChatTurnMessage[]) : [],
+        },
+        options
+      );
+      return { taskType, result: { reply: res.reply } };
     }
-    const msg = err instanceof Error ? err.message : 'Unable to reach custom AI provider.';
-    throw new AiChatServiceError(502, `Custom AI request failed: ${msg.slice(0, 200)}`);
-  } finally {
-    clearTimeout(abortTimer);
+
+    case 'extract_crm': {
+      const text = typeof body.text === 'string' ? body.text.trim().slice(0, 8000) : '';
+      const mediaBase64 = typeof body.mediaBase64 === 'string' ? body.mediaBase64 : undefined;
+      const mediaMimeType = typeof body.mediaMimeType === 'string' ? body.mediaMimeType : undefined;
+      const fallback = {
+        contact: { firstName: '', lastName: '', email: '', phone: '', jobTitle: '', companyName: '' },
+        deal: { title: '', value: 0, stage: 'Qualified' },
+        note: '',
+        tasks: [],
+      };
+      const extracted = await runAiStructuredJson(
+        {
+          prompt: `Extract structured CRM updates from the user input. Only include facts explicitly stated; leave unknown fields empty.\n\nINPUT:\n${text || '(see attached media)'}`,
+          systemInstruction:
+            'You are Veylo AI extraction assistant. Return accurate JSON matching the schema without inventing contact emails or amounts.',
+          mediaBase64,
+          mediaMimeType,
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              contact: {
+                type: 'object',
+                properties: {
+                  firstName: { type: 'string' },
+                  lastName: { type: 'string' },
+                  email: { type: 'string' },
+                  phone: { type: 'string' },
+                  jobTitle: { type: 'string' },
+                  companyName: { type: 'string' },
+                },
+                required: ['firstName', 'lastName', 'email', 'phone', 'jobTitle', 'companyName'],
+              },
+              deal: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  value: { type: 'number' },
+                  stage: { type: 'string' },
+                },
+                required: ['title', 'value', 'stage'],
+              },
+              note: { type: 'string' },
+              tasks: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    dueDate: { type: 'string' },
+                    priority: { type: 'string' },
+                  },
+                  required: ['title', 'dueDate', 'priority'],
+                },
+              },
+            },
+            required: ['contact', 'deal', 'note', 'tasks'],
+          },
+        },
+        options
+      );
+      return { taskType, result: extracted as unknown as Record<string, unknown> };
+    }
+
+    case 'draft_outreach': {
+      const channel = typeof body.channel === 'string' ? body.channel : 'Email';
+      const tone = typeof body.tone === 'string' ? body.tone : 'Professional & warm';
+      const goal = typeof body.goal === 'string' ? body.goal.slice(0, 1000) : 'Follow up';
+      const context = typeof body.context === 'string' ? body.context.slice(0, 4000) : '';
+      const fallback = { subject: 'Following up', body: '' };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Draft a ${channel} outreach message.\nTone: ${tone}\nGoal: ${goal}\nContext:\n${context}`,
+          systemInstruction:
+            'You are Veylo AI sales copy assistant. Write crisp, human, ready-to-send outreach copy with no bracketed junk unless essential.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              subject: { type: 'string' },
+              body: { type: 'string' },
+            },
+            required: ['subject', 'body'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    case 'deal_coach': {
+      const dealJson = JSON.stringify(body.deal ?? {}).slice(0, 5000);
+      const fallback = {
+        health: 'Moderate',
+        summary: '',
+        risks: [] as string[],
+        nextSteps: [] as string[],
+      };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Analyze this CRM deal and provide concise health rating, risks, and prioritized next steps.\n\nDEAL DATA:\n${dealJson}`,
+          systemInstruction: 'You are Veylo AI revenue coach. Be concrete and grounded strictly in the provided data.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              health: { type: 'string' },
+              summary: { type: 'string' },
+              risks: STRING_ARRAY_SCHEMA,
+              nextSteps: STRING_ARRAY_SCHEMA,
+            },
+            required: ['health', 'summary', 'risks', 'nextSteps'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    case 'generate_quote': {
+      const brief = typeof body.brief === 'string' ? body.brief.slice(0, 4000) : '';
+      const currency = typeof body.currency === 'string' ? body.currency.slice(0, 8) : 'USD';
+      const fallback = {
+        title: 'Client Proposal Quote',
+        terms: 'Valid for 30 days.',
+        lineItems: [] as Array<{ description: string; quantity: number; unitPrice: number }>,
+      };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Create structured quote line items and concise scope terms in ${currency} for:\n${brief}`,
+          systemInstruction: 'You are Veylo AI quoting assistant. Return realistic, itemized business quote lines.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              terms: { type: 'string' },
+              lineItems: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    description: { type: 'string' },
+                    quantity: { type: 'number' },
+                    unitPrice: { type: 'number' },
+                  },
+                  required: ['description', 'quantity', 'unitPrice'],
+                },
+              },
+            },
+            required: ['title', 'terms', 'lineItems'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    case 'generate_invoice': {
+      const brief = typeof body.brief === 'string' ? body.brief.slice(0, 4000) : '';
+      const currency = typeof body.currency === 'string' ? body.currency.slice(0, 8) : 'USD';
+      const fallback = {
+        title: 'Invoice',
+        paymentTerms: 'Net 15',
+        notes: 'Thank you for your business.',
+        taxRate: 0,
+        discountPercent: 0,
+        dueDays: 15,
+        lineItems: [] as Array<{ description: string; quantity: number; unitPrice: number }>,
+      };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Draft an itemized business invoice in ${currency} from this brief:\n${brief}`,
+          systemInstruction:
+            'You are Veylo AI invoice assistant. Produce clean line items, reasonable taxRate (0 if unspecified), paymentTerms, and dueDays.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              paymentTerms: { type: 'string' },
+              notes: { type: 'string' },
+              taxRate: { type: 'number' },
+              discountPercent: { type: 'number' },
+              dueDays: { type: 'integer' },
+              lineItems: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    description: { type: 'string' },
+                    quantity: { type: 'number' },
+                    unitPrice: { type: 'number' },
+                  },
+                  required: ['description', 'quantity', 'unitPrice'],
+                },
+              },
+            },
+            required: ['title', 'paymentTerms', 'notes', 'taxRate', 'discountPercent', 'dueDays', 'lineItems'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    case 'batch_wrapup': {
+      const notes = typeof body.notes === 'string' ? body.notes.slice(0, 8000) : '';
+      const fallback = {
+        summary: '',
+        actions: [] as Array<{ contactName: string; update: string; followUp: string }>,
+      };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Convert these end-of-day sales notes into a clean wrap-up summary and discrete follow-up actions.\n\nNOTES:\n${notes}`,
+          systemInstruction: 'You are Veylo AI daily wrap-up assistant. Never invent contacts or outcomes.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              summary: { type: 'string' },
+              actions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    contactName: { type: 'string' },
+                    update: { type: 'string' },
+                    followUp: { type: 'string' },
+                  },
+                  required: ['contactName', 'update', 'followUp'],
+                },
+              },
+            },
+            required: ['summary', 'actions'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    case 'morning_briefing': {
+      const snapshot = JSON.stringify(body.snapshot ?? {}).slice(0, 7000);
+      const fallback = {
+        headline: 'Your day at a glance',
+        summary: '',
+        topPriorities: [] as Array<{ title: string; reason: string; urgency: string }>,
+        riskAlerts: [] as string[],
+        quickWins: [] as string[],
+      };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Produce a focused morning sales briefing from this workspace snapshot. Prioritize overdue follow-ups, deals closing soon, and today's scheduled items.\n\nSNAPSHOT:\n${snapshot}`,
+          systemInstruction:
+            'You are Veylo AI morning briefing advisor. Give sharp, actionable guidance grounded strictly in the provided data. Never fabricate metrics.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              headline: { type: 'string' },
+              summary: { type: 'string' },
+              topPriorities: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    reason: { type: 'string' },
+                    urgency: { type: 'string' },
+                  },
+                  required: ['title', 'reason', 'urgency'],
+                },
+              },
+              riskAlerts: STRING_ARRAY_SCHEMA,
+              quickWins: STRING_ARRAY_SCHEMA,
+            },
+            required: ['headline', 'summary', 'topPriorities', 'riskAlerts', 'quickWins'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    case 'lead_qualification': {
+      const leadJson = JSON.stringify(body.lead ?? {}).slice(0, 5000);
+      const fallback = {
+        score: 50,
+        tier: 'Warm',
+        summary: '',
+        strengths: [] as string[],
+        gaps: [] as string[],
+        recommendedAction: '',
+      };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Evaluate this CRM lead for sales readiness, score 0–100, list strengths and missing discovery details, and recommend one concrete next step.\n\nLEAD:\n${leadJson}`,
+          systemInstruction:
+            'You are Veylo AI lead qualification specialist. Ground every observation strictly in provided fields.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              score: { type: 'integer' },
+              tier: { type: 'string' },
+              summary: { type: 'string' },
+              strengths: STRING_ARRAY_SCHEMA,
+              gaps: STRING_ARRAY_SCHEMA,
+              recommendedAction: { type: 'string' },
+            },
+            required: ['score', 'tier', 'summary', 'strengths', 'gaps', 'recommendedAction'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    case 'csv_mapping': {
+      const entity = body.entity === 'companies' ? 'companies' : 'contacts';
+      const headers = Array.isArray(body.headers) ? body.headers.slice(0, 60) : [];
+      const sampleRows = Array.isArray(body.sampleRows) ? body.sampleRows.slice(0, 5) : [];
+      const allowedFields = Array.isArray(body.allowedFields) ? body.allowedFields.slice(0, 60) : [];
+      const fallback = {
+        mappings: [] as Array<{ csvHeader: string; targetField: string; confidence: number; reason: string }>,
+      };
+      const out = await runAiStructuredJson(
+        {
+          prompt: `Map these ambiguous CSV column headers for importing CRM ${entity}. Use only targetField values from allowedFields (or "ignore" if unrelated). Do NOT overwrite values; only suggest mappings.\n\nALLOWED TARGET FIELDS:\n${JSON.stringify(allowedFields)}\n\nHEADERS:\n${JSON.stringify(headers)}\n\nSAMPLE ROWS:\n${JSON.stringify(sampleRows).slice(0, 3500)}`,
+          systemInstruction:
+            'You are Veylo AI data import assistant. Return conservative, accurate column mappings.',
+          fallback,
+          schema: {
+            type: 'object',
+            properties: {
+              mappings: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    csvHeader: { type: 'string' },
+                    targetField: { type: 'string' },
+                    confidence: { type: 'number' },
+                    reason: { type: 'string' },
+                  },
+                  required: ['csvHeader', 'targetField', 'confidence', 'reason'],
+                },
+              },
+            },
+            required: ['mappings'],
+          },
+        },
+        options
+      );
+      return { taskType, result: out as unknown as Record<string, unknown> };
+    }
+
+    default:
+      throw new AiChatServiceError(400, 'Unsupported Veylo AI action.', 'UNSUPPORTED_TASK', false);
   }
 }

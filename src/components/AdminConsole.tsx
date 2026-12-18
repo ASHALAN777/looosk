@@ -46,6 +46,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
@@ -103,6 +104,7 @@ import {
 import { formatCurrency, formatShortDate } from '../utils/formatters';
 import { BrandLogo } from './BrandLogo';
 import type { ClientFeedbackReport } from './FeedbackView';
+import { MasterAiOperationsTab } from './MasterAiOperationsTab';
 import { MasterFeedbackTab } from './MasterFeedbackTab';
 import { MasterRevenueSection } from './MasterRevenueSection';
 import { VirtualizedTable } from './VirtualizedTable';
@@ -111,6 +113,7 @@ type AdminTab =
   | 'overview'
   | 'accounts'
   | 'users'
+  | 'ai'
   | 'feedback'
   | 'announcements'
   | 'activity'
@@ -1956,6 +1959,7 @@ export const AdminConsole: React.FC = () => {
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'users', label: 'User Accounts', icon: Users },
+    { id: 'ai', label: 'Veylo AI Operations', icon: Sparkles },
     { id: 'licenses', label: 'Licenses', icon: KeyRound },
     { id: 'team', label: 'Admin Team', icon: UserPlus },
     { id: 'performance', label: 'Performance', icon: ActivityIcon },
@@ -1973,6 +1977,10 @@ export const AdminConsole: React.FC = () => {
     users: {
       title: 'User Accounts Directory',
       subtitle: 'Manage Firebase Auth verification, seat allocations, and 1-click giveaways',
+    },
+    ai: {
+      title: 'Veylo AI Operations',
+      subtitle: 'Queue telemetry, emergency global pause, and audited bonus AI request gifts',
     },
     feedback: {
       title: 'Customer Feedback & Bug Bounty',
@@ -3284,6 +3292,14 @@ export const AdminConsole: React.FC = () => {
               )}
             </div>
           </div>
+        ) : activeTab === 'ai' ? (
+          <MasterAiOperationsTab
+            authUser={authUser}
+            usersDirectory={usersDirectory}
+            searchQuery={debouncedQuery}
+            onActionSuccess={(message) => setActionFeedback({ type: 'success', message })}
+            onActionError={(message) => setActionFeedback({ type: 'error', message })}
+          />
         ) : activeTab === 'feedback' ? (
           <MasterFeedbackTab
             authUser={authUser}
