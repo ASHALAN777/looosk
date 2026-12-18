@@ -23,6 +23,9 @@ export const FEEDBACK_MODULES = [
 ] as const;
 
 export const MAX_FEEDBACK_SCREENSHOT_BYTES = 3 * 1024 * 1024; // 3 MB strict limit
+export const FEEDBACK_SCREENSHOT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14-day retention
+
+const ENCRYPTED_SCREENSHOT_MAGIC = Buffer.from('VEYLOENC01', 'ascii'); // 10 bytes
 
 export interface FeedbackReportRecord {
   id: string;
@@ -37,6 +40,7 @@ export interface FeedbackReportRecord {
   screenshotMimeType: 'image/png' | 'image/jpeg' | 'image/webp' | null;
   screenshotSizeBytes: number | null;
   screenshotFilename: string | null;
+  screenshotExpiresAt?: string | null;
   adminReply: string | null;
   adminRead: boolean;
   bountyPassDays: number;
@@ -67,6 +71,11 @@ export interface FeedbackService {
     requesterUid: string;
     isMasterAdmin: boolean;
   }) => Promise<{ buffer: Buffer; mimeType: string }>;
+  purgeExpiredScreenshots: (nowMs?: number) => Promise<{ purgedCount: number }>;
+  deleteReportsForDeletion: (params: {
+    userId?: string;
+    workspaceId?: string;
+  }) => Promise<{ deletedCount: number }>;
   actOnReport: (params: {
     reportId: string;
     action: 'reply' | 'close' | 'verify_and_gift_30d';
@@ -88,6 +97,8 @@ export interface CreateFeedbackServiceOptions {
   useFirestore?: boolean;
   storeFilePath?: string | null;
   screenshotsDir?: string;
+  screenshotEncryptionSecret?: string;
+  screenshotTtlMs?: number;
 }
 
 function toPublicDto(rec: FeedbackReportRecord): PublicFeedbackReport {
@@ -96,6 +107,53 @@ function toPublicDto(rec: FeedbackReportRecord): PublicFeedbackReport {
     ...rest,
     screenshotUrl: rec.hasScreenshot ? `/api/feedback/screenshots/${encodeURIComponent(rec.id)}` : null,
   };
+}
+
+function resolveFeedbackAesKey(explicitSecret?: string): Buffer {
+  const raw =
+    explicitSecret?.trim() ||
+    process.env.VEYLO_SPOOL_SECRET?.trim() ||
+    process.env.BYOS_TOKEN_ENCRYPTION_KEY?.trim() ||
+    process.env.MASTER_SESSION_SECRET?.trim() ||
+    (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
+      ? 'veylo-test-only-feedback-screenshot-key'
+      : '');
+  if (!raw) {
+    throw new BillingHttpError(
+      503,
+      'Feedback encryption key is not configured on the server.'
+    );
+  }
+  return crypto.createHash('sha256').update(`veylo-feedback-v1:${raw}`, 'utf8').digest();
+}
+
+function encryptScreenshotBuffer(plain: Buffer, reportId: string, secret?: string): Buffer {
+  const key = resolveFeedbackAesKey(secret);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(reportId, 'utf8'));
+  const ct = Buffer.concat([cipher.update(plain), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([ENCRYPTED_SCREENSHOT_MAGIC, iv, tag, ct]);
+}
+
+function decryptScreenshotBuffer(raw: Buffer, reportId: string, secret?: string): Buffer {
+  if (
+    raw.length > ENCRYPTED_SCREENSHOT_MAGIC.length + 28 &&
+    raw.subarray(0, ENCRYPTED_SCREENSHOT_MAGIC.length).equals(ENCRYPTED_SCREENSHOT_MAGIC)
+  ) {
+    const offset = ENCRYPTED_SCREENSHOT_MAGIC.length;
+    const iv = raw.subarray(offset, offset + 12);
+    const tag = raw.subarray(offset + 12, offset + 28);
+    const ct = raw.subarray(offset + 28);
+    const key = resolveFeedbackAesKey(secret);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAAD(Buffer.from(reportId, 'utf8'));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]);
+  }
+  // Legacy unencrypted file fallback for backwards compatibility with older artifacts
+  return raw;
 }
 
 function hasValidImageMagicBytes(
@@ -154,7 +212,6 @@ export function validateAndDecodeFeedbackScreenshot(rawDataUrl: string): {
   }
   const mimeType = match[1].toLowerCase() as 'image/png' | 'image/jpeg' | 'image/webp';
   const cleanB64 = match[2].replace(/\s+/g, '');
-  // Rough upper check before decoding
   if (cleanB64.length > Math.ceil((MAX_FEEDBACK_SCREENSHOT_BYTES * 4) / 3) + 16) {
     throw new BillingHttpError(400, 'Screenshot exceeds the 3 MB maximum file size.');
   }
@@ -187,6 +244,7 @@ function resolveSafeScreenshotPath(baseDir: string, filename: string): string {
 
 export function createFeedbackService(options: CreateFeedbackServiceOptions = {}): FeedbackService {
   const useFirestore = options.useFirestore ?? false;
+  const ttlMs = options.screenshotTtlMs ?? FEEDBACK_SCREENSHOT_TTL_MS;
   const storeFilePath =
     options.storeFilePath === undefined
       ? path.join(os.tmpdir(), 'veylo-feedback-reports.json')
@@ -231,7 +289,7 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
           return { ...(snap.data() as FeedbackReportRecord), id: snap.id };
         }
       } catch {
-        // Fall through to disk store if Admin credentials are unavailable
+        // Fall through to local store if Admin credentials are unavailable
       }
     }
     const list = await ensureLoaded();
@@ -257,6 +315,16 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
     await persistToDisk(list);
   };
 
+  const deleteScreenshotFile = async (filename: string | null | undefined): Promise<void> => {
+    if (!filename) return;
+    try {
+      const target = resolveSafeScreenshotPath(screenshotsDir, filename);
+      await fs.unlink(target).catch(() => undefined);
+    } catch {
+      // Ignore invalid filename on delete
+    }
+  };
+
   const listAllRaw = async (): Promise<FeedbackReportRecord[]> => {
     if (useFirestore) {
       try {
@@ -277,7 +345,60 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
     );
   };
 
+  const purgeExpiredScreenshots = async (nowMs = Date.now()): Promise<{ purgedCount: number }> => {
+    const all = await listAllRaw();
+    let purgedCount = 0;
+    for (const rec of all) {
+      if (!rec.hasScreenshot || !rec.screenshotFilename) continue;
+      const expMs = rec.screenshotExpiresAt
+        ? Date.parse(rec.screenshotExpiresAt)
+        : Date.parse(rec.createdAt) + ttlMs;
+      if (Number.isFinite(expMs) && expMs <= nowMs) {
+        await deleteScreenshotFile(rec.screenshotFilename);
+        await upsertRecord({
+          ...rec,
+          hasScreenshot: false,
+          screenshotFilename: null,
+          screenshotMimeType: null,
+          screenshotSizeBytes: null,
+          screenshotExpiresAt: null,
+          updatedAt: new Date(nowMs).toISOString(),
+        });
+        purgedCount += 1;
+      }
+    }
+    return { purgedCount };
+  };
+
   return {
+    purgeExpiredScreenshots,
+
+    async deleteReportsForDeletion({ userId, workspaceId }) {
+      let deletedCount = 0;
+      const all = await listAllRaw();
+      const matching = all.filter(
+        (r) => (userId && r.userId === userId) || (workspaceId && r.workspaceId === workspaceId)
+      );
+      for (const rec of matching) {
+        await deleteScreenshotFile(rec.screenshotFilename);
+        deletedCount += 1;
+        if (useFirestore) {
+          try {
+            const db = getAdminFirestore();
+            await db.collection('feedback_reports').doc(rec.id).delete().catch(() => undefined);
+          } catch {
+            // Ignore when Admin unavailable
+          }
+        }
+      }
+      const list = await ensureLoaded();
+      const remaining = list.filter(
+        (r) => !((userId && r.userId === userId) || (workspaceId && r.workspaceId === workspaceId))
+      );
+      await persistToDisk(remaining);
+      return { deletedCount };
+    },
+
     async submitReport({
       userId,
       userEmail,
@@ -296,21 +417,30 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
         );
       }
 
+      await purgeExpiredScreenshots().catch(() => undefined);
+
       const id = `fb_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
       let hasScreenshot = false;
       let screenshotMimeType: 'image/png' | 'image/jpeg' | 'image/webp' | null = null;
       let screenshotSizeBytes: number | null = null;
       let screenshotFilename: string | null = null;
+      let screenshotExpiresAt: string | null = null;
 
       if (screenshotDataUrl && screenshotDataUrl.trim()) {
         const decoded = validateAndDecodeFeedbackScreenshot(screenshotDataUrl);
-        await fs.mkdir(screenshotsDir, { recursive: true });
+        await fs.mkdir(screenshotsDir, { recursive: true, mode: 0o700 });
         screenshotFilename = `${id}.${decoded.ext}`;
         const destPath = resolveSafeScreenshotPath(screenshotsDir, screenshotFilename);
-        await fs.writeFile(destPath, decoded.buffer);
+        const encryptedBuf = encryptScreenshotBuffer(
+          decoded.buffer,
+          id,
+          options.screenshotEncryptionSecret
+        );
+        await fs.writeFile(destPath, encryptedBuf, { mode: 0o600 });
         hasScreenshot = true;
         screenshotMimeType = decoded.mimeType;
         screenshotSizeBytes = decoded.buffer.length;
+        screenshotExpiresAt = new Date(Date.now() + ttlMs).toISOString();
       }
 
       const nowIso = new Date().toISOString();
@@ -327,6 +457,7 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
         screenshotMimeType,
         screenshotSizeBytes,
         screenshotFilename,
+        screenshotExpiresAt,
         adminReply: null,
         adminRead: false,
         bountyPassDays: 0,
@@ -366,6 +497,7 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
     },
 
     async listAllReports() {
+      await purgeExpiredScreenshots().catch(() => undefined);
       const all = await listAllRaw();
       const unreadCount = all.filter((r) => !r.adminRead && r.status === 'under_review').length;
       return {
@@ -385,9 +517,23 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
       if (!record.hasScreenshot || !record.screenshotFilename || !record.screenshotMimeType) {
         throw new BillingHttpError(404, 'No screenshot attached to this bug report.');
       }
+      if (record.screenshotExpiresAt && Date.parse(record.screenshotExpiresAt) <= Date.now()) {
+        await deleteScreenshotFile(record.screenshotFilename);
+        await upsertRecord({
+          ...record,
+          hasScreenshot: false,
+          screenshotFilename: null,
+          screenshotMimeType: null,
+          screenshotSizeBytes: null,
+          screenshotExpiresAt: null,
+          updatedAt: new Date().toISOString(),
+        });
+        throw new BillingHttpError(404, 'Screenshot has expired and been purged.');
+      }
       const safePath = resolveSafeScreenshotPath(screenshotsDir, record.screenshotFilename);
       try {
-        const buffer = await fs.readFile(safePath);
+        const rawBuf = await fs.readFile(safePath);
+        const buffer = decryptScreenshotBuffer(rawBuf, record.id, options.screenshotEncryptionSecret);
         return { buffer, mimeType: record.screenshotMimeType };
       } catch {
         throw new BillingHttpError(404, 'Screenshot file could not be located.');
@@ -439,7 +585,7 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
           adminReply:
             cleanReply ||
             existing.adminReply ||
-            "Thank you for helping improve Veylo CRM! We verified your bug report and gifted a free 30-Day Pass to your workspace.",
+            'Thank you for helping improve Veylo CRM! We verified your bug report and gifted a free 30-Day Pass to your workspace.',
           updatedAt: nowIso,
         };
         await upsertRecord(updated);
@@ -447,9 +593,15 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
       }
 
       if (action === 'close') {
+        await deleteScreenshotFile(existing.screenshotFilename);
         const updated: FeedbackReportRecord = {
           ...existing,
           status: existing.status === 'verified_gifted' ? 'verified_gifted' : 'closed',
+          hasScreenshot: false,
+          screenshotFilename: null,
+          screenshotMimeType: null,
+          screenshotSizeBytes: null,
+          screenshotExpiresAt: null,
           adminRead: true,
           reviewedByEmail: actorEmail.slice(0, 200),
           ...(cleanReply ? { adminReply: cleanReply } : {}),

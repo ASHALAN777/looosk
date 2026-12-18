@@ -1010,7 +1010,7 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
             rawProvider === 'local-folder'
               ? rawProvider
               : null;
-          const wsStorageConnected = Boolean(wsData?.storageConnected && validConnectedProvider);
+          const wsStorageConnected = Boolean(validConnectedProvider);
           const wsStorageProvider: StorageProviderId =
             wsStorageConnected && validConnectedProvider ? validConnectedProvider : 'none';
 
@@ -1263,12 +1263,6 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               dashboardLayout: [],
               seeded: false,
               companyId: workspaceId,
-              defaultCountryCode: '+1',
-              onboardingCompleted: false,
-              onboardingSetupCompleted: false,
-              storageProvider: 'none',
-              storageConnected: false,
-              staffVisibilityMode: 'all',
               plan: 'unactivated',
               licenseStatus: 'unactivated',
               baseSeats: 0,
@@ -1689,27 +1683,6 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
               createdAt: FieldValue.serverTimestamp(),
             });
           }
-
-          tx.set(wsRef.collection('auditLogs').doc(), {
-            ownerId: actorUid,
-            actorEmail: actorEmail.slice(0, 200),
-            actorName: actorName.slice(0, 120),
-            action: auditAction,
-            entityType: 'billing',
-            entityId: workspaceId,
-            entityName: `Master Admin: ${payload.action} (${nextPlan})`,
-            metadata: sanitizeAuditMetadata({
-              action: payload.action,
-              plan: nextPlan,
-              licenseStatus: nextStatus,
-              baseSeats: nextBaseSeats,
-              extraSeats: nextExtraSeats,
-              daysGranted: grantedDaysForLedger,
-              licenseExpiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : 'none',
-              reason: reasonStr || 'master_admin_action',
-            }),
-            createdAt: FieldValue.serverTimestamp(),
-          });
 
           tx.set(db.collection('master_audit_logs').doc(), {
             actorUid,

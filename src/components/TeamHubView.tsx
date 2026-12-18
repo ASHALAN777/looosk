@@ -784,6 +784,32 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         </div>
       </div>
 
+      {isAuthenticated && !isDemoMode && workspace?.storageProvider === 'local-folder' && (
+        <div
+          role="status"
+          data-testid="team-hub-local-only-notice"
+          className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2"
+        >
+          <span>
+            <strong>Single-Device Storage Active (Local Folder):</strong> Custom roles, Team Hub history, and shared CRM files stay strictly inside this browser&apos;s local folder handle. Connect Google Drive, OneDrive, or Dropbox to enable server-brokered team sync across devices.
+          </span>
+        </div>
+      )}
+
+      {isAuthenticated &&
+        !isDemoMode &&
+        (!workspace?.storageProvider || workspace.storageProvider === 'none') && (
+          <div
+            role="status"
+            data-testid="team-hub-byos-disconnected-notice"
+            className="p-3 bg-slate-50 dark:bg-slate-900/60 border border-light-outline-variant dark:border-dark-outline-variant rounded-lg text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center justify-between gap-2"
+          >
+            <span>
+              <strong>No BYOS Provider Connected:</strong> Team seats and pending share staging remain encrypted, while permanent custom roles and Team Hub bundles save only once a Cloud BYOS provider is connected.
+            </span>
+          </div>
+        )}
+
       {bannerError && (
         <div
           role="alert"

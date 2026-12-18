@@ -1212,4 +1212,124 @@ export function createMemoryByosTransport(
   };
 }
 
+export function canonicalizeForSha256(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeForSha256(item));
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(obj).sort()) {
+      const val = obj[key];
+      if (val !== undefined) {
+        sorted[key] = canonicalizeForSha256(val);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export async function computeRecordSha256(record: unknown): Promise<string> {
+  return sha256Hex(JSON.stringify(canonicalizeForSha256(record)));
+}
+
+export interface MigrationRecordDigest {
+  id: string;
+  recordSha256: string;
+  updatedAt?: string;
+}
+
+export async function computePartitionChainSha256(
+  recordDigests: MigrationRecordDigest[]
+): Promise<string> {
+  const ordered = [...recordDigests]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((r) => `${r.id}:${r.recordSha256}`);
+  return sha256Hex(JSON.stringify(ordered));
+}
+
+export async function computeCollectionMetaChainSha256(
+  partitionSha256List: string[]
+): Promise<string> {
+  return sha256Hex(JSON.stringify([...partitionSha256List].sort()));
+}
+
+export async function computeWorkspaceRootChainSha256(
+  collectionMetaDigests: Array<{ collection: string; metaSha256: string }>,
+  settingsSha256 = ''
+): Promise<string> {
+  const ordered = [...collectionMetaDigests]
+    .sort((a, b) => a.collection.localeCompare(b.collection))
+    .map((c) => `${c.collection}:${c.metaSha256}`);
+  return sha256Hex(JSON.stringify({ collections: ordered, settingsSha256 }));
+}
+
+export interface MigrationFkViolation {
+  collection: string;
+  recordId: string;
+  field: string;
+  targetCollection: string;
+  targetId: string;
+}
+
+export interface MigrationFkIntegrityResult {
+  valid: boolean;
+  danglingReferences: MigrationFkViolation[];
+}
+
+export function validateMigrationFkIntegrity(
+  collections: Record<string, Array<Record<string, unknown>>>
+): MigrationFkIntegrityResult {
+  const idSets: Record<string, Set<string>> = {};
+  for (const [col, docs] of Object.entries(collections)) {
+    idSets[col] = new Set(
+      (docs || [])
+        .map((d) => (typeof d.id === 'string' ? d.id.trim() : ''))
+        .filter(Boolean)
+    );
+  }
+
+  const rules: Array<{
+    collection: string;
+    field: string;
+    targetCollection: string;
+  }> = [
+    { collection: 'contacts', field: 'companyId', targetCollection: 'companies' },
+    { collection: 'deals', field: 'companyId', targetCollection: 'companies' },
+    { collection: 'deals', field: 'contactId', targetCollection: 'contacts' },
+    { collection: 'activities', field: 'dealId', targetCollection: 'deals' },
+    { collection: 'activities', field: 'contactId', targetCollection: 'contacts' },
+    { collection: 'quotes', field: 'dealId', targetCollection: 'deals' },
+  ];
+
+  const danglingReferences: MigrationFkViolation[] = [];
+  for (const rule of rules) {
+    const docs = collections[rule.collection] || [];
+    const targetIds = idSets[rule.targetCollection];
+    if (!targetIds || targetIds.size === 0) continue;
+    for (const doc of docs) {
+      const recordId = typeof doc.id === 'string' ? doc.id : '';
+      const targetId = typeof doc[rule.field] === 'string' ? String(doc[rule.field]).trim() : '';
+      if (targetId && !targetIds.has(targetId)) {
+        danglingReferences.push({
+          collection: rule.collection,
+          recordId,
+          field: rule.field,
+          targetCollection: rule.targetCollection,
+          targetId,
+        });
+      }
+    }
+  }
+
+  return {
+    valid: danglingReferences.length === 0,
+    danglingReferences,
+  };
+}
+
 export type { AuditLogEntry, TeamActivityItem };
+

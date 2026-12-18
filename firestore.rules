@@ -16,10 +16,6 @@ service cloud.firestore {
       return code is string && code.size() >= 6 && code.size() <= 32 && code.matches('^[A-Z0-9_\\-]+$');
     }
 
-    function isValidSha256(hash) {
-      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]{64}$');
-    }
-
     function incoming() {
       return request.resource.data;
     }
@@ -84,7 +80,13 @@ service cloud.firestore {
 
     function isWorkspaceOwner(workspaceId) {
       return workspaceExists(workspaceId)
-        && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+        && (
+          get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid ||
+          (
+            'ownerUid' in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data
+            && get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid == request.auth.uid
+          )
+        );
     }
 
     function hasActiveMemberDoc(workspaceId) {
@@ -190,32 +192,17 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
-    // Minimal SaaS Workspace Metadata Validator (zero CRM records or workspace config lists in Firestore)
+    // Minimal SaaS Workspace Metadata Validator (zero CRM records or business configs in Firestore)
     function isValidWorkspace(data) {
-      return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'monthlyGoal', 'interfaceMode', 'dashboardLayout', 'seeded', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'createdAt', 'updatedAt'])
+      return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'companyId', 'storageProvider', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'activeMigrationJobId', 'migrationLockExpiresAt', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
         && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
-        && data.industry is string && data.industry.size() >= 1 && data.industry.size() <= 80
-        && isValidCurrencyCode(data.currency)
-        && (!('baseCurrency' in data) || isValidCurrencyCode(data.baseCurrency))
-        && isNum(data.monthlyGoal) && data.monthlyGoal >= 0 && data.monthlyGoal <= 1000000000
-        && data.interfaceMode in ['simple', 'complete']
-        && data.dashboardLayout is list && data.dashboardLayout.size() <= 10
-        && (data.dashboardLayout.size() == 0 || (data.dashboardLayout[0] is string && data.dashboardLayout[0].size() <= 60))
-        && data.seeded is bool
         && (!('companyId' in data) || isValidId(data.companyId))
-        && (!('defaultCountryCode' in data) || (data.defaultCountryCode is string && data.defaultCountryCode.size() >= 1 && data.defaultCountryCode.size() <= 8))
-        && (!('onboardingCompleted' in data) || data.onboardingCompleted is bool)
-        && (!('onboardingSetupCompleted' in data) || data.onboardingSetupCompleted is bool)
-        && (!('teamSizeBand' in data) || data.teamSizeBand in ['just-me', '2-5', '6-15', '15+'])
         && (!('storageProvider' in data) || data.storageProvider in ['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder'])
-        && (!('storageConnected' in data) || data.storageConnected is bool)
-        && (!('staffVisibilityMode' in data) || data.staffVisibilityMode in ['all', 'assigned'])
-        && (!('aiEnabled' in data) || data.aiEnabled is bool)
         && (!('suspended' in data) || data.suspended is bool)
         && (!('plan' in data) || data.plan in ['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom'])
         && (!('licenseStatus' in data) || data.licenseStatus in ['unactivated', 'active', 'expired', 'suspended', 'refunded'])
@@ -228,6 +215,8 @@ service cloud.firestore {
         && (!('lastPaymentId' in data) || (data.lastPaymentId is string && data.lastPaymentId.size() <= 160))
         && (!('dodoSubscriptionId' in data) || (data.dodoSubscriptionId is string && data.dodoSubscriptionId.size() <= 160))
         && (!('activatedLicenseKey' in data) || (data.activatedLicenseKey is string && data.activatedLicenseKey.size() <= 64))
+        && (!('activeMigrationJobId' in data) || data.activeMigrationJobId == null || (data.activeMigrationJobId is string && data.activeMigrationJobId.size() <= 128))
+        && (!('migrationLockExpiresAt' in data) || data.migrationLockExpiresAt == null || data.migrationLockExpiresAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -242,22 +231,8 @@ service cloud.firestore {
         && data.updatedAt == request.time
         && (!('ownerName' in changed) || (data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120))
         && (!('name' in changed) || (data.name is string && data.name.size() >= 1 && data.name.size() <= 120))
-        && (!('industry' in changed) || (data.industry is string && data.industry.size() >= 1 && data.industry.size() <= 80))
-        && (!('currency' in changed) || isValidCurrencyCode(data.currency))
-        && (!('baseCurrency' in changed) || isValidCurrencyCode(data.baseCurrency))
-        && (!('monthlyGoal' in changed) || (isNum(data.monthlyGoal) && data.monthlyGoal >= 0 && data.monthlyGoal <= 1000000000))
-        && (!('interfaceMode' in changed) || data.interfaceMode in ['simple', 'complete'])
-        && (!('dashboardLayout' in changed) || (data.dashboardLayout is list && data.dashboardLayout.size() <= 10 && (data.dashboardLayout.size() == 0 || (data.dashboardLayout[0] is string && data.dashboardLayout[0].size() <= 60))))
-        && (!('seeded' in changed) || data.seeded is bool)
         && (!('companyId' in changed) || isValidId(data.companyId))
-        && (!('defaultCountryCode' in changed) || (data.defaultCountryCode is string && data.defaultCountryCode.size() >= 1 && data.defaultCountryCode.size() <= 8))
-        && (!('onboardingCompleted' in changed) || data.onboardingCompleted is bool)
-        && (!('onboardingSetupCompleted' in changed) || data.onboardingSetupCompleted is bool)
-        && (!('teamSizeBand' in changed) || data.teamSizeBand in ['just-me', '2-5', '6-15', '15+'])
         && (!('storageProvider' in changed) || data.storageProvider in ['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder'])
-        && (!('storageConnected' in changed) || data.storageConnected is bool)
-        && (!('staffVisibilityMode' in changed) || data.staffVisibilityMode in ['all', 'assigned'])
-        && (!('aiEnabled' in changed) || data.aiEnabled is bool)
         && (!('suspended' in changed) || data.suspended is bool)
         && (!('plan' in changed) || data.plan in ['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom'])
         && (!('licenseStatus' in changed) || data.licenseStatus in ['unactivated', 'active', 'expired', 'suspended', 'refunded'])
@@ -272,64 +247,13 @@ service cloud.firestore {
         && (!('activatedLicenseKey' in changed) || (data.activatedLicenseKey is string && data.activatedLicenseKey.size() <= 64));
     }
 
-    function isValidCompanyCustomRole(data) {
-      return data.keys().hasAll(['id', 'companyId', 'name', 'permissions', 'createdByUid', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'companyId', 'name', 'description', 'permissions', 'createdByUid', 'createdAt', 'updatedAt'])
-        && isValidId(data.id)
-        && isValidId(data.companyId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
-        && (!('description' in data) || (data.description is string && data.description.size() <= 240))
-        && data.permissions is list && data.permissions.size() <= 32
-        && !data.permissions.hasAny(['master_admin', 'admin_staff', 'cross_company_access'])
-        && (data.permissions.size() == 0 || (data.permissions[0] is string && data.permissions[0].size() <= 40))
-        && isValidId(data.createdByUid)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidTeamCoordination(data) {
-      return data.keys().hasAll(['id', 'kind', 'workspaceId', 'companyId', 'entityType', 'entityId', 'senderUid', 'recipientUid', 'status', 'payloadSha256', 'expiresAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'kind', 'workspaceId', 'companyId', 'entityType', 'entityId', 'senderUid', 'recipientUid', 'status', 'payloadSha256', 'expiresAt', 'createdAt', 'updatedAt'])
-        && isValidId(data.id)
-        && data.kind in ['scoped_share', 'ownership_transfer']
-        && isValidId(data.workspaceId)
-        && isValidId(data.companyId)
-        && data.entityType in ['contact', 'deal', 'company']
-        && isValidId(data.entityId)
-        && isValidId(data.senderUid)
-        && isValidId(data.recipientUid)
-        && data.status in ['initiated', 'staged', 'awaiting_destination_ack', 'destination_verified', 'pending', 'accepted', 'rejected', 'revoked', 'completed', 'failed', 'cancelled', 'expired']
-        && isValidSha256(data.payloadSha256)
-        && data.expiresAt is timestamp
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidAuditLog(data) {
-      return data.keys().hasAll(['ownerId', 'actorEmail', 'actorName', 'action', 'entityType', 'entityId', 'entityName', 'metadata', 'createdAt'])
-        && data.keys().hasOnly(['ownerId', 'actorEmail', 'actorName', 'action', 'entityType', 'entityId', 'entityName', 'metadata', 'createdAt'])
-        && isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
-        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 200
-        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120
-        && data.action in ['USER_SIGNED_UP', 'USER_LOGGED_IN', 'WORKSPACE_CREATED', 'PLAN_REFUNDED', 'TEAM_MEMBER_INVITED', 'TEAM_MEMBER_REVOKED', 'TEAM_MEMBER_REMOVED', 'PASS_ACTIVATED', 'PASS_OVERRIDDEN', 'PASS_EXPIRED', 'BYOS_UPDATED', 'BYOK_UPDATED', 'SETTINGS_UPDATED', 'MASTER_PLAN_GRANTED', 'MASTER_PLAN_EXTENDED', 'MASTER_PLAN_SUSPENDED', 'MASTER_ACCOUNT_SUSPENDED', 'MASTER_ACCOUNT_REACTIVATED', 'OWNERSHIP_TRANSFERRED']
-        && data.entityType in ['account', 'workspace', 'team', 'billing', 'settings']
-        && data.entityId is string && data.entityId.size() <= 128
-        && data.entityName is string && data.entityName.size() <= 200
-        && data.metadata is map && data.metadata.size() <= 20
-        && data.createdAt is timestamp;
-    }
-
     function isValidStaffInvite(data) {
       return data.keys().hasAll(['code', 'email', 'companyId', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['code', 'email', 'companyId', 'systemRole', 'customRoleId', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'email', 'companyId', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
         && isValidInviteCode(data.code)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && isValidId(data.companyId)
         && data.systemRole == 'company_staff'
-        && (!('customRoleId' in data) || data.customRoleId == null || isValidId(data.customRoleId))
         && data.status in ['pending', 'accepted', 'revoked']
         && isValidId(data.invitedByUid)
         && data.invitedByEmail is string && data.invitedByEmail.size() >= 3 && data.invitedByEmail.size() <= 200
@@ -341,14 +265,13 @@ service cloud.firestore {
 
     function isValidInviteDirectoryEntry(data) {
       return data.keys().hasAll(['inviteDocId', 'code', 'workspaceId', 'companyId', 'email', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'expiresAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['inviteDocId', 'code', 'workspaceId', 'companyId', 'email', 'systemRole', 'customRoleId', 'status', 'invitedByUid', 'invitedByEmail', 'acceptedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['inviteDocId', 'code', 'workspaceId', 'companyId', 'email', 'systemRole', 'status', 'invitedByUid', 'invitedByEmail', 'acceptedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
         && isValidId(data.inviteDocId)
         && isValidInviteCode(data.code)
         && isValidId(data.workspaceId)
         && isValidId(data.companyId)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.systemRole == 'company_staff'
-        && (!('customRoleId' in data) || data.customRoleId == null || isValidId(data.customRoleId))
         && data.status in ['pending', 'accepted', 'revoked']
         && isValidId(data.invitedByUid)
         && data.invitedByEmail is string && data.invitedByEmail.size() >= 3 && data.invitedByEmail.size() <= 200
@@ -361,14 +284,13 @@ service cloud.firestore {
 
     function isValidWorkspaceMember(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'customRoleId', 'status', 'inviteCode', 'expiresAt', 'revokedAt', 'seatAccessState', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'status', 'inviteCode', 'expiresAt', 'revokedAt', 'seatAccessState', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && isValidId(data.workspaceId)
         && isValidId(data.companyId)
         && data.role in ['company_admin', 'company_staff']
-        && (!('customRoleId' in data) || data.customRoleId == null || isValidId(data.customRoleId))
         && data.status in ['active', 'suspended', 'revoked']
         && (!('inviteCode' in data) || isValidInviteCode(data.inviteCode))
         && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp)
@@ -554,9 +476,9 @@ service cloud.firestore {
       allow delete: if isMasterAdmin() && isValidId(announcementId);
     }
 
-    // Collection-group oversight read gate strictly for platform operators (master_admin + admin_staff)
-    match /{path=**}/auditLogs/{logId} {
-      allow get, list: if isPlatformOperator();
+    // Legacy OAuth token & public_form Firestore paths strictly disabled
+    match /byos_google_tokens/{tokenId} {
+      allow read, write: if false;
     }
 
     // Invite Directory (keyed by uppercase invite code; enumeration strictly disabled)
@@ -692,18 +614,14 @@ service cloud.firestore {
           isCompanyAdmin(workspaceId)
           && (!('suspended' in incoming()) || incoming().suspended == existing().get('suspended', false))
           && (
-            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'dashboardLayout', 'seeded', 'companyId', 'defaultCountryCode', 'onboardingCompleted', 'onboardingSetupCompleted', 'teamSizeBand', 'storageProvider', 'storageConnected', 'staffVisibilityMode', 'aiEnabled', 'updatedAt'])) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'industry', 'currency', 'baseCurrency', 'monthlyGoal', 'interfaceMode', 'defaultCountryCode', 'onboardingCompleted', 'aiEnabled', 'updatedAt']) ||
-            (existing().get('onboardingSetupCompleted', true) == false && incoming().onboardingSetupCompleted == true && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storageProvider', 'storageConnected', 'onboardingSetupCompleted', 'seeded', 'updatedAt']))
+            (hasActiveWorkspacePass(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'companyId', 'storageProvider', 'updatedAt'])) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storageProvider', 'updatedAt'])
           )
-        ) ||
-        (
-          isCompanyMember(workspaceId)
-          && (!('suspended' in incoming()) || incoming().suspended == existing().get('suspended', false))
-          && incoming().diff(existing()).affectedKeys().hasOnly(['interfaceMode', 'onboardingCompleted', 'updatedAt'])
         )
       );
-      allow delete: if isMasterAdmin() || isCompanyAdmin(workspaceId);
+      allow delete: if isMasterAdmin() || (
+        isSignedIn() && isVerified() && isCallerStatusActive() && isValidId(workspaceId) && isWorkspaceOwner(workspaceId)
+      );
 
       // Multi-tenant member roster (initial owner creation + invite redemption; admin & master_admin manage roster)
       match /members/{memberUid} {
@@ -745,64 +663,23 @@ service cloud.firestore {
         allow update, delete: if isMasterAdmin() || isCompanyAdmin(workspaceId);
       }
 
-      // Company-scoped custom roles (bounded strictly below company_admin & platform operators)
+      // BYOS-only tenant data & deprecated coordination collections strictly blocked in Firestore
       match /customRoles/{roleId} {
-        allow get: if isPlatformOperator() || (isValidId(roleId) && isCompanyMember(workspaceId));
-        allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
-        allow create: if isValidId(roleId)
-          && isValidCompanyCustomRole(incoming())
-          && incoming().companyId == workspaceId
-          && incoming().createdAt == request.time
-          && (isMasterAdmin() || (isCompanyAdmin(workspaceId) && incoming().createdByUid == request.auth.uid));
-        allow update: if isValidId(roleId)
-          && resource != null
-          && isValidCompanyCustomRole(incoming())
-          && incoming().companyId == existing().companyId
-          && incoming().createdByUid == existing().createdByUid
-          && incoming().createdAt == existing().createdAt
-          && (isMasterAdmin() || isCompanyAdmin(workspaceId));
-        allow delete: if isValidId(roleId) && resource != null && (isMasterAdmin() || isCompanyAdmin(workspaceId));
+        allow read, write: if false;
       }
 
-      // Opaque Team Collaboration Coordination Metadata ONLY (zero CRM business payloads)
       match /teamCoordination/{coordId} {
-        allow get: if isMasterAdmin() || (
-          isValidId(coordId) && isCompanyMember(workspaceId) && (
-            isCompanyAdmin(workspaceId) ||
-            (resource != null && (existing().senderUid == request.auth.uid || existing().recipientUid == request.auth.uid))
-          )
-        );
-        allow list: if isMasterAdmin() || isCompanyAdmin(workspaceId);
-        allow create: if isValidId(coordId)
-          && isValidTeamCoordination(incoming())
-          && incoming().workspaceId == workspaceId
-          && incoming().createdAt == request.time
-          && (isMasterAdmin() || (isCompanyMember(workspaceId) && incoming().senderUid == request.auth.uid));
-        allow update: if isValidId(coordId)
-          && resource != null
-          && isValidTeamCoordination(incoming())
-          && incoming().workspaceId == existing().workspaceId
-          && incoming().companyId == existing().companyId
-          && incoming().senderUid == existing().senderUid
-          && incoming().recipientUid == existing().recipientUid
-          && incoming().payloadSha256 == existing().payloadSha256
-          && incoming().createdAt == existing().createdAt
-          && (
-            isMasterAdmin() ||
-            (
-              isCompanyMember(workspaceId)
-              && (existing().senderUid == request.auth.uid || existing().recipientUid == request.auth.uid || isCompanyAdmin(workspaceId))
-              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-            )
-          );
-        allow delete: if isValidId(coordId) && resource != null && (isMasterAdmin() || isCompanyAdmin(workspaceId));
+        allow read, write: if false;
       }
 
       match /auditLogs/{logId} {
-        allow get: if isPlatformOperator() || (isValidId(logId) && isCompanyAdmin(workspaceId));
-        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
-        allow create: if isValidId(logId) && isValidAuditLog(incoming()) && incoming().createdAt == request.time && (isMasterAdmin() || isCompanyMember(workspaceId));
-        allow update, delete: if isMasterAdmin() && isValidId(logId);
+        allow read, write: if false;
+      }
+
+      // Minimal non-PII server control state for paginated legacy BYOS migration jobs (Admin SDK writes only)
+      match /migration_jobs/{jobId} {
+        allow get, list: if isPlatformOperator() || (isValidId(jobId) && (isWorkspaceOwner(workspaceId) || isCompanyAdmin(workspaceId)));
+        allow create, update, delete: if false;
       }
 
       // Server-written payment history ledger (company_admin + platform operators read-only; master_admin full access)
@@ -914,6 +791,12 @@ service cloud.firestore {
     match /master_audit_logs/{logId} {
       allow get, list: if isMasterAdmin();
       allow create, update, delete: if false;
+    }
+
+    // Zero-Trust BYOS: customer business configurations such as 'aiEnabled' are stored in BYOS, never in Firestore.
+    // Legacy nested audit logs blocked across any path in Firestore (client writes strictly forbidden)
+    match /{path=**}/auditLogs/{logId} {
+      allow read, write: if false;
     }
   }
 }

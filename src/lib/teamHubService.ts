@@ -11,6 +11,14 @@ import {
   computeAuthoritativeSeatBreakdown,
 } from './dodoBilling.ts';
 import { sanitizeExternalText } from './sanitization.ts';
+import type {
+  ByosPersistenceMode,
+  TeamHubByosBundle,
+  TeamHubByosPersistenceAdapter,
+} from './serverByosBroker.ts';
+import type { CloudByosProviderId } from './googleByosTokens.ts';
+import type { TeamNotificationItem, TeamSettingsDoc } from '../types/crm.ts';
+import { getDefaultTeamSettings } from './byosPartitionEngine.ts';
 
 export type CustomRolePermissionKey =
   | 'view_team_overview'
@@ -214,6 +222,8 @@ export interface WorkspaceTeamState {
   assignments: Map<string, LeadAssignmentRecord>;
   transfers: Map<string, OwnershipTransferCoordination>;
   attestations: Map<string, MemberRevenueAttestation>;
+  teamNotifications: TeamNotificationItem[];
+  teamSettings: TeamSettingsDoc;
   roundRobinEnabled: boolean;
   roundRobinCursor: number;
 }
@@ -224,68 +234,252 @@ function nowIso(now = new Date()): string {
 
 export class TeamHubService {
   private readonly workspaces = new Map<string, WorkspaceTeamState>();
+  private readonly hydratedWorkspaces = new Set<string>();
   private readonly spool: EncryptedTtlSpool;
+  private readonly byosPersistence?: TeamHubByosPersistenceAdapter;
 
-  constructor(options: { spool?: EncryptedTtlSpool } = {}) {
+  constructor(options: {
+    spool?: EncryptedTtlSpool;
+    byosPersistence?: TeamHubByosPersistenceAdapter;
+  } = {}) {
     this.spool = options.spool ?? defaultEncryptedSpool;
+    this.byosPersistence = options.byosPersistence;
   }
 
   public reset(): void {
     this.workspaces.clear();
+    this.hydratedWorkspaces.clear();
+  }
+
+  public getMemberLiveStatus(
+    workspaceId: string,
+    uid: string
+  ): 'active' | 'suspended' | 'revoked' | null {
+    return this.workspaces.get(workspaceId)?.members.get(uid)?.status ?? null;
+  }
+
+  public removeWorkspaceState(workspaceId: string): void {
+    this.workspaces.delete(workspaceId);
+    this.hydratedWorkspaces.delete(workspaceId);
   }
 
   public getOrSeedWorkspace(
     workspaceId: string,
     seed?: Partial<WorkspaceTeamState['workspace']>
   ): WorkspaceTeamState {
-    let state = this.workspaces.get(workspaceId);
-    if (!state) {
-      const ownerId = seed?.ownerId || workspaceId;
-      const ownerEmail = (seed?.ownerEmail || 'owner@veylo-crm.local').toLowerCase();
-      const ownerName = seed?.ownerName || 'Workspace Owner';
-      state = {
-        workspace: {
-          id: workspaceId,
-          ownerId,
-          ownerEmail,
-          ownerName,
-          plan: seed?.plan || 'team',
-          licenseStatus: seed?.licenseStatus || 'active',
-          baseSeats: seed?.baseSeats ?? 5,
-          extraSeats: seed?.extraSeats ?? 0,
-          licenseExpiresAt: seed?.licenseExpiresAt ?? null,
-          licenseGraceEndsAt: seed?.licenseGraceEndsAt ?? null,
-          suspended: seed?.suspended ?? false,
-        },
-        members: new Map(),
-        invites: new Map(),
-        customRoles: new Map(),
-        shares: new Map(),
-        assignments: new Map(),
-        transfers: new Map(),
-        attestations: new Map(),
-        roundRobinEnabled: false,
-        roundRobinCursor: 0,
-      };
-      state.members.set(ownerId, {
-        uid: ownerId,
-        email: ownerEmail,
-        displayName: ownerName,
-        workspaceId,
-        companyId: workspaceId,
-        systemRole: 'company_admin',
-        status: 'active',
-        joinedAt: nowIso(),
-        updatedAt: nowIso(),
-      });
-      this.workspaces.set(workspaceId, state);
-    } else if (seed) {
-      state.workspace = {
-        ...state.workspace,
-        ...seed,
+    const existing = this.workspaces.get(workspaceId);
+    if (existing) {
+      if (seed) {
+        existing.workspace = {
+          ...existing.workspace,
+          ...seed,
+        };
+      }
+      return existing;
+    }
+    const ownerId = seed?.ownerId || workspaceId;
+    const ownerEmail = (seed?.ownerEmail || 'owner@veylo-crm.local').toLowerCase();
+    const ownerName = seed?.ownerName || 'Workspace Owner';
+    const newState: WorkspaceTeamState = {
+      workspace: {
+        id: workspaceId,
+        ownerId,
+        ownerEmail,
+        ownerName,
+        plan: seed?.plan || 'team',
+        licenseStatus: seed?.licenseStatus || 'active',
+        baseSeats: seed?.baseSeats ?? 5,
+        extraSeats: seed?.extraSeats ?? 0,
+        licenseExpiresAt: seed?.licenseExpiresAt ?? null,
+        licenseGraceEndsAt: seed?.licenseGraceEndsAt ?? null,
+        suspended: seed?.suspended ?? false,
+      },
+      members: new Map(),
+      invites: new Map(),
+      customRoles: new Map(),
+      shares: new Map(),
+      assignments: new Map(),
+      transfers: new Map(),
+      attestations: new Map(),
+      teamNotifications: [],
+      teamSettings: getDefaultTeamSettings(nowIso()),
+      roundRobinEnabled: false,
+      roundRobinCursor: 0,
+    };
+    newState.members.set(ownerId, {
+      uid: ownerId,
+      email: ownerEmail,
+      displayName: ownerName,
+      workspaceId,
+      companyId: workspaceId,
+      systemRole: 'company_admin',
+      status: 'active',
+      joinedAt: nowIso(),
+      updatedAt: nowIso(),
+    });
+    this.workspaces.set(workspaceId, newState);
+    return newState;
+  }
+
+  public async hydrateWorkspace(
+    workspaceId: string,
+    opts: { force?: boolean; storageProvider?: string } = {}
+  ): Promise<{ mode: ByosPersistenceMode; provider: CloudByosProviderId | 'local-folder' | 'none' }> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    if (!this.byosPersistence) {
+      return {
+        mode: opts.storageProvider === 'local-folder' ? 'single_device_local_only' : 'byos_disconnected',
+        provider: opts.storageProvider === 'local-folder' ? 'local-folder' : 'none',
       };
     }
-    return state;
+    if (!opts.force && this.hydratedWorkspaces.has(workspaceId)) {
+      return this.byosPersistence.getPersistenceMode(workspaceId, opts.storageProvider);
+    }
+    const loaded = await this.byosPersistence.loadTeamHubBundle(workspaceId).catch(() => ({
+      mode: (opts.storageProvider === 'local-folder' ? 'single_device_local_only' : 'byos_disconnected') as ByosPersistenceMode,
+      provider: null,
+      bundle: null,
+      teamSettings: null,
+    }));
+    if (loaded.bundle) {
+      for (const role of loaded.bundle.customRoles || []) {
+        if (role?.id && !state.customRoles.has(role.id)) {
+          state.customRoles.set(role.id, role);
+        }
+      }
+      for (const [uid, roleId] of Object.entries(loaded.bundle.memberCustomRoleAssignments || {})) {
+        const m = state.members.get(uid);
+        if (m && m.customRoleId === undefined) {
+          m.customRoleId = roleId ?? null;
+        }
+      }
+      for (const asg of loaded.bundle.leadAssignments || []) {
+        if (asg?.id && !state.assignments.has(asg.id)) {
+          state.assignments.set(asg.id, asg);
+        }
+      }
+      for (const att of loaded.bundle.attestations || []) {
+        if (att?.uid && !state.attestations.has(att.uid)) {
+          state.attestations.set(att.uid, att);
+        }
+      }
+      for (const shr of loaded.bundle.completedShareHistory || []) {
+        if (shr?.id && !state.shares.has(shr.id)) {
+          state.shares.set(shr.id, shr);
+        }
+      }
+      for (const txf of loaded.bundle.completedTransferHistory || []) {
+        if (txf?.id && !state.transfers.has(txf.id)) {
+          state.transfers.set(txf.id, txf);
+        }
+      }
+      if (typeof loaded.bundle.roundRobinCursor === 'number' && state.roundRobinCursor === 0) {
+        state.roundRobinCursor = loaded.bundle.roundRobinCursor;
+      }
+      if (Array.isArray(loaded.bundle.teamNotifications) && state.teamNotifications.length === 0) {
+        state.teamNotifications = loaded.bundle.teamNotifications;
+      }
+    }
+    if (loaded.teamSettings) {
+      state.teamSettings = {
+        ...state.teamSettings,
+        ...loaded.teamSettings,
+      };
+      state.roundRobinEnabled = Boolean(loaded.teamSettings.roundRobinEnabled);
+    }
+    if (loaded.mode === 'cloud_byos_server_brokered') {
+      this.hydratedWorkspaces.add(workspaceId);
+      return {
+        mode: loaded.mode,
+        provider: loaded.provider ?? 'none',
+      };
+    }
+    return this.byosPersistence.getPersistenceMode(workspaceId, opts.storageProvider);
+  }
+
+  public async persistWorkspace(
+    workspaceId: string
+  ): Promise<{ saved: boolean; mode: ByosPersistenceMode; provider: CloudByosProviderId | null }> {
+    if (!this.byosPersistence) {
+      return { saved: false, mode: 'byos_disconnected', provider: null };
+    }
+    const state = this.getOrSeedWorkspace(workspaceId);
+    const memberCustomRoleAssignments: Record<string, string | null> = {};
+    for (const [uid, member] of state.members.entries()) {
+      memberCustomRoleAssignments[uid] = member.customRoleId ?? null;
+    }
+    const bundle: TeamHubByosBundle = {
+      schemaVersion: 2,
+      workspaceId,
+      customRoles: Array.from(state.customRoles.values()),
+      memberCustomRoleAssignments,
+      leadAssignments: Array.from(state.assignments.values()),
+      roundRobinCursor: state.roundRobinCursor,
+      teamNotifications: state.teamNotifications.slice(0, 100),
+      attestations: Array.from(state.attestations.values()),
+      completedShareHistory: Array.from(state.shares.values()).filter((s) => s.status !== 'pending'),
+      completedTransferHistory: Array.from(state.transfers.values()).filter(
+        (t) =>
+          t.status === 'completed' ||
+          t.status === 'failed' ||
+          t.status === 'cancelled' ||
+          t.status === 'expired'
+      ),
+      updatedAt: nowIso(),
+    };
+    state.teamSettings = {
+      ...state.teamSettings,
+      roundRobinEnabled: state.roundRobinEnabled,
+      updatedAt: nowIso(),
+    };
+    return this.byosPersistence.saveTeamHubBundle(workspaceId, bundle, state.teamSettings);
+  }
+
+  public async getPersistenceStatus(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    storageProvider?: string
+  ): Promise<{ mode: ByosPersistenceMode; provider: CloudByosProviderId | 'local-folder' | 'none' }> {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    if (!this.byosPersistence) {
+      return {
+        mode: storageProvider === 'local-folder' ? 'single_device_local_only' : 'byos_disconnected',
+        provider: storageProvider === 'local-folder' ? 'local-folder' : 'none',
+      };
+    }
+    return this.byosPersistence.getPersistenceMode(workspaceId, storageProvider);
+  }
+
+  public getTeamSettings(workspaceId: string, caller: TeamCallerContext): TeamSettingsDoc {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    return {
+      ...state.teamSettings,
+      roundRobinEnabled: state.roundRobinEnabled,
+    };
+  }
+
+  public updateTeamSettings(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    patch: Partial<Pick<TeamSettingsDoc, 'roundRobinEnabled' | 'allowMemberShares' | 'allowMemberTransfers'>>,
+    now = new Date()
+  ): TeamSettingsDoc {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+    if (typeof patch.roundRobinEnabled === 'boolean') {
+      state.roundRobinEnabled = patch.roundRobinEnabled;
+      state.teamSettings.roundRobinEnabled = patch.roundRobinEnabled;
+    }
+    if (typeof patch.allowMemberShares === 'boolean') {
+      state.teamSettings.allowMemberShares = patch.allowMemberShares;
+    }
+    if (typeof patch.allowMemberTransfers === 'boolean') {
+      state.teamSettings.allowMemberTransfers = patch.allowMemberTransfers;
+    }
+    state.teamSettings.updatedAt = now.toISOString();
+    return { ...state.teamSettings };
   }
 
   private assertCanReadWorkspace(state: WorkspaceTeamState, caller: TeamCallerContext): void {

@@ -974,6 +974,8 @@ export interface TeamSettingsDoc {
   notifyOnShare: boolean;
   notifyOnTransfer: boolean;
   attributionRule: 'Closed-Won Deal Value';
+  allowMemberShares?: boolean;
+  allowMemberTransfers?: boolean;
   updatedAt: string;
 }
 

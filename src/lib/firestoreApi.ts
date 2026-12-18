@@ -1,7 +1,5 @@
 import express from 'express';
 import { getFirebaseServerConfig } from './firebaseServerConfig.ts';
-import { sanitizeAuditMetadata } from './sanitization.ts';
-import { isValidIsoCurrencyCode } from '../utils/currency.ts';
 
 export interface VerifiedCaller {
   uid: string;
@@ -43,12 +41,12 @@ export interface FirestoreRouterOptions {
 }
 
 const SUPPORTED_COLLECTIONS = new Set([
-  'auditLogs',
   'payments',
   'inviteCodes',
   'members',
 ]);
 
+// Zero-Trust BYOS: workspace settings such as 'aiEnabled' are stored in BYOS partitions, never in Firestore.
 export const FORBIDDEN_BYOS_CRM_COLLECTIONS = new Set([
   'companies',
   'contacts',
@@ -63,64 +61,20 @@ export const FORBIDDEN_BYOS_CRM_COLLECTIONS = new Set([
   'webhooks',
   'webhookLogs',
   'teamMembers',
+  'auditLogs',
+  'customRoles',
+  'teamCoordination',
 ]);
 
 const PAID_CRM_COLLECTIONS = new Set<string>([]);
 const READ_ONLY_UNPAID_CRM_COLLECTIONS = new Set<string>([]);
 
 const ADMIN_OVERSIGHT_COLLECTIONS = new Set([
-  'auditLogs',
   'payments',
 ]);
 
-const INTERFACE_MODES = new Set(['simple', 'complete']);
-const COMPANY_SIZES = new Set(['1-10', '11-50', '51-200', '201-500', '500+']);
-const ACCOUNT_TYPES = new Set(['Prospect', 'Customer', 'Partner', 'Former']);
-const LIFECYCLE_STAGES = new Set(['Subscriber', 'Lead', 'MQL', 'SQL', 'Opportunity', 'Customer']);
-const LEAD_STATUSES = new Set(['New', 'Attempted', 'Connected', 'Qualified', 'Unqualified']);
-const LEAD_SOURCES = new Set([
-  'Inbound Form',
-  'Referral',
-  'Outbound',
-  'Organic Search',
-  'Social',
-  'Partner',
-  'Event',
-]);
-const DEAL_STATUSES = new Set(['Open', 'Won', 'Lost']);
-const PRIORITIES = new Set(['Low', 'Medium', 'High']);
-const ACTIVITY_TYPES = new Set(['Task', 'Call', 'Email', 'Meeting', 'Note', 'SMS', 'WhatsApp']);
-const ACTIVITY_STATUSES = new Set(['Open', 'Completed']);
-const QUOTE_KINDS = new Set(['Quote', 'Invoice']);
-const QUOTE_STATUSES = new Set(['Draft', 'Sent', 'Accepted', 'Paid', 'Overdue']);
-const CAMPAIGN_KINDS = new Set([
-  'Email Template',
-  'Sequence',
-  'Lead Form',
-  'WhatsApp Template',
-  'SMS Template',
-]);
-const CAMPAIGN_STATUSES = new Set(['Draft', 'Active', 'Paused']);
-const AUTOMATION_TRIGGERS = new Set([
-  'deal_stage_changed',
-  'lead_form_submitted',
-  'quote_paid',
-  'quote_accepted',
-  'deal_won',
-  'contact_created',
-]);
-const AUTOMATION_ACTIONS = new Set([
-  'create_task',
-  'send_template',
-  'bump_lead_score',
-  'create_invoice',
-  'mark_deal_won',
-]);
-const BOOKING_PROVIDERS = new Set(['calcom', 'google_calendar', 'calendly', 'custom']);
-const TEAM_ROLES = new Set(['Owner', 'Manager', 'Sales Rep']);
 const SYSTEM_TEAM_ROLES = new Set(['company_admin', 'company_staff']);
 const STORAGE_PROVIDERS = new Set(['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder']);
-const STAFF_VISIBILITY_MODES = new Set(['all', 'assigned']);
 const WORKSPACE_PLANS = new Set(['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom']);
 const WORKSPACE_LICENSE_STATUSES = new Set([
   'unactivated',
@@ -129,55 +83,7 @@ const WORKSPACE_LICENSE_STATUSES = new Set([
   'suspended',
   'refunded',
 ]);
-const TEAM_SIZE_BANDS = new Set(['just-me', '2-5', '6-15', '15+']);
 const INVITE_STATUSES = new Set(['pending', 'accepted', 'revoked']);
-const AUDIT_ACTIONS = new Set([
-  'USER_SIGNED_UP',
-  'USER_LOGGED_IN',
-  'WORKSPACE_CREATED',
-  'DEAL_DELETED',
-  'CONTACT_DELETED',
-  'COMPANY_DELETED',
-  'ACTIVITY_DELETED',
-  'QUOTE_DELETED',
-  'RECORD_RESTORED',
-  'RECORD_PURGED',
-  'CONTACTS_EXPORTED',
-  'BACKUP_EXPORTED',
-  'BACKUP_RESTORED',
-  'BULK_CONTACTS_IMPORTED',
-  'BULK_COMPANIES_IMPORTED',
-  'CONTACTS_MERGED',
-  'PLAN_REFUNDED',
-  'TEAM_MEMBER_INVITED',
-  'TEAM_MEMBER_REVOKED',
-  'TEAM_MEMBER_REMOVED',
-  'PASS_ACTIVATED',
-  'PASS_OVERRIDDEN',
-  'PASS_EXPIRED',
-  'BYOS_UPDATED',
-  'BYOK_UPDATED',
-  'SETTINGS_UPDATED',
-  'MASTER_PLAN_GRANTED',
-  'MASTER_PLAN_EXTENDED',
-  'MASTER_PLAN_SUSPENDED',
-  'MASTER_ACCOUNT_SUSPENDED',
-  'MASTER_ACCOUNT_REACTIVATED',
-  'OWNERSHIP_TRANSFERRED',
-]);
-const AUDIT_ENTITIES = new Set([
-  'account',
-  'deal',
-  'contact',
-  'company',
-  'activity',
-  'quote',
-  'workspace',
-  'backup',
-  'team',
-  'billing',
-  'settings',
-]);
 
 export function isValidFirestoreId(id: unknown): id is string {
   return (
@@ -198,28 +104,6 @@ function isStr(val: unknown, min: number, max: number): val is string {
 
 function isNumInRange(val: unknown, min: number, max: number): val is number {
   return typeof val === 'number' && Number.isFinite(val) && val >= min && val <= max;
-}
-
-function validateExchangeRateSnapshotField(val: unknown): string | null {
-  if (val === null || val === undefined) return null;
-  if (!isPlainObject(val)) {
-    return 'exchangeRateSnapshot must be an object or null.';
-  }
-  const keys = Object.keys(val);
-  const allowed = new Set(['rateToBase', 'baseCurrency', 'capturedAt']);
-  if (keys.some((k) => !allowed.has(k))) {
-    return 'exchangeRateSnapshot contains unexpected fields.';
-  }
-  if (!isNumInRange(val.rateToBase, 0.0000001, 100_000_000)) {
-    return 'exchangeRateSnapshot.rateToBase must be a positive finite number.';
-  }
-  if (!isValidIsoCurrencyCode(val.baseCurrency)) {
-    return 'exchangeRateSnapshot.baseCurrency must be an active ISO 4217 currency code.';
-  }
-  if (!isStr(val.capturedAt, 4, 40)) {
-    return 'exchangeRateSnapshot.capturedAt must be 4..40 characters.';
-  }
-  return null;
 }
 
 function checkAllowedAndRequiredKeys(
@@ -285,26 +169,12 @@ export function validateEntityPayload(
       'ownerEmail',
       'ownerName',
       'name',
-      'industry',
-      'currency',
-      'monthlyGoal',
-      'interfaceMode',
-      'dashboardLayout',
-      'seeded',
     ];
     const allowed = [
       ...required,
-      'baseCurrency',
       'ownerUid',
       'companyId',
-      'defaultCountryCode',
-      'onboardingCompleted',
-      'onboardingSetupCompleted',
-      'teamSizeBand',
       'storageProvider',
-      'storageConnected',
-      'staffVisibilityMode',
-      'aiEnabled',
       'suspended',
       'plan',
       'licenseStatus',
@@ -334,62 +204,11 @@ export function validateEntityPayload(
     if ('name' in payload && !isStr(payload.name, 1, 120)) {
       return { valid: false, status: 400, error: 'Workspace name must be 1..120 characters.' };
     }
-    if ('industry' in payload && !isStr(payload.industry, 1, 80)) {
-      return { valid: false, status: 400, error: 'industry must be 1..80 characters.' };
-    }
-    if ('currency' in payload && !isValidIsoCurrencyCode(payload.currency)) {
-      return { valid: false, status: 400, error: 'Invalid ISO 4217 currency code.' };
-    }
-    if ('baseCurrency' in payload && !isValidIsoCurrencyCode(payload.baseCurrency)) {
-      return { valid: false, status: 400, error: 'Invalid ISO 4217 baseCurrency code.' };
-    }
-    if ('monthlyGoal' in payload && !isNumInRange(payload.monthlyGoal, 0, 1_000_000_000)) {
-      return { valid: false, status: 400, error: 'monthlyGoal must be between 0 and 1,000,000,000.' };
-    }
-    if ('interfaceMode' in payload && !INTERFACE_MODES.has(String(payload.interfaceMode))) {
-      return { valid: false, status: 400, error: 'interfaceMode must be simple or complete.' };
-    }
-    if (
-      'dashboardLayout' in payload &&
-      (!Array.isArray(payload.dashboardLayout) || payload.dashboardLayout.length > 10)
-    ) {
-      return { valid: false, status: 400, error: 'dashboardLayout must be an array (max 10).' };
-    }
-    if ('seeded' in payload && typeof payload.seeded !== 'boolean') {
-      return { valid: false, status: 400, error: 'seeded must be a boolean.' };
-    }
     if ('companyId' in payload && !isValidFirestoreId(payload.companyId)) {
       return { valid: false, status: 400, error: 'companyId must be a valid identifier.' };
     }
-    if ('defaultCountryCode' in payload && !isStr(payload.defaultCountryCode, 1, 8)) {
-      return { valid: false, status: 400, error: 'defaultCountryCode must be 1..8 characters.' };
-    }
-    if ('onboardingCompleted' in payload && typeof payload.onboardingCompleted !== 'boolean') {
-      return { valid: false, status: 400, error: 'onboardingCompleted must be a boolean.' };
-    }
-    if (
-      'onboardingSetupCompleted' in payload &&
-      typeof payload.onboardingSetupCompleted !== 'boolean'
-    ) {
-      return { valid: false, status: 400, error: 'onboardingSetupCompleted must be a boolean.' };
-    }
-    if ('teamSizeBand' in payload && !TEAM_SIZE_BANDS.has(String(payload.teamSizeBand))) {
-      return { valid: false, status: 400, error: 'Invalid teamSizeBand enum.' };
-    }
     if ('storageProvider' in payload && !STORAGE_PROVIDERS.has(String(payload.storageProvider))) {
       return { valid: false, status: 400, error: 'Invalid storageProvider enum.' };
-    }
-    if ('storageConnected' in payload && typeof payload.storageConnected !== 'boolean') {
-      return { valid: false, status: 400, error: 'storageConnected must be a boolean.' };
-    }
-    if (
-      'staffVisibilityMode' in payload &&
-      !STAFF_VISIBILITY_MODES.has(String(payload.staffVisibilityMode))
-    ) {
-      return { valid: false, status: 400, error: 'Invalid staffVisibilityMode enum.' };
-    }
-    if ('aiEnabled' in payload && typeof payload.aiEnabled !== 'boolean') {
-      return { valid: false, status: 400, error: 'aiEnabled must be a boolean.' };
     }
     if ('suspended' in payload && typeof payload.suspended !== 'boolean') {
       return { valid: false, status: 400, error: 'suspended must be a boolean.' };
@@ -451,575 +270,12 @@ export function validateEntityPayload(
     return { valid: true };
   }
 
-  if (collectionName === 'auditLogs') {
-    if (mode === 'update') {
-      return { valid: false, status: 403, error: 'Audit logs are append-only and immutable.' };
-    }
-    const required = [
-      'ownerId',
-      'actorEmail',
-      'actorName',
-      'action',
-      'entityType',
-      'entityId',
-      'entityName',
-      'metadata',
-    ];
-    const allowed = [...required, 'createdAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if (!isStr(payload.actorEmail, 3, 200)) {
-      return { valid: false, status: 400, error: 'actorEmail must be 3..200 characters.' };
-    }
-    if (!isStr(payload.actorName, 1, 120)) {
-      return { valid: false, status: 400, error: 'actorName must be 1..120 characters.' };
-    }
-    if (!AUDIT_ACTIONS.has(String(payload.action))) {
-      return { valid: false, status: 400, error: 'Invalid audit log action.' };
-    }
-    if (!AUDIT_ENTITIES.has(String(payload.entityType))) {
-      return { valid: false, status: 400, error: 'Invalid audit log entityType.' };
-    }
-    if (!isStr(payload.entityId, 0, 128) || !isStr(payload.entityName, 0, 200)) {
-      return { valid: false, status: 400, error: 'entityId / entityName exceeds maxLength.' };
-    }
-    if (!isPlainObject(payload.metadata) || Object.keys(payload.metadata).length > 20) {
-      return { valid: false, status: 400, error: 'metadata must be an object with at most 20 keys.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'companies') {
-    const required = [
-      'ownerId',
-      'ownerName',
-      'name',
-      'domain',
-      'industry',
-      'size',
-      'annualRevenue',
-      'phone',
-      'city',
-      'country',
-      'accountType',
-      'notes',
-      'customValues',
-    ];
-    const allowed = [...required, 'deletedAt', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('ownerName' in payload && !isStr(payload.ownerName, 1, 120)) {
-      return { valid: false, status: 400, error: 'ownerName must be 1..120 characters.' };
-    }
-    if ('name' in payload && !isStr(payload.name, 1, 160)) {
-      return { valid: false, status: 400, error: 'Company name must be 1..160 characters.' };
-    }
-    if ('domain' in payload && !isStr(payload.domain, 0, 160)) {
-      return { valid: false, status: 400, error: 'domain exceeds 160 characters.' };
-    }
-    if ('industry' in payload && !isStr(payload.industry, 1, 80)) {
-      return { valid: false, status: 400, error: 'industry must be 1..80 characters.' };
-    }
-    if ('size' in payload && !COMPANY_SIZES.has(String(payload.size))) {
-      return { valid: false, status: 400, error: 'Invalid company size enum.' };
-    }
-    if ('annualRevenue' in payload && !isNumInRange(payload.annualRevenue, 0, 10_000_000_000)) {
-      return { valid: false, status: 400, error: 'annualRevenue out of range (0..10B).' };
-    }
-    if ('phone' in payload && !isStr(payload.phone, 0, 40)) {
-      return { valid: false, status: 400, error: 'phone exceeds 40 characters.' };
-    }
-    if ('city' in payload && !isStr(payload.city, 0, 80)) {
-      return { valid: false, status: 400, error: 'city exceeds 80 characters.' };
-    }
-    if ('country' in payload && !isStr(payload.country, 0, 80)) {
-      return { valid: false, status: 400, error: 'country exceeds 80 characters.' };
-    }
-    if ('accountType' in payload && !ACCOUNT_TYPES.has(String(payload.accountType))) {
-      return { valid: false, status: 400, error: 'Invalid accountType enum.' };
-    }
-    if ('notes' in payload && !isStr(payload.notes, 0, 2000)) {
-      return { valid: false, status: 400, error: 'notes exceeds 2000 characters.' };
-    }
-    if (
-      'customValues' in payload &&
-      (!isPlainObject(payload.customValues) || Object.keys(payload.customValues).length > 25)
-    ) {
-      return { valid: false, status: 400, error: 'customValues map must have <= 25 entries.' };
-    }
-    if ('deletedAt' in payload && payload.deletedAt !== null && !isStr(payload.deletedAt, 0, 40)) {
-      return { valid: false, status: 400, error: 'deletedAt must be null or <= 40 characters.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'contacts') {
-    const required = [
-      'ownerId',
-      'ownerName',
-      'firstName',
-      'lastName',
-      'email',
-      'phone',
-      'jobTitle',
-      'companyId',
-      'companyName',
-      'lifecycleStage',
-      'leadStatus',
-      'leadScore',
-      'source',
-      'tags',
-      'notes',
-      'lastContactedAt',
-      'customValues',
-    ];
-    const allowed = [...required, 'deletedAt', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('ownerName' in payload && !isStr(payload.ownerName, 1, 120)) {
-      return { valid: false, status: 400, error: 'ownerName must be 1..120 characters.' };
-    }
-    if ('firstName' in payload && !isStr(payload.firstName, 1, 80)) {
-      return { valid: false, status: 400, error: 'firstName must be 1..80 characters.' };
-    }
-    if ('lastName' in payload && !isStr(payload.lastName, 1, 80)) {
-      return { valid: false, status: 400, error: 'lastName must be 1..80 characters.' };
-    }
-    if ('email' in payload && !isStr(payload.email, 3, 200)) {
-      return { valid: false, status: 400, error: 'email must be 3..200 characters.' };
-    }
-    if ('phone' in payload && !isStr(payload.phone, 0, 40)) {
-      return { valid: false, status: 400, error: 'phone exceeds 40 characters.' };
-    }
-    if ('jobTitle' in payload && !isStr(payload.jobTitle, 0, 120)) {
-      return { valid: false, status: 400, error: 'jobTitle exceeds 120 characters.' };
-    }
-    if ('companyId' in payload && !isStr(payload.companyId, 0, 128)) {
-      return { valid: false, status: 400, error: 'companyId exceeds 128 characters.' };
-    }
-    if ('companyName' in payload && !isStr(payload.companyName, 0, 160)) {
-      return { valid: false, status: 400, error: 'companyName exceeds 160 characters.' };
-    }
-    if ('lifecycleStage' in payload && !LIFECYCLE_STAGES.has(String(payload.lifecycleStage))) {
-      return { valid: false, status: 400, error: 'Invalid lifecycleStage enum.' };
-    }
-    if ('leadStatus' in payload && !LEAD_STATUSES.has(String(payload.leadStatus))) {
-      return { valid: false, status: 400, error: 'Invalid leadStatus enum.' };
-    }
-    if ('leadScore' in payload && !isNumInRange(payload.leadScore, 0, 100)) {
-      return { valid: false, status: 400, error: 'leadScore must be between 0 and 100.' };
-    }
-    if ('source' in payload && !LEAD_SOURCES.has(String(payload.source))) {
-      return { valid: false, status: 400, error: 'Invalid source enum.' };
-    }
-    if ('tags' in payload) {
-      if (!Array.isArray(payload.tags) || payload.tags.length > 10) {
-        return { valid: false, status: 400, error: 'tags must be an array (max 10).' };
-      }
-      if (payload.tags.some((t) => !isStr(t, 1, 40))) {
-        return { valid: false, status: 400, error: 'Each tag must be 1..40 characters.' };
-      }
-    }
-    if ('notes' in payload && !isStr(payload.notes, 0, 2000)) {
-      return { valid: false, status: 400, error: 'notes exceeds 2000 characters.' };
-    }
-    if ('lastContactedAt' in payload && !isStr(payload.lastContactedAt, 0, 40)) {
-      return { valid: false, status: 400, error: 'lastContactedAt exceeds 40 characters.' };
-    }
-    if (
-      'customValues' in payload &&
-      (!isPlainObject(payload.customValues) || Object.keys(payload.customValues).length > 25)
-    ) {
-      return { valid: false, status: 400, error: 'customValues map must have <= 25 entries.' };
-    }
-    if ('deletedAt' in payload && payload.deletedAt !== null && !isStr(payload.deletedAt, 0, 40)) {
-      return { valid: false, status: 400, error: 'deletedAt must be null or <= 40 characters.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'deals') {
-    const isTrashOnlyUpdate =
-      mode === 'update' &&
-      'deletedAt' in payload &&
-      Object.keys(payload).every((k) => k === 'deletedAt' || k === 'updatedAt');
-    if (mode === 'update' && existingStatus && existingStatus !== 'Open' && !isTrashOnlyUpdate) {
-      return {
-        valid: false,
-        status: 403,
-        error: `Closed deal (${existingStatus}) cannot be modified per firestore.rules.`,
-      };
-    }
-    const required = [
-      'ownerId',
-      'ownerName',
-      'pipelineId',
-      'title',
-      'companyId',
-      'companyName',
-      'contactId',
-      'contactName',
-      'value',
-      'stage',
-      'probability',
-      'status',
-      'priority',
-      'expectedCloseDate',
-      'source',
-      'lostReason',
-      'notes',
-      'customValues',
-    ];
-    const allowed = [
-      ...required,
-      'currencyCode',
-      'exchangeRateSnapshot',
-      'deletedAt',
-      'createdAt',
-      'updatedAt',
-    ];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('ownerName' in payload && !isStr(payload.ownerName, 1, 120)) {
-      return { valid: false, status: 400, error: 'ownerName must be 1..120 characters.' };
-    }
-    if ('title' in payload && !isStr(payload.title, 1, 160)) {
-      return { valid: false, status: 400, error: 'Deal title must be 1..160 characters.' };
-    }
-    if ('pipelineId' in payload && !isStr(payload.pipelineId, 1, 128)) {
-      return { valid: false, status: 400, error: 'pipelineId must be 1..128 characters.' };
-    }
-    if ('value' in payload && !isNumInRange(payload.value, 0, 1_000_000_000)) {
-      return { valid: false, status: 400, error: 'Deal value must be between 0 and 1,000,000,000.' };
-    }
-    if (
-      'currencyCode' in payload &&
-      payload.currencyCode !== null &&
-      !isValidIsoCurrencyCode(payload.currencyCode)
-    ) {
-      return { valid: false, status: 400, error: 'Invalid Deal currencyCode (ISO 4217 required).' };
-    }
-    if ('exchangeRateSnapshot' in payload) {
-      const fxErr = validateExchangeRateSnapshotField(payload.exchangeRateSnapshot);
-      if (fxErr) return { valid: false, status: 400, error: fxErr };
-    }
-    if ('stage' in payload && !isStr(payload.stage, 1, 80)) {
-      return { valid: false, status: 400, error: 'stage must be 1..80 characters.' };
-    }
-    if ('probability' in payload && !isNumInRange(payload.probability, 0, 100)) {
-      return { valid: false, status: 400, error: 'probability must be between 0 and 100.' };
-    }
-    if ('status' in payload && !DEAL_STATUSES.has(String(payload.status))) {
-      return { valid: false, status: 400, error: 'Invalid deal status enum.' };
-    }
-    if ('priority' in payload && !PRIORITIES.has(String(payload.priority))) {
-      return { valid: false, status: 400, error: 'Invalid deal priority enum.' };
-    }
-    if ('expectedCloseDate' in payload && !isStr(payload.expectedCloseDate, 4, 20)) {
-      return { valid: false, status: 400, error: 'expectedCloseDate must be 4..20 characters.' };
-    }
-    if ('source' in payload && !LEAD_SOURCES.has(String(payload.source))) {
-      return { valid: false, status: 400, error: 'Invalid deal source enum.' };
-    }
-    if ('lostReason' in payload && !isStr(payload.lostReason, 0, 240)) {
-      return { valid: false, status: 400, error: 'lostReason exceeds 240 characters.' };
-    }
-    if ('notes' in payload && !isStr(payload.notes, 0, 2000)) {
-      return { valid: false, status: 400, error: 'notes exceeds 2000 characters.' };
-    }
-    if (
-      'customValues' in payload &&
-      (!isPlainObject(payload.customValues) || Object.keys(payload.customValues).length > 25)
-    ) {
-      return { valid: false, status: 400, error: 'customValues map must have <= 25 entries.' };
-    }
-    if ('deletedAt' in payload && payload.deletedAt !== null && !isStr(payload.deletedAt, 0, 40)) {
-      return { valid: false, status: 400, error: 'deletedAt must be null or <= 40 characters.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'activities') {
-    const isTrashOnlyUpdate =
-      mode === 'update' &&
-      'deletedAt' in payload &&
-      Object.keys(payload).every((k) => k === 'deletedAt' || k === 'updatedAt');
-    if (mode === 'update' && existingStatus && existingStatus !== 'Open' && !isTrashOnlyUpdate) {
-      return {
-        valid: false,
-        status: 403,
-        error: 'Completed activities cannot be modified per firestore.rules.',
-      };
-    }
-    const required = [
-      'ownerId',
-      'ownerName',
-      'type',
-      'subject',
-      'body',
-      'status',
-      'priority',
-      'dueDate',
-      'outcome',
-      'contactId',
-      'contactName',
-      'companyId',
-      'companyName',
-      'dealId',
-      'dealTitle',
-    ];
-    const allowed = [...required, 'deletedAt', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('type' in payload && !ACTIVITY_TYPES.has(String(payload.type))) {
-      return { valid: false, status: 400, error: 'Invalid activity type enum.' };
-    }
-    if ('subject' in payload && !isStr(payload.subject, 1, 180)) {
-      return { valid: false, status: 400, error: 'subject must be 1..180 characters.' };
-    }
-    if ('body' in payload && !isStr(payload.body, 0, 3000)) {
-      return { valid: false, status: 400, error: 'body exceeds 3000 characters.' };
-    }
-    if ('status' in payload && !ACTIVITY_STATUSES.has(String(payload.status))) {
-      return { valid: false, status: 400, error: 'Invalid activity status enum.' };
-    }
-    if ('priority' in payload && !PRIORITIES.has(String(payload.priority))) {
-      return { valid: false, status: 400, error: 'Invalid priority enum.' };
-    }
-    if ('dueDate' in payload && !isStr(payload.dueDate, 4, 20)) {
-      return { valid: false, status: 400, error: 'dueDate must be 4..20 characters.' };
-    }
-    if ('outcome' in payload && !isStr(payload.outcome, 0, 160)) {
-      return { valid: false, status: 400, error: 'outcome exceeds 160 characters.' };
-    }
-    if ('deletedAt' in payload && payload.deletedAt !== null && !isStr(payload.deletedAt, 0, 40)) {
-      return { valid: false, status: 400, error: 'deletedAt must be null or <= 40 characters.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'quotes') {
-    const isTrashOnlyUpdate =
-      mode === 'update' &&
-      'deletedAt' in payload &&
-      Object.keys(payload).every((k) => k === 'deletedAt' || k === 'updatedAt');
-    if (mode === 'update' && existingStatus === 'Paid' && !isTrashOnlyUpdate) {
-      return {
-        valid: false,
-        status: 403,
-        error: 'Paid invoices/quotes are locked and cannot be modified.',
-      };
-    }
-    const required = [
-      'ownerId',
-      'ownerName',
-      'number',
-      'kind',
-      'title',
-      'dealId',
-      'dealTitle',
-      'companyId',
-      'companyName',
-      'contactId',
-      'contactName',
-      'status',
-      'issueDate',
-      'dueDate',
-      'taxRate',
-      'discount',
-      'items',
-      'total',
-      'notes',
-    ];
-    const allowed = [
-      ...required,
-      'currencyCode',
-      'exchangeRateSnapshot',
-      'deletedAt',
-      'createdAt',
-      'updatedAt',
-    ];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('number' in payload && !isStr(payload.number, 1, 40)) {
-      return { valid: false, status: 400, error: 'Quote number must be 1..40 characters.' };
-    }
-    if ('kind' in payload && !QUOTE_KINDS.has(String(payload.kind))) {
-      return { valid: false, status: 400, error: 'Invalid quote kind enum.' };
-    }
-    if ('title' in payload && !isStr(payload.title, 1, 160)) {
-      return { valid: false, status: 400, error: 'Quote title must be 1..160 characters.' };
-    }
-    if ('status' in payload && !QUOTE_STATUSES.has(String(payload.status))) {
-      return { valid: false, status: 400, error: 'Invalid quote status enum.' };
-    }
-    if ('taxRate' in payload && !isNumInRange(payload.taxRate, 0, 100)) {
-      return { valid: false, status: 400, error: 'taxRate must be between 0 and 100.' };
-    }
-    if ('discount' in payload && !isNumInRange(payload.discount, 0, 1_000_000_000)) {
-      return { valid: false, status: 400, error: 'discount must be between 0 and 1,000,000,000.' };
-    }
-    if ('total' in payload && !isNumInRange(payload.total, 0, 1_000_000_000)) {
-      return { valid: false, status: 400, error: 'total must be between 0 and 1,000,000,000.' };
-    }
-    if (
-      'currencyCode' in payload &&
-      payload.currencyCode !== null &&
-      !isValidIsoCurrencyCode(payload.currencyCode)
-    ) {
-      return { valid: false, status: 400, error: 'Invalid Quote currencyCode (ISO 4217 required).' };
-    }
-    if ('exchangeRateSnapshot' in payload) {
-      const fxErr = validateExchangeRateSnapshotField(payload.exchangeRateSnapshot);
-      if (fxErr) return { valid: false, status: 400, error: fxErr };
-    }
-    if ('items' in payload && (!Array.isArray(payload.items) || payload.items.length > 25)) {
-      return { valid: false, status: 400, error: 'items must be an array (max 25).' };
-    }
-    if ('deletedAt' in payload && payload.deletedAt !== null && !isStr(payload.deletedAt, 0, 40)) {
-      return { valid: false, status: 400, error: 'deletedAt must be null or <= 40 characters.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'campaigns') {
-    const required = [
-      'ownerId',
-      'ownerName',
-      'kind',
-      'name',
-      'subject',
-      'body',
-      'status',
-      'sentCount',
-      'replyCount',
-      'conversionCount',
-      'mappedCustomFieldIds',
-    ];
-    const allowed = [...required, 'formConfig', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('kind' in payload && !CAMPAIGN_KINDS.has(String(payload.kind))) {
-      return { valid: false, status: 400, error: 'Invalid campaign kind enum.' };
-    }
-    if ('status' in payload && !CAMPAIGN_STATUSES.has(String(payload.status))) {
-      return { valid: false, status: 400, error: 'Invalid campaign status enum.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'automations') {
-    const required = [
-      'ownerId',
-      'name',
-      'enabled',
-      'trigger',
-      'triggerValue',
-      'actionType',
-      'actionParam',
-      'runCount',
-    ];
-    const allowed = [...required, 'lastRunAt', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('trigger' in payload && !AUTOMATION_TRIGGERS.has(String(payload.trigger))) {
-      return { valid: false, status: 400, error: 'Invalid automation trigger enum.' };
-    }
-    if ('actionType' in payload && !AUTOMATION_ACTIONS.has(String(payload.actionType))) {
-      return { valid: false, status: 400, error: 'Invalid automation actionType enum.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'bookingLinks') {
-    const required = [
-      'ownerId',
-      'slug',
-      'title',
-      'durationMinutes',
-      'locationOrUrl',
-      'availableDays',
-      'startHour',
-      'endHour',
-      'active',
-      'bookingsCount',
-      'customFieldIds',
-    ];
-    const allowed = [...required, 'provider', 'externalUrl', 'ownerName', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('durationMinutes' in payload && !isNumInRange(payload.durationMinutes, 5, 480)) {
-      return { valid: false, status: 400, error: 'durationMinutes must be between 5 and 480.' };
-    }
-    if ('provider' in payload && !BOOKING_PROVIDERS.has(String(payload.provider))) {
-      return { valid: false, status: 400, error: 'Invalid booking provider enum.' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'webhooks') {
-    const required = ['ownerId', 'name', 'url', 'enabled', 'events'];
-    const allowed = [...required, 'signingSecret', 'lastStatus', 'lastTriggeredAt', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('url' in payload && (!isStr(payload.url, 8, 500) || !String(payload.url).startsWith('https://'))) {
-      return { valid: false, status: 400, error: 'Webhook URL must use HTTPS (https://).' };
-    }
-    return { valid: true };
-  }
-
-  if (collectionName === 'webhookLogs') {
-    const required = [
-      'webhookId',
-      'webhookName',
-      'event',
-      'url',
-      'statusCode',
-      'ok',
-      'latencyMs',
-      'responsePreview',
-    ];
-    const allowed = [...required, 'createdAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    return { valid: true };
-  }
-
-  if (collectionName === 'inbound_lead_queue') {
-    const required = ['workspaceId', 'formId', 'fullName', 'email', 'status'];
-    const allowed = [
-      ...required,
-      'formName',
-      'phone',
-      'companyName',
-      'message',
-      'fields',
-      'createdAt',
-      'updatedAt',
-    ];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    return { valid: true };
-  }
-
-  if (collectionName === 'teamMembers') {
-    const required = ['ownerId', 'name', 'email', 'role', 'monthlyQuota', 'active'];
-    const allowed = [...required, 'systemRole', 'companyId', 'createdAt', 'updatedAt'];
-    const keyErr = checkAllowedAndRequiredKeys(payload, required, allowed, mode);
-    if (keyErr) return { valid: false, status: 400, error: keyErr };
-    if ('role' in payload && !TEAM_ROLES.has(String(payload.role))) {
-      return { valid: false, status: 400, error: 'Invalid team member role enum.' };
-    }
-    if ('systemRole' in payload && !SYSTEM_TEAM_ROLES.has(String(payload.systemRole))) {
-      return { valid: false, status: 400, error: 'Invalid systemRole enum (must be company_admin or company_staff).' };
-    }
-    if ('companyId' in payload && !isValidFirestoreId(payload.companyId)) {
-      return { valid: false, status: 400, error: 'companyId must be a valid identifier.' };
-    }
-    if ('monthlyQuota' in payload && !isNumInRange(payload.monthlyQuota, 0, 100_000_000)) {
-      return { valid: false, status: 400, error: 'monthlyQuota out of bounds.' };
-    }
-    return { valid: true };
+  if (FORBIDDEN_BYOS_CRM_COLLECTIONS.has(collectionName)) {
+    return {
+      valid: false,
+      status: 403,
+      error: `Collection "${collectionName}" must be stored in your connected BYOS provider, never in Firestore.`,
+    };
   }
 
   if (collectionName === 'inviteCodes') {
@@ -1405,14 +661,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
 
   const UNPAID_GENERAL_WORKSPACE_KEYS = new Set([
     'name',
-    'industry',
-    'currency',
-    'baseCurrency',
-    'monthlyGoal',
-    'interfaceMode',
-    'onboardingCompleted',
-    'defaultCountryCode',
-    'seeded',
+    'storageProvider',
     'updatedAt',
   ]);
 
@@ -1448,7 +697,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
     return true;
   };
 
-  // Master Admin & Admin Staff collection-group audit log oversight endpoint
+  // Master Admin & Admin Staff platform audit log oversight endpoint (reads master_audit_logs only)
   router.get('/admin/audit-logs', async (req, res) => {
     const auth = await requireVerifiedCaller(req, res);
     if (!auth) return;
@@ -1464,7 +713,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       idToken: auth.idToken,
       body: {
         structuredQuery: {
-          from: [{ collectionId: 'auditLogs', allDescendants: true }],
+          from: [{ collectionId: 'master_audit_logs' }],
           limit: 500,
         },
       },
@@ -1555,41 +804,22 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       return;
     }
     if (auth.caller.role === 'company_staff') {
-      const staffAllowedWsKeys = new Set([
-        'interfaceMode',
-        'onboardingCompleted',
-        'savedViews',
-        'fileLinks',
-        'updatedAt',
-      ]);
-      const restrictedKeys = Object.keys(bodyObj).filter((k) => !staffAllowedWsKeys.has(k));
-      if (restrictedKeys.length > 0) {
-        res.status(403).json({
-          error: 'Forbidden: company_staff cannot modify primary workspace settings or storage.',
-        });
-        return;
-      }
+      res.status(403).json({
+        error: 'Forbidden: company_staff cannot modify primary workspace metadata or storage.',
+      });
+      return;
     }
     if (options.isWorkspacePassActive && !isCallerMasterAdmin(auth.caller)) {
-      const isInitialOnboarding =
-        bodyObj.onboardingSetupCompleted === true &&
-        Object.keys(bodyObj).every((k) =>
-          ['name', 'storageProvider', 'storageConnected', 'onboardingSetupCompleted', 'seeded', 'updatedAt'].includes(k)
-        );
-      const isClearingSeededFileLinksOnly =
-        Array.isArray(bodyObj.fileLinks) &&
-        bodyObj.fileLinks.length === 0 &&
-        Object.keys(bodyObj).every((k) => ['fileLinks', 'seeded', 'updatedAt'].includes(k));
       const touchesPaidWorkspaceFields = Object.keys(bodyObj).some(
         (k) => !UNPAID_GENERAL_WORKSPACE_KEYS.has(k)
       );
-      if (touchesPaidWorkspaceFields && !isInitialOnboarding && !isClearingSeededFileLinksOnly) {
+      if (touchesPaidWorkspaceFields) {
         const active = await options.isWorkspacePassActive(workspaceId, auth.idToken);
         if (!active) {
           res.status(403).json({
             code: 'SUBSCRIPTION_REQUIRED',
             error:
-              'Subscription required: purchase or renew a workspace pass in Pricing & Billing to modify workspace storage, stages, custom fields, or files.',
+              'Subscription required: purchase or renew a workspace pass in Pricing & Billing to modify paid workspace metadata.',
           });
           return;
         }
@@ -1616,11 +846,39 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       res.status(400).json({ error: 'Invalid workspaceId format.' });
       return;
     }
-    if (!isCallerCompanyAdmin(auth.caller, workspaceId) && !isCallerMasterAdmin(auth.caller)) {
-      res.status(403).json({
-        error: 'Forbidden: only company_admin may delete a workspace.',
+    if (!isCallerMasterAdmin(auth.caller)) {
+      if (!isCallerCompanyAdmin(auth.caller, workspaceId)) {
+        res.status(403).json({
+          error: 'Forbidden: only the verified workspace owner may delete a workspace.',
+        });
+        return;
+      }
+      const wsGet = await transport({
+        url: `${baseDocsUrl}/workspaces/${encodeURIComponent(workspaceId)}`,
+        method: 'GET',
+        idToken: auth.idToken,
       });
-      return;
+      if (!wsGet.ok || !isPlainObject(wsGet.data)) {
+        res.status(wsGet.status === 404 ? 404 : 403).json({
+          error: 'Forbidden: unable to verify workspace ownership.',
+        });
+        return;
+      }
+      const wsFields = isPlainObject((wsGet.data as Record<string, unknown>).fields)
+        ? ((wsGet.data as Record<string, unknown>).fields as Record<string, unknown>)
+        : {};
+      const ownerIdVal = isPlainObject(wsFields.ownerId) ? wsFields.ownerId.stringValue : undefined;
+      const ownerUidVal = isPlainObject(wsFields.ownerUid) ? wsFields.ownerUid.stringValue : undefined;
+      const isVerifiedOwner =
+        ownerIdVal === auth.caller.uid ||
+        ownerUidVal === auth.caller.uid ||
+        (!ownerIdVal && !ownerUidVal && workspaceId === auth.caller.uid);
+      if (!isVerifiedOwner) {
+        res.status(403).json({
+          error: 'Forbidden: only the verified workspace owner or Master Admin may delete this workspace.',
+        });
+        return;
+      }
     }
     if (!(await ensureWorkspaceActive(workspaceId, auth.caller, res))) return;
     const result = await transport({
@@ -1791,15 +1049,8 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
     const rawBodyObj = req.body as Record<string, unknown>;
     const payload = {
       ...rawBodyObj,
-      ...(collection === 'auditLogs'
-        ? {
-            metadata: sanitizeAuditMetadata(
-              rawBodyObj.metadata as Record<string, unknown> | undefined
-            ),
-          }
-        : {}),
       createdAt: nowIso,
-      ...(collection === 'auditLogs' || collection === 'webhookLogs' ? {} : { updatedAt: nowIso }),
+      updatedAt: nowIso,
     };
     const result = await transport({
       url: `${baseDocsUrl}/workspaces/${encodeURIComponent(workspaceId)}/${encodeURIComponent(collection)}?documentId=${encodeURIComponent(docId)}`,

@@ -135,16 +135,27 @@ import {
   MasterAdminDirectoryService,
 } from './src/lib/masterAdminUsers.ts';
 import { computeMasterRevenueAnalytics } from './src/lib/masterRevenue.ts';
-import { DEFAULT_DASHBOARD_LAYOUT } from './src/types/crm.ts';
 import {
   createFeedbackService,
   FeedbackService,
   MAX_FEEDBACK_SCREENSHOT_BYTES,
 } from './src/lib/feedbackService.ts';
 import {
+  ByosCredentialStoreError,
+  CloudByosProviderId,
   createGoogleByosTokenStore,
   GoogleByosTokenStore,
 } from './src/lib/googleByosTokens.ts';
+import {
+  createLegacyMigrationService,
+  MigrationHttpError,
+} from './src/lib/legacyMigrationService.ts';
+import {
+  ByosBrokerError,
+  createServerByosBroker,
+} from './src/lib/serverByosBroker.ts';
+import { ByosTransportError } from './src/lib/byosPartitionEngine.ts';
+import { WorkspaceBackupSnapshot } from './src/types/crm.ts';
 import {
   BASELINE_UNITS_PER_USD,
   getCurrencyMinorUnits,
@@ -247,6 +258,7 @@ export interface CreateAppOptions {
     googleClientSecret?: string;
   };
   googleByosTokenStore?: GoogleByosTokenStore;
+  migrationService?: ReturnType<typeof createLegacyMigrationService>;
   billingStore?: BillingPersistenceStore;
   dodoFetch?: typeof fetch;
   fxFetch?: typeof fetch;
@@ -279,6 +291,12 @@ export interface CreateAppOptions {
   }) => Promise<{ workspaceId: string; created: boolean }>;
   encryptedSpool?: EncryptedTtlSpool;
   teamHubService?: TeamHubService;
+  byosBroker?: ReturnType<typeof createServerByosBroker>;
+  checkWorkspaceMember?: (
+    workspaceId: string,
+    callerUid: string,
+    idToken: string
+  ) => Promise<'active' | 'inactive' | 'owner' | 'none'>;
 }
 
 const workspaceBootstrapSchema = z
@@ -573,8 +591,6 @@ const masterFeedbackActionSchema = z
     adminReply: z.string().trim().max(2000).optional(),
   })
   .strict();
-
-const ANNOUNCEMENTS_REDIS_KEY = 'kestrel:system:announcements';
 
 function normalizeStoredAnnouncements(raw: unknown): SystemAnnouncementBanner[] {
   if (!Array.isArray(raw)) return [];
@@ -1326,11 +1342,48 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const enforcePaidPassOnRoutes = options.requireAuthForPaidRoutes ?? !isTestRuntime;
   const encryptedSpool = options.encryptedSpool ?? defaultEncryptedSpool;
+  const oauthFetchImpl: typeof fetch = options.oauthFetch || fetch;
+  const getOAuthCreds = () => ({
+    microsoftClientId:
+      (options.oauthCredentials?.microsoftClientId ?? process.env.MICROSOFT_CLIENT_ID ?? '').trim(),
+    microsoftClientSecret:
+      (options.oauthCredentials?.microsoftClientSecret ?? process.env.MICROSOFT_CLIENT_SECRET ?? '').trim(),
+    microsoftTenantId:
+      (options.oauthCredentials?.microsoftTenantId ?? process.env.MICROSOFT_TENANT_ID ?? 'common').trim() ||
+      'common',
+    dropboxClientId:
+      (options.oauthCredentials?.dropboxClientId ?? process.env.DROPBOX_CLIENT_ID ?? '').trim(),
+    dropboxClientSecret:
+      (options.oauthCredentials?.dropboxClientSecret ?? process.env.DROPBOX_CLIENT_SECRET ?? '').trim(),
+    googleClientId: (
+      options.oauthCredentials?.googleClientId ??
+      process.env.GOOGLE_OAUTH_CLIENT_ID ??
+      process.env.GOOGLE_CLIENT_ID ??
+      process.env.VITE_GOOGLE_CLIENT_ID ??
+      ''
+    ).trim(),
+    googleClientSecret: (
+      options.oauthCredentials?.googleClientSecret ??
+      process.env.GOOGLE_OAUTH_CLIENT_SECRET ??
+      process.env.GOOGLE_CLIENT_SECRET ??
+      ''
+    ).trim(),
+  });
+  const googleByosTokenStore: GoogleByosTokenStore =
+    options.googleByosTokenStore ?? createGoogleByosTokenStore();
+  const serverByosBroker =
+    options.byosBroker ??
+    createServerByosBroker({
+      tokenStore: googleByosTokenStore,
+      oauthFetch: oauthFetchImpl,
+      getOAuthCreds,
+    });
   const teamHubService =
     options.teamHubService ??
-    (options.encryptedSpool
-      ? new TeamHubService({ spool: options.encryptedSpool })
-      : defaultTeamHubService);
+    new TeamHubService({
+      spool: encryptedSpool,
+      byosPersistence: serverByosBroker.teamHubAdapter,
+    });
   const masterTokenVerifier =
     options.verifyMasterToken ||
     options.firestoreApi?.verifyToken ||
@@ -1428,15 +1481,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (caller.emailVerified && caller.admin === true) return true;
     if (caller.role === 'admin_staff') return false;
     if (workspaceId === caller.uid && caller.role !== 'company_staff') return true;
-    if (
-      caller.companyId === workspaceId &&
-      (caller.role === 'company_admin' || caller.role === 'company_staff')
-    ) {
-      return true;
+
+    const cachedStatus = teamHubService.getMemberLiveStatus(workspaceId, caller.uid);
+    if (cachedStatus === 'suspended' || cachedStatus === 'revoked') {
+      return false;
     }
+
+    if (options.checkWorkspaceMember) {
+      const verdict = await options.checkWorkspaceMember(workspaceId, caller.uid, idToken);
+      if (verdict === 'active' || verdict === 'owner') return true;
+      if (verdict === 'inactive' || verdict === 'none') return false;
+    }
+
     const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
     if (!projectId) {
-      return false;
+      return (
+        caller.companyId === workspaceId &&
+        (caller.role === 'company_admin' || caller.role === 'company_staff')
+      );
     }
     try {
       const memberResp = await fetch(
@@ -1447,23 +1509,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         const mDoc = (await memberResp.json().catch(() => null)) as {
           fields?: { status?: { stringValue?: string }; role?: { stringValue?: string } };
         } | null;
-        if (
+        return Boolean(
           mDoc?.fields?.status?.stringValue === 'active' &&
-          (mDoc.fields.role?.stringValue === 'company_admin' ||
-            mDoc.fields.role?.stringValue === 'company_staff')
-        ) {
-          return true;
-        }
+            (mDoc.fields.role?.stringValue === 'company_admin' ||
+              mDoc.fields.role?.stringValue === 'company_staff')
+        );
       }
-      const wsResp = await fetch(
-        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-        { method: 'GET', headers: { Authorization: `Bearer ${idToken}` } }
-      );
-      if (wsResp.ok) {
-        const wDoc = (await wsResp.json().catch(() => null)) as {
-          fields?: { ownerId?: { stringValue?: string } };
-        } | null;
-        return wDoc?.fields?.ownerId?.stringValue === caller.uid;
+      if (memberResp.status === 404) {
+        const wsResp = await fetch(
+          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+          { method: 'GET', headers: { Authorization: `Bearer ${idToken}` } }
+        );
+        if (wsResp.ok) {
+          const wDoc = (await wsResp.json().catch(() => null)) as {
+            fields?: { ownerId?: { stringValue?: string } };
+          } | null;
+          return wDoc?.fields?.ownerId?.stringValue === caller.uid;
+        }
       }
       return false;
     } catch {
@@ -2864,26 +2926,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.json({ ok: true });
   });
 
-  const announcementsStorePath =
-    options.announcementsStorePath === undefined
-      ? isTestRuntime
-        ? null
-        : path.join(os.tmpdir(), 'veylo-system-announcements.json')
-      : options.announcementsStorePath;
-  const useRedisForAnnouncements =
-    redisPool.isConfigured() && (Boolean(options.redisPool) || !isTestRuntime);
+  const announcementsStorePath = options.announcementsStorePath ?? null;
 
   const loadPersistedAnnouncements = async (): Promise<SystemAnnouncementBanner[]> => {
-    if (useRedisForAnnouncements) {
-      try {
-        const rawRedis = await redisPool.executeCommand(['GET', ANNOUNCEMENTS_REDIS_KEY]);
-        if (typeof rawRedis === 'string' && rawRedis.trim()) {
-          return normalizeStoredAnnouncements(JSON.parse(rawRedis));
-        }
-      } catch {
-        // Fall through to local tmp store if Redis read fails
-      }
-    }
     if (announcementsStorePath) {
       try {
         const rawFile = await fs.readFile(announcementsStorePath, 'utf8');
@@ -2898,23 +2943,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   };
 
   const persistAnnouncements = async (items: SystemAnnouncementBanner[]): Promise<void> => {
+    if (!announcementsStorePath) return;
     const serialized = JSON.stringify(items);
-    if (useRedisForAnnouncements) {
-      try {
-        await redisPool.executeCommand(['SET', ANNOUNCEMENTS_REDIS_KEY, serialized]);
-      } catch {
-        // Non-fatal: also persist to tmp file when configured
-      }
-    }
-    if (announcementsStorePath) {
-      try {
-        await fs.mkdir(path.dirname(announcementsStorePath), { recursive: true });
-        const tmpFile = `${announcementsStorePath}.${process.pid}.${Date.now()}.tmp`;
-        await fs.writeFile(tmpFile, serialized, 'utf8');
-        await fs.rename(tmpFile, announcementsStorePath);
-      } catch {
-        // Non-fatal disk cache failure
-      }
+    try {
+      await fs.mkdir(path.dirname(announcementsStorePath), { recursive: true });
+      const tmpFile = `${announcementsStorePath}.${process.pid}.${Date.now()}.tmp`;
+      await fs.writeFile(tmpFile, serialized, 'utf8');
+      await fs.rename(tmpFile, announcementsStorePath);
+    } catch {
+      // Non-fatal test/local disk failure
     }
   };
 
@@ -3733,23 +3770,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
         tx.set(wsRef, {
           ownerId: uid,
+          ownerUid: uid,
           ownerEmail: cleanEmail,
           ownerName,
           name: workspaceName,
-          industry: 'B2B & Local Services',
-          currency: 'USD',
-          baseCurrency: 'USD',
-          monthlyGoal: 35000,
-          interfaceMode: 'complete',
-          dashboardLayout: DEFAULT_DASHBOARD_LAYOUT,
-          seeded: false,
           companyId: uid,
-          defaultCountryCode: '+1',
-          onboardingCompleted: false,
-          onboardingSetupCompleted: false,
           storageProvider: 'none',
-          storageConnected: false,
-          staffVisibilityMode: 'all',
           plan: 'unactivated',
           licenseStatus: 'unactivated',
           baseSeats: 0,
@@ -4386,40 +4412,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     redirectUri: string;
     openerOrigin: string;
     expiresAtMs: number;
+    ownerUid?: string;
+    workspaceId?: string;
   }
 
   const pendingOAuthStates = new Map<string, PendingOAuthState>();
-  const oauthFetchImpl: typeof fetch = options.oauthFetch || fetch;
 
   const isSupportedOAuthProvider = (raw: string): raw is SupportedOAuthProvider =>
     raw === 'onedrive' || raw === 'outlook' || raw === 'dropbox';
-
-  const getOAuthCreds = () => ({
-    microsoftClientId:
-      (options.oauthCredentials?.microsoftClientId ?? process.env.MICROSOFT_CLIENT_ID ?? '').trim(),
-    microsoftClientSecret:
-      (options.oauthCredentials?.microsoftClientSecret ?? process.env.MICROSOFT_CLIENT_SECRET ?? '').trim(),
-    microsoftTenantId:
-      (options.oauthCredentials?.microsoftTenantId ?? process.env.MICROSOFT_TENANT_ID ?? 'common').trim() ||
-      'common',
-    dropboxClientId:
-      (options.oauthCredentials?.dropboxClientId ?? process.env.DROPBOX_CLIENT_ID ?? '').trim(),
-    dropboxClientSecret:
-      (options.oauthCredentials?.dropboxClientSecret ?? process.env.DROPBOX_CLIENT_SECRET ?? '').trim(),
-    googleClientId: (
-      options.oauthCredentials?.googleClientId ??
-      process.env.GOOGLE_OAUTH_CLIENT_ID ??
-      process.env.GOOGLE_CLIENT_ID ??
-      process.env.VITE_GOOGLE_CLIENT_ID ??
-      ''
-    ).trim(),
-    googleClientSecret: (
-      options.oauthCredentials?.googleClientSecret ??
-      process.env.GOOGLE_OAUTH_CLIENT_SECRET ??
-      process.env.GOOGLE_CLIENT_SECRET ??
-      ''
-    ).trim(),
-  });
 
   const resolveAppBaseUrl = (req: express.Request): string => {
     const candidate = (options.appBaseUrl ?? process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
@@ -4517,7 +4517,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   });
 
-  app.get('/api/oauth/:provider/url', requirePaidWorkspaceAccess, (req, res) => {
+  app.get('/api/oauth/:provider/url', requirePaidWorkspaceAccess, async (req, res) => {
     const providerRaw = String(req.params.provider || '').toLowerCase();
     if (!isSupportedOAuthProvider(providerRaw)) {
       res.status(404).json({ error: 'Unsupported OAuth provider.' });
@@ -4552,6 +4552,38 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
 
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const requestedWorkspaceId =
+      typeof req.query.workspaceId === 'string' && isValidFirestoreId(req.query.workspaceId.trim())
+        ? req.query.workspaceId.trim()
+        : '';
+    let ownerUid: string | undefined;
+    let ownerWorkspaceId: string | undefined;
+
+    if ((providerRaw === 'onedrive' || providerRaw === 'dropbox') && requestedWorkspaceId && bearerMatch?.[1]?.trim()) {
+      const idToken = bearerMatch[1].trim();
+      const caller = await masterTokenVerifier(idToken);
+      if (!caller || !caller.emailVerified) {
+        res.status(403).json({ error: 'Verified workspace owner authentication is required.' });
+        return;
+      }
+      if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
+        res.status(403).json({ error: 'Forbidden: only the verified workspace owner may connect Cloud BYOS storage.' });
+        return;
+      }
+      const wsAccess = await resolveWorkspaceAccessState(requestedWorkspaceId, idToken);
+      const isOwner = wsAccess.exists
+        ? wsAccess.ownerId === caller.uid || Boolean(caller.emailVerified && caller.admin === true && requestedWorkspaceId === caller.uid)
+        : requestedWorkspaceId === caller.uid;
+      if (!isOwner) {
+        res.status(403).json({ error: 'Forbidden: only the verified workspace owner may authorize workspace BYOS credentials.' });
+        return;
+      }
+      ownerUid = caller.uid;
+      ownerWorkspaceId = requestedWorkspaceId;
+    }
+
     const now = Date.now();
     for (const [key, entry] of pendingOAuthStates.entries()) {
       if (entry.expiresAtMs <= now) pendingOAuthStates.delete(key);
@@ -4577,12 +4609,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       redirectUri,
       openerOrigin,
       expiresAtMs: now + 10 * 60_000,
+      ownerUid,
+      workspaceId: ownerWorkspaceId,
     });
 
     if (providerRaw === 'onedrive' || providerRaw === 'outlook') {
       const scope =
         providerRaw === 'onedrive'
-          ? 'Files.ReadWrite.AppFolder User.Read'
+          ? ownerWorkspaceId
+            ? 'Files.ReadWrite.AppFolder User.Read offline_access'
+            : 'Files.ReadWrite.AppFolder User.Read'
           : 'Mail.Send Mail.Read User.Read';
       const params = new URLSearchParams({
         client_id: creds.microsoftClientId,
@@ -4604,7 +4640,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       client_id: creds.dropboxClientId,
       response_type: 'code',
       redirect_uri: redirectUri,
-      token_access_type: 'online',
+      token_access_type: ownerWorkspaceId ? 'offline' : 'online',
       state,
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
@@ -4721,6 +4757,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       const tokenData = (await tokenResp.json().catch(() => ({}))) as {
         access_token?: string;
+        refresh_token?: string;
         expires_in?: number;
         error_description?: string;
         error?: string;
@@ -4775,6 +4812,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         // Non-fatal: email label is optional
       }
 
+      if (
+        (providerRaw === 'onedrive' || providerRaw === 'dropbox') &&
+        pending.workspaceId &&
+        pending.ownerUid &&
+        (tokenData.refresh_token || tokenData.access_token)
+      ) {
+        const expiresInSec = Number(tokenData.expires_in) || 3500;
+        await googleByosTokenStore.saveToken({
+          workspaceId: pending.workspaceId,
+          uid: pending.ownerUid,
+          provider: providerRaw,
+          credentialScope: 'owner_workspace_shared',
+          email: accountEmail,
+          refreshToken: tokenData.refresh_token || tokenData.access_token,
+          accessToken: tokenData.access_token,
+          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        });
+      }
+
       res
         .status(200)
         .type('text/html')
@@ -4786,6 +4842,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
               accessToken: tokenData.access_token,
               expiresIn: Number(tokenData.expires_in) || 3500,
               accountEmail,
+              hasRefreshToken: Boolean(tokenData.refresh_token),
             },
             targetOrigin
           )
@@ -4812,8 +4869,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.get(['/api/oauth/:provider/callback', '/api/oauth/:provider/callback/'], handleOAuthCallback);
 
   // 9b. Server-Side Google Drive BYOS OAuth 2.0 + PKCE (offline refresh_token + silent access_token refresh)
-  const googleByosTokenStore: GoogleByosTokenStore =
-    options.googleByosTokenStore ?? createGoogleByosTokenStore();
 
   interface PendingGoogleByosState {
     uid: string;
@@ -4853,6 +4908,27 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     return { caller, idToken, workspaceId };
   };
 
+  const verifyWorkspaceOwnerCaller = async (
+    caller: VerifiedCaller,
+    workspaceId: string,
+    idToken: string
+  ): Promise<boolean> => {
+    if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
+      return false;
+    }
+    const wsAccess = await resolveWorkspaceAccessState(workspaceId, idToken);
+    if (wsAccess.exists) {
+      if (wsAccess.ownerId && wsAccess.ownerId === caller.uid) {
+        return true;
+      }
+      if (caller.emailVerified && caller.admin === true && workspaceId === caller.uid) {
+        return true;
+      }
+      return false;
+    }
+    return workspaceId === caller.uid || (caller.role === 'company_admin' && caller.companyId === workspaceId);
+  };
+
   app.get('/api/byos/google/auth-url', requirePaidWorkspaceAccess, async (req, res) => {
     const creds = getOAuthCreds();
     const baseUrl = resolveAppBaseUrl(req);
@@ -4871,8 +4947,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
 
     const resolvedCaller = await resolveGoogleByosCaller(req);
-    const uid = resolvedCaller?.caller.uid || 'test_user';
-    const workspaceId = resolvedCaller?.workspaceId || 'default';
+    if (!resolvedCaller) {
+      res.status(401).json({ error: 'Authentication required (verified workspace owner).' });
+      return;
+    }
+    const isOwner = await verifyWorkspaceOwnerCaller(
+      resolvedCaller.caller,
+      resolvedCaller.workspaceId,
+      resolvedCaller.idToken
+    );
+    if (!isOwner) {
+      res.status(403).json({
+        error: 'Forbidden: only the verified workspace owner may connect or re-authorize Cloud BYOS storage.',
+      });
+      return;
+    }
+
+    const uid = resolvedCaller.caller.uid;
+    const workspaceId = resolvedCaller.workspaceId;
 
     const now = Date.now();
     for (const [key, entry] of pendingGoogleByosStates.entries()) {
@@ -5046,11 +5138,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       if (tokenData.refresh_token) {
+        const expiresInSec = Number(tokenData.expires_in) || 3500;
         await googleByosTokenStore.saveToken({
           workspaceId: pending.workspaceId,
           uid: pending.uid,
+          provider: 'google-drive',
+          credentialScope: 'owner_workspace_shared',
           email: accountEmail,
           refreshToken: tokenData.refresh_token,
+          accessToken: tokenData.access_token,
+          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
         });
       }
 
@@ -5074,14 +5171,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const msg = err instanceof Error ? err.message : 'Unable to complete Google Drive connection.';
       console.warn('Google BYOS OAuth exchange failed:', redactSecretsForLog(msg));
       res
-        .status(502)
+        .status(err instanceof ByosCredentialStoreError ? err.status : 502)
         .type('text/html')
         .send(
           renderOAuthCallbackHtml(
             {
               type: 'KESTREL_OAUTH_ERROR',
               provider: 'google-drive',
-              error: 'Unable to complete Google Drive OAuth token exchange.',
+              error:
+                err instanceof ByosCredentialStoreError
+                  ? err.message
+                  : 'Unable to complete Google Drive OAuth token exchange.',
             },
             targetOrigin
           )
@@ -5128,9 +5228,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
 
-    const hasAccess = await verifyWorkspaceMemberAccess(caller, targetWorkspaceId, idToken);
-    if (!hasAccess) {
-      res.status(403).json({ error: 'Forbidden: workspace access denied.' });
+    // Staff must never receive raw workspace owner OAuth tokens; only the verified workspace owner may refresh directly.
+    const isOwner = await verifyWorkspaceOwnerCaller(caller, targetWorkspaceId, idToken);
+    if (!isOwner) {
+      res.status(403).json({
+        code: 'OWNER_CREDENTIAL_ISOLATED',
+        error: 'Forbidden: team members access workspace Cloud BYOS through authenticated server routes, not raw owner OAuth tokens.',
+      });
       return;
     }
 
@@ -5144,10 +5248,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
 
     try {
-      const stored = await googleByosTokenStore.getToken({
-        workspaceId: targetWorkspaceId,
-        uid: caller.uid,
-      });
+      const stored =
+        (await googleByosTokenStore.getWorkspaceSharedToken({
+          workspaceId: targetWorkspaceId,
+          provider: 'google-drive',
+        })) ??
+        (await googleByosTokenStore.getToken({
+          workspaceId: targetWorkspaceId,
+          uid: caller.uid,
+          provider: 'google-drive',
+        }));
       if (!stored || !stored.refreshToken) {
         res.status(404).json({
           error: 'Google Drive is not connected for offline refresh. Click Connect Google Drive to authorize.',
@@ -5180,6 +5290,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           await googleByosTokenStore.deleteToken({
             workspaceId: targetWorkspaceId,
             uid: caller.uid,
+            provider: 'google-drive',
           });
           res.status(401).json({
             error: 'Google Drive access was revoked or expired. Please click Connect Google Drive again.',
@@ -5203,6 +5314,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         email: stored.email,
       });
     } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
       console.warn(
         'Google BYOS token refresh failed:',
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
@@ -5217,18 +5332,469 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    const isOwner = await verifyWorkspaceOwnerCaller(
+      resolvedCaller.caller,
+      resolvedCaller.workspaceId,
+      resolvedCaller.idToken
+    );
+    if (!isOwner) {
+      res.status(403).json({ error: 'Forbidden: only the verified workspace owner may disconnect workspace BYOS storage.' });
+      return;
+    }
     try {
       await googleByosTokenStore.deleteToken({
         workspaceId: resolvedCaller.workspaceId,
         uid: resolvedCaller.caller.uid,
+        provider: 'google-drive',
       });
       res.status(200).json({ ok: true });
     } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
       console.warn(
         'Google BYOS disconnect failed:',
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: 'Unable to clear Google Drive token.' });
+    }
+  });
+
+  app.post('/api/byos/:provider/disconnect', async (req, res) => {
+    const rawProvider = String(req.params.provider || '').trim().toLowerCase();
+    const provider: CloudByosProviderId | null =
+      rawProvider === 'google-drive' || rawProvider === 'onedrive' || rawProvider === 'dropbox'
+        ? rawProvider
+        : null;
+    if (!provider) {
+      res.status(400).json({ error: 'Unsupported Cloud BYOS provider.' });
+      return;
+    }
+    const resolvedCaller = await resolveGoogleByosCaller(req);
+    if (!resolvedCaller) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const isOwner = await verifyWorkspaceOwnerCaller(
+      resolvedCaller.caller,
+      resolvedCaller.workspaceId,
+      resolvedCaller.idToken
+    );
+    if (!isOwner) {
+      res.status(403).json({ error: 'Forbidden: only the verified workspace owner may disconnect workspace BYOS storage.' });
+      return;
+    }
+    try {
+      await googleByosTokenStore.deleteToken({
+        workspaceId: resolvedCaller.workspaceId,
+        uid: resolvedCaller.caller.uid,
+        provider,
+      });
+      res.status(200).json({ ok: true, provider });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to clear Cloud BYOS connection.' });
+    }
+  });
+
+  app.get('/api/byos/:workspaceId/status', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller || !caller.emailVerified) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    const hasAccess = await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'Forbidden: workspace access denied.' });
+      return;
+    }
+    try {
+      const providers: CloudByosProviderId[] = ['google-drive', 'onedrive', 'dropbox'];
+      const connections: Array<{
+        provider: CloudByosProviderId;
+        connected: boolean;
+        credentialScope: string;
+        email: string | null;
+        updatedAtIso: string;
+      }> = [];
+      for (const provider of providers) {
+        const token = await googleByosTokenStore.getWorkspaceSharedToken({ workspaceId, provider });
+        if (token) {
+          connections.push({
+            provider,
+            connected: true,
+            credentialScope: token.credentialScope,
+            email: token.email,
+            updatedAtIso: token.updatedAtIso,
+          });
+        }
+      }
+      res.json({
+        workspaceId,
+        connected: connections.length > 0,
+        activeProvider: connections[0]?.provider ?? null,
+        persistenceMode: connections.length > 0 ? 'cloud_byos_server_brokered' : 'byos_disconnected',
+        connections,
+      });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to check workspace BYOS connection status.' });
+    }
+  });
+
+  // 9b-2. Server-Brokered Cloud BYOS Snapshot Endpoints (Team & Staff access owner Cloud BYOS without receiving owner OAuth tokens)
+  app.get('/api/workspaces/:workspaceId/byos/snapshot', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+    try {
+      const result = await serverByosBroker.readBrokeredSnapshot({
+        workspaceId,
+        caller: {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+        },
+      });
+      res.json({
+        ok: true,
+        workspaceId,
+        persistenceMode: 'cloud_byos_server_brokered',
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.error('Server BYOS broker read failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to load workspace data from owner Cloud BYOS.' });
+    }
+  });
+
+  const brokeredSnapshotWriteSchema = z
+    .object({
+      snapshot: z.record(z.string(), z.unknown()),
+      expectedManifestVersionToken: z.string().max(256).nullable().optional(),
+    })
+    .strict();
+
+  app.put('/api/workspaces/:workspaceId/byos/snapshot', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+    const parsed = brokeredSnapshotWriteSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid BYOS snapshot payload.' });
+      return;
+    }
+    try {
+      const incoming = parsed.data.snapshot as unknown as WorkspaceBackupSnapshot;
+      if (!incoming || typeof incoming !== 'object' || !incoming.workspace) {
+        res.status(400).json({ error: 'Snapshot workspace payload is required.' });
+        return;
+      }
+      // Enforce staff visibility isolation on writes: if assigned-only is enabled on the owner's snapshot,
+      // company_staff may not alter owner-only workspace settings or drop records belonging to other reps.
+      let snapshotToPersist: WorkspaceBackupSnapshot = {
+        ...incoming,
+        workspace: {
+          ...incoming.workspace,
+          id: workspaceId,
+        },
+      };
+      if (auth.teamCaller.role === 'company_staff' && !auth.teamCaller.isMaster) {
+        const existingFull = await serverByosBroker
+          .readBrokeredSnapshot({
+            workspaceId,
+            caller: { uid: auth.caller.uid, role: 'company_admin', isMaster: true },
+          })
+          .catch(() => null);
+        if (existingFull?.snapshot) {
+          snapshotToPersist.workspace = {
+            ...existingFull.snapshot.workspace,
+            id: workspaceId,
+          };
+          if (existingFull.snapshot.workspace?.staffVisibilityMode === 'assigned') {
+            const mergeArray = <T extends { id?: string; ownerId?: string; assignedToUid?: string; sharedWithUids?: string[] }>(
+              existingArr: T[] | undefined,
+              incomingArr: T[] | undefined
+            ): T[] => {
+              const incomingIds = new Set((incomingArr || []).map((r) => r.id).filter(Boolean));
+              const preservedHidden = (existingArr || []).filter((rec) => {
+                const isOwn =
+                  rec.ownerId === auth.caller.uid ||
+                  rec.assignedToUid === auth.caller.uid ||
+                  (Array.isArray(rec.sharedWithUids) && rec.sharedWithUids.includes(auth.caller.uid));
+                return !isOwn && (!rec.id || !incomingIds.has(rec.id));
+              });
+              return [...preservedHidden, ...(incomingArr || [])];
+            };
+            snapshotToPersist = {
+              ...snapshotToPersist,
+              companies: mergeArray(existingFull.snapshot.companies, incoming.companies),
+              contacts: mergeArray(existingFull.snapshot.contacts, incoming.contacts),
+              deals: mergeArray(existingFull.snapshot.deals, incoming.deals),
+              activities: mergeArray(existingFull.snapshot.activities, incoming.activities),
+              campaigns: mergeArray(existingFull.snapshot.campaigns, incoming.campaigns),
+              quotes: mergeArray(existingFull.snapshot.quotes, incoming.quotes),
+            };
+          }
+        }
+      }
+
+      const result = await serverByosBroker.writeBrokeredSnapshot({
+        workspaceId,
+        snapshot: snapshotToPersist,
+        expectedManifestVersionToken: parsed.data.expectedManifestVersionToken,
+      });
+      res.json({
+        ok: true,
+        workspaceId,
+        persistenceMode: 'cloud_byos_server_brokered',
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.error('Server BYOS broker write failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to save workspace data to owner Cloud BYOS.' });
+    }
+  });
+
+  // 9c. Server-Verified Paginated Legacy Firestore -> BYOS Migration Engine
+  const legacyMigrationService =
+    options.migrationService ??
+    createLegacyMigrationService({
+      tokenStore: googleByosTokenStore,
+      oauthFetch: oauthFetchImpl,
+      getGoogleCreds: () => {
+        const creds = getOAuthCreds();
+        return {
+          clientId: creds.googleClientId,
+          clientSecret: creds.googleClientSecret,
+        };
+      },
+    });
+
+  const migrationStartSchema = z
+    .object({
+      targetProvider: z.enum(['google-drive', 'onedrive', 'dropbox', 'local-folder']),
+    })
+    .strict();
+
+  const migrationVerifySchema = z
+    .object({
+      clientChecksums: z
+        .object({
+          rootChecksum: z.string().max(128).optional(),
+          recordCount: z.number().int().min(0).max(5_000_000).optional(),
+          collectionSha256: z.record(z.string(), z.string().max(128)).optional(),
+        })
+        .optional(),
+    })
+    .strict();
+
+  const requireMigrationOwnerCaller = async (
+    req: express.Request,
+    res: express.Response,
+    workspaceId: string
+  ): Promise<{ caller: VerifiedCaller; idToken: string } | null> => {
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return null;
+    }
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return null;
+    }
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller || !caller.emailVerified) {
+      res.status(401).json({ error: 'Verified authentication token is required.' });
+      return null;
+    }
+    const isOwner = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
+    if (!isOwner) {
+      res.status(403).json({
+        error: 'Forbidden: only the verified workspace owner may execute legacy Firestore migration and purge.',
+      });
+      return null;
+    }
+    return { caller, idToken };
+  };
+
+  app.post('/api/workspaces/:workspaceId/migrations/start', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const auth = await requireMigrationOwnerCaller(req, res, workspaceId);
+    if (!auth) return;
+
+    const parsed = migrationStartSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Valid targetProvider is required.',
+      });
+      return;
+    }
+    try {
+      const job = await legacyMigrationService.startMigration({
+        workspaceId,
+        ownerUid: auth.caller.uid,
+        targetProvider: parsed.data.targetProvider,
+      });
+      res.status(200).json({ ok: true, job });
+    } catch (err) {
+      if (err instanceof MigrationHttpError) {
+        res.status(err.status).json({ code: err.code, error: err.message, ...(err.details || {}) });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to start legacy workspace migration.' });
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/migrations/active', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const auth = await requireMigrationOwnerCaller(req, res, workspaceId);
+    if (!auth) return;
+    try {
+      const job = await legacyMigrationService.getActiveJob(workspaceId);
+      res.status(200).json({ ok: true, job });
+    } catch (err) {
+      if (err instanceof MigrationHttpError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to inspect active migration status.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/migrations/:jobId/export-page', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const jobId = String(req.params.jobId || '').trim();
+    const auth = await requireMigrationOwnerCaller(req, res, workspaceId);
+    if (!auth) return;
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid migration jobId format.' });
+      return;
+    }
+    try {
+      const result = await legacyMigrationService.exportNextPage({
+        workspaceId,
+        jobId,
+        ownerUid: auth.caller.uid,
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof MigrationHttpError) {
+        res.status(err.status).json({ code: err.code, error: err.message, ...(err.details || {}) });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to export next migration page.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/migrations/:jobId/verify', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const jobId = String(req.params.jobId || '').trim();
+    const auth = await requireMigrationOwnerCaller(req, res, workspaceId);
+    if (!auth) return;
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid migration jobId format.' });
+      return;
+    }
+    const parsed = migrationVerifySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid verify payload.' });
+      return;
+    }
+    try {
+      const verification = await legacyMigrationService.verifyDestination({
+        workspaceId,
+        jobId,
+        ownerUid: auth.caller.uid,
+        clientChecksums: parsed.data.clientChecksums,
+      });
+      res.status(200).json({ ok: verification.discrepancies.length === 0, ...verification });
+    } catch (err) {
+      if (err instanceof MigrationHttpError) {
+        res.status(err.status).json({ code: err.code, error: err.message, ...(err.details || {}) });
+        return;
+      }
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to verify destination BYOS migration.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/migrations/:jobId/purge', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const jobId = String(req.params.jobId || '').trim();
+    const auth = await requireMigrationOwnerCaller(req, res, workspaceId);
+    if (!auth) return;
+    if (!/^[a-zA-Z0-9_-]{4,80}$/.test(jobId)) {
+      res.status(400).json({ error: 'Invalid migration jobId format.' });
+      return;
+    }
+    try {
+      const result = await legacyMigrationService.purgeLegacySource({
+        workspaceId,
+        jobId,
+        ownerUid: auth.caller.uid,
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof MigrationHttpError) {
+        res.status(err.status).json({ code: err.code, error: err.message, ...(err.details || {}) });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to purge verified legacy Firestore records.' });
     }
   });
 
@@ -5524,8 +6090,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       const seats = teamHubService.getSeatBreakdown(workspaceId, auth.teamCaller);
-      res.json({ ok: true, seats });
+      res.json({ ok: true, seats, persistenceMode: persistence.mode, storageProvider: persistence.provider });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to load seat breakdown.');
     }
@@ -5540,9 +6107,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       const data = teamHubService.listMembersAndInvites(workspaceId, auth.teamCaller);
       const customRoles = teamHubService.listCustomRoles(workspaceId, auth.teamCaller);
-      res.json({ ok: true, ...data, customRoles });
+      res.json({
+        ok: true,
+        ...data,
+        customRoles,
+        persistenceMode: persistence.mode,
+        storageProvider: persistence.provider,
+      });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to load team members.');
     }
@@ -5571,8 +6145,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const invite = teamHubService.createInvite(workspaceId, auth.teamCaller, parsed.data);
-      res.status(201).json({ ok: true, invite });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.status(201).json({ ok: true, invite, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to create team invite.');
     }
@@ -5591,6 +6167,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
     if (!auth) return;
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const invite = teamHubService.revokeInvite(workspaceId, auth.teamCaller, inviteId);
       res.json({ ok: true, invite });
     } catch (err) {
@@ -5627,11 +6204,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const member = teamHubService.acceptInvite(workspaceId, parsed.data.code, {
         uid: caller.uid,
         email: caller.email,
         displayName: parsed.data.displayName || caller.displayName,
       });
+      await teamHubService.persistWorkspace(workspaceId);
       res.json({ ok: true, member });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to redeem invite.');
@@ -5662,8 +6241,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const member = teamHubService.updateMember(workspaceId, auth.teamCaller, memberUid, parsed.data);
-      res.json({ ok: true, member });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.json({ ok: true, member, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to update team member.');
     }
@@ -5678,8 +6259,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       const roles = teamHubService.listCustomRoles(workspaceId, auth.teamCaller);
-      res.json({ ok: true, roles });
+      res.json({ ok: true, roles, persistenceMode: persistence.mode, storageProvider: persistence.provider });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to list custom roles.');
     }
@@ -5710,8 +6292,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const role = teamHubService.createOrUpdateCustomRole(workspaceId, auth.teamCaller, parsed.data);
-      res.status(201).json({ ok: true, role });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.status(201).json({ ok: true, role, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to save custom role.');
     }
@@ -5730,10 +6314,67 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
     if (!auth) return;
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const out = teamHubService.deleteCustomRole(workspaceId, auth.teamCaller, roleId);
-      res.json({ ok: true, ...out });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.json({ ok: true, ...out, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to delete custom role.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/settings', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      const teamSettings = teamHubService.getTeamSettings(workspaceId, auth.teamCaller);
+      res.json({
+        ok: true,
+        teamSettings,
+        persistenceMode: persistence.mode,
+        storageProvider: persistence.provider,
+      });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load Team Hub settings.');
+    }
+  });
+
+  app.put('/api/workspaces/:workspaceId/team/settings', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const parsed = z
+      .object({
+        roundRobinEnabled: z.boolean().optional(),
+        allowMemberShares: z.boolean().optional(),
+        allowMemberTransfers: z.boolean().optional(),
+      })
+      .strict()
+      .safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Team Hub settings.' });
+      return;
+    }
+    try {
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const teamSettings = teamHubService.updateTeamSettings(workspaceId, auth.teamCaller, parsed.data);
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.json({ ok: true, teamSettings, persistenceMode: persisted.mode });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to update Team Hub settings.');
     }
   });
 
@@ -5746,8 +6387,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       const shares = teamHubService.listScopedShares(workspaceId, auth.teamCaller);
-      res.json({ ok: true, shares });
+      res.json({ ok: true, shares, persistenceMode: persistence.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to load shared records.');
     }
@@ -5778,6 +6420,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const created = await teamHubService.createScopedShares(workspaceId, auth.teamCaller, parsed.data);
       res.status(201).json({ ok: true, shares: created });
     } catch (err) {
@@ -5800,7 +6443,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const out = await teamHubService.actOnScopedShare(workspaceId, auth.teamCaller, shareId, parsed.data.action);
+      if (parsed.data.action !== 'preview') {
+        await teamHubService.persistWorkspace(workspaceId);
+      }
       res.json({ ok: true, ...out });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to process share action.');
@@ -5816,8 +6463,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       const data = teamHubService.getAssignmentSettings(workspaceId, auth.teamCaller);
-      res.json({ ok: true, ...data });
+      res.json({ ok: true, ...data, persistenceMode: persistence.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to load lead assignments.');
     }
@@ -5847,8 +6495,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const assignment = teamHubService.assignLead(workspaceId, auth.teamCaller, parsed.data);
-      res.status(201).json({ ok: true, assignment });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.status(201).json({ ok: true, assignment, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to assign lead.');
     }
@@ -5871,8 +6521,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const out = teamHubService.setRoundRobinEnabled(workspaceId, auth.teamCaller, parsed.data.roundRobinEnabled);
-      res.json({ ok: true, ...out });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.json({ ok: true, ...out, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to update round-robin setting.');
     }
@@ -5887,8 +6539,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       const transfers = teamHubService.listTransfers(workspaceId, auth.teamCaller);
-      res.json({ ok: true, transfers });
+      res.json({ ok: true, transfers, persistenceMode: persistence.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to load ownership transfers.');
     }
@@ -5918,6 +6571,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const transfer = await teamHubService.initiateOwnershipTransfer(workspaceId, auth.teamCaller, parsed.data);
       res.status(201).json({ ok: true, transfer });
     } catch (err) {
@@ -5964,7 +6618,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     try {
       const transfer = await teamHubService.verifyAndCommitTransfer(workspaceId, auth.teamCaller, transferId, parsed.data);
-      res.json({ ok: true, transfer });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.json({ ok: true, transfer, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to verify destination transfer.');
     }
@@ -5981,6 +6636,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!auth) return;
     try {
       const transfer = await teamHubService.cancelTransfer(workspaceId, auth.teamCaller, transferId);
+      await teamHubService.persistWorkspace(workspaceId);
       res.json({ ok: true, transfer });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to cancel transfer.');
@@ -5996,8 +6652,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       const summary = teamHubService.getTeamPerformanceSummary(workspaceId, auth.teamCaller);
-      res.json({ ok: true, ...summary });
+      res.json({ ok: true, ...summary, persistenceMode: persistence.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to load team performance.');
     }
@@ -6027,8 +6684,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const attestation = teamHubService.recordMemberAttestation(workspaceId, auth.teamCaller, parsed.data);
-      res.json({ ok: true, attestation });
+      const persisted = await teamHubService.persistWorkspace(workspaceId);
+      res.json({ ok: true, attestation, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to record performance attestation.');
     }
@@ -6160,6 +6819,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     .object({
       workspaceId: z.string().trim().min(1).max(128).optional(),
       deleteAuthAccount: z.boolean().optional(),
+      scope: z.enum(['self', 'workspace']).optional(),
     })
     .strict();
 
@@ -6170,7 +6830,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
       return;
     }
-    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
@@ -6187,20 +6848,70 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const deleteAuthAccount = Boolean(parsed.data.deleteAuthAccount);
+    const scope = parsed.data.scope ?? 'workspace';
+    const isMaster = Boolean(caller.emailVerified && caller.admin === true);
 
-    if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
-      res.status(403).json({ error: 'Forbidden: only workspace owners/admins may delete a workspace.' });
-      return;
+    if (scope === 'workspace') {
+      if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
+        res.status(403).json({ error: 'Forbidden: only the verified workspace owner may delete a workspace.' });
+        return;
+      }
     }
-    const canDeleteWs =
-      wsId === caller.uid ||
-      (caller.companyId === wsId && caller.role === 'company_admin') ||
-      Boolean(caller.emailVerified && caller.admin === true);
 
     try {
+      if (scope === 'self') {
+        if (options.deleteAccountData) {
+          const result = await options.deleteAccountData({
+            workspaceId: wsId,
+            callerUid: caller.uid,
+            deleteAuthAccount,
+          });
+          res.json({ ok: true, scope: 'self', ...result, deletedWorkspace: false });
+          return;
+        }
+        const adminDb = getFirebaseAdminFirestore();
+        const wsRef = adminDb.collection('workspaces').doc(wsId);
+        const wsSnap = await wsRef.get().catch(() => null);
+        const wsData = wsSnap?.exists ? wsSnap.data() : null;
+        const isDocOwner = Boolean(
+          wsData && (wsData.ownerId === caller.uid || wsData.ownerUid === caller.uid)
+        );
+        if (isDocOwner || (wsSnap?.exists && wsId === caller.uid)) {
+          res.status(409).json({
+            error:
+              'Workspace owners must either transfer ownership first or delete the entire workspace instead of leaving it orphaned.',
+          });
+          return;
+        }
+        await wsRef.collection('members').doc(caller.uid).delete().catch(() => undefined);
+        await adminDb.collection('users').doc(caller.uid).delete().catch(() => undefined);
+        await adminDb.collection('user_memberships').doc(caller.uid).delete().catch(() => undefined);
+        await feedbackService
+          .deleteReportsForDeletion({ userId: caller.uid })
+          .catch(() => undefined);
+
+        let deletedAuthAccount = false;
+        if (deleteAuthAccount) {
+          try {
+            await getFirebaseAdminAuth().deleteUser(caller.uid);
+            deletedAuthAccount = true;
+          } catch (authErr) {
+            console.warn('[account/delete] Failed to delete Firebase Auth user:', redactSecretsForLog(authErr));
+          }
+        }
+        res.json({ ok: true, scope: 'self', deletedWorkspace: false, deletedAuthAccount });
+        return;
+      }
+
       if (options.deleteAccountData) {
-        if (!canDeleteWs && wsId !== caller.uid) {
-          res.status(403).json({ error: 'Forbidden: you do not own this workspace.' });
+        const verifiedOwnerAccess =
+          isMaster ||
+          wsId === caller.uid ||
+          (await verifyWorkspaceOwnerCaller(caller, wsId, idToken));
+        if (!verifiedOwnerAccess) {
+          res.status(403).json({
+            error: 'Forbidden: only the verified workspace owner may delete this workspace.',
+          });
           return;
         }
         const result = await options.deleteAccountData({
@@ -6216,14 +6927,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const wsRef = adminDb.collection('workspaces').doc(wsId);
       const wsSnap = await wsRef.get().catch(() => null);
       const wsData = wsSnap?.exists ? wsSnap.data() : null;
-      const isDocOwner =
-        wsData &&
-        (wsData.ownerId === caller.uid || wsData.ownerUid === caller.uid);
-      if (!canDeleteWs && !isDocOwner) {
-        res.status(403).json({ error: 'Forbidden: you do not own this workspace.' });
+      const isDocOwner = Boolean(
+        wsData && (wsData.ownerId === caller.uid || wsData.ownerUid === caller.uid)
+      );
+      const isVerifiedOwner = isMaster || (wsSnap?.exists ? isDocOwner : wsId === caller.uid);
+      if (!isVerifiedOwner) {
+        res.status(403).json({
+          error: 'Forbidden: only the verified workspace owner may delete this workspace.',
+        });
         return;
       }
 
+      const affectedMemberUids = new Set<string>([caller.uid]);
       let deletedWorkspace = false;
       if (wsSnap?.exists) {
         const subcollections = [
@@ -6234,6 +6949,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           'auditLogs',
           'entitlements',
           'payments',
+          'companies',
+          'contacts',
+          'deals',
+          'activities',
+          'quotes',
+          'campaigns',
+          'bookingLinks',
+          'automations',
+          'outboundWebhooks',
+          'teamMembers',
+          'teamActivity',
+          'files',
+          'public_forms',
         ];
         for (const colName of subcollections) {
           let hasMore = true;
@@ -6245,6 +6973,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             }
             const batch = adminDb.batch();
             for (const docSnap of snap.docs) {
+              if (colName === 'members') {
+                affectedMemberUids.add(docSnap.id);
+              }
               batch.delete(docSnap.ref);
             }
             await batch.commit();
@@ -6255,18 +6986,57 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         deletedWorkspace = true;
       }
 
-      // Clean up encrypted TTL spool entries, BYOS tokens, invite directory, and user profile docs
-      await encryptedSpool.purgeWorkspace(wsId).catch(() => undefined);
-      await adminDb.collection('byos_google_tokens').doc(`${wsId}__${caller.uid}`).delete().catch(() => undefined);
-      await adminDb.collection('byos_google_tokens').doc(`${wsId}_${caller.uid}`).delete().catch(() => undefined);
-      const inviteSnap = await adminDb.collection('invite_directory').where('workspaceId', '==', wsId).limit(400).get().catch(() => null);
-      if (inviteSnap && !inviteSnap.empty) {
+      // Paginated cleanup of invite_directory, user_memberships, and migration_jobs for this workspace
+      let hasMoreInvites = true;
+      while (hasMoreInvites) {
+        const inviteSnap = await adminDb
+          .collection('invite_directory')
+          .where('workspaceId', '==', wsId)
+          .limit(400)
+          .get()
+          .catch(() => null);
+        if (!inviteSnap || inviteSnap.empty) {
+          hasMoreInvites = false;
+          break;
+        }
         const b = adminDb.batch();
         for (const d of inviteSnap.docs) b.delete(d.ref);
         await b.commit().catch(() => undefined);
+        hasMoreInvites = inviteSnap.docs.length === 400;
+      }
+
+      let hasMoreMigrations = true;
+      while (hasMoreMigrations) {
+        const migSnap = await adminDb
+          .collection('migration_jobs')
+          .where('workspaceId', '==', wsId)
+          .limit(400)
+          .get()
+          .catch(() => null);
+        if (!migSnap || migSnap.empty) {
+          hasMoreMigrations = false;
+          break;
+        }
+        const b = adminDb.batch();
+        for (const d of migSnap.docs) b.delete(d.ref);
+        await b.commit().catch(() => undefined);
+        hasMoreMigrations = migSnap.docs.length === 400;
+      }
+
+      for (const uid of affectedMemberUids) {
+        await adminDb.collection('user_memberships').doc(uid).delete().catch(() => undefined);
       }
       await adminDb.collection('users').doc(caller.uid).delete().catch(() => undefined);
-      await adminDb.collection('user_memberships').doc(caller.uid).delete().catch(() => undefined);
+
+      // Clean up encrypted TTL spool entries, durable Cloud BYOS credentials, feedback screenshots, and Team Hub state
+      await encryptedSpool.purgeWorkspace(wsId).catch(() => undefined);
+      await googleByosTokenStore.deleteWorkspaceTokens(wsId).catch(() => undefined);
+      await feedbackService
+        .deleteReportsForDeletion({ userId: caller.uid, workspaceId: wsId })
+        .catch(() => undefined);
+      teamHubService.removeWorkspaceState(wsId);
+      await adminDb.collection('byos_google_tokens').doc(`${wsId}__${caller.uid}`).delete().catch(() => undefined);
+      await adminDb.collection('byos_google_tokens').doc(`${wsId}_${caller.uid}`).delete().catch(() => undefined);
 
       let deletedAuthAccount = false;
       if (deleteAuthAccount) {

@@ -109,12 +109,19 @@ export const DEFAULT_MAX_WORKSPACE_DEPTH = 500;
 export const DEFAULT_MAX_GLOBAL_ENTRIES = 100_000;
 export const DEFAULT_MAX_RETRIES = 5;
 
+function isSpoolTestRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === 'test' ||
+    process.env.VITEST === 'true' ||
+    Boolean(process.env.VITEST_WORKER_ID)
+  );
+}
+
 function deriveAesKey(secretInput?: string): Buffer {
   const raw =
     secretInput?.trim() ||
     process.env.VEYLO_SPOOL_SECRET?.trim() ||
     process.env.APP_SECRET?.trim() ||
-    process.env.DODO_PAYMENTS_WEBHOOK_KEY?.trim() ||
     process.env.MASTER_SESSION_SECRET?.trim() ||
     '';
 
@@ -122,12 +129,18 @@ function deriveAesKey(secretInput?: string): Buffer {
     return crypto.createHash('sha256').update(`veylo-ttl-spool-v1:${raw}`).digest();
   }
 
-  // Deterministic per-process fallback for local dev / test environments when env secret is unset
-  const globalKeyHolder = globalThis as { __veyloEphemeralSpoolKey?: Buffer };
-  if (!globalKeyHolder.__veyloEphemeralSpoolKey) {
-    globalKeyHolder.__veyloEphemeralSpoolKey = crypto.randomBytes(32);
+  if (isSpoolTestRuntime()) {
+    return crypto
+      .createHash('sha256')
+      .update('veylo-ttl-spool-v1:test-only-deterministic-key')
+      .digest();
   }
-  return globalKeyHolder.__veyloEphemeralSpoolKey;
+
+  throw new SpoolError(
+    503,
+    'SPOOL_SECRET_REQUIRED',
+    'Server VEYLO_SPOOL_SECRET is required for encrypted temporary staging.'
+  );
 }
 
 function sanitizePathSegment(raw: string): string {
@@ -139,7 +152,8 @@ export function computeSha256Hex(value: string | Buffer): string {
 }
 
 export class EncryptedTtlSpool {
-  private readonly aesKey: Buffer;
+  private readonly explicitSecret?: string;
+  private cachedAesKey: Buffer | null = null;
   private readonly persistToDisk: boolean;
   private readonly spoolDir: string;
   private readonly leadTtlMs: number;
@@ -157,7 +171,7 @@ export class EncryptedTtlSpool {
   private loadedFromDisk = false;
 
   constructor(options: EncryptedTtlSpoolOptions = {}) {
-    this.aesKey = deriveAesKey(options.encryptionKeySecret);
+    this.explicitSecret = options.encryptionKeySecret;
     this.persistToDisk = options.persistToDisk ?? process.env.NODE_ENV !== 'test';
     this.spoolDir =
       options.spoolDir ||
@@ -253,10 +267,17 @@ export class EncryptedTtlSpool {
     );
   }
 
+  private getAesKey(): Buffer {
+    if (!this.cachedAesKey) {
+      this.cachedAesKey = deriveAesKey(this.explicitSecret);
+    }
+    return this.cachedAesKey;
+  }
+
   private encryptPayload(plaintext: unknown, meta: SpoolEntryMeta): EncryptedEnvelope {
     const json = JSON.stringify(plaintext);
     const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', this.aesKey, iv);
+    const cipher = crypto.createCipheriv('aes-256-gcm', this.getAesKey(), iv);
     const aad = Buffer.from(`${meta.workspaceId}:${meta.id}:${meta.kind}`);
     cipher.setAAD(aad);
     const ct = Buffer.concat([cipher.update(json, 'utf8'), cipher.final()]);
@@ -275,7 +296,7 @@ export class EncryptedTtlSpool {
     const iv = Buffer.from(envelope.iv, 'base64');
     const tag = Buffer.from(envelope.tag, 'base64');
     const ct = Buffer.from(envelope.ct, 'base64');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', this.aesKey, iv);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', this.getAesKey(), iv);
     decipher.setAAD(
       Buffer.from(`${envelope.meta.workspaceId}:${envelope.meta.id}:${envelope.meta.kind}`)
     );

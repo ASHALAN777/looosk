@@ -930,7 +930,7 @@ export interface CrmActions {
   restoreConflictCopy: (id: string) => Promise<void>;
   dismissConflictCopy: (id: string) => Promise<void>;
   dismissStorageQuotaWarning: () => void;
-  deleteWorkspace: (options?: { deleteAuthAccount?: boolean }) => Promise<void>;
+  deleteWorkspace: (options?: { deleteAuthAccount?: boolean; scope?: 'self' | 'workspace' }) => Promise<void>;
   runLegacyMigration: () => Promise<void>;
   dismissLegacyMigration: () => void;
   refreshTeamHub: () => Promise<void>;
@@ -2502,7 +2502,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               }),
             });
             if (bootstrapRes.status === 503) {
-              await setDoc(wsRef, wsPayload);
+              await setDoc(wsRef, {
+                id: targetWsId,
+                ownerId: currentUser.uid,
+                ownerUid: currentUser.uid,
+                ownerEmail,
+                ownerName,
+                name: wsPayload.name,
+                companyId: currentUser.uid,
+                storageProvider: 'none',
+                plan: 'unactivated',
+                licenseStatus: 'unactivated',
+                baseSeats: 0,
+                extraSeats: 0,
+                licenseExpiresAt: null,
+                activatedAt: null,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
             } else if (!bootstrapRes.ok) {
               const errBody = (await bootstrapRes.json().catch(() => ({}))) as { error?: string };
               throw new Error(errBody.error || `Workspace bootstrap failed (${bootstrapRes.status}).`);
@@ -3187,15 +3204,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
 
       if (cancelled) return;
-      try {
-        const cleanedLinks = (workspace?.fileLinks || []).filter((l) => !isDemoVaultFileLink(l));
-        await updateDoc(doc(db, 'workspaces', wsId), {
-          seeded: false,
-          ...(hasDemoLinks ? { fileLinks: cleanedLinks } : {}),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Best effort metadata cleanup
+      const cleanedLinks = (workspace?.fileLinks || []).filter((l) => !isDemoVaultFileLink(l));
+      if (hasDemoLinks) {
+        setWorkspace((prev) => (prev ? { ...prev, fileLinks: cleanedLinks } : prev));
       }
     }
 
@@ -3871,25 +3882,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           setWorkspace({ ...workspace, ...staffPatch, updatedAt: new Date() });
           return;
         }
-        const path = `workspaces/${wsId}`;
-        const applyStaffLocal = () => {
-          setWorkspace((prev) =>
-            prev ? { ...prev, ...staffPatch, updatedAt: new Date() } : prev
-          );
-        };
-        await runOfflineSafeFirestoreWrite({
-          entityType: 'workspace',
-          operation: 'update',
-          recordId: wsId,
-          path,
-          opType: OperationType.UPDATE,
-          onLocalFallback: applyStaffLocal,
-          execute: () =>
-            updateDoc(doc(db, 'workspaces', wsId), {
-              ...staffPatch,
-              updatedAt: serverTimestamp(),
-            }),
-        });
+        setWorkspace((prev) =>
+          prev ? { ...prev, ...staffPatch, updatedAt: new Date() } : prev
+        );
+        if (user && !isDemoMode) {
+          await enqueueByosOperation({
+            entityType: 'workspace',
+            operation: 'update',
+            recordId: wsId,
+            payload: staffPatch,
+          });
+        }
         return;
       }
 
@@ -4055,30 +4058,55 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         typeof updatePayload.storageProvider === 'string'
           ? updatePayload.storageProvider
           : workspace.storageProvider ?? activeStorageProvider;
-      const applyWorkspaceLocal = () => {
-        setWorkspace((prev) =>
-          prev
-            ? {
-                ...prev,
-                ...(updatePayload as Partial<Workspace>),
-                updatedAt: new Date(),
-              }
-            : prev
-        );
-      };
-      await runOfflineSafeFirestoreWrite({
-        entityType: 'workspace',
-        operation: 'update',
-        recordId: wsId,
-        path,
-        opType: OperationType.UPDATE,
-        onLocalFallback: applyWorkspaceLocal,
-        execute: () =>
-          updateDoc(doc(db, 'workspaces', wsId), {
-            ...updatePayload,
-            updatedAt: serverTimestamp(),
-          }),
-      });
+      setWorkspace((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(updatePayload as Partial<Workspace>),
+              updatedAt: new Date(),
+            }
+          : prev
+      );
+
+      // Only minimal SaaS metadata fields are permitted in Firestore under Zero-Trust BYOS.
+      const firestoreAllowedPatch: Record<string, unknown> = {};
+      if (typeof updatePayload.name === 'string' && updatePayload.name !== workspace.name) {
+        firestoreAllowedPatch.name = updatePayload.name;
+      }
+      if (
+        typeof updatePayload.storageProvider === 'string' &&
+        updatePayload.storageProvider !== workspace.storageProvider
+      ) {
+        firestoreAllowedPatch.storageProvider = updatePayload.storageProvider;
+      }
+
+      if (Object.keys(firestoreAllowedPatch).length > 0) {
+        await runOfflineSafeFirestoreWrite({
+          entityType: 'workspace',
+          operation: 'update',
+          recordId: wsId,
+          path,
+          opType: OperationType.UPDATE,
+          onLocalFallback: () => {
+            // State already updated in local memory
+          },
+          execute: () =>
+            updateDoc(doc(db, 'workspaces', wsId), {
+              ...firestoreAllowedPatch,
+              updatedAt: serverTimestamp(),
+            }),
+        });
+      }
+
+      // Customer business configurations & preferences are strictly persisted to BYOS
+      if (user && !isDemoMode) {
+        await enqueueByosOperation({
+          entityType: 'workspace',
+          operation: 'update',
+          recordId: wsId,
+          payload: updatePayload,
+        });
+      }
       if (patch.storageProvider !== undefined && patch.storageProvider !== workspace.storageProvider) {
         void recordAuditLog({
           action: 'BYOS_UPDATED',
@@ -8104,8 +8132,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   const deleteWorkspace = useCallback<CrmActions['deleteWorkspace']>(
     async (options) => {
-      if (!canDeleteWorkspace(accessContext)) {
-        throw new Error('Only Company Admins can delete the workspace.');
+      const isOwner = Boolean(
+        workspace &&
+          (workspace.ownerId === user?.uid ||
+            workspace.ownerUid === user?.uid ||
+            workspace.id === user?.uid)
+      );
+      const requestedScope = options?.scope || (isOwner ? 'workspace' : 'self');
+      if (requestedScope === 'workspace' && !canDeleteWorkspace(accessContext, workspace)) {
+        throw new Error('Only the verified workspace owner can delete the workspace.');
       }
       autoSyncRef.current?.destroy();
       hadConnectedByosRef.current = false;
@@ -8156,6 +8191,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           body: JSON.stringify({
             workspaceId: wsId,
             deleteAuthAccount: Boolean(options?.deleteAuthAccount),
+            scope: requestedScope,
           }),
         });
         if (resp.ok) {
@@ -8166,23 +8202,25 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
 
       if (!serverDeleted) {
-        const subcollections = ['members', 'inviteCodes'];
-        for (const colName of subcollections) {
-          try {
-            const snap = await getDocs(collection(db, 'workspaces', wsId, colName));
-            const docs = snap.docs;
-            for (let i = 0; i < docs.length; i += 400) {
-              const batch = writeBatch(db);
-              for (const d of docs.slice(i, i + 400)) {
-                batch.delete(d.ref);
+        if (requestedScope === 'workspace' && isOwner) {
+          const subcollections = ['members', 'inviteCodes', 'migration_jobs'];
+          for (const colName of subcollections) {
+            try {
+              const snap = await getDocs(collection(db, 'workspaces', wsId, colName));
+              const docs = snap.docs;
+              for (let i = 0; i < docs.length; i += 400) {
+                const batch = writeBatch(db);
+                for (const d of docs.slice(i, i + 400)) {
+                  batch.delete(d.ref);
+                }
+                await batch.commit();
               }
-              await batch.commit();
+            } catch {
+              // ignore individual subcollection deletion errors
             }
-          } catch {
-            // ignore individual subcollection deletion errors
           }
+          await deleteDoc(doc(db, 'workspaces', wsId)).catch(() => undefined);
         }
-        await deleteDoc(doc(db, 'workspaces', wsId)).catch(() => undefined);
         await deleteDoc(doc(db, 'users', user.uid)).catch(() => undefined);
         await deleteDoc(doc(db, 'user_memberships', user.uid)).catch(() => undefined);
         if (options?.deleteAuthAccount && typeof user.delete === 'function') {
@@ -8198,7 +8236,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       await firebaseSignOut(auth).catch(() => undefined);
     },
-    [accessContext, workspaceKey, activeWorkspaceId, user]
+    [accessContext, workspace, workspaceKey, activeWorkspaceId, user]
   );
 
   const refreshWorkspaceBilling = useCallback<CrmActions['refreshWorkspaceBilling']>(async () => {

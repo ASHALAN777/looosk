@@ -618,14 +618,14 @@ export async function purgeWorkspaceSeededRecords(params: {
     }
 
     if (summary.totalDeleted > 0 || summary.removedFileLinksCount > 0 || summary.workspaceSeededCleared) {
-      await wsRef.collection('auditLogs').doc().set({
-        ownerId: params.actorUid || String(wsData.ownerId || params.workspaceId),
+      await db.collection('master_audit_logs').doc().set({
+        actorUid: params.actorUid || String(wsData.ownerId || params.workspaceId),
         actorEmail: (params.actorEmail || 'system@veylocrm.com').slice(0, 200),
-        actorName: (params.actorName || 'Platform Operations').slice(0, 120),
-        action: 'SETTINGS_UPDATED',
-        entityType: 'workspace',
-        entityId: params.workspaceId,
-        entityName: 'Purged mock and seeded workspace records',
+        action: 'WORKSPACE_SEEDED_PURGE',
+        targetType: 'workspace',
+        targetId: params.workspaceId,
+        workspaceId: params.workspaceId,
+        summary: 'Purged mock and seeded workspace records',
         metadata: sanitizeAuditMetadata({
           totalDeleted: summary.totalDeleted,
           removedFileLinksCount: summary.removedFileLinksCount,
@@ -1178,14 +1178,14 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 createdAt: FieldValue.serverTimestamp(),
               });
 
-              tx.set(wsRef.collection('auditLogs').doc(), {
-                ownerId,
+              tx.set(db.collection('master_audit_logs').doc(), {
+                actorUid: ownerId,
                 actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
-                actorName: String(wsData.ownerName || 'Company Admin').slice(0, 120),
                 action: 'PASS_ACTIVATED',
-                entityType: 'billing',
-                entityId: workspaceId,
-                entityName: `Added +${seatsToAdd} ${billingCategory === 'monthly' ? '30-Day' : 'Multi-Year'} Extra Staff Seats`,
+                targetType: 'billing',
+                targetId: workspaceId,
+                workspaceId,
+                summary: `Added +${seatsToAdd} ${billingCategory === 'monthly' ? '30-Day' : 'Multi-Year'} Extra Staff Seats`,
                 metadata: sanitizeAuditMetadata({
                   addonType: 'extra_seats',
                   billingCategory,
@@ -1383,14 +1383,14 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 createdAt: FieldValue.serverTimestamp(),
               });
 
-              tx.set(wsRef.collection('auditLogs').doc(), {
-                ownerId,
+              tx.set(db.collection('master_audit_logs').doc(), {
+                actorUid: ownerId,
                 actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
-                actorName: String(wsData.ownerName || 'Company Admin').slice(0, 120),
                 action: overriddenPassId ? 'PASS_OVERRIDDEN' : 'PASS_ACTIVATED',
-                entityType: 'billing',
-                entityId: workspaceId,
-                entityName: overriddenPassId
+                targetType: 'billing',
+                targetId: workspaceId,
+                workspaceId,
+                summary: overriddenPassId
                   ? `${serverPlan?.name || targetTier} Activated Immediately (Override)`
                   : initialStatus === 'scheduled'
                     ? `${serverPlan?.name || targetTier} Queued`
@@ -1784,15 +1784,15 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             });
           }
 
-          const auditRef = wsRef.collection('auditLogs').doc();
+          const auditRef = db.collection('master_audit_logs').doc();
           tx.set(auditRef, {
-            ownerId: callerUid,
+            actorUid: callerUid,
             actorEmail: callerEmail.trim().slice(0, 200) || 'admin@veylocrm.com',
-            actorName: callerName.trim().slice(0, 120) || 'Company Admin',
             action: 'PLAN_REFUNDED',
-            entityType: 'billing',
-            entityId: workspaceId,
-            entityName: String(txWsData.name || workspaceId).slice(0, 200),
+            targetType: 'billing',
+            targetId: workspaceId,
+            workspaceId,
+            summary: String(txWsData.name || workspaceId).slice(0, 200),
             metadata: sanitizeAuditMetadata({
               plan: targetEnt.planKey,
               entitlementId: targetEntitlementId,
@@ -1959,14 +1959,14 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             now,
           });
 
-          tx.set(wsRef.collection('auditLogs').doc(), {
-            ownerId: callerUid,
+          tx.set(db.collection('master_audit_logs').doc(), {
+            actorUid: callerUid,
             actorEmail: callerEmail.trim().slice(0, 200) || 'admin@veylocrm.com',
-            actorName: callerName.trim().slice(0, 120) || 'Company Admin',
             action: 'PASS_OVERRIDDEN',
-            entityType: 'billing',
-            entityId: workspaceId,
-            entityName: `Promoted ${recalcAfter.planName} immediately`,
+            targetType: 'billing',
+            targetId: workspaceId,
+            workspaceId,
+            summary: `Promoted ${recalcAfter.planName} immediately`,
             metadata: sanitizeAuditMetadata({
               activatedEntitlementId: entitlementId,
               overriddenEntitlementId: overriddenEntitlementId || 'none',
@@ -2063,23 +2063,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
 
           const cleanActorEmail = actorEmail.trim().slice(0, 200) || 'master@veylocrm.com';
           const cleanActorName = actorName.trim().slice(0, 120) || 'Master Admin';
-
-          tx.set(wsRef.collection('auditLogs').doc(), {
-            ownerId: String(wsData.ownerId || workspaceId),
-            actorEmail: cleanActorEmail,
-            actorName: cleanActorName,
-            action: 'PASS_CANCELLED',
-            entityType: 'billing',
-            entityId: entitlementId,
-            entityName: `Cancelled queued ${targetNorm.planName}`,
-            metadata: sanitizeAuditMetadata({
-              entitlementId,
-              planKey: targetNorm.planKey,
-              reason: cleanReason,
-              scheduledRemaining: recalcAfter.scheduledQueue.length,
-            }),
-            createdAt: FieldValue.serverTimestamp(),
-          });
 
           tx.set(db.collection('master_audit_logs').doc(), {
             actorUid,
@@ -2712,14 +2695,14 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             createdAt: FieldValue.serverTimestamp(),
           });
 
-          tx.set(wsRef.collection('auditLogs').doc(), {
-            ownerId: callerUid,
+          tx.set(db.collection('master_audit_logs').doc(), {
+            actorUid: callerUid,
             actorEmail: String(wsData.ownerEmail || 'admin@veylocrm.com').slice(0, 200),
-            actorName: String(wsData.ownerName || 'Company Admin').slice(0, 120),
             action: 'PASS_ACTIVATED',
-            entityType: 'billing',
-            entityId: workspaceId,
-            entityName: `License Key Activated (${mappedPlan})`,
+            targetType: 'billing',
+            targetId: workspaceId,
+            workspaceId,
+            summary: `License Key Activated (${mappedPlan})`,
             metadata: sanitizeAuditMetadata({
               addonType: 'license_key',
               tier: mappedPlan,
@@ -2882,14 +2865,14 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             { merge: true }
           );
 
-          tx.set(wsRef.collection('auditLogs').doc(), {
-            ownerId: callerUid,
+          tx.set(db.collection('master_audit_logs').doc(), {
+            actorUid: callerUid,
             actorEmail: (callerEmail || String(wsData.ownerEmail || 'owner@veylocrm.com')).slice(0, 200),
-            actorName: (callerName || String(wsData.ownerName || 'Company Admin')).slice(0, 120),
             action: 'OWNERSHIP_TRANSFERRED',
-            entityType: 'workspace',
-            entityId: workspaceId,
-            entityName: `Ownership transferred to ${newOwnerName} (${newOwnerEmail})`,
+            targetType: 'workspace',
+            targetId: workspaceId,
+            workspaceId,
+            summary: `Ownership transferred to ${newOwnerName} (${newOwnerEmail})`,
             metadata: sanitizeAuditMetadata({
               previousOwnerUid: callerUid,
               newOwnerUid,

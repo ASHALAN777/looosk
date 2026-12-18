@@ -91,8 +91,22 @@ export function canManageStorageConnections(ctx: UserAccessContext): boolean {
   return ctx.isCompanyAdmin && !ctx.isCompanyStaff && !ctx.isAdminStaff;
 }
 
-export function canDeleteWorkspace(ctx: UserAccessContext): boolean {
-  return ctx.isCompanyAdmin && !ctx.isCompanyStaff && !ctx.isAdminStaff;
+export function canDeleteWorkspace(
+  ctx: UserAccessContext,
+  workspace?: Pick<Workspace, 'id' | 'ownerId' | 'ownerUid'> | null
+): boolean {
+  if (ctx.isMasterAdmin) return true;
+  if (!ctx.isCompanyAdmin || ctx.isCompanyStaff || ctx.isAdminStaff || !ctx.uid) {
+    return false;
+  }
+  if (!workspace) {
+    return true;
+  }
+  return (
+    workspace.ownerId === ctx.uid ||
+    (Boolean(workspace.ownerUid) && workspace.ownerUid === ctx.uid) ||
+    workspace.id === ctx.uid
+  );
 }
 
 export function canAccessMasterAdmin(ctx: UserAccessContext): boolean {

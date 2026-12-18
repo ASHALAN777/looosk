@@ -2,30 +2,16 @@
   "entities": {
     "Workspace": {
       "title": "Workspace",
-      "description": "Minimal SaaS workspace identity, billing entitlement state, seat counts, UI mode, and BYOS provider pointer (zero CRM business records).",
+      "description": "Minimal SaaS workspace identity, billing entitlement state, seat counts, migration lease lock, and BYOS provider pointer (zero CRM business records or configs).",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ownerEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 200 },
         "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "industry": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "currency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
-        "baseCurrency": { "type": "string", "minLength": 3, "maxLength": 3, "pattern": "^[A-Z]{3}$" },
-        "monthlyGoal": { "type": "number" },
-        "interfaceMode": { "type": "string", "enum": ["simple", "complete"] },
-        "dashboardLayout": { "type": "array", "description": "Ordered dashboard widget IDs (max 10)." },
-        "seeded": { "type": "boolean" },
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "defaultCountryCode": { "type": "string", "minLength": 1, "maxLength": 8 },
-        "onboardingCompleted": { "type": "boolean" },
-        "onboardingSetupCompleted": { "type": "boolean" },
-        "teamSizeBand": { "type": "string", "enum": ["just-me", "2-5", "6-15", "15+"] },
         "storageProvider": { "type": "string", "enum": ["none", "google-drive", "onedrive", "dropbox", "local-folder"] },
-        "storageConnected": { "type": "boolean" },
-        "staffVisibilityMode": { "type": "string", "enum": ["all", "assigned"] },
-        "aiEnabled": { "type": "boolean" },
         "suspended": { "type": "boolean" },
         "plan": { "type": "string", "enum": ["unactivated", "starter", "team", "growth", "enterprise", "custom"] },
         "licenseStatus": { "type": "string", "enum": ["unactivated", "active", "expired", "suspended", "refunded"] },
@@ -38,10 +24,12 @@
         "lastPaymentId": { "type": "string", "maxLength": 160 },
         "dodoSubscriptionId": { "type": "string", "maxLength": 160 },
         "activatedLicenseKey": { "type": "string", "maxLength": 64 },
+        "activeMigrationJobId": { "type": ["string", "null"], "maxLength": 128 },
+        "migrationLockExpiresAt": { "type": ["string", "null"], "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["ownerId", "ownerEmail", "ownerName", "name", "industry", "currency", "monthlyGoal", "interfaceMode", "dashboardLayout", "seeded", "createdAt", "updatedAt"]
+      "required": ["ownerId", "ownerEmail", "ownerName", "name", "createdAt", "updatedAt"]
     },
     "UserProfile": {
       "title": "UserProfile",
@@ -60,23 +48,6 @@
         "lastLoginAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "displayName", "providerId", "emailVerified", "defaultWorkspaceId", "createdAt", "updatedAt", "lastLoginAt"]
-    },
-    "AuditLogEntry": {
-      "title": "AuditLogEntry",
-      "description": "SaaS security and billing compliance audit log entry.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
-        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "action": { "type": "string", "maxLength": 80 },
-        "entityType": { "type": "string", "maxLength": 40 },
-        "entityId": { "type": "string", "maxLength": 128 },
-        "entityName": { "type": "string", "maxLength": 200 },
-        "metadata": { "type": "object" },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "actorEmail", "actorName", "action", "entityType", "entityId", "entityName", "metadata", "createdAt"]
     },
     "CompanyLicense": {
       "title": "CompanyLicense",
@@ -173,7 +144,7 @@
     },
     "WorkspaceMember": {
       "title": "WorkspaceMember",
-      "description": "Tenant membership and custom role assignment metadata authorizing workspace access.",
+      "description": "Tenant membership metadata authorizing workspace access (system roles only).",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -182,7 +153,6 @@
         "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "role": { "type": "string", "enum": ["company_admin", "company_staff"] },
-        "customRoleId": { "type": ["string", "null"], "maxLength": 128 },
         "status": { "type": "string", "enum": ["active", "suspended", "revoked"] },
         "inviteCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
         "expiresAt": { "type": ["string", "null"], "format": "date-time" },
@@ -193,38 +163,40 @@
       },
       "required": ["uid", "email", "displayName", "workspaceId", "companyId", "role", "status", "createdAt", "updatedAt"]
     },
-    "CompanyCustomRole": {
-      "title": "CompanyCustomRole",
-      "description": "Company-scoped custom role definition configuring workspace and company permissions safely within tenant boundaries.",
+    "MigrationJobControl": {
+      "title": "MigrationJobControl",
+      "description": "Small (<2 KB) non-PII server control state for resumable paginated legacy BYOS migration.",
       "type": "object",
       "properties": {
-        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "description": { "type": "string", "maxLength": 240 },
-        "permissions": { "type": "array" },
-        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "initiatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "initializing",
+            "exporting",
+            "verifying",
+            "catchup_required",
+            "verified_ready_for_purge",
+            "client_verified_retention_required",
+            "purging",
+            "completed",
+            "failed"
+          ]
+        },
+        "verificationMode": { "type": "string", "enum": ["server_independent", "client_mediated_only"] },
+        "lockExpiresAt": { "type": "string", "format": "date-time" },
+        "activeCollection": { "type": ["string", "null"], "maxLength": 64 },
+        "lastCursorDocId": { "type": ["string", "null"], "maxLength": 160 },
+        "collectionProgress": { "type": "object" },
+        "inventoryPrefix": { "type": "string", "maxLength": 240 },
+        "retentionExpiresAt": { "type": "string", "format": "date-time" },
+        "lastError": { "type": ["string", "null"], "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["companyId", "name", "permissions", "createdByUid", "createdAt", "updatedAt"]
-    },
-    "TeamCoordinationMetadata": {
-      "title": "TeamCoordinationMetadata",
-      "description": "Opaque collaboration and transfer state metadata (IDs, participant UIDs, state, SHA-256 hash, expiry; zero CRM business payloads).",
-      "type": "object",
-      "properties": {
-        "kind": { "type": "string", "enum": ["share", "transfer", "assignment"] },
-        "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "recipientUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "payloadSha256": { "type": "string", "minLength": 64, "maxLength": 64 },
-        "status": { "type": "string", "enum": ["initiated", "staged", "awaiting_destination_ack", "destination_verified", "completed", "failed", "cancelled", "expired", "pending", "accepted", "rejected", "revoked"] },
-        "expiresAt": { "type": "string", "format": "date-time" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["kind", "companyId", "senderUid", "recipientUid", "entityId", "payloadSha256", "status", "expiresAt", "createdAt", "updatedAt"]
+      "required": ["jobId", "workspaceId", "initiatedByUid", "status", "verificationMode", "lockExpiresAt", "inventoryPrefix", "retentionExpiresAt", "createdAt", "updatedAt"]
     },
     "UserMembershipPointer": {
       "title": "UserMembershipPointer",
@@ -358,11 +330,7 @@
     },
     "/workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/Workspace" },
-      "description": "Minimal SaaS workspace metadata, entitlements, seats, UI mode, and BYOS provider pointer (zero CRM business records)."
-    },
-    "/workspaces/{workspaceId}/auditLogs/{logId}": {
-      "schema": { "$ref": "#/entities/AuditLogEntry" },
-      "description": "Append-only SaaS billing & security audit logs."
+      "description": "Minimal SaaS workspace metadata, entitlements, seats, migration lease lock, and BYOS provider pointer (zero CRM business records or configs)."
     },
     "/workspaces/{workspaceId}/payments/{paymentId}": {
       "schema": { "$ref": "#/entities/PaymentRecord" },
@@ -376,13 +344,9 @@
       "schema": { "$ref": "#/entities/StaffInvite" },
       "description": "Team invitation codes managed exclusively by company_admin."
     },
-    "/workspaces/{workspaceId}/customRoles/{roleId}": {
-      "schema": { "$ref": "#/entities/CompanyCustomRole" },
-      "description": "Company-scoped custom roles managed strictly by company_admin."
-    },
-    "/workspaces/{workspaceId}/teamCoordination/{coordId}": {
-      "schema": { "$ref": "#/entities/TeamCoordinationMetadata" },
-      "description": "Opaque collaboration and transfer state metadata (IDs, hashes, expiry; zero CRM payloads)."
+    "/workspaces/{workspaceId}/migration_jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/MigrationJobControl" },
+      "description": "Minimal non-PII server-managed control metadata for paginated legacy migration jobs."
     },
     "/invite_directory/{inviteCode}": {
       "schema": { "$ref": "#/entities/InviteDirectoryEntry" },

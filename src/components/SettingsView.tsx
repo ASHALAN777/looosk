@@ -163,7 +163,7 @@ interface SettingsViewProps {
   onDisconnectStorage?: (id: StorageProviderId) => Promise<void>;
   onChangeEmailProvider?: (id: EmailProviderId) => void;
   onReplayWalkthrough?: () => void;
-  onDeleteWorkspace?: (options?: { deleteAuthAccount?: boolean }) => Promise<void>;
+  onDeleteWorkspace?: (options?: { deleteAuthAccount?: boolean; scope?: 'self' | 'workspace' }) => Promise<void>;
   billingSummary?: WorkspaceBillingSummary;
   activeStaffCount?: number;
   isPlanActive?: boolean;
@@ -409,7 +409,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const allowTeamManagement = canManageTeam(accessContext);
   const allowStorageManagement = canManageStorageConnections(accessContext);
-  const allowWorkspaceDeletion = canDeleteWorkspace(accessContext);
+  const allowWorkspaceDeletion = canDeleteWorkspace(accessContext, workspace);
   const allowAuditLogViewing = canViewAuditLogs(accessContext);
   const googleInfo = getGoogleWorkspaceConnectionInfo();
 
@@ -3446,6 +3446,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : deleteFullAccount
                       ? 'Delete Account & Workspace Permanently'
                       : 'Delete Workspace Permanently'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Safe Personal Account Deletion for Staff Members */}
+          {!allowWorkspaceDeletion && onDeleteWorkspace && accessContext.uid && (
+            <div
+              data-testid="settings-staff-delete-account-zone"
+              className="bg-white border border-red-200 rounded-xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
+                <div>
+                  <h2 className="text-base font-semibold text-red-900 font-display">
+                    Personal Account Deletion (Right to Erasure)
+                  </h2>
+                  <p className="text-xs text-red-700 mt-0.5">
+                    Permanently leaves this workspace, revokes staff access, and deletes your personal user profile and login account. Type{' '}
+                    <span className="font-mono font-semibold">DELETE</span> to confirm.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <input
+                  type="text"
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="Type DELETE to confirm"
+                  className="h-9 px-3 text-xs bg-white border border-red-200 rounded-lg w-full sm:w-48 focus:outline-none focus:border-red-500"
+                />
+                <button
+                  type="button"
+                  data-testid="settings-delete-personal-account-btn"
+                  disabled={deleteConfirmText !== 'DELETE' || deletingWorkspace}
+                  onClick={async () => {
+                    setDeletingWorkspace(true);
+                    try {
+                      await onDeleteWorkspace({ deleteAuthAccount: true, scope: 'self' });
+                    } finally {
+                      setDeletingWorkspace(false);
+                    }
+                  }}
+                  className="h-9 px-4 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {deletingWorkspace ? 'Deleting...' : 'Delete My Account Permanently'}
                 </button>
               </div>
             </div>
