@@ -51,20 +51,20 @@ const ModalWrapper: React.FC<ModalWrapperProps> = ({ title, onClose, children })
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-      <div className="fixed inset-0 bg-[#0B1120]/45" onClick={onClose} aria-hidden="true" />
-      <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]">
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
-          <h2 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em] truncate">{title}</h2>
+      <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
+      <div className="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623] flex items-center justify-between gap-4">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-[#F8FAFC] font-display tracking-[-0.02em] truncate">{title}</h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
+            className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#161F30] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">{children}</div>
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white dark:bg-[#0F1623]">{children}</div>
       </div>
     </div>
   );
@@ -85,14 +85,14 @@ const CustomFieldsInputs: React.FC<CustomFieldsInputsProps> = ({
 }) => {
   if (fields.length === 0) return null;
   return (
-    <div className="pt-3 border-t border-[rgba(15,23,42,0.06)] space-y-3">
-      <p className="text-xs font-semibold text-[#334155]">Custom Fields</p>
+    <div className="pt-3 border-t border-[rgba(15,23,42,0.06)] dark:border-slate-800 space-y-3">
+      <p className="text-xs font-semibold text-[#334155] dark:text-slate-200">Custom Fields</p>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         {fields.map((field) => {
           const val = values[field.id] || '';
           return (
             <div key={field.id}>
-              <label className="block text-xs font-medium text-[#334155] mb-1">
+              <label className="block text-xs font-medium text-[#334155] dark:text-slate-300 mb-1">
                 {field.label}
               </label>
               {field.type === 'select' ? (
@@ -223,13 +223,13 @@ export const ContactModal: React.FC<ContactModalProps> = ({
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+          <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-sm text-red-700 dark:text-red-300">
             {error}
           </div>
         )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-medium text-[#334155] mb-1">First Name *</label>
+            <label className="block text-xs font-medium text-[#334155] dark:text-slate-300 mb-1">First Name *</label>
             <input
               type="text"
               required
@@ -391,11 +391,11 @@ export const ContactModal: React.FC<ContactModalProps> = ({
         />
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
@@ -616,11 +616,11 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
         />
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
@@ -1044,11 +1044,11 @@ export const DealModal: React.FC<DealModalProps> = ({
         />
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
@@ -1284,11 +1284,11 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
         </div>
         </div>
 
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-end gap-2.5">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-end gap-2.5">
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>

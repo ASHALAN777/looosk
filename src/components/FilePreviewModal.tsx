@@ -115,7 +115,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
       <div
-        className="fixed inset-0 bg-[#0B1120]/60 backdrop-blur-xs"
+        className="fixed inset-0 bg-black/60 backdrop-blur-sm"
         onClick={onClose}
         aria-hidden="true"
       />
@@ -123,14 +123,14 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
         role="dialog"
         aria-modal="true"
         aria-label={`Preview ${file.name}`}
-        className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-4xl border border-[rgba(15,23,42,0.08)] rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="studio-modal studio-animate-in relative z-10 w-full max-w-4xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h3 className="text-base font-semibold text-[#0F172A] font-display truncate">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
               {file.name}
             </h3>
-            <p className="text-xs text-[#64748B] mt-0.5 flex flex-wrap items-center gap-2">
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
               <span>{getProviderDisplayLabel(file.provider)}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">{formatFileSize(file.sizeBytes)}</span>
@@ -147,7 +147,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
               <a
                 href={objectUrl}
                 download={file.name}
-                className="studio-press h-9 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5"
+                className="studio-press h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download</span>
@@ -157,14 +157,14 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
               type="button"
               onClick={onClose}
               aria-label="Close preview"
-              className="studio-press p-1.5 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F7FA] rounded-lg cursor-pointer"
+              className="studio-press p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 bg-[#F8FAFC]">
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 bg-slate-50 dark:bg-slate-950/60">
           {loading && (
             <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-[#64748B]">
               <Loader2 className="w-5 h-5 animate-spin text-[#2563EB]" />

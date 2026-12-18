@@ -16,6 +16,11 @@ import {
   filterRecordsForStaffVisibility,
 } from '../../src/lib/rbac';
 
+import {
+  ALLOWED_CUSTOM_ROLE_PERMISSIONS,
+  CROSS_TENANT_FORBIDDEN_PERMISSIONS,
+} from '../../src/lib/teamHubService';
+
 describe('3-Role RBAC (master_admin, company_admin, company_staff) + delegated admin_staff', () => {
   it('restricts company_staff from team management, storage disconnection, workspace deletion, and master admin', () => {
     const staffCtx = extractAccessContextFromTokenResult(
@@ -79,7 +84,7 @@ describe('3-Role RBAC (master_admin, company_admin, company_staff) + delegated a
     expect(canInviteOrDeleteAdminStaff(null)).toBe(false);
   });
 
-  it('enforces Staff Visibility Mode (all vs assigned) for company_staff while granting company_admin full view', () => {
+  it('enforces Staff Visibility Mode (all vs assigned) and grants co-access via accepted sharedWithUids', () => {
     const staffCtx = extractAccessContextFromTokenResult(
       { uid: 'staff_1', email: 'staff@acme.com', emailVerified: true } as User,
       { claims: { role: 'company_staff', companyId: 'ws_acme' } },
@@ -92,18 +97,47 @@ describe('3-Role RBAC (master_admin, company_admin, company_staff) + delegated a
     );
 
     const records = [
-      { id: 'd1', ownerId: 'owner_1', title: 'Enterprise Deal' },
-      { id: 'd2', ownerId: 'staff_1', title: 'Staff Assigned Deal' },
+      { id: 'd1', ownerId: 'owner_1', title: 'Enterprise Deal', sharedWithUids: [] as string[] },
+      { id: 'd2', ownerId: 'staff_1', title: 'Staff Assigned Deal', sharedWithUids: [] as string[] },
+      {
+        id: 'd3',
+        ownerId: 'owner_1',
+        title: 'Shared Deal After Acceptance',
+        sharedWithUids: ['staff_1'],
+      },
     ];
 
-    expect(filterRecordsForStaffVisibility(records, staffCtx, 'all')).toHaveLength(2);
-    expect(filterRecordsForStaffVisibility(records, staffCtx, 'assigned')).toEqual([records[1]]);
-    expect(canAccessAssignedRecord(staffCtx, records[0].ownerId, 'assigned')).toBe(false);
-    expect(canAccessAssignedRecord(staffCtx, records[1].ownerId, 'assigned')).toBe(true);
+    expect(filterRecordsForStaffVisibility(records, staffCtx, 'all')).toHaveLength(3);
+    expect(filterRecordsForStaffVisibility(records, staffCtx, 'assigned')).toEqual([
+      records[1],
+      records[2],
+    ]);
+    expect(
+      canAccessAssignedRecord(staffCtx, records[0].ownerId, 'assigned', records[0].sharedWithUids)
+    ).toBe(false);
+    expect(
+      canAccessAssignedRecord(staffCtx, records[1].ownerId, 'assigned', records[1].sharedWithUids)
+    ).toBe(true);
+    expect(
+      canAccessAssignedRecord(staffCtx, records[2].ownerId, 'assigned', records[2].sharedWithUids)
+    ).toBe(true);
 
-    expect(filterRecordsForStaffVisibility(records, adminCtx, 'assigned')).toHaveLength(2);
-    expect(canAccessAssignedRecord(adminCtx, records[0].ownerId, 'assigned')).toBe(true);
+    expect(filterRecordsForStaffVisibility(records, adminCtx, 'assigned')).toHaveLength(3);
+    expect(
+      canAccessAssignedRecord(adminCtx, records[0].ownerId, 'assigned', records[0].sharedWithUids)
+    ).toBe(true);
+  });
+
+  it('unlocks all 16 company/workspace permissions while blocking cross-tenant/platform privileges', () => {
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.size).toBe(16);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('manage_billing')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('manage_team_members')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('transfer_workspace_ownership')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('delete_workspace')).toBe(true);
+
+    for (const forbidden of CROSS_TENANT_FORBIDDEN_PERMISSIONS) {
+      expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has(forbidden as never)).toBe(false);
+    }
   });
 });
-
 

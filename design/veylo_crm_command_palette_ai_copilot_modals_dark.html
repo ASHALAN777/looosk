@@ -164,7 +164,7 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         </select>
         <button type="button" onclick="toggleTheme()" class="px-3 py-1.5 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface flex items-center gap-1.5">
           <span class="material-symbols-outlined text-body-md" aria-hidden="true">contrast</span>
-          <span data-design-text-token="label-sm" class="font-label text-label-sm" id="theme-short">Light Mode</span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm" id="theme-short">Dark Mode</span>
         </button>
       </div>
     </header>
@@ -265,6 +265,44 @@ if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
         <div class="flex items-center justify-between pt-1">
           <span data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Add extra seats for $5/seat or upgrade pass</span>
           <button type="button" class="px-3.5 py-1.5 rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm">Upgrade Pass</button>
+        </div>
+      </article>
+
+      <!-- 5. Sign up to unlock (BYOS Cloud Sync Modal) -->
+      <article class="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded p-gutter-md flex flex-col gap-3">
+        <div class="flex items-start gap-3">
+          <span class="w-9 h-9 rounded-sm bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container inline-flex items-center justify-center shrink-0">
+            <span class="material-symbols-outlined text-title-md" aria-hidden="true">lock_open</span>
+          </span>
+          <div class="flex flex-col gap-0.5">
+            <h2 data-design-text-token="title-md" class="font-headline text-title-md text-light-on-surface dark:text-dark-on-surface">Sign up to unlock</h2>
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Cloud &amp; Local Storage Sync (BYOS)</span>
+          </div>
+        </div>
+        <p data-design-text-token="body-sm" class="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">Cloud &amp; Local Storage Sync (BYOS) is disabled inside the ephemeral Interactive Live Demo. Create a free cloud account to connect your own OAuth storage, SMTP email providers, BYOK AI keys, billing, and team invites.</p>
+        <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+          <button type="button" class="px-3 py-1.5 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm">Keep Exploring Demo</button>
+          <button type="button" class="px-3 py-1.5 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm">Sign In</button>
+          <button type="button" class="px-3.5 py-1.5 rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm">Create Free Account</button>
+        </div>
+      </article>
+
+      <!-- 6. Scoped Share Preview Modal (SHA-256) -->
+      <article class="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded p-gutter-md flex flex-col gap-3">
+        <div class="flex items-center justify-between pb-2 border-b border-light-outline-variant dark:border-dark-outline-variant">
+          <div class="flex items-center gap-2">
+            <span class="material-symbols-outlined text-title-md text-light-primary dark:text-dark-primary" aria-hidden="true">verified_user</span>
+            <h2 data-design-text-token="title-md" class="font-headline text-title-md text-light-on-surface dark:text-dark-on-surface">Scoped Share Preview</h2>
+          </div>
+          <span data-design-text-token="label-sm" class="px-2 py-0.5 rounded-full bg-emerald-soft dark:bg-emerald-dark-soft text-light-on-secondary-container dark:text-dark-on-secondary-container font-label text-label-sm">SHA-256 Verified</span>
+        </div>
+        <div class="p-3 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant flex flex-col gap-1">
+          <span data-design-text-token="label-md" class="font-label text-label-md text-light-on-surface dark:text-dark-on-surface">Vanguard 3-Hub Operations Suite ($24,500.00)</span>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">sha256: 8f4e2a91c0b7...d419e2 · TTL: 24h</span>
+        </div>
+        <div class="flex items-center justify-end gap-2">
+          <button type="button" class="px-3 py-1.5 rounded-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-label text-label-sm">Decline</button>
+          <button type="button" class="px-3.5 py-1.5 rounded-sm bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-label text-label-sm">Accept into My BYOS</button>
         </div>
       </article>
     </main>

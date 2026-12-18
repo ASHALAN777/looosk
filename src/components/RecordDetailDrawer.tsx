@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRightLeft,
   Building2,
   Calendar,
   Check,
@@ -17,10 +18,12 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Share2,
   Sparkles,
   Trash2,
   Upload,
   User,
+  UsersRound,
   X,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
@@ -52,10 +55,13 @@ import {
   FIELD_LIMITS,
   LEAD_STATUSES,
   LIFECYCLE_STAGES,
+  OwnershipTransferCoordination,
   PipelineDefinition,
   PipelineStageConfig,
   Quote,
+  ScopedShareCoordination,
   StorageProviderId,
+  TeamMemberDirectoryEntry,
 } from '../types/crm';
 import { FilePreviewModal } from './FilePreviewModal';
 import {
@@ -107,6 +113,11 @@ interface RecordDetailDrawerProps {
   readOnly?: boolean;
   onOpenUpgrade?: () => void;
   onRequireAuth?: (featureName: string) => void;
+  teamDirectoryMembers?: TeamMemberDirectoryEntry[];
+  teamShares?: ScopedShareCoordination[];
+  ownershipTransfers?: OwnershipTransferCoordination[];
+  currentUid?: string;
+  isCompanyAdmin?: boolean;
 }
 
 export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
@@ -138,6 +149,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   readOnly = false,
   onOpenUpgrade,
   onRequireAuth,
+  teamDirectoryMembers = [],
+  teamShares = [],
+  ownershipTransfers = [],
+  currentUid = 'local',
+  isCompanyAdmin = true,
 }) => {
   const { hasKey: hasByokKey } = useByokApiKey();
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
@@ -190,6 +206,12 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   const [sendingDirectEmail, setSendingDirectEmail] = useState(false);
   const [emailSendNotice, setEmailSendNotice] = useState<string | null>(null);
 
+  // Team Collaboration (Share & Transfer) state
+  const [collabRecipientUid, setCollabRecipientUid] = useState('');
+  const [collabBusy, setCollabBusy] = useState<string | null>(null);
+  const [collabNotice, setCollabNotice] = useState<string | null>(null);
+  const [collabError, setCollabError] = useState<string | null>(null);
+
   useEffect(() => {
     setLostPromptStage(null);
     setLostReasonInput('');
@@ -212,6 +234,9 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setDrawerTab('overview');
     setFileError(null);
     setConfirmDeleteFileId(null);
+    setCollabNotice(null);
+    setCollabError(null);
+    setCollabBusy(null);
   }, [selected?.kind, selected?.id]);
 
   useEffect(() => {
@@ -680,13 +705,13 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end overflow-hidden">
-      <div className="fixed inset-0 bg-[#0B1120]/40 backdrop-blur-xs" onClick={onClose} aria-hidden="true" />
-      <aside className="relative z-10 w-full max-w-full sm:max-w-2xl bg-white h-full border-l border-[rgba(15,23,42,0.08)] shadow-2xl flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-50 flex justify-end overflow-hidden" role="dialog" aria-modal="true">
+      <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
+      <aside className="relative z-10 w-full max-w-full sm:max-w-2xl bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] h-full border-l border-slate-200 dark:border-[#1E293B] shadow-2xl flex flex-col overflow-hidden">
         {/* Drawer Header */}
-        <div className="px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-start justify-between gap-4 shrink-0 bg-white">
+        <div className="px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-[#1E293B] flex items-start justify-between gap-4 shrink-0 bg-white dark:bg-[#0F1623]">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs text-[#64748B]">
+            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-[#94A3B8]">
               <span>
                 {contact ? 'Contact 360°' : company ? 'Company Account 360°' : 'Deal Record 360°'}
               </span>
@@ -695,14 +720,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 Owner: {contact?.ownerName || company?.ownerName || deal?.ownerName}
               </span>
             </div>
-            <h2 className="mt-1 text-lg font-bold text-[#0F172A] font-display tracking-[-0.02em] truncate">
+            <h2 className="mt-1 text-lg font-bold text-slate-900 dark:text-[#F8FAFC] font-display tracking-[-0.02em] truncate">
               {contact
                 ? `${contact.firstName} ${contact.lastName}`
                 : company
                   ? company.name
                   : deal?.title}
             </h2>
-            <p className="text-sm text-[#64748B] truncate">
+            <p className="text-sm text-slate-500 dark:text-slate-400 truncate">
               {contact && `${contact.jobTitle || 'No title'}${contact.companyName ? ` at ${contact.companyName}` : ''}`}
               {company && `${company.industry} · ${company.size} employees · ${company.accountType}`}
               {deal && (() => {
@@ -721,7 +746,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   if (company) onEditCompany(company);
                   if (deal) onEditDeal(deal);
                 }}
-                className="px-3 py-1.5 text-xs font-medium text-[#334155] border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press"
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press"
               >
                 <Edit3 className="w-3.5 h-3.5" />
                 <span>Edit</span>
@@ -733,7 +758,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   type="button"
                   onClick={() => setConfirmDelete(true)}
                   aria-label="Delete record"
-                  className="p-1.5 text-[#94A3B8] hover:text-[#DC2626] rounded-lg cursor-pointer studio-press"
+                  className="p-1.5 text-slate-400 hover:text-red-600 rounded-lg cursor-pointer studio-press"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -741,7 +766,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <button
                   type="button"
                   onClick={handleDeleteRecord}
-                  className="px-2.5 py-1.5 text-xs font-medium text-white bg-[#DC2626] hover:bg-red-700 rounded-lg cursor-pointer studio-press"
+                  className="px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer studio-press"
                 >
                   Confirm delete
                 </button>
@@ -750,7 +775,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close drawer"
-              className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] rounded-lg cursor-pointer studio-press"
+              className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-lg cursor-pointer studio-press"
             >
               <X className="w-4 h-4" />
             </button>
@@ -761,7 +786,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
         <div
           role="tablist"
           aria-label="Record detail sections"
-          className="px-5 sm:px-6 py-2.5 border-b border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center shrink-0"
+          className="px-5 sm:px-6 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center shrink-0"
         >
           <div className="studio-segmented flex items-center gap-1">
             <button
@@ -771,8 +796,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               onClick={() => setDrawerTab('overview')}
               className={`px-3 py-1.5 text-xs font-medium rounded-[6px] transition-colors cursor-pointer studio-press ${
                 drawerTab === 'overview'
-                  ? 'bg-white text-[#0F172A]'
-                  : 'text-[#64748B] hover:text-[#0F172A]'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               Overview &amp; Timeline
@@ -784,13 +809,13 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               onClick={() => setDrawerTab('files')}
               className={`px-3 py-1.5 text-xs font-medium rounded-[6px] inline-flex items-center gap-1.5 transition-colors cursor-pointer studio-press ${
                 drawerTab === 'files'
-                  ? 'bg-white text-[#0F172A]'
-                  : 'text-[#64748B] hover:text-[#0F172A]'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               <FolderOpen className="w-3.5 h-3.5" />
               <span>Files</span>
-              <span className="font-mono tabular-nums text-[#94A3B8]">({linkedFiles.length})</span>
+              <span className="font-mono tabular-nums text-slate-400">({linkedFiles.length})</span>
             </button>
           </div>
         </div>
@@ -802,10 +827,10 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               <div className="studio-card-subtle p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-xs font-semibold text-[#0F172A]">
+                    <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                       Attached Contracts &amp; Documents
                     </h3>
-                    <p className="text-[11px] text-[#64748B]">
+                    <p className="text-[11px] text-[#64748B] dark:text-slate-400">
                       Uploads go to your active BYOS folder or Local Demo Vault.
                     </p>
                   </div>
@@ -832,7 +857,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 </div>
 
                 {!readOnly && unlinkedFiles.length > 0 && (
-                  <div className="pt-2 border-t border-[rgba(15,23,42,0.08)] flex items-center gap-2">
+                  <div className="pt-2 border-t border-[rgba(15,23,42,0.08)] dark:border-slate-800 flex items-center gap-2">
                     <select
                       aria-label="Attach existing workspace file"
                       defaultValue=""
@@ -855,29 +880,29 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 )}
 
                 {fileError && (
-                  <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                  <div className="p-2.5 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
                     {fileError}
                   </div>
                 )}
               </div>
 
               {linkedFiles.length === 0 ? (
-                <div className="border border-[rgba(15,23,42,0.08)] rounded-xl p-8 text-center text-xs text-[#64748B]">
+                <div className="border border-[rgba(15,23,42,0.08)] dark:border-slate-800 rounded-xl p-8 text-center text-xs text-[#64748B] dark:text-slate-400">
                   No files attached to {currentRecordDisplayName || 'this record'} yet.
                 </div>
               ) : (
-                <div className="border border-[rgba(15,23,42,0.08)] rounded-xl divide-y divide-[rgba(15,23,42,0.06)] bg-white">
+                <div className="border border-[rgba(15,23,42,0.08)] dark:border-slate-800 rounded-xl divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800 bg-white dark:bg-slate-900">
                   {linkedFiles.map((item) => (
                     <div key={item.id} className="p-3.5 flex items-center justify-between gap-3">
                       <div className="min-w-0">
                         <button
                           type="button"
                           onClick={() => setPreviewFile(item)}
-                          className="text-sm font-medium text-[#0F172A] hover:text-[#2563EB] truncate block text-left cursor-pointer"
+                          className="text-sm font-medium text-[#0F172A] dark:text-slate-100 hover:text-[#2563EB] dark:hover:text-blue-400 truncate block text-left cursor-pointer"
                         >
                           {item.name}
                         </button>
-                        <p className="text-xs text-[#64748B] mt-0.5 flex flex-wrap items-center gap-2">
+                        <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
                           <span>{getProviderDisplayLabel(item.provider)}</span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
@@ -895,7 +920,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           type="button"
                           onClick={() => setPreviewFile(item)}
                           title="Preview"
-                          className="p-1.5 text-[#64748B] hover:text-[#2563EB] hover:bg-blue-50 rounded-md cursor-pointer studio-press"
+                          className="p-1.5 text-[#64748B] dark:text-blue-300 dark:bg-slate-800 dark:border dark:border-blue-700/60 hover:text-[#2563EB] hover:bg-blue-50 dark:hover:bg-slate-700 rounded-md cursor-pointer studio-press"
                         >
                           <Eye className="w-4 h-4" />
                         </button>
@@ -903,7 +928,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           type="button"
                           onClick={() => void handleDownloadDrawerFile(item)}
                           title="Download"
-                          className="p-1.5 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-md cursor-pointer studio-press"
+                          className="p-1.5 text-[#64748B] dark:text-slate-200 dark:bg-slate-800 dark:border dark:border-slate-600 hover:text-[#0F172A] hover:bg-[#F1F5F9] dark:hover:bg-slate-700 rounded-md cursor-pointer studio-press"
                         >
                           <Download className="w-4 h-4" />
                         </button>
@@ -912,7 +937,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                             <button
                               type="button"
                               onClick={() => void handleUnlinkFile(item.id)}
-                              className="px-2 py-1 text-[11px] font-medium text-[#334155] border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded cursor-pointer studio-press"
+                              className="px-2 py-1 text-[11px] font-medium text-[#334155] dark:text-slate-200 dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 hover:bg-[#F1F5F9] dark:hover:bg-slate-700 rounded cursor-pointer studio-press"
                             >
                               Unlink
                             </button>
@@ -929,7 +954,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                                 type="button"
                                 onClick={() => setConfirmDeleteFileId(item.id)}
                                 title="Delete file"
-                                className="p-1.5 text-[#94A3B8] hover:text-[#DC2626] hover:bg-red-50 rounded-md cursor-pointer studio-press"
+                                className="p-1.5 text-[#94A3B8] dark:text-rose-300 dark:bg-slate-800 dark:border dark:border-rose-700/60 hover:text-[#DC2626] hover:bg-red-50 dark:hover:bg-slate-700 rounded-md cursor-pointer studio-press"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -950,12 +975,12 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           {deal && (
             <section className="studio-card-subtle p-4">
               <div className="flex items-center justify-between gap-3 mb-3">
-                <span className="text-xs font-semibold text-[#0F172A]">
+                <span className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                   Sales Path &amp; Outcome
                 </span>
                 {deal.status !== 'Open' ? (
                   <div className="flex items-center gap-3">
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-[#64748B]">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-[#64748B] dark:text-slate-400">
                       <Lock className="w-3.5 h-3.5" />
                       <span>Locked outcome ({deal.status})</span>
                     </span>
@@ -966,7 +991,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           const newId = await actions.cloneDeal(deal);
                           onSelectRecord({ kind: 'deal', id: newId });
                         }}
-                        className="studio-press inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#2563EB] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg cursor-pointer"
+                        className="studio-press inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#2563EB] dark:text-blue-300 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-blue-700/70 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg cursor-pointer"
                       >
                         <Copy className="w-3 h-3" />
                         <span>Clone as Renewal</span>
@@ -974,7 +999,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     )}
                   </div>
                 ) : (
-                  <span className="text-xs text-[#64748B]">
+                  <span className="text-xs text-[#64748B] dark:text-slate-400">
                     {readOnly ? 'Read-only preview' : 'Click any stage to advance deal'}
                   </span>
                 )}
@@ -998,14 +1023,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                               ? 'bg-[#DC2626] text-white border-[#DC2626]'
                               : 'bg-[#2563EB] text-white border-[#2563EB]'
                           : disabled
-                            ? 'bg-white text-[#94A3B8] border-[rgba(15,23,42,0.08)] cursor-not-allowed'
-                            : 'bg-white text-[#334155] border-[rgba(15,23,42,0.08)] hover:border-[#2563EB] hover:text-[#2563EB] cursor-pointer'
+                            ? 'bg-white dark:bg-slate-800/60 text-[#94A3B8] dark:text-slate-500 border-[rgba(15,23,42,0.08)] dark:border-slate-800 cursor-not-allowed'
+                            : 'bg-white dark:bg-slate-800 text-[#334155] dark:text-slate-200 border-[rgba(15,23,42,0.08)] dark:border-slate-700 hover:border-[#2563EB] dark:hover:border-blue-500 hover:text-[#2563EB] dark:hover:text-blue-400 cursor-pointer'
                       }`}
                     >
                       <div className="truncate">{s.stage}</div>
                       <div
                         className={`text-[11px] font-mono tabular-nums ${
-                          isCurrent ? 'text-white/85' : 'text-[#94A3B8]'
+                          isCurrent ? 'text-white/85' : 'text-[#94A3B8] dark:text-slate-400'
                         }`}
                       >
                         {s.defaultProbability}%
@@ -1016,20 +1041,20 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               </div>
 
               {lostPromptStage && (
-                <div className="mt-3 p-3 bg-white border border-[rgba(15,23,42,0.08)] rounded-lg flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                <div className="mt-3 p-3 bg-white dark:bg-slate-900 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 rounded-lg flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
                   <input
                     type="text"
                     placeholder="Reason lost (e.g. timing, budget, competitor)..."
                     maxLength={FIELD_LIMITS.lostReason}
                     value={lostReasonInput}
                     onChange={(e) => setLostReasonInput(e.target.value)}
-                    className="studio-input flex-1 h-8 px-2.5 text-xs text-[#0F172A]"
+                    className="studio-input flex-1 h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100"
                   />
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
                       onClick={() => setLostPromptStage(null)}
-                      className="studio-press px-2.5 py-1.5 text-xs text-[#64748B] hover:bg-[#F4F7FA] rounded-md cursor-pointer"
+                      className="studio-press px-2.5 py-1.5 text-xs text-[#64748B] dark:text-slate-300 hover:bg-[#F4F7FA] dark:hover:bg-slate-800 rounded-md cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -1048,29 +1073,29 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
 
           {/* Properties Grid */}
           <section className="studio-card p-5">
-            <h3 className="text-xs font-semibold text-[#0F172A] mb-4">Record Properties</h3>
+            <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 mb-4">Record Properties</h3>
 
             {contact && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
                 <div>
-                  <span className="block text-xs text-[#64748B]">Email</span>
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Email</span>
                   <a
                     href={`mailto:${contact.email}`}
-                    className="mt-0.5 inline-flex items-center gap-1.5 text-[#2563EB] hover:underline break-all"
+                    className="mt-0.5 inline-flex items-center gap-1.5 text-[#2563EB] dark:text-blue-400 hover:underline break-all"
                   >
                     <Mail className="w-3.5 h-3.5 shrink-0" />
                     <span>{contact.email}</span>
                   </a>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Phone</span>
-                  <span className="mt-0.5 inline-flex items-center gap-1.5 text-[#0F172A] font-mono tabular-nums">
-                    <Phone className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Phone</span>
+                  <span className="mt-0.5 inline-flex items-center gap-1.5 text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
+                    <Phone className="w-3.5 h-3.5 text-[#94A3B8] dark:text-slate-500 shrink-0" />
                     <span>{contact.phone || '—'}</span>
                   </span>
                 </div>
                 <div>
-                  <label className="block text-xs text-[#64748B] mb-1">Lifecycle Stage</label>
+                  <label className="block text-xs text-[#64748B] dark:text-slate-400 mb-1">Lifecycle Stage</label>
                   <select
                     disabled={readOnly}
                     value={contact.lifecycleStage}
@@ -1079,7 +1104,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         lifecycleStage: e.target.value as Contact['lifecycleStage'],
                       })
                     }
-                    className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] disabled:bg-[#F1F5F9] disabled:text-[#64748B]"
+                    className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100 disabled:bg-[#F1F5F9] dark:disabled:bg-slate-800/60 disabled:text-[#64748B] dark:disabled:text-slate-400"
                   >
                     {LIFECYCLE_STAGES.map((s) => (
                       <option key={s} value={s}>
@@ -1089,7 +1114,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-[#64748B] mb-1">Lead Status</label>
+                  <label className="block text-xs text-[#64748B] dark:text-slate-400 mb-1">Lead Status</label>
                   <select
                     disabled={readOnly}
                     value={contact.leadStatus}
@@ -1098,7 +1123,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         leadStatus: e.target.value as Contact['leadStatus'],
                       })
                     }
-                    className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] disabled:bg-[#F1F5F9] disabled:text-[#64748B]"
+                    className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100 disabled:bg-[#F1F5F9] dark:disabled:bg-slate-800/60 disabled:text-[#64748B] dark:disabled:text-slate-400"
                   >
                     {LEAD_STATUSES.map((s) => (
                       <option key={s} value={s}>
@@ -1108,7 +1133,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs text-[#64748B] mb-1">
+                  <label className="block text-xs text-[#64748B] dark:text-slate-400 mb-1">
                     Lead Score (<span className="font-mono tabular-nums">{contact.leadScore}/100</span>)
                   </label>
                   <input
@@ -1126,21 +1151,21 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   />
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Company</span>
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Company</span>
                   {contact.companyId ? (
                     <button
                       type="button"
                       onClick={() => onSelectRecord({ kind: 'company', id: contact.companyId })}
-                      className="mt-1 inline-flex items-center gap-1.5 text-sm font-medium text-[#2563EB] hover:underline cursor-pointer"
+                      className="mt-1 inline-flex items-center gap-1.5 text-sm font-medium text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       <Building2 className="w-3.5 h-3.5" />
                       <span>{contact.companyName}</span>
                     </button>
                   ) : (
-                    <span className="mt-1 block text-[#94A3B8]">—</span>
+                    <span className="mt-1 block text-[#94A3B8] dark:text-slate-500">—</span>
                   )}
                 </div>
-                <div className="sm:col-span-2 pt-2 border-t border-[rgba(15,23,42,0.06)] flex flex-wrap items-center gap-2 text-xs text-[#64748B]">
+                <div className="sm:col-span-2 pt-2 border-t border-[rgba(15,23,42,0.06)] dark:border-slate-800 flex flex-wrap items-center gap-2 text-xs text-[#64748B] dark:text-slate-400">
                   <span>Source: {contact.source}</span>
                   <span aria-hidden="true">·</span>
                   <span>Last contacted: {formatShortDate(contact.lastContactedAt)}</span>
@@ -1152,7 +1177,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   )}
                 </div>
                 {contact.notes && (
-                  <div className="sm:col-span-2 text-xs text-[#334155] studio-card-subtle p-3">
+                  <div className="sm:col-span-2 text-xs text-[#334155] dark:text-slate-300 studio-card-subtle p-3">
                     {contact.notes}
                   </div>
                 )}
@@ -1162,30 +1187,30 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             {company && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
                 <div>
-                  <span className="block text-xs text-[#64748B]">Website</span>
-                  <span className="mt-0.5 block text-[#0F172A]">{company.domain || '—'}</span>
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Website</span>
+                  <span className="mt-0.5 block text-[#0F172A] dark:text-slate-100">{company.domain || '—'}</span>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Phone</span>
-                  <span className="mt-0.5 block text-[#0F172A] font-mono tabular-nums">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Phone</span>
+                  <span className="mt-0.5 block text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
                     {company.phone || '—'}
                   </span>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Annual Revenue</span>
-                  <span className="mt-0.5 block text-[#0F172A] font-semibold font-mono tabular-nums">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Annual Revenue</span>
+                  <span className="mt-0.5 block text-[#0F172A] dark:text-slate-100 font-semibold font-mono tabular-nums">
                     {formatCurrency(company.annualRevenue, currency)}
                   </span>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Location</span>
-                  <span className="mt-0.5 block text-[#0F172A]">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Location</span>
+                  <span className="mt-0.5 block text-[#0F172A] dark:text-slate-100">
                     {[company.city, company.country].filter(Boolean).join(', ') || '—'}
                   </span>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Open Pipeline Value</span>
-                  <span className="mt-0.5 block text-[#2563EB] font-semibold font-mono tabular-nums">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Open Pipeline Value</span>
+                  <span className="mt-0.5 block text-[#2563EB] dark:text-blue-400 font-semibold font-mono tabular-nums">
                     {formatCurrency(
                       relatedDeals
                         .filter((d) => d.status === 'Open')
@@ -1205,8 +1230,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </span>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Total Won Value</span>
-                  <span className="mt-0.5 block text-[#059669] font-semibold font-mono tabular-nums">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Total Won Value</span>
+                  <span className="mt-0.5 block text-[#059669] dark:text-emerald-400 font-semibold font-mono tabular-nums">
                     {formatCurrency(
                       relatedDeals
                         .filter((d) => d.status === 'Won')
@@ -1226,7 +1251,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </span>
                 </div>
                 {company.notes && (
-                  <div className="sm:col-span-2 text-xs text-[#334155] studio-card-subtle p-3">
+                  <div className="sm:col-span-2 text-xs text-[#334155] dark:text-slate-300 studio-card-subtle p-3">
                     {company.notes}
                   </div>
                 )}
@@ -1248,14 +1273,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               return (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
                 <div>
-                  <span className="block text-xs text-[#64748B]">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">
                     Deal Value ({dealCurr})
                   </span>
-                  <span className="mt-0.5 block text-base font-bold text-[#0F172A] font-mono tabular-nums">
+                  <span className="mt-0.5 block text-base font-bold text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
                     {formatCurrency(deal.value, dealCurr)}
                   </span>
                   {(conv.convertedFromForeign || conv.isLegacyBase) && (
-                    <span className="mt-0.5 block text-[11px] font-mono tabular-nums text-[#64748B]">
+                    <span className="mt-0.5 block text-[11px] font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                       ≈ {formatCurrency(conv.baseAmount, conv.snapshotBaseCurrency || currency)}
                       {deal.exchangeRateSnapshot
                         ? ` (1 ${dealCurr} = ${deal.exchangeRateSnapshot.rateToBase} ${deal.exchangeRateSnapshot.baseCurrency})`
@@ -1265,61 +1290,61 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   )}
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Weighted Forecast</span>
-                  <span className="mt-0.5 block text-base font-semibold text-[#2563EB] font-mono tabular-nums">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Weighted Forecast</span>
+                  <span className="mt-0.5 block text-base font-semibold text-[#2563EB] dark:text-blue-400 font-mono tabular-nums">
                     {formatCurrency(weightedVal, dealCurr)}
                   </span>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Company</span>
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Company</span>
                   {deal.companyId ? (
                     <button
                       type="button"
                       onClick={() => onSelectRecord({ kind: 'company', id: deal.companyId })}
-                      className="mt-0.5 inline-flex items-center gap-1.5 text-[#2563EB] hover:underline cursor-pointer"
+                      className="mt-0.5 inline-flex items-center gap-1.5 text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       <Building2 className="w-3.5 h-3.5" />
                       <span>{deal.companyName}</span>
                     </button>
                   ) : (
-                    <span className="mt-0.5 block text-[#94A3B8]">—</span>
+                    <span className="mt-0.5 block text-[#94A3B8] dark:text-slate-500">—</span>
                   )}
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Primary Contact</span>
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Primary Contact</span>
                   {deal.contactId ? (
                     <button
                       type="button"
                       onClick={() => onSelectRecord({ kind: 'contact', id: deal.contactId })}
-                      className="mt-0.5 inline-flex items-center gap-1.5 text-[#2563EB] hover:underline cursor-pointer"
+                      className="mt-0.5 inline-flex items-center gap-1.5 text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       <User className="w-3.5 h-3.5" />
                       <span>{deal.contactName}</span>
                     </button>
                   ) : (
-                    <span className="mt-0.5 block text-[#94A3B8]">—</span>
+                    <span className="mt-0.5 block text-[#94A3B8] dark:text-slate-500">—</span>
                   )}
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Expected Close Date</span>
-                  <span className="mt-0.5 inline-flex items-center gap-1.5 text-[#0F172A] font-mono tabular-nums">
-                    <Calendar className="w-3.5 h-3.5 text-[#94A3B8]" />
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Expected Close Date</span>
+                  <span className="mt-0.5 inline-flex items-center gap-1.5 text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
+                    <Calendar className="w-3.5 h-3.5 text-[#94A3B8] dark:text-slate-500" />
                     <span>{formatShortDate(deal.expectedCloseDate)}</span>
                   </span>
                 </div>
                 <div>
-                  <span className="block text-xs text-[#64748B]">Priority &amp; Source</span>
-                  <span className="mt-0.5 block text-[#0F172A]">
+                  <span className="block text-xs text-[#64748B] dark:text-slate-400">Priority &amp; Source</span>
+                  <span className="mt-0.5 block text-[#0F172A] dark:text-slate-100">
                     {deal.priority} priority · {deal.source}
                   </span>
                 </div>
                 {deal.lostReason && (
-                  <div className="sm:col-span-2 text-xs text-[#DC2626] bg-[#FEF2F2] p-3 rounded-lg border border-[#FCA5A5]/40">
+                  <div className="sm:col-span-2 text-xs text-[#DC2626] dark:text-rose-300 bg-[#FEF2F2] dark:bg-rose-950/50 p-3 rounded-lg border border-[#FCA5A5]/40 dark:border-rose-800">
                     Lost Reason: {deal.lostReason}
                   </div>
                 )}
                 {deal.notes && (
-                  <div className="sm:col-span-2 text-xs text-[#334155] studio-card-subtle p-3">
+                  <div className="sm:col-span-2 text-xs text-[#334155] dark:text-slate-300 studio-card-subtle p-3">
                     {deal.notes}
                   </div>
                 )}
@@ -1329,21 +1354,21 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
 
             {/* Dynamic Custom Properties (editable inline when unlocked) */}
             {entityFields.length > 0 && (
-              <div className="mt-4 pt-4 border-t border-[rgba(15,23,42,0.06)]">
-                <p className="text-xs font-semibold text-[#0F172A] mb-3">Custom Properties</p>
+              <div className="mt-4 pt-4 border-t border-[rgba(15,23,42,0.06)] dark:border-slate-800">
+                <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 mb-3">Custom Properties</p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
                   {entityFields.map((field) => {
                     const val = currentCustomValues[field.id] || '';
                     const isReadOnly = readOnly || Boolean(deal && deal.status !== 'Open');
                     return (
                       <div key={field.id}>
-                        <label className="block text-xs text-[#64748B] mb-1">{field.label}</label>
+                        <label className="block text-xs text-[#64748B] dark:text-slate-400 mb-1">{field.label}</label>
                         {field.type === 'select' ? (
                           <select
                             disabled={isReadOnly}
                             value={val}
                             onChange={(e) => handleCustomFieldChange(field.id, e.target.value)}
-                            className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] disabled:bg-[#F1F5F9]"
+                            className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100 disabled:bg-[#F1F5F9] dark:disabled:bg-slate-800/60"
                           >
                             <option value="">Not set</option>
                             {field.options.map((opt) => (
@@ -1379,7 +1404,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                                     : '—'
                             }
                             onChange={(e) => handleCustomFieldChange(field.id, e.target.value)}
-                            className={`studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] disabled:bg-[#F1F5F9] ${
+                            className={`studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100 disabled:bg-[#F1F5F9] dark:disabled:bg-slate-800/60 ${
                               field.type === 'number' ||
                               field.type === 'currency' ||
                               field.type === 'date' ||
@@ -1397,39 +1422,348 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             )}
           </section>
 
+          {/* Team Collaboration (Share Co-Access & Ownership Transfer) */}
+          {(contact || deal) && (() => {
+            const activeRecord = contact || deal!;
+            const recordPayload = activeRecord as unknown as Record<string, unknown>;
+            const recordCollaborators = activeRecord.collaborators || [];
+            const recordShares = teamShares.filter(
+              (s) => s.entityType === selected.kind && s.entityId === activeRecord.id
+            );
+            const recordTransfers = ownershipTransfers.filter(
+              (t) => t.entityType === selected.kind && t.entityId === activeRecord.id
+            );
+            const candidateMembers = teamDirectoryMembers.filter(
+              (m) => m.status === 'active' && m.uid !== currentUid && m.uid !== activeRecord.ownerId
+            );
+            const staffShareCandidates = candidateMembers.filter(
+              (m) => m.systemRole === 'company_staff'
+            );
+            const shareTargets = staffShareCandidates.length > 0 ? staffShareCandidates : candidateMembers;
+            const transferTargets = teamDirectoryMembers.filter(
+              (m) => m.status === 'active' && m.uid !== currentUid
+            );
+            const activeTargetUid =
+              collabRecipientUid ||
+              (isCompanyAdmin ? shareTargets[0]?.uid : transferTargets[0]?.uid) ||
+              '';
+
+            return (
+              <section
+                data-testid="drawer-collaboration-section"
+                className="studio-card p-5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <UsersRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Team Collaboration · Share &amp; Transfer
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    Owner: {activeRecord.ownerName || 'Workspace Owner'}
+                  </span>
+                </div>
+
+                {recordCollaborators.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 mr-1">
+                      Collaborators:
+                    </span>
+                    {recordCollaborators.map((collab) => (
+                      <span
+                        key={collab.uid}
+                        className="px-2 py-0.5 text-[11px] font-medium rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                      >
+                        {collab.displayName || collab.email}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {collabNotice && (
+                  <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs text-emerald-800 dark:text-emerald-300">
+                    {collabNotice}
+                  </div>
+                )}
+
+                {collabError && (
+                  <div className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
+                    {collabError}
+                  </div>
+                )}
+
+                {!readOnly && (shareTargets.length > 0 || transferTargets.length > 0) && (
+                  <div className="p-3 studio-card-subtle flex flex-col sm:flex-row sm:items-center gap-2">
+                    <select
+                      aria-label="Select teammate for share or transfer"
+                      value={activeTargetUid}
+                      onChange={(e) => setCollabRecipientUid(e.target.value)}
+                      className="studio-input flex-1 h-8 px-2.5 text-xs"
+                    >
+                      {(isCompanyAdmin ? transferTargets.length > 0 ? transferTargets : shareTargets : transferTargets).map((m) => (
+                        <option key={m.uid} value={m.uid}>
+                          {m.displayName || m.email} ({m.systemRole === 'company_admin' ? 'Admin' : 'Staff'})
+                        </option>
+                      ))}
+                    </select>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {isCompanyAdmin && (
+                        <button
+                          type="button"
+                          disabled={Boolean(collabBusy) || !activeTargetUid}
+                          onClick={async () => {
+                            if (!activeTargetUid) return;
+                            setCollabBusy('share');
+                            setCollabError(null);
+                            setCollabNotice(null);
+                            try {
+                              await actions.createTeamShare({
+                                entityType: selected.kind,
+                                entityId: activeRecord.id,
+                                entityLabel: currentRecordDisplayName,
+                                scope: 'selected',
+                                recipientUids: [activeTargetUid],
+                                recordPayload,
+                              });
+                              setCollabNotice('Share request staged. Co-access activates once accepted.');
+                            } catch (err) {
+                              setCollabError(err instanceof Error ? err.message : 'Unable to share record.');
+                            } finally {
+                              setCollabBusy(null);
+                            }
+                          }}
+                          className="studio-press h-8 px-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Share2 className="w-3 h-3" />
+                          <span>{collabBusy === 'share' ? 'Sharing...' : 'Share (Co-access)'}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={Boolean(collabBusy) || !activeTargetUid}
+                        onClick={async () => {
+                          if (!activeTargetUid) return;
+                          setCollabBusy('transfer');
+                          setCollabError(null);
+                          setCollabNotice(null);
+                          try {
+                            await actions.initiateOwnershipTransfer({
+                              entityType: selected.kind,
+                              entityId: activeRecord.id,
+                              entityLabel: currentRecordDisplayName,
+                              newOwnerUid: activeTargetUid,
+                              recordPayload,
+                            });
+                            setCollabNotice('Ownership transfer staged. Recipient must accept to reassign owner.');
+                          } catch (err) {
+                            setCollabError(err instanceof Error ? err.message : 'Unable to stage transfer.');
+                          } finally {
+                            setCollabBusy(null);
+                          }
+                        }}
+                        className="studio-press h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <ArrowRightLeft className="w-3 h-3" />
+                        <span>{collabBusy === 'transfer' ? 'Staging...' : 'Transfer Owner'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {(recordShares.length > 0 || recordTransfers.length > 0) && (
+                  <div className="divide-y divide-slate-200/70 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+                    {recordShares.map((sh) => {
+                      const targetMember = teamDirectoryMembers.find((m) => m.uid === sh.recipientUid);
+                      const senderMember = teamDirectoryMembers.find((m) => m.uid === sh.senderUid);
+                      const isPending = sh.status === 'pending';
+                      return (
+                        <div key={sh.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              Share → {targetMember?.displayName || sh.recipientEmail}
+                            </span>
+                            <span className="text-slate-400 mx-1.5">·</span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              from {senderMember?.displayName || sh.senderEmail}
+                            </span>
+                            <span
+                              className={`ml-2 px-1.5 py-0.5 text-[10px] font-medium rounded ${
+                                sh.status === 'accepted'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                  : sh.status === 'pending'
+                                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {sh.status}
+                            </span>
+                          </div>
+                          {!readOnly && isPending && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={collabBusy === sh.id}
+                                onClick={async () => {
+                                  setCollabBusy(sh.id);
+                                  setCollabError(null);
+                                  try {
+                                    await actions.actOnTeamShare(sh.id, 'accept');
+                                    setCollabNotice('Share accepted — co-access active.');
+                                  } catch (err) {
+                                    setCollabError(err instanceof Error ? err.message : 'Accept failed.');
+                                  } finally {
+                                    setCollabBusy(null);
+                                  }
+                                }}
+                                className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
+                              >
+                                Accept
+                              </button>
+                              <button
+                                type="button"
+                                disabled={collabBusy === sh.id}
+                                onClick={async () => {
+                                  setCollabBusy(sh.id);
+                                  setCollabError(null);
+                                  try {
+                                    await actions.actOnTeamShare(
+                                      sh.id,
+                                      sh.senderUid === currentUid && !isDemoMode ? 'revoke' : 'reject'
+                                    );
+                                    setCollabNotice('Share request declined.');
+                                  } catch (err) {
+                                    setCollabError(err instanceof Error ? err.message : 'Decline failed.');
+                                  } finally {
+                                    setCollabBusy(null);
+                                  }
+                                }}
+                                className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
+                              >
+                                Decline
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {recordTransfers.map((xf) => {
+                      const fromMember = teamDirectoryMembers.find((m) => m.uid === xf.previousOwnerUid);
+                      const toMember = teamDirectoryMembers.find((m) => m.uid === xf.newOwnerUid);
+                      const isPending =
+                        xf.status === 'staged' ||
+                        xf.status === 'initiated' ||
+                        xf.status === 'destination_verified';
+                      return (
+                        <div key={xf.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              Transfer: {fromMember?.displayName || fromMember?.email || xf.previousOwnerUid} →{' '}
+                              {toMember?.displayName || xf.newOwnerEmail}
+                            </span>
+                            <span
+                              className={`ml-2 px-1.5 py-0.5 text-[10px] font-medium rounded ${
+                                xf.status === 'completed'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                  : isPending
+                                    ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              {xf.status === 'staged' || xf.status === 'initiated'
+                                ? 'Pending Acceptance'
+                                : xf.status === 'destination_verified'
+                                  ? 'Verified · Ready'
+                                  : xf.status === 'completed'
+                                    ? 'Transferred'
+                                    : xf.status}
+                            </span>
+                          </div>
+                          {!readOnly && isPending && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={collabBusy === xf.id}
+                                onClick={async () => {
+                                  setCollabBusy(xf.id);
+                                  setCollabError(null);
+                                  try {
+                                    const pulled = await actions.pullAndVerifyTransfer(xf.id);
+                                    await actions.commitOwnershipTransfer(xf.id, pulled.computedSha256);
+                                    setCollabNotice('Transfer accepted & ownership reassigned.');
+                                  } catch (err) {
+                                    setCollabError(err instanceof Error ? err.message : 'Unable to accept transfer.');
+                                  } finally {
+                                    setCollabBusy(null);
+                                  }
+                                }}
+                                className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
+                              >
+                                Accept
+                              </button>
+                              <button
+                                type="button"
+                                disabled={collabBusy === xf.id}
+                                onClick={async () => {
+                                  setCollabBusy(xf.id);
+                                  setCollabError(null);
+                                  try {
+                                    await actions.cancelOwnershipTransfer(xf.id);
+                                    setCollabNotice('Ownership transfer declined/cancelled.');
+                                  } catch (err) {
+                                    setCollabError(err instanceof Error ? err.message : 'Unable to decline transfer.');
+                                  } finally {
+                                    setCollabBusy(null);
+                                  }
+                                }}
+                                className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
+                              >
+                                Decline
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
+
           {/* Associated Contacts (on Company view) */}
           {company && (
             <section className="studio-card p-5">
               <div className="flex items-center justify-between mb-3">
-                <h3 className="text-xs font-semibold text-[#0F172A]">
+                <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                   Associated Contacts ({relatedContacts.length})
                 </h3>
               </div>
               {relatedContacts.length === 0 ? (
-                <p className="text-xs text-[#64748B]">No contacts linked to this company yet.</p>
+                <p className="text-xs text-[#64748B] dark:text-slate-400">No contacts linked to this company yet.</p>
               ) : (
-                <div className="divide-y divide-[rgba(15,23,42,0.06)]">
+                <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800">
                   {relatedContacts.map((c) => (
                     <button
                       key={c.id}
                       type="button"
                       onClick={() => onSelectRecord({ kind: 'contact', id: c.id })}
-                      className="studio-press w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#F4F7FA] px-2 rounded-lg cursor-pointer"
+                      className="studio-press w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#F4F7FA] dark:hover:bg-slate-800/60 px-2 rounded-lg cursor-pointer"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-7 h-7 rounded-md bg-[#F4F7FA] border border-[rgba(15,23,42,0.08)] flex items-center justify-center text-xs font-semibold text-[#0F172A] shrink-0">
+                        <div className="w-7 h-7 rounded-md bg-[#F4F7FA] dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 flex items-center justify-center text-xs font-semibold text-[#0F172A] dark:text-slate-100 shrink-0">
                           {getInitials(`${c.firstName} ${c.lastName}`)}
                         </div>
                         <div className="min-w-0">
-                          <p className="text-sm font-medium text-[#0F172A] truncate">
+                          <p className="text-sm font-medium text-[#0F172A] dark:text-slate-100 truncate">
                             {c.firstName} {c.lastName}
                           </p>
-                          <p className="text-xs text-[#64748B] truncate">
+                          <p className="text-xs text-[#64748B] dark:text-slate-400 truncate">
                             {c.jobTitle || c.email}
                           </p>
                         </div>
                       </div>
-                      <span className="text-xs text-[#64748B] shrink-0">
+                      <span className="text-xs text-[#64748B] dark:text-slate-400 shrink-0">
                         {c.lifecycleStage} · <span className="font-mono tabular-nums">{c.leadScore}</span>
                       </span>
                     </button>
@@ -1443,7 +1777,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           {(contact || company) && (
             <section className="studio-card p-5">
               <div className="flex items-center justify-between mb-3">
-                <h3 className="text-xs font-semibold text-[#0F172A]">
+                <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                   Associated Deals ({relatedDeals.length})
                 </h3>
                 {!readOnly && (
@@ -1455,7 +1789,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         companyId: company?.id || contact?.companyId,
                       })
                     }
-                    className="studio-press inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] hover:text-[#1D4ED8] cursor-pointer"
+                    className="studio-press inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] dark:text-blue-400 hover:text-[#1D4ED8] dark:hover:text-blue-300 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add Deal</span>
@@ -1463,9 +1797,9 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 )}
               </div>
               {relatedDeals.length === 0 ? (
-                <p className="text-xs text-[#64748B]">No deals linked yet.</p>
+                <p className="text-xs text-[#64748B] dark:text-slate-400">No deals linked yet.</p>
               ) : (
-                <div className="divide-y divide-[rgba(15,23,42,0.06)]">
+                <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800">
                   {relatedDeals.map((d) => {
                     const dCurr = d.currencyCode || currency;
                     const dConv = convertToBaseCurrency(
@@ -1479,20 +1813,20 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       key={d.id}
                       type="button"
                       onClick={() => onSelectRecord({ kind: 'deal', id: d.id })}
-                      className="studio-press w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#F4F7FA] px-2 rounded-lg cursor-pointer"
+                      className="studio-press w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#F4F7FA] dark:hover:bg-slate-800/60 px-2 rounded-lg cursor-pointer"
                     >
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-[#0F172A] truncate">{d.title}</p>
-                        <p className="text-xs text-[#64748B]">
+                        <p className="text-sm font-medium text-[#0F172A] dark:text-slate-100 truncate">{d.title}</p>
+                        <p className="text-xs text-[#64748B] dark:text-slate-400">
                           {d.stage} · Close {formatShortDate(d.expectedCloseDate)}
                         </p>
                       </div>
                       <div className="text-right shrink-0">
-                        <span className="block text-sm font-semibold font-mono tabular-nums text-[#0F172A]">
+                        <span className="block text-sm font-semibold font-mono tabular-nums text-[#0F172A] dark:text-slate-100">
                           {formatCurrency(d.value, dCurr)}
                         </span>
                         {(dConv.convertedFromForeign || dConv.isLegacyBase) && (
-                          <span className="block text-[11px] font-mono tabular-nums text-[#64748B]">
+                          <span className="block text-[11px] font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                             ≈ {formatCurrency(dConv.baseAmount, dConv.snapshotBaseCurrency || currency)}
                             {dConv.isLegacyBase ? ' (Legacy)' : ''}
                           </span>
@@ -1509,8 +1843,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           {/* Quotes & Invoices Section (on Deal, Contact, or Company) */}
           <section className="studio-card p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
-                <FileText className="w-3.5 h-3.5 text-[#64748B]" />
+              <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5">
+                <FileText className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
                 <span>Quotes &amp; Invoices ({relatedQuotes.length})</span>
               </h3>
               {!readOnly && deal && onCreateQuoteForDeal && (
@@ -1520,7 +1854,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     onCreateQuoteForDeal(deal.id);
                     onClose();
                   }}
-                  className="studio-press inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] hover:text-[#1D4ED8] cursor-pointer"
+                  className="studio-press inline-flex items-center gap-1 text-xs font-medium text-[#2563EB] dark:text-blue-400 hover:text-[#1D4ED8] dark:hover:text-blue-300 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Create Quote from Deal</span>
@@ -1528,9 +1862,9 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               )}
             </div>
             {relatedQuotes.length === 0 ? (
-              <p className="text-xs text-[#64748B]">No quotes or invoices linked to this record yet.</p>
+              <p className="text-xs text-[#64748B] dark:text-slate-400">No quotes or invoices linked to this record yet.</p>
             ) : (
-              <div className="divide-y divide-[rgba(15,23,42,0.06)]">
+              <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800">
                 {relatedQuotes.map((q) => {
                   const qCurr = q.currencyCode || currency;
                   const qConv = convertToBaseCurrency(
@@ -1542,18 +1876,18 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   return (
                   <div key={q.id} className="py-2.5 flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <p className="text-xs font-semibold text-[#0F172A] truncate">
+                      <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 truncate">
                         {q.number} · {q.title}
                       </p>
-                      <p className="text-xs text-[#64748B]">
+                      <p className="text-xs text-[#64748B] dark:text-slate-400">
                         {q.kind} ·{' '}
                         <span
                           className={
                             q.status === 'Paid'
-                              ? 'text-[#059669] font-medium'
+                              ? 'text-[#059669] dark:text-emerald-400 font-medium'
                               : q.status === 'Overdue'
-                                ? 'text-[#DC2626] font-medium'
-                                : 'text-[#64748B]'
+                                ? 'text-[#DC2626] dark:text-rose-400 font-medium'
+                                : 'text-[#64748B] dark:text-slate-400'
                           }
                         >
                           {q.status}
@@ -1563,11 +1897,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <div className="text-right">
-                        <span className="block text-xs font-mono tabular-nums font-semibold text-[#0F172A]">
+                        <span className="block text-xs font-mono tabular-nums font-semibold text-[#0F172A] dark:text-slate-100">
                           {formatCurrency(q.total, qCurr)}
                         </span>
                         {(qConv.convertedFromForeign || qConv.isLegacyBase) && (
-                          <span className="block text-[10px] font-mono tabular-nums text-[#64748B]">
+                          <span className="block text-[10px] font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                             ≈ {formatCurrency(qConv.baseAmount, qConv.snapshotBaseCurrency || currency)}
                             {qConv.isLegacyBase ? ' (Legacy)' : ''}
                           </span>
@@ -1577,7 +1911,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         <button
                           type="button"
                           onClick={() => actions.convertQuoteToInvoice(q.id)}
-                          className="studio-press px-2 py-1 text-[11px] font-medium text-[#2563EB] border border-[#BFDBFE] hover:bg-[#EFF6FF] rounded-md cursor-pointer"
+                          className="studio-press px-2 py-1 text-[11px] font-medium text-[#2563EB] dark:text-blue-300 dark:bg-slate-800 border border-[#BFDBFE] dark:border-blue-700/70 hover:bg-[#EFF6FF] dark:hover:bg-slate-700 rounded-md cursor-pointer"
                         >
                           To Invoice
                         </button>
@@ -1586,7 +1920,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         <button
                           type="button"
                           onClick={() => actions.updateQuoteStatus(q.id, 'Paid')}
-                          className="studio-press px-2 py-1 text-[11px] font-medium text-[#059669] border border-[#A7F3D0] hover:bg-[#ECFDF5] rounded-md cursor-pointer"
+                          className="studio-press px-2 py-1 text-[11px] font-medium text-[#059669] dark:text-emerald-300 dark:bg-slate-800 border border-[#A7F3D0] dark:border-emerald-700/70 hover:bg-[#ECFDF5] dark:hover:bg-slate-700 rounded-md cursor-pointer"
                         >
                           Mark Paid
                         </button>
@@ -1604,8 +1938,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           <section className="studio-card-subtle p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
-                <Sparkles className="w-4 h-4 text-[#2563EB]" />
-                <h3 className="text-xs font-semibold text-[#0F172A]">
+                <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                   AI Deal Copilot &amp; Outreach
                 </h3>
               </div>
@@ -1614,12 +1948,12 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   type="button"
                   disabled={coachLoading || (!isDemoMode && effectiveDrawerAiLocked)}
                   onClick={handleRunDealCoach}
-                  className="studio-press px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[rgba(15,23,42,0.08)] hover:border-[#2563EB] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  className="studio-press px-3 py-1.5 text-xs font-medium text-[#0F172A] dark:text-slate-100 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 hover:border-[#2563EB] dark:hover:border-blue-500 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   {!isDemoMode && effectiveDrawerAiLocked ? (
-                    <Lock className="w-3.5 h-3.5 text-amber-600" />
+                    <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   ) : (
-                    <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <Sparkles className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
                   )}
                   <span>
                     {!isDemoMode && effectiveDrawerAiLocked
@@ -1635,20 +1969,20 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             </div>
 
             {isDemoMode ? (
-              <div className="p-2.5 bg-[#EFF6FF] border border-[#BFDBFE] rounded-lg text-xs text-[#1E40AF] flex flex-wrap items-center justify-between gap-2">
+              <div className="p-2.5 bg-[#EFF6FF] dark:bg-blue-950/50 border border-[#BFDBFE] dark:border-blue-800 rounded-lg text-xs text-[#1E40AF] dark:text-blue-200 flex flex-wrap items-center justify-between gap-2">
                 <span>
                   <strong>Sample AI Demo Mode:</strong> Preview sample AI coaching &amp; outreach drafts without an API key.
                 </span>
                 <button
                   type="button"
                   onClick={() => onRequireAuth?.('BYOK AI Copilot')}
-                  className="font-semibold underline text-[#2563EB] hover:text-[#1D4ED8] cursor-pointer"
+                  className="font-semibold underline text-[#2563EB] dark:text-blue-300 hover:text-[#1D4ED8] dark:hover:text-blue-100 cursor-pointer"
                 >
                   Sign up to enter your own API key
                 </button>
               </div>
             ) : aiDisabledByOptIn ? (
-              <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+              <div className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
                 <span>AI features are disabled. Enable BYOK AI in Settings to analyze deals or draft outreach.</span>
                 {onOpenAiSettings && (
                   <button
@@ -1657,7 +1991,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       onClose();
                       onOpenAiSettings();
                     }}
-                    className="font-semibold underline text-amber-900 cursor-pointer"
+                    className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
                   >
                     Enable in Settings
                   </button>
@@ -1670,7 +2004,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             )}
 
             {coachError && (
-              <div className="p-2.5 bg-[#FEF2F2] border border-[#FCA5A5]/40 rounded-lg text-xs text-[#DC2626]">
+              <div className="p-2.5 bg-[#FEF2F2] dark:bg-rose-950/50 border border-[#FCA5A5]/40 dark:border-rose-800 rounded-lg text-xs text-[#DC2626] dark:text-rose-300">
                 {coachError}
               </div>
             )}
@@ -1678,24 +2012,24 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             {coachResult && (
               <div className="p-3.5 studio-card space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[#0F172A]">Executive Deal Health</span>
+                  <span className="font-semibold text-[#0F172A] dark:text-slate-100">Executive Deal Health</span>
                   <span
                     className={`font-semibold ${
                       coachResult.riskLevel === 'High'
-                        ? 'text-[#DC2626]'
+                        ? 'text-[#DC2626] dark:text-rose-400'
                         : coachResult.riskLevel === 'Medium'
-                          ? 'text-amber-700'
-                          : 'text-[#059669]'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-[#059669] dark:text-emerald-400'
                     }`}
                   >
                     {coachResult.riskLevel} Risk
                   </span>
                 </div>
-                <p className="text-[#334155] leading-relaxed">{coachResult.summary}</p>
+                <p className="text-[#334155] dark:text-slate-300 leading-relaxed">{coachResult.summary}</p>
                 {coachResult.riskFactors?.length > 0 && (
                   <div>
-                    <span className="font-semibold text-[#0F172A] block mb-1">Risk Factors:</span>
-                    <ul className="list-disc pl-4 space-y-0.5 text-[#64748B]">
+                    <span className="font-semibold text-[#0F172A] dark:text-slate-100 block mb-1">Risk Factors:</span>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[#64748B] dark:text-slate-400">
                       {coachResult.riskFactors.map((rf, i) => (
                         <li key={i}>{rf}</li>
                       ))}
@@ -1704,15 +2038,15 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 )}
                 {coachResult.recommendedActions?.length > 0 && (
                   <div className="space-y-1.5 pt-1">
-                    <span className="font-semibold text-[#0F172A] block">
+                    <span className="font-semibold text-[#0F172A] dark:text-slate-100 block">
                       Recommended Next Steps:
                     </span>
                     {coachResult.recommendedActions.map((actText, i) => (
                       <div
                         key={i}
-                        className="flex items-center justify-between gap-2 p-2 bg-[#F4F7FA] rounded-lg border border-[rgba(15,23,42,0.06)]"
+                        className="flex items-center justify-between gap-2 p-2 bg-[#F4F7FA] dark:bg-slate-800/70 rounded-lg border border-[rgba(15,23,42,0.06)] dark:border-slate-700"
                       >
-                        <span className="text-[#334155]">{actText}</span>
+                        <span className="text-[#334155] dark:text-slate-200">{actText}</span>
                         <button
                           type="button"
                           onClick={() =>
@@ -1732,7 +2066,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                               dealTitle: deal?.title || '',
                             })
                           }
-                          className="studio-press px-2 py-1 text-[11px] font-medium text-[#2563EB] bg-white border border-[#BFDBFE] hover:bg-[#EFF6FF] rounded-md shrink-0 cursor-pointer"
+                          className="studio-press px-2 py-1 text-[11px] font-medium text-[#2563EB] dark:text-blue-300 bg-white dark:bg-slate-800 border border-[#BFDBFE] dark:border-blue-700/70 hover:bg-[#EFF6FF] dark:hover:bg-slate-700 rounded-md shrink-0 cursor-pointer"
                         >
                           + Task
                         </button>
@@ -1746,7 +2080,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             {/* 1-Click AI Outreach Drafter */}
             <div className="p-3.5 studio-card space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#0F172A]">
+                <span className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                   1-Click AI Follow-Up Drafter
                 </span>
                 <div className="studio-segmented p-0.5 inline-flex gap-1">
@@ -1757,8 +2091,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       onClick={() => setDraftChannel(ch)}
                       className={`px-2.5 py-1 text-xs font-medium rounded-[6px] transition-colors cursor-pointer ${
                         draftChannel === ch
-                          ? 'bg-white text-[#0B1120] shadow-sm font-semibold'
-                          : 'text-[#64748B] hover:text-[#0F172A]'
+                          ? 'bg-white dark:bg-slate-800 text-[#0B1120] dark:text-slate-100 shadow-sm font-semibold'
+                          : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                       }`}
                     >
                       {ch}
@@ -1773,7 +2107,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   value={draftGoal}
                   onChange={(e) => setDraftGoal(e.target.value)}
                   placeholder={`Optional goal (e.g. nudge on ${draftChannel} for contract signature)...`}
-                  className="studio-input flex-1 h-8 px-2.5 text-xs text-[#0F172A] disabled:opacity-60"
+                  className="studio-input flex-1 h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100 disabled:opacity-60"
                 />
                 <button
                   type="button"
@@ -1792,7 +2126,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               </div>
 
               {draftError && (
-                <div className="p-2 bg-[#FEF2F2] border border-[#FCA5A5]/40 rounded-lg text-xs text-[#DC2626]">
+                <div className="p-2 bg-[#FEF2F2] dark:bg-rose-950/50 border border-[#FCA5A5]/40 dark:border-rose-800 rounded-lg text-xs text-[#DC2626] dark:text-rose-300">
                   {draftError}
                 </div>
               )}
@@ -1806,17 +2140,17 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       onChange={(e) =>
                         setDraftResult({ ...draftResult, subject: e.target.value })
                       }
-                      className="studio-input w-full h-8 px-2.5 text-xs font-medium text-[#0F172A]"
+                      className="studio-input w-full h-8 px-2.5 text-xs font-medium text-[#0F172A] dark:text-slate-100"
                     />
                   )}
                   <textarea
                     rows={4}
                     value={draftResult.body}
                     onChange={(e) => setDraftResult({ ...draftResult, body: e.target.value })}
-                    className="studio-input w-full p-2.5 text-xs text-[#0F172A] leading-relaxed"
+                    className="studio-input w-full p-2.5 text-xs text-[#0F172A] dark:text-slate-100 leading-relaxed"
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] text-[#059669] font-medium">
+                    <span className="text-[11px] text-[#059669] dark:text-emerald-400 font-medium">
                       {draftSavedNotice || `Tip: ${draftResult.nextBestStep}`}
                     </span>
                     <div className="flex items-center gap-2 shrink-0">
@@ -1831,7 +2165,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                               onRequireAuth?.('Live Email & WhatsApp Outreach');
                             }
                           }}
-                          className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#2563EB] bg-[#EFF6FF] border border-[#BFDBFE] hover:bg-[#DBEAFE] rounded-lg inline-flex items-center gap-1"
+                          className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#2563EB] dark:text-blue-300 bg-[#EFF6FF] dark:bg-slate-800 border border-[#BFDBFE] dark:border-blue-700/70 hover:bg-[#DBEAFE] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1"
                         >
                           <span>Launch {draftChannel}</span>
                         </a>
@@ -1839,7 +2173,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       <button
                         type="button"
                         onClick={handleLogAndLaunchDraft}
-                        className="studio-press px-3 py-1.5 text-xs font-medium text-white bg-[#0B1120] hover:bg-[#1E293B] rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                        className="studio-press px-3 py-1.5 text-xs font-medium text-white bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Send className="w-3 h-3" />
                         <span>Log &amp; Copy {draftChannel}</span>
@@ -1857,8 +2191,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             <section className="studio-card p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  <Inbox className="w-4 h-4 text-[#2563EB]" />
-                  <h3 className="text-xs font-semibold text-[#0F172A]">
+                  <Inbox className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
+                  <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                     Email Sync &amp; Send ({activeEmailProvider.toUpperCase()})
                   </h3>
                 </div>
@@ -1867,7 +2201,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     type="button"
                     disabled={syncingEmails}
                     onClick={() => void handleSyncRecentEmails()}
-                    className="studio-press px-2.5 py-1 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                    className="studio-press px-2.5 py-1 text-xs font-medium text-[#334155] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className={`w-3 h-3 ${syncingEmails ? 'animate-spin' : ''}`} />
                     <span>{syncingEmails ? 'Syncing...' : 'Sync Recent Emails'}</span>
@@ -1891,36 +2225,36 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               </div>
 
               {emailSendNotice && (
-                <div className="p-2.5 studio-card-subtle text-xs text-[#334155]">
+                <div className="p-2.5 studio-card-subtle text-xs text-[#334155] dark:text-slate-300">
                   {emailSendNotice}
                 </div>
               )}
 
               {emailComposerOpen && (
                 <div className="p-3.5 studio-card-subtle space-y-2.5">
-                  <p className="text-[11px] text-[#64748B]">
-                    To: <span className="font-mono text-[#0F172A]">{targetContactForOutreach.email}</span>
+                  <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                    To: <span className="font-mono text-[#0F172A] dark:text-slate-100">{targetContactForOutreach.email}</span>
                   </p>
                   <input
                     type="text"
                     value={emailSubject}
                     onChange={(e) => setEmailSubject(e.target.value)}
                     placeholder="Email subject..."
-                    className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A]"
+                    className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100"
                   />
                   <textarea
                     rows={4}
                     value={emailBody}
                     onChange={(e) => setEmailBody(e.target.value)}
                     placeholder="Write your email message..."
-                    className="studio-input w-full p-2.5 text-xs text-[#0F172A]"
+                    className="studio-input w-full p-2.5 text-xs text-[#0F172A] dark:text-slate-100"
                   />
                   {!confirmEmailSend ? (
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
                         onClick={() => setEmailComposerOpen(false)}
-                        className="studio-press px-3 py-1.5 text-xs text-[#64748B] hover:bg-[#F4F7FA] rounded-lg cursor-pointer"
+                        className="studio-press px-3 py-1.5 text-xs text-[#64748B] dark:text-slate-400 hover:bg-[#F4F7FA] dark:hover:bg-slate-800 rounded-lg cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -1934,15 +2268,15 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div className="p-2.5 bg-[#EFF6FF] border border-[#BFDBFE] rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-[#1E3A8A]">
+                    <div className="p-2.5 bg-[#EFF6FF] dark:bg-blue-950/50 border border-[#BFDBFE] dark:border-blue-800 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-[#1E3A8A] dark:text-blue-200">
                         Send email to {targetContactForOutreach.email} now?
                       </span>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() => setConfirmEmailSend(false)}
-                          className="studio-press px-2.5 py-1 text-[#334155] hover:bg-[#DBEAFE] rounded-md cursor-pointer"
+                          className="studio-press px-2.5 py-1 text-[#334155] dark:text-slate-200 hover:bg-[#DBEAFE] dark:hover:bg-slate-800 rounded-md cursor-pointer"
                         >
                           Back
                         </button>
@@ -1961,22 +2295,22 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               )}
 
               {syncEmailError && (
-                <p className="text-xs text-[#64748B]">{syncEmailError}</p>
+                <p className="text-xs text-[#64748B] dark:text-slate-400">{syncEmailError}</p>
               )}
 
               {syncedEmails.length > 0 && (
-                <div className="divide-y divide-[rgba(15,23,42,0.06)] border border-[rgba(15,23,42,0.08)] rounded-lg bg-white">
+                <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900">
                   {syncedEmails.map((item) => (
                     <div key={item.id} className="p-3 text-xs space-y-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-[#0F172A] truncate">{item.subject}</span>
-                        <span className="text-[11px] font-mono text-[#94A3B8] shrink-0">
+                        <span className="font-semibold text-[#0F172A] dark:text-slate-100 truncate">{item.subject}</span>
+                        <span className="text-[11px] font-mono text-[#94A3B8] dark:text-slate-500 shrink-0">
                           {item.date}
                         </span>
                       </div>
-                      <p className="text-[11px] text-[#64748B] truncate">From: {item.from}</p>
+                      <p className="text-[11px] text-[#64748B] dark:text-slate-400 truncate">From: {item.from}</p>
                       {item.snippet && (
-                        <p className="text-[#334155] line-clamp-2">{item.snippet}</p>
+                        <p className="text-[#334155] dark:text-slate-300 line-clamp-2">{item.snippet}</p>
                       )}
                     </div>
                   ))}
@@ -1988,7 +2322,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           {/* Inline Timeline Composer + Activity History */}
           <section className="studio-card p-5">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-              <h3 className="text-xs font-semibold text-[#0F172A]">
+              <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                 Activity Timeline &amp; Quick Logger
               </h3>
               {!readOnly && targetContactForOutreach?.phone && (() => {
@@ -2010,7 +2344,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                             onRequireAuth?.('Live Email & WhatsApp Outreach');
                           }
                         }}
-                        className="studio-press px-2 py-1 text-[#059669] border border-[#A7F3D0] hover:bg-[#ECFDF5] rounded-md"
+                        className="studio-press px-2 py-1 text-[#059669] dark:text-emerald-300 dark:bg-slate-800 border border-[#A7F3D0] dark:border-emerald-700/70 hover:bg-[#ECFDF5] dark:hover:bg-slate-700 rounded-md"
                       >
                         Send via WhatsApp
                       </a>
@@ -2027,7 +2361,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           onRequireAuth?.('Live Email & WhatsApp Outreach');
                         }
                       }}
-                      className="studio-press px-2 py-1 text-[#2563EB] border border-[#BFDBFE] hover:bg-[#EFF6FF] rounded-md"
+                      className="studio-press px-2 py-1 text-[#2563EB] dark:text-blue-300 dark:bg-slate-800 border border-[#BFDBFE] dark:border-blue-700/70 hover:bg-[#EFF6FF] dark:hover:bg-slate-700 rounded-md"
                     >
                       SMS
                     </a>
@@ -2039,7 +2373,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             {!readOnly && (
             <form onSubmit={handleLogSubmit} className="studio-card-subtle p-3 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="studio-segmented p-0.5 inline-flex flex-wrap gap-1 border border-[rgba(15,23,42,0.08)] bg-white">
+                <div className="studio-segmented p-0.5 inline-flex flex-wrap gap-1 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 bg-white dark:bg-slate-900">
                   {(['Note', 'Call', 'Email', 'WhatsApp', 'SMS', 'Task'] as ActivityType[]).map(
                     (t) => (
                       <button
@@ -2048,8 +2382,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         onClick={() => setComposerType(t)}
                         className={`px-2.5 py-1 text-xs font-medium rounded-[6px] transition-colors cursor-pointer ${
                           composerType === t
-                            ? 'bg-[#0B1120] text-white shadow-sm'
-                            : 'text-[#64748B] hover:text-[#0F172A]'
+                            ? 'bg-[#0B1120] dark:bg-blue-600 text-white shadow-sm'
+                            : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                         }`}
                       >
                         {t}
@@ -2062,7 +2396,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     type="date"
                     value={composerDueDate}
                     onChange={(e) => setComposerDueDate(e.target.value)}
-                    className="studio-input h-7 px-2 text-xs font-mono tabular-nums text-[#0F172A]"
+                    className="studio-input h-7 px-2 text-xs font-mono tabular-nums text-[#0F172A] dark:text-slate-100"
                   />
                 )}
               </div>
@@ -2078,7 +2412,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     ? 'Follow-up task title...'
                     : `Log ${composerType} summary...`
                 }
-                className="studio-input w-full h-8 px-2.5 text-sm text-[#0F172A]"
+                className="studio-input w-full h-8 px-2.5 text-sm text-[#0F172A] dark:text-slate-100"
               />
               <textarea
                 rows={2}
@@ -2086,7 +2420,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 value={composerBody}
                 onChange={(e) => setComposerBody(e.target.value)}
                 placeholder="Notes, call takeaways, or next steps..."
-                className="studio-input w-full p-2.5 text-xs text-[#0F172A]"
+                className="studio-input w-full p-2.5 text-xs text-[#0F172A] dark:text-slate-100"
               />
               <div className="flex justify-end">
                 <button
@@ -2100,9 +2434,9 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             </form>
             )}
 
-            <div className="mt-4 divide-y divide-[rgba(15,23,42,0.06)]">
+            <div className="mt-4 divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800">
               {relatedActivities.length === 0 ? (
-                <p className="py-4 text-xs text-[#64748B] text-center">
+                <p className="py-4 text-xs text-[#64748B] dark:text-slate-400 text-center">
                   No logged activities for this record yet.
                 </p>
               ) : (
@@ -2111,10 +2445,10 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   return (
                     <div key={act.id} className="py-3 flex items-start justify-between gap-3">
                       <div className="flex items-start gap-2.5 min-w-0">
-                        <MessageSquare className="w-4 h-4 text-[#94A3B8] shrink-0 mt-0.5" />
+                        <MessageSquare className="w-4 h-4 text-[#94A3B8] dark:text-slate-500 shrink-0 mt-0.5" />
                         <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#64748B]">
-                            <span className="font-medium text-[#0F172A]">{act.type}</span>
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#64748B] dark:text-slate-400">
+                            <span className="font-medium text-[#0F172A] dark:text-slate-100">{act.type}</span>
                             <span aria-hidden="true">·</span>
                             <span className="font-mono tabular-nums">
                               {formatShortDate(act.dueDate)}
@@ -2122,27 +2456,27 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                             {act.status === 'Completed' ? (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="text-[#059669] font-medium">
+                                <span className="text-[#059669] dark:text-emerald-400 font-medium">
                                   Completed{act.outcome ? ` (${act.outcome})` : ''}
                                 </span>
                               </>
                             ) : overdue ? (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="text-[#DC2626] font-medium">Overdue</span>
+                                <span className="text-[#DC2626] dark:text-rose-400 font-medium">Overdue</span>
                               </>
                             ) : (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="text-amber-700 font-medium">Open</span>
+                                <span className="text-amber-700 dark:text-amber-400 font-medium">Open</span>
                               </>
                             )}
                           </div>
-                          <p className="mt-0.5 text-sm font-medium text-[#0F172A]">
+                          <p className="mt-0.5 text-sm font-medium text-[#0F172A] dark:text-slate-100">
                             {act.subject}
                           </p>
                           {act.body && (
-                            <p className="mt-1 text-xs text-[#334155] whitespace-pre-line">
+                            <p className="mt-1 text-xs text-[#334155] dark:text-slate-300 whitespace-pre-line">
                               {act.body}
                             </p>
                           )}
@@ -2153,7 +2487,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           type="button"
                           onClick={() => actions.completeActivity(act.id, 'Completed')}
                           title="Mark completed"
-                          className="studio-press px-2 py-1 text-xs font-medium text-[#059669] border border-[#A7F3D0] hover:bg-[#ECFDF5] rounded-md inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          className="studio-press px-2 py-1 text-xs font-medium text-[#059669] dark:text-emerald-300 dark:bg-slate-800 border border-[#A7F3D0] dark:border-emerald-700/70 hover:bg-[#ECFDF5] dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 shrink-0 cursor-pointer"
                         >
                           <Check className="w-3 h-3" />
                           <span>Done</span>
@@ -2172,7 +2506,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
         <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
 
         {/* Sticky Drawer Footer */}
-        <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex flex-wrap items-center justify-between gap-3">
+        <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/80 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             {!readOnly && (contact || company) && (
               <button
@@ -2183,7 +2517,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     companyId: company?.id || contact?.companyId,
                   })
                 }
-                className="studio-press h-9 px-3 text-xs font-medium text-[#2563EB] bg-white border border-[#BFDBFE] hover:bg-[#EFF6FF] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="studio-press h-9 px-3 text-xs font-medium text-blue-600 dark:text-blue-400 bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>New Deal</span>
@@ -2196,7 +2530,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   onCreateQuoteForDeal(deal.id);
                   onClose();
                 }}
-                className="studio-press h-9 px-3 text-xs font-medium text-[#2563EB] bg-white border border-[#BFDBFE] hover:bg-[#EFF6FF] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="studio-press h-9 px-3 text-xs font-medium text-blue-600 dark:text-blue-400 bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <FileText className="w-3.5 h-3.5" />
                 <span>Create Quote</span>
@@ -2225,7 +2559,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   if (company) onEditCompany(company);
                   if (deal) onEditDeal(deal);
                 }}
-                className="studio-press h-9 px-3.5 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="studio-press h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <Edit3 className="w-3.5 h-3.5" />
                 <span>Edit</span>
@@ -2234,7 +2568,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#0B1120] hover:bg-[#1E293B] rounded-lg whitespace-nowrap cursor-pointer"
+              className="studio-press h-9 px-4 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 rounded-lg whitespace-nowrap cursor-pointer"
             >
               Done
             </button>

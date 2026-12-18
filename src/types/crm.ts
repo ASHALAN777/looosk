@@ -366,7 +366,6 @@ export type NavSection =
   | 'team-roles'
   | 'team-collaboration'
   | 'team-performance'
-  | 'team-settings'
   | 'billing'
   | 'feedback'
   | 'settings';
@@ -697,10 +696,19 @@ export interface FeedbackReport {
   updatedAt: string;
 }
 
+export interface RecordCollaborator {
+  uid: string;
+  email: string;
+  displayName: string;
+  grantedAt: string;
+}
+
 export interface Company {
   id: string;
   ownerId: string;
   ownerName: string;
+  sharedWithUids?: string[];
+  collaborators?: RecordCollaborator[];
   name: string;
   domain: string;
   industry: string;
@@ -721,6 +729,8 @@ export interface Contact {
   id: string;
   ownerId: string;
   ownerName: string;
+  sharedWithUids?: string[];
+  collaborators?: RecordCollaborator[];
   firstName: string;
   lastName: string;
   email: string;
@@ -745,6 +755,8 @@ export interface Deal {
   id: string;
   ownerId: string;
   ownerName: string;
+  sharedWithUids?: string[];
+  collaborators?: RecordCollaborator[];
   pipelineId: string;
   title: string;
   companyId: string;
@@ -1100,8 +1112,15 @@ export type CustomRolePermissionKey =
   | 'assign_leads'
   | 'transfer_records'
   | 'view_team_performance'
-  | 'view_team_activity'
-  | 'export_reports';
+  | 'export_reports'
+  | 'manage_team_members'
+  | 'manage_custom_roles'
+  | 'manage_billing'
+  | 'manage_storage_connectors'
+  | 'manage_workspace_settings'
+  | 'view_audit_logs'
+  | 'transfer_workspace_ownership'
+  | 'delete_workspace';
 
 export const ALLOWED_CUSTOM_ROLE_PERMISSIONS: readonly CustomRolePermissionKey[] = [
   'view_team_overview',
@@ -1111,21 +1130,35 @@ export const ALLOWED_CUSTOM_ROLE_PERMISSIONS: readonly CustomRolePermissionKey[]
   'assign_leads',
   'transfer_records',
   'view_team_performance',
-  'view_team_activity',
   'export_reports',
+  'manage_team_members',
+  'manage_custom_roles',
+  'manage_billing',
+  'manage_storage_connectors',
+  'manage_workspace_settings',
+  'view_audit_logs',
+  'transfer_workspace_ownership',
+  'delete_workspace',
 ] as const;
 
-export const FORBIDDEN_CUSTOM_ROLE_PERMISSIONS: readonly string[] = [
-  'master_admin',
-  'admin_staff',
-  'company_admin',
-  'delete_workspace',
-  'manage_billing',
-  'transfer_workspace_ownership',
-  'manage_system_roles',
-  'cross_company_access',
-  'view_private_rep_workspaces',
-] as const;
+export const CUSTOM_ROLE_PERMISSION_LABELS: Record<CustomRolePermissionKey, string> = {
+  view_team_overview: 'View Team Overview & Shared Tracker',
+  manage_leads: 'Create & Edit Leads / Contacts',
+  manage_deals: 'Create & Manage Deals Pipeline',
+  share_records: 'Share Leads & Deals with Collaborators',
+  assign_leads: 'Assign & Route Inbound Leads',
+  transfer_records: 'Transfer Lead & Deal Ownership',
+  view_team_performance: 'View Company & Individual Revenue Performance',
+  export_reports: 'Export CRM Reports & Backups',
+  manage_team_members: 'Invite, Suspend & Manage Team Members',
+  manage_custom_roles: 'Create & Configure Custom Roles',
+  manage_billing: 'Manage Plan Passes & Extra Seats',
+  manage_storage_connectors: 'Connect & Manage BYOS Storage',
+  manage_workspace_settings: 'Manage Workspace Settings & Fields',
+  view_audit_logs: 'View Security & Activity Audit Logs',
+  transfer_workspace_ownership: 'Transfer Company Admin Ownership',
+  delete_workspace: 'Delete Workspace & Purge Data',
+};
 
 export interface CompanyCustomRole {
   id: string;

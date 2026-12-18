@@ -108,21 +108,21 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
       {selectedIds.size > 0 && (
         <div
           data-testid="deals-bulk-action-bar"
-          className="bg-blue-50/90 border border-blue-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+          className="bg-blue-50/90 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex flex-wrap items-center gap-3">
-            <span className="text-xs font-semibold text-blue-900 font-mono tabular-nums">
+            <span className="text-xs font-semibold text-blue-900 dark:text-blue-200 font-mono tabular-nums">
               {selectedIds.size} selected
             </span>
             {lockedSelectedCount > 0 && (
-              <span className="text-[11px] text-amber-800">
+              <span className="text-[11px] text-amber-800 dark:text-amber-300">
                 ({lockedSelectedCount} closed deal{lockedSelectedCount === 1 ? '' : 's'} skipped for stage/owner edits)
               </span>
             )}
             <button
               type="button"
               onClick={() => setSelectedIds(new Set())}
-              className="text-xs text-blue-700 hover:underline cursor-pointer"
+              className="text-xs text-blue-700 dark:text-blue-300 hover:underline cursor-pointer"
             >
               Clear
             </button>
@@ -134,7 +134,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                 value={bulkStageDraft}
                 onChange={(e) => setBulkStageDraft(e.target.value)}
                 aria-label="Bulk deal stage"
-                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md"
+                className="h-8 px-2 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-blue-200 dark:border-slate-700 rounded-md"
               >
                 {stages.map((s) => (
                   <option key={s.id} value={s.stage}>
@@ -156,7 +156,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-blue-200 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md cursor-pointer disabled:opacity-50"
               >
                 Apply Stage
               </button>
@@ -170,7 +170,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                 onChange={(e) => setBulkOwnerDraft(e.target.value)}
                 placeholder="Assign owner..."
                 aria-label="Bulk assign deal owner"
-                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md w-32"
+                className="h-8 px-2 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-blue-200 dark:border-slate-700 rounded-md w-32"
               />
               <datalist id="deals-bulk-owners">
                 {ownerSuggestions.map((owner) => (
@@ -192,7 +192,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-blue-200 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md cursor-pointer disabled:opacity-50"
               >
                 Assign
               </button>
@@ -220,7 +220,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
           resetScrollKey={resetScrollKey}
           dataTestId="deals-virtualized-table"
           header={
-            <tr className="bg-[#F4F7FA] border-b border-[rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
+            <tr className="bg-slate-50 dark:bg-[#0F1623] border-b border-slate-200 dark:border-[#1E293B] text-[11px] font-medium text-slate-500 dark:text-[#94A3B8]">
               <th className="py-2.5 px-3 w-10">
                 <input
                   type="checkbox"
@@ -230,7 +230,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                     else setSelectedIds(new Set(deals.map((d) => d.id)));
                   }}
                   aria-label="Select all deals"
-                  className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 dark:bg-slate-800 text-blue-600 focus:ring-blue-500 cursor-pointer"
                 />
               </th>
               <th className="py-2.5 px-4">Deal Name</th>
@@ -247,7 +247,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
               {interfaceMode === 'complete' && <th className="py-2.5 px-4">Priority</th>}
             </tr>
           }
-          emptyState={<span className="text-slate-500">No deals match your current filters.</span>}
+          emptyState={<span className="text-slate-500 dark:text-[#94A3B8]">No deals match your current filters.</span>}
           renderRow={(deal) => {
             const isOpen = deal.status === 'Open';
             const dealCurr = deal.currencyCode || currency;
@@ -260,11 +260,11 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
             return (
               <tr
                 onClick={() => onSelectRecord({ kind: 'deal', id: deal.id })}
-                className={`h-11 hover:bg-[#F4F7FA] transition-colors cursor-pointer ${
-                  selectedIds.has(deal.id) ? 'bg-blue-50/40' : ''
+                className={`h-10 hover:bg-slate-50/80 dark:hover:bg-[#161F30]/70 transition-colors cursor-pointer ${
+                  selectedIds.has(deal.id) ? 'bg-blue-50/40 dark:bg-blue-950/30' : ''
                 }`}
               >
-                <td className="py-2.5 px-3 w-10" onClick={(e) => e.stopPropagation()}>
+                <td className="py-2 px-3 w-10" onClick={(e) => e.stopPropagation()}>
                   <input
                     type="checkbox"
                     checked={selectedIds.has(deal.id)}
@@ -277,16 +277,16 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                       });
                     }}
                     aria-label={`Select ${deal.title}`}
-                    className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                    className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 dark:bg-slate-800 text-blue-600 focus:ring-blue-500 cursor-pointer"
                   />
                 </td>
-                <td className="py-2.5 px-4 font-medium text-slate-900">
+                <td className="py-2 px-4 font-medium text-slate-900 dark:text-[#F8FAFC]">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate max-w-[240px]">{deal.title}</span>
-                    {!isOpen && <Lock className="w-3 h-3 text-slate-400 shrink-0" />}
+                    {!isOpen && <Lock className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0" />}
                   </div>
                 </td>
-                <td className="py-2.5 px-4 text-slate-600">
+                <td className="py-2 px-4 text-slate-600 dark:text-[#94A3B8]">
                   <span className="truncate max-w-[220px] block">
                     {[deal.companyName, deal.contactName].filter(Boolean).join(' · ') || '—'}
                   </span>
@@ -297,7 +297,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                       value={deal.stage}
                       onChange={(e) => onInlineStageChange(deal, e.target.value)}
                       aria-label={`Stage for ${deal.title}`}
-                      className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
                     >
                       {stages.map((s) => (
                         <option key={s.id} value={s.stage}>
@@ -309,8 +309,8 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                     <span
                       className={
                         deal.status === 'Won'
-                          ? 'text-emerald-700 font-medium'
-                          : 'text-red-700 font-medium'
+                          ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                          : 'text-red-700 dark:text-rose-400 font-medium'
                       }
                     >
                       {deal.stage}
@@ -318,7 +318,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                   )}
                 </td>
                 <td
-                  className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900"
+                  className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100"
                   onClick={(e) => e.stopPropagation()}
                 >
                   {isOpen && editingValueId === deal.id ? (
@@ -334,7 +334,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                         if (e.key === 'Enter') void commitValueEdit(deal);
                         if (e.key === 'Escape') setEditingValueId(null);
                       }}
-                      className="h-7 px-2 w-28 text-right text-xs font-mono bg-white border border-blue-500 rounded focus:outline-none"
+                      className="h-7 px-2 w-28 text-right text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-blue-500 rounded focus:outline-none"
                     />
                   ) : isOpen ? (
                     <div>
@@ -345,12 +345,12 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                           setValueDraft(String(deal.value));
                         }}
                         title="Click to edit deal amount inline"
-                        className="hover:text-blue-700 hover:underline cursor-text"
+                        className="hover:text-blue-700 dark:hover:text-blue-400 hover:underline cursor-text"
                       >
                         {formatCurrency(deal.value, dealCurr)}
                       </button>
                       {(conv.convertedFromForeign || conv.isLegacyBase) && (
-                        <span className="block text-[10px] font-normal text-slate-500">
+                        <span className="block text-[10px] font-normal text-slate-500 dark:text-slate-400">
                           ≈ {formatCurrency(conv.baseAmount, conv.snapshotBaseCurrency || currency)}
                           {conv.isLegacyBase ? ' · Legacy' : ''}
                         </span>
@@ -360,7 +360,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                     <div>
                       <span>{formatCurrency(deal.value, dealCurr)}</span>
                       {(conv.convertedFromForeign || conv.isLegacyBase) && (
-                        <span className="block text-[10px] font-normal text-slate-500">
+                        <span className="block text-[10px] font-normal text-slate-500 dark:text-slate-400">
                           ≈ {formatCurrency(conv.baseAmount, conv.snapshotBaseCurrency || currency)}
                           {conv.isLegacyBase ? ' · Legacy' : ''}
                         </span>
@@ -370,10 +370,10 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                 </td>
                 {interfaceMode === 'complete' && (
                   <>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
                       {deal.probability}%
                     </td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
                       {formatCurrency(
                         roundCurrencyAmount((deal.value * deal.probability) / 100, dealCurr),
                         dealCurr
@@ -382,7 +382,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                   </>
                 )}
                 <td
-                  className="py-2.5 px-4 font-mono tabular-nums text-slate-600"
+                  className="py-2.5 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-300"
                   onClick={(e) => e.stopPropagation()}
                 >
                   {isOpen ? (
@@ -396,7 +396,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                         });
                       }}
                       aria-label={`Expected close for ${deal.title}`}
-                      className="h-7 px-2 text-xs font-mono bg-white border border-slate-200 rounded-md focus:outline-none focus:border-blue-600"
+                      className="h-7 px-2 text-xs font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-blue-600"
                     />
                   ) : (
                     formatShortDate(deal.expectedCloseDate)
@@ -413,7 +413,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                           })
                         }
                         aria-label={`Priority for ${deal.title}`}
-                        className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-700 focus:outline-none focus:border-blue-600 cursor-pointer"
+                        className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
                       >
                         {PRIORITIES.map((p) => (
                           <option key={p} value={p}>
@@ -422,7 +422,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                         ))}
                       </select>
                     ) : (
-                      <span className="text-slate-600">{deal.priority}</span>
+                      <span className="text-slate-600 dark:text-slate-300">{deal.priority}</span>
                     )}
                   </td>
                 )}
@@ -431,7 +431,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
           }}
         />
         {deals.length > 0 && (
-          <div className="px-4 py-2.5 bg-[#F4F7FA] border-t border-[rgba(15,23,42,0.08)] flex items-center justify-between text-xs text-[#64748B] font-mono tabular-nums">
+          <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             <span>{deals.length} deals in table (virtualized)</span>
             <span>Sticky header viewport</span>
           </div>
@@ -441,27 +441,27 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
       {confirmBulkTrashOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-[#0B1120]/45"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setConfirmBulkTrashOpen(false)}
             aria-hidden="true"
           />
           <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
-            <div className="shrink-0 px-5 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-center gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-[#DC2626] shrink-0" />
-              <h3 className="text-sm font-semibold text-[#0F172A] font-display">
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-[#DC2626] dark:text-rose-400 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Move <span className="font-mono tabular-nums">{selectedIds.size}</span>{' '}
                 {selectedIds.size === 1 ? 'Deal' : 'Deals'} to Trash?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-[#64748B]">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300">
               Selected deals will be moved to the 30-day Recycle Bin in Settings, where they can be
               restored at any time before auto-purge.
             </div>
-            <div className="shrink-0 px-5 py-3 bg-[#F4F7FA] border-t border-[rgba(15,23,42,0.08)] flex items-center justify-end gap-2">
+            <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmBulkTrashOpen(false)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
               >
                 Cancel
               </button>

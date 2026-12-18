@@ -295,19 +295,19 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="e.g. 20-Min Discovery Call"
-                  className="studio-input w-full h-9 px-3 text-sm bg-white"
+                  className="studio-input w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500"
                 />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-[#475569] mb-1">
+                  <label className="block text-xs font-medium text-[#475569] dark:text-slate-300 mb-1">
                     Calendar Provider
                   </label>
                   <select
                     value={provider}
                     onChange={(e) => setProvider(e.target.value as BookingProvider)}
-                    className="studio-input w-full h-9 px-2.5 text-xs bg-white"
+                    className="studio-input w-full h-9 px-2.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                   >
                     <option value="calcom">Cal.com</option>
                     <option value="google_calendar">Google Calendar Schedule</option>
@@ -316,7 +316,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Host / Rep Name
                   </label>
                   <input
@@ -324,13 +324,13 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     value={ownerName}
                     onChange={(e) => setOwnerName(e.target.value)}
                     placeholder="e.g. Alex Mercer"
-                    className="w-full h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg"
+                    className="w-full h-9 px-3 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Live Scheduling URL (HTTPS)
                 </label>
                 <input
@@ -343,30 +343,30 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     }
                   }}
                   placeholder="https://cal.com/your-team/discovery or https://calendar.app.google/..."
-                  className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                  className="w-full h-9 px-3 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg"
                 />
                 {createError && (
-                  <p className="mt-1 text-[11px] font-medium text-red-600">{createError}</p>
+                  <p className="mt-1 text-[11px] font-medium text-red-600 dark:text-red-400">{createError}</p>
                 )}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Slug</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Slug</label>
                   <input
                     type="text"
                     value={slug}
                     onChange={(e) => setSlug(e.target.value)}
                     placeholder="discovery-call"
-                    className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                    className="w-full h-9 px-3 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Duration</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Duration</label>
                   <select
                     value={durationMinutes}
                     onChange={(e) => setDurationMinutes(e.target.value)}
-                    className="w-full h-9 px-2.5 text-sm bg-white border border-slate-200 rounded-lg"
+                    className="w-full h-9 px-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg"
                   >
                     <option value="15">15 min</option>
                     <option value="30">30 min</option>
@@ -378,40 +378,40 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
 
               <div className="grid grid-cols-3 gap-2">
                 <div className="col-span-1">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">From</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">From</label>
                   <input
                     type="number"
                     min={0}
                     max={22}
                     value={startHour}
                     onChange={(e) => setStartHour(e.target.value)}
-                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                    className="w-full h-8 px-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md"
                   />
                 </div>
                 <div className="col-span-1">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">To</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">To</label>
                   <input
                     type="number"
                     min={1}
                     max={24}
                     value={endHour}
                     onChange={(e) => setEndHour(e.target.value)}
-                    className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-200 rounded-md"
+                    className="w-full h-8 px-2 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md"
                   />
                 </div>
                 <div className="col-span-1">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Location</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Location</label>
                   <input
                     type="text"
                     value={locationOrUrl}
                     onChange={(e) => setLocationOrUrl(e.target.value)}
-                    className="w-full h-8 px-2 text-xs bg-white border border-slate-200 rounded-md"
+                    className="w-full h-8 px-2 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md"
                   />
                 </div>
               </div>
 
               <div>
-                <span className="block text-xs font-medium text-slate-700 mb-1">Available Days</span>
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Available Days</span>
                 <div className="flex flex-wrap gap-1.5">
                   {WEEKDAYS.map((day) => {
                     const active = availableDays.includes(day);
@@ -422,8 +422,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         onClick={() => toggleDay(day)}
                         className={`studio-press px-2 py-1 text-xs rounded-md border cursor-pointer ${
                           active
-                            ? 'bg-[#0B1120] text-white border-[#0B1120]'
-                            : 'bg-white text-[#475569] border-[rgba(15,23,42,0.1)] hover:border-[rgba(15,23,42,0.2)]'
+                            ? 'bg-[#0B1120] dark:bg-blue-600 text-white border-[#0B1120] dark:border-blue-600'
+                            : 'bg-white dark:bg-slate-800 text-[#475569] dark:text-slate-300 border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:border-[rgba(15,23,42,0.2)] dark:hover:border-slate-600'
                         }`}
                       >
                         {day}

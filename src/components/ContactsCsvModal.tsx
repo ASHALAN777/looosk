@@ -273,20 +273,20 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
       <div
-        className="fixed inset-0 bg-[#0B1120]/45 backdrop-blur-xs"
+        className="fixed inset-0 bg-black/60 backdrop-blur-sm"
         onClick={handleClose}
         aria-hidden="true"
       />
       <form
         onSubmit={handleImportSubmit}
-        className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-4xl bg-white border border-[rgba(15,23,42,0.08)] rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="studio-modal studio-animate-in relative z-10 w-full max-w-4xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h3 className="text-base font-semibold text-[#0F172A] font-display truncate">
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
               Contact CSV Schema Validator &amp; Importer
             </h3>
-            <p className="text-xs text-[#64748B] mt-0.5">
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Validates headers and custom field values against DEFAULT_CUSTOM_FIELDS ({schemaCustomFields.length} custom schema{' '}
               {schemaCustomFields.length === 1 ? 'field' : 'fields'}) before syncing.
             </p>
@@ -295,13 +295,13 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
             type="button"
             onClick={handleClose}
             aria-label="Close contact CSV importer"
-            className="studio-press p-1.5 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F4F7FA] rounded-lg shrink-0 cursor-pointer"
+            className="studio-press p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg shrink-0 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5 bg-[#F8FAFC]">
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5 bg-slate-50 dark:bg-slate-950/60">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="studio-press h-8 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 cursor-pointer">
               <Upload className="w-3.5 h-3.5" />

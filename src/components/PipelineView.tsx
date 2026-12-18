@@ -264,14 +264,14 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 }}
                 className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   active
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    ? 'bg-slate-900 dark:bg-blue-600 text-white border-slate-900 dark:border-blue-500'
+                    : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700'
                 }`}
               >
                 <span>{pipe.name}</span>
                 <span
                   className={`font-mono tabular-nums ${
-                    active ? 'text-slate-300' : 'text-slate-400'
+                    active ? 'text-slate-300 dark:text-blue-100' : 'text-slate-400 dark:text-slate-400'
                   }`}
                 >
                   {count}
@@ -284,7 +284,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             <button
               type="button"
               onClick={() => setAddingPipeline(true)}
-              className="px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-white border border-slate-200 hover:bg-blue-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>New Pipeline</span>
@@ -301,7 +301,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
               placeholder="Pipeline name (e.g. Renewals)..."
               value={newPipelineName}
               onChange={(e) => setNewPipelineName(e.target.value)}
-              className="h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-lg w-full sm:w-48 focus:outline-none focus:border-blue-600"
+              className="h-8 px-2.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-lg w-full sm:w-48 focus:outline-none focus:border-blue-600"
             />
             <button
               type="submit"
@@ -312,7 +312,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             <button
               type="button"
               onClick={() => setAddingPipeline(false)}
-              className="h-8 px-2 text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+              className="h-8 px-2 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
             >
               Cancel
             </button>
@@ -429,20 +429,20 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
       {/* Inline Drag-and-Drop Stage Architect */}
       {editingStages && interfaceMode === 'complete' && (
-        <div className="bg-white border border-slate-300 rounded-xl p-5 space-y-4">
+        <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Customize Pipeline Stages (Drag &amp; Drop to Reorder)
               </h3>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Rename stages, set default forecast probabilities, or add custom steps to match your sales process.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setEditingStages(false)}
-              className="p-1 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer"
+              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white rounded-md cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -458,7 +458,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                   onDragStart={() => setDraggedStageIdx(idx)}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={() => handleStageReorder(idx)}
-                  className="flex flex-wrap items-center gap-2.5 p-2.5 bg-slate-50 border border-slate-200 rounded-lg"
+                  className="flex flex-wrap items-center gap-2.5 p-2.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg"
                 >
                   <GripVertical className="w-4 h-4 text-slate-400 cursor-grab shrink-0" />
                   <input
@@ -471,10 +471,10 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                         prev.map((item, i) => (i === idx ? { ...item, stage: val } : item))
                       );
                     }}
-                    className="flex-1 min-w-[160px] h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md"
+                    className="flex-1 min-w-[160px] h-8 px-2.5 text-xs font-medium bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md"
                   />
                   <div className="flex items-center gap-1.5">
-                    <span className="text-xs text-slate-500">Prob %</span>
+                    <span className="text-xs text-slate-500 dark:text-slate-400">Prob %</span>
                     <input
                       type="number"
                       min={0}
@@ -488,7 +488,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                           )
                         );
                       }}
-                      className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                      className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md"
                     />
                   </div>
                   <select
@@ -499,7 +499,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                         prev.map((item, i) => (i === idx ? { ...item, kind } : item))
                       );
                     }}
-                    className="h-8 px-2 text-xs bg-white border border-slate-200 rounded-md"
+                    className="h-8 px-2 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md"
                   >
                     <option value="open">Open Stage</option>
                     <option value="won">Closed Won</option>
@@ -510,7 +510,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                     disabled={inUse || draftStages.length <= 2}
                     onClick={() => setDraftStages((prev) => prev.filter((_, i) => i !== idx))}
                     title={inUse ? 'Cannot delete stage with active deals' : 'Remove stage'}
-                    className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
+                    className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-rose-400 disabled:opacity-30 cursor-pointer"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -519,7 +519,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             })}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <input
                 type="text"
@@ -527,7 +527,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 onChange={(e) => setNewStageName(e.target.value)}
                 placeholder="New stage name..."
                 maxLength={80}
-                className="h-8 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-md w-full sm:w-44 focus:outline-none focus:bg-white focus:border-blue-600"
+                className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md w-full sm:w-44 focus:outline-none focus:bg-white dark:focus:bg-slate-900 focus:border-blue-600"
               />
               <input
                 type="number"
@@ -535,12 +535,12 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 max={100}
                 value={newStageProb}
                 onChange={(e) => setNewStageProb(e.target.value)}
-                className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-md"
+                className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md"
               />
               <button
                 type="button"
                 onClick={handleAddDraftStage}
-                className="h-8 px-3 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add Stage</span>
@@ -551,7 +551,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
               <button
                 type="button"
                 onClick={() => setEditingStages(false)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-md cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
               >
                 Cancel
               </button>
@@ -757,7 +757,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                                 [stageMeta.id]: (prev[stageMeta.id] || 40) + 40,
                               }))
                             }
-                            className="w-full py-2 text-xs font-medium text-blue-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                            className="w-full py-2 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
                           >
                             Show {Math.min(40, stageDeals.length - (laneLimits[stageMeta.id] || 40))} more deals
                           </button>
@@ -773,7 +773,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
       ) : (
         <Suspense
           fallback={
-            <div className="bg-white border border-slate-200 rounded-xl h-72 p-4" />
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl h-72 p-4" />
           }
         >
           <DealsTableView
@@ -794,23 +794,23 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
       {pendingLostDeal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setPendingLostDeal(null)}
             aria-hidden="true"
           />
           <form
             onSubmit={confirmLostMove}
-            className="relative z-10 w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            className="relative z-10 w-full max-w-md bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
           >
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white">
-              <h3 className="text-base font-semibold text-slate-900 font-display">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Mark Deal {pendingLostDeal.targetStage}
               </h3>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
-              <p className="text-xs text-slate-600">
+              <p className="text-xs text-slate-600 dark:text-slate-300">
                 Recording a loss reason for{' '}
-                <span className="font-medium text-slate-900">{pendingLostDeal.title}</span> improves
+                <span className="font-medium text-slate-900 dark:text-slate-100">{pendingLostDeal.title}</span> improves
                 win/loss reporting and locks the outcome.
               </p>
               <input
@@ -820,14 +820,14 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                 value={lostReason}
                 onChange={(e) => setLostReason(e.target.value)}
                 placeholder="e.g. Budget deferred to Q1, selected incumbent..."
-                className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                className="w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
               />
             </div>
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => setPendingLostDeal(null)}
-                className="h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+                className="h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
               >
                 Cancel
               </button>

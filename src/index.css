@@ -1,7 +1,67 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+:root {
+  --bg-canvas: #F8FAFC;
+  --surface-lowest: #FFFFFF;
+  --surface-low: #F1F5F9;
+  --surface-container: #E2E8F0;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --border-hairline: #E2E8F0;
+  --outline: #64748B;
+  --primary: #2563EB;
+  --on-primary: #FFFFFF;
+  --primary-container: #EFF6FF;
+  --on-primary-container: #1D4ED8;
+  --color-emerald: #059669;
+  --color-emerald-soft: #ECFDF5;
+  --color-emerald-dark-soft: #064E3B;
+  --color-amber: #D97706;
+  --color-amber-soft: #FFFBEB;
+  --color-amber-text: #B45309;
+  --color-amber-dark-soft: #451A03;
+  --color-amber-dark-text: #FCD34D;
+  --color-rose: #E11D48;
+  --color-rose-soft: #FFF1F2;
+  --color-rose-dark-soft: #4C0519;
+}
+
+.dark, [data-theme="dark"] {
+  --bg-canvas: #090D16;
+  --surface-lowest: #0F1623;
+  --surface-low: #161F30;
+  --surface-container: #1E293B;
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+  --border-hairline: #1E293B;
+  --outline: #64748B;
+  --primary: #3B82F6;
+  --on-primary: #090D16;
+  --primary-container: #172554;
+  --on-primary-container: #93C5FD;
+  --color-emerald: #10B981;
+  --color-emerald-soft: #064E3B;
+  --color-emerald-dark-soft: #064E3B;
+  --color-amber: #FCD34D;
+  --color-amber-soft: #451A03;
+  --color-amber-text: #FCD34D;
+  --color-amber-dark-soft: #451A03;
+  --color-amber-dark-text: #FCD34D;
+  --color-rose: #FB7185;
+  --color-rose-soft: #4C0519;
+  --color-rose-dark-soft: #4C0519;
+}
+
 @theme {
+  --color-bg-canvas: var(--bg-canvas);
+  --color-surface-lowest: var(--surface-lowest);
+  --color-surface-low: var(--surface-low);
+  --color-surface-container: var(--surface-container);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-border-hairline: var(--border-hairline);
+
   --color-emerald: #059669;
   --color-emerald-soft: #ECFDF5;
   --color-emerald-dark-soft: #064E3B;
@@ -80,14 +140,19 @@
 @layer base {
   html {
     font-family: var(--font-body);
-    color: #F8FAFC;
-    background-color: #090D16;
+    color: var(--text-primary);
+    background-color: var(--bg-canvas);
     overflow-x: clip;
   }
 
   html.light {
     color: #0F172A;
     background-color: #F8FAFC;
+  }
+
+  html.dark, [data-theme="dark"] {
+    color: #F8FAFC;
+    background-color: #090D16;
   }
 
   h1, h2, h3, h4, .font-display, .font-headline, .font-title {
@@ -111,6 +176,127 @@
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* Precision Studio Flat Surface Elevation (#090D16 -> #0F1623 -> #161F30) + 1px Hairlines */
+.studio-card {
+  background-color: #FFFFFF;
+  color: #0F172A;
+  border: 1px solid #E2E8F0;
+  border-radius: 0.75rem;
+}
+
+html.dark .studio-card,
+[data-theme="dark"] .studio-card {
+  background-color: #0F1623;
+  color: #F8FAFC;
+  border: 1px solid #1E293B;
+}
+
+.studio-card-subtle {
+  background-color: #F8FAFC;
+  color: #0F172A;
+  border: 1px solid #E2E8F0;
+  border-radius: 0.75rem;
+}
+
+html.dark .studio-card-subtle,
+[data-theme="dark"] .studio-card-subtle {
+  background-color: #161F30;
+  color: #F8FAFC;
+  border: 1px solid #1E293B;
+}
+
+.studio-modal {
+  background-color: #FFFFFF;
+  color: #0F172A;
+  border: 1px solid #E2E8F0;
+  border-radius: 0.75rem;
+}
+
+html.dark .studio-modal,
+[data-theme="dark"] .studio-modal {
+  background-color: #0F1623;
+  color: #F8FAFC;
+  border: 1px solid #1E293B;
+}
+
+.studio-input {
+  background-color: #FFFFFF;
+  color: #0F172A;
+  border: 1px solid #CBD5E1;
+  border-radius: 0.5rem;
+  transition: border-color 140ms ease;
+}
+
+.studio-input::placeholder {
+  color: #94A3B8;
+}
+
+.studio-input:focus {
+  outline: none;
+  border-color: #2563EB;
+}
+
+html.dark .studio-input,
+[data-theme="dark"] .studio-input {
+  background-color: #161F30;
+  color: #F8FAFC;
+  border: 1px solid #1E293B;
+}
+
+html.dark .studio-input::placeholder,
+[data-theme="dark"] .studio-input::placeholder {
+  color: #94A3B8;
+}
+
+html.dark .studio-input:focus,
+[data-theme="dark"] .studio-input:focus {
+  border-color: #3B82F6;
+}
+
+html.dark select,
+html.dark option,
+[data-theme="dark"] select,
+[data-theme="dark"] option {
+  background-color: #161F30;
+  color: #F8FAFC;
+}
+
+.studio-segmented {
+  background-color: #F1F5F9;
+  border: 1px solid #E2E8F0;
+  border-radius: 0.5rem;
+  padding: 0.25rem;
+}
+
+html.dark .studio-segmented,
+[data-theme="dark"] .studio-segmented {
+  background-color: #161F30;
+  border: 1px solid #1E293B;
+}
+
+.studio-press {
+  transition: transform 100ms ease, background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.studio-press:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+@keyframes studioModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.studio-animate-in {
+  animation: studioModalIn 150ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* Subtle custom scrollbars for dense data tables and Kanban lanes */

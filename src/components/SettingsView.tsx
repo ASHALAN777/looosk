@@ -29,8 +29,6 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  UserPlus,
-  Users,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import {
@@ -114,9 +112,7 @@ import {
   StorageProviderId,
   StorageQuotaStatus,
   SyncStatus,
-  TEAM_ROLES,
   TeamMember,
-  TeamRole,
   Workspace,
   WorkspaceBackupSnapshot,
   WorkspaceMember,
@@ -132,7 +128,7 @@ import {
 import { formatCurrency, generateRecordId } from '../utils/formatters';
 import { TRASH_RETENTION_DAYS, getDaysRemainingInTrash } from '../utils/trash';
 
-export type SettingsTabId = 'general' | 'byos' | 'byok' | 'team' | 'security' | 'trash';
+export type SettingsTabId = 'general' | 'byos' | 'byok' | 'security' | 'trash';
 
 type TrashEntityKind = 'contact' | 'company' | 'deal' | 'activity' | 'quote';
 
@@ -200,7 +196,6 @@ const SETTINGS_TABS: Array<{
   { id: 'general', label: 'General & Workspace', icon: Building2 },
   { id: 'byos', label: 'BYOS Storage', icon: Cloud },
   { id: 'byok', label: 'BYOK AI & Integrations', icon: KeyRound },
-  { id: 'team', label: 'Team & Roles', icon: Users },
   { id: 'security', label: 'Security & Audit Log', icon: ShieldCheck },
   { id: 'trash', label: 'Recycle Bin', icon: Trash2 },
 ];
@@ -215,9 +210,9 @@ const AUDIT_PAGE_SIZE = 20;
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   workspace,
-  teamMembers,
+  teamMembers: _teamMembers,
   workspaceMembers = [],
-  inviteCodes = [],
+  inviteCodes: _inviteCodes = [],
   deals,
   trashedRecords = {
     companies: [],
@@ -246,7 +241,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onReplayWalkthrough,
   onDeleteWorkspace,
   billingSummary,
-  activeStaffCount = 0,
+  activeStaffCount: _activeStaffCount = 0,
   isPlanActive,
   activeTab,
   onTabChange,
@@ -274,11 +269,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [applyingBlueprintId, setApplyingBlueprintId] = useState<string | null>(null);
   const [blueprintNotice, setBlueprintNotice] = useState<string | null>(null);
-
-  const [memberName, setMemberName] = useState('');
-  const [memberEmail, setMemberEmail] = useState('');
-  const [memberRole, setMemberRole] = useState<TeamRole>('Sales Rep');
-  const [memberQuota, setMemberQuota] = useState('15000');
 
   // Pipeline Stages Drag-and-Drop Architect
   const pipelines: PipelineDefinition[] = workspace?.pipelines || DEFAULT_PIPELINES;
@@ -384,14 +374,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [smtpAppPassword, setSmtpAppPassword] = useState(existingSmtp?.appPassword || '');
 
-  // Danger Zone & Team Invites / Staff Visibility
+  // Danger Zone & Staff Visibility
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deletingWorkspace, setDeletingWorkspace] = useState(false);
-  const [inviteEmailDraft, setInviteEmailDraft] = useState('');
-  const [invitingMember, setInvitingMember] = useState(false);
-  const [inviteNotice, setInviteNotice] = useState<string | null>(null);
-  const [inviteError, setInviteError] = useState<string | null>(null);
-  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [visibilityNotice, setVisibilityNotice] = useState<string | null>(null);
+  const [visibilityError, setVisibilityError] = useState<string | null>(null);
   const [savingVisibility, setSavingVisibility] = useState(false);
 
   // Company Admin Ownership Transfer state
@@ -757,75 +744,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleAddMember = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isDemoMode) {
-      onRequireAuth?.('Team Staff Invites');
-      return;
-    }
-    if (workspaceLocked || !memberName.trim() || !memberEmail.trim()) return;
-    await actions.createTeamMember({
-      name: memberName.trim(),
-      email: memberEmail.trim(),
-      role: memberRole,
-      monthlyQuota: roundCurrencyAmount(Math.max(0, Number(memberQuota) || 0), currency),
-      active: true,
-    });
-    setMemberName('');
-    setMemberEmail('');
-  };
-
-  const handleCreateInvite = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isDemoMode) {
-      onRequireAuth?.('Team Staff Invites');
-      return;
-    }
-    if (workspaceLocked || !allowTeamManagement || !inviteEmailDraft.trim()) return;
-    setInvitingMember(true);
-    setInviteError(null);
-    setInviteNotice(null);
-    try {
-      const created = await actions.createStaffInvite(inviteEmailDraft.trim());
-      setInviteEmailDraft('');
-      setInviteNotice(`Generated invite code ${created.code} for ${created.email}.`);
-      scheduleNoticeClear(() => setInviteNotice(null), 4000);
-    } catch (err) {
-      setInviteError(err instanceof Error ? err.message : 'Unable to generate invite code.');
-    } finally {
-      setInvitingMember(false);
-    }
-  };
-
-  const handleCopyInviteLink = async (inv: StaffInvite) => {
-    const link = `${window.location.origin}/signup?invite=${encodeURIComponent(inv.code)}`;
-    try {
-      await navigator.clipboard.writeText(link);
-      setCopiedInviteId(inv.id);
-      scheduleNoticeClear(() => setCopiedInviteId(null), 2000);
-    } catch {
-      setInviteNotice(`Invite link: ${link}`);
-    }
-  };
-
   const handleToggleStaffVisibility = async (mode: 'all' | 'assigned') => {
     if (isDemoMode) {
-      onRequireAuth?.('Team Staff Invites');
+      onRequireAuth?.('Staff Visibility Controls');
       return;
     }
     if (!allowTeamManagement || savingVisibility) return;
     setSavingVisibility(true);
-    setInviteError(null);
+    setVisibilityError(null);
     try {
       await actions.updateWorkspace({ staffVisibilityMode: mode });
-      setInviteNotice(
+      setVisibilityNotice(
         mode === 'assigned'
           ? 'Staff visibility locked to Assigned Deals & Activities Only.'
           : 'Staff visibility set to All Company Deals & Activities.'
       );
-      scheduleNoticeClear(() => setInviteNotice(null), 3500);
+      scheduleNoticeClear(() => setVisibilityNotice(null), 3500);
     } catch (err) {
-      setInviteError(err instanceof Error ? err.message : 'Unable to update staff visibility mode.');
+      setVisibilityError(
+        err instanceof Error ? err.message : 'Unable to update staff visibility mode.'
+      );
     } finally {
       setSavingVisibility(false);
     }
@@ -1152,16 +1090,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const pendingInvitesCount = useMemo(
-    () =>
-      inviteCodes.filter(
-        (inv) =>
-          inv.status === 'pending' &&
-          (!inv.expiresAt || new Date(inv.expiresAt).getTime() > Date.now())
-      ).length,
-    [inviteCodes]
-  );
-
   return (
     <div className="w-full max-w-5xl space-y-6">
       {/* Horizontal Scrollable Tab Bar */}
@@ -1169,7 +1097,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         role="tablist"
         aria-label="Settings sections"
         data-testid="settings-tab-bar"
-        className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-slate-200 bg-white px-2 sm:px-4 rounded-t-xl border-x border-t"
+        className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2 sm:px-4 rounded-t-xl border-x border-t"
       >
         {visibleTabs.map((tab) => {
           const Icon = tab.icon;
@@ -1186,8 +1114,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onClick={() => selectTab(tab.id)}
               className={`min-h-[44px] px-3.5 py-2.5 text-xs font-medium inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 active
-                  ? 'border-blue-600 text-blue-700'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400'
+                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -3246,448 +3174,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {/* TAB 4: TEAM & ROLES */}
-      {!workspaceLocked && currentTab === 'team' && (
-        <div className="space-y-6" role="tabpanel" aria-label="Team & Roles">
-          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display">
-                  Team &amp; Roles — Invitations, Visibility &amp; Quotas
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Company Admins manage staff seats, visibility modes, and role assignments. Manage passes and extra seats in Pricing &amp; Billing.
-                </p>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                {!allowTeamManagement && (
-                  <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-md">
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>Company Admin Only</span>
-                  </span>
-                )}
-                {goBilling && (
-                  <button
-                    type="button"
-                    data-testid="settings-team-open-billing-btn"
-                    onClick={() => goBilling()}
-                    className="h-9 px-3.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Open Pricing &amp; Billing
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {billingSummary && (
-              <div
-                data-testid="settings-team-seat-summary"
-                className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-              >
-                <span className="font-mono tabular-nums font-semibold text-slate-900">
-                  You (Owner) + {activeStaffCount} / {billingSummary.totalAllowedStaff} Staff
-                  Invites Used
-                </span>
-                <span className="font-mono tabular-nums text-slate-600">
-                  {pendingInvitesCount} pending · Pass: {billingSummary.planName}
-                  {billingSummary.inGracePeriod
-                    ? ` (Grace: ${billingSummary.graceDaysRemaining ?? 1}d left)`
-                    : ''}
-                </span>
-              </div>
-            )}
-
-            {billingSummary && billingSummary.excessSeatsCount > 0 && (
-              <div
-                data-testid="settings-excess-seats-banner"
-                className="p-4 bg-amber-50 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950"
-              >
-                <div className="space-y-0.5">
-                  <p className="font-semibold font-mono tabular-nums">
-                    Excess Staff Alert: {activeStaffCount} active members on a{' '}
-                    {billingSummary.totalAllowedStaff}-seat pass ({billingSummary.excessSeatsCount}{' '}
-                    over limit)
-                  </p>
-                  <p className="text-amber-900">
-                    All existing team members, roles, and historical CRM records remain intact. New invitations are paused until you purchase Extra Seats or remove {billingSummary.excessSeatsCount}{' '}
-                    {billingSummary.excessSeatsCount === 1 ? 'member' : 'members'}.
-                  </p>
-                </div>
-                {goBilling && (
-                  <button
-                    type="button"
-                    onClick={() => goBilling()}
-                    className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Add Extra Seats
-                  </button>
-                )}
-              </div>
-            )}
-
-            {allowTeamManagement ? (
-              <div className="space-y-4">
-                {/* Staff Visibility Mode Toggle */}
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-semibold text-slate-900">Staff Visibility Mode</p>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Control whether Company Staff view all company deals or only assigned deals.
-                    </p>
-                  </div>
-                  <div className="inline-flex border border-slate-200 rounded-lg bg-white overflow-hidden shrink-0">
-                    <button
-                      type="button"
-                      disabled={savingVisibility}
-                      data-testid="visibility-mode-all"
-                      onClick={() => void handleToggleStaffVisibility('all')}
-                      className={`h-9 px-3 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                        (workspace?.staffVisibilityMode || 'all') === 'all'
-                          ? 'bg-slate-900 text-white'
-                          : 'text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      All Company Deals
-                    </button>
-                    <button
-                      type="button"
-                      disabled={savingVisibility}
-                      data-testid="visibility-mode-assigned"
-                      onClick={() => void handleToggleStaffVisibility('assigned')}
-                      className={`h-9 px-3 text-xs font-medium border-l border-slate-200 whitespace-nowrap cursor-pointer ${
-                        workspace?.staffVisibilityMode === 'assigned'
-                          ? 'bg-slate-900 text-white'
-                          : 'text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      Assigned Deals Only
-                    </button>
-                  </div>
-                </div>
-
-                {inviteError && (
-                  <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex flex-wrap items-center justify-between gap-2">
-                    <span>{inviteError}</span>
-                    {goBilling && (
-                      <button
-                        type="button"
-                        onClick={() => goBilling()}
-                        className="font-semibold underline shrink-0 cursor-pointer"
-                      >
-                        Add Seats in Billing
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {inviteNotice && (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
-                    {inviteNotice}
-                  </div>
-                )}
-
-                {/* Team Invite Links & Codes */}
-                {(() => {
-                  const hasExcessSeats = Boolean(
-                    billingSummary && billingSummary.excessSeatsCount > 0
-                  );
-                  const inviteInputDisabled = workspaceLocked || hasExcessSeats;
-                  return (
-                <div className="border border-slate-200 rounded-lg p-4 space-y-3">
-                  <div>
-                    <p className="text-xs font-semibold text-slate-900">
-                      Team Invite Links &amp; Codes
-                    </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      {workspaceLocked
-                        ? 'Activate a pass to generate new invites. You can still revoke pending invites below.'
-                        : hasExcessSeats
-                          ? 'New invites are paused while active staff exceed your current pass seat limit. Existing staff keep full access.'
-                          : 'Generate single-use 10-character invite codes for Company Staff members.'}
-                    </p>
-                  </div>
-                  <form onSubmit={handleCreateInvite} className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="email"
-                      required
-                      disabled={inviteInputDisabled}
-                      placeholder="staff.member@company.com"
-                      value={inviteEmailDraft}
-                      onChange={(e) => setInviteEmailDraft(e.target.value)}
-                      className="flex-1 h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg disabled:opacity-60"
-                    />
-                    <button
-                      type="submit"
-                      disabled={inviteInputDisabled || invitingMember}
-                      data-testid="settings-generate-invite-btn"
-                      className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      <span>{invitingMember ? 'Generating...' : 'Generate Invite'}</span>
-                    </button>
-                  </form>
-
-                  {inviteCodes.length > 0 && (
-                    <div className="divide-y divide-slate-100 border-t border-slate-100 pt-2">
-                      {inviteCodes.map((inv) => (
-                        <div
-                          key={inv.id}
-                          className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <span className="font-medium text-slate-900">{inv.email}</span>
-                            <span className="mx-2 text-slate-300">·</span>
-                            <span className="font-mono font-semibold text-slate-800">
-                              {inv.code}
-                            </span>
-                            <span className="mx-2 text-slate-300">·</span>
-                            <span
-                              className={
-                                inv.status === 'pending'
-                                  ? 'text-blue-700 font-medium'
-                                  : inv.status === 'accepted'
-                                    ? 'text-emerald-700 font-medium'
-                                    : 'text-slate-400 font-medium'
-                              }
-                            >
-                              {inv.status}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            {inv.status === 'pending' && (
-                              <>
-                                {!workspaceLocked && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleCopyInviteLink(inv)}
-                                    className="h-8 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                                  >
-                                    <Copy className="w-3 h-3" />
-                                    <span>{copiedInviteId === inv.id ? 'Copied' : 'Copy Link'}</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  data-testid={`revoke-invite-${inv.id}`}
-                                  onClick={() => void actions.revokeStaffInvite(inv.id)}
-                                  className="h-8 px-2.5 bg-red-50 hover:bg-red-100 text-red-700 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                                >
-                                  Revoke
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                  );
-                })()}
-
-                {/* Add Rep Directory Entry */}
-                <form
-                  onSubmit={handleAddMember}
-                  className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 bg-slate-50 border border-slate-200 rounded-lg p-3"
-                >
-                  <input
-                    type="text"
-                    required
-                    disabled={workspaceLocked}
-                    placeholder="Full Name"
-                    value={memberName}
-                    onChange={(e) => setMemberName(e.target.value)}
-                    className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg disabled:opacity-60"
-                  />
-                  <input
-                    type="email"
-                    required
-                    disabled={workspaceLocked}
-                    placeholder="Email"
-                    value={memberEmail}
-                    onChange={(e) => setMemberEmail(e.target.value)}
-                    className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg disabled:opacity-60"
-                  />
-                  <select
-                    value={memberRole}
-                    disabled={workspaceLocked}
-                    onChange={(e) => setMemberRole(e.target.value as TeamRole)}
-                    className="h-9 px-2.5 text-sm bg-white border border-slate-200 rounded-lg disabled:opacity-60"
-                  >
-                    {TEAM_ROLES.map((r) => (
-                      <option key={r} value={r}>
-                        {r}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    min={0}
-                    step={getCurrencyStep(currency)}
-                    disabled={workspaceLocked}
-                    placeholder={`Quota (${getCurrencyPlaceholder(currency)})`}
-                    value={memberQuota}
-                    onChange={(e) => setMemberQuota(e.target.value)}
-                    className="h-9 px-3 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg disabled:opacity-60"
-                  />
-                  <button
-                    type="submit"
-                    disabled={workspaceLocked}
-                    data-testid="settings-add-member-btn"
-                    className="h-9 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-medium rounded-lg inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Rep</span>
-                  </button>
-                </form>
-              </div>
-            ) : (
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
-                Team invitations, staff visibility controls, role changes, and member removals are restricted to Company Admins.
-              </div>
-            )}
-
-            {/* Team Members List (Removals stay unlocked for downgrade compliance) */}
-            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl px-4">
-              {teamMembers.length === 0 ? (
-                <p className="py-6 text-center text-xs text-slate-500">
-                  No additional team members added yet.
-                </p>
-              ) : (
-                teamMembers.map((m) => (
-                  <div key={m.id} className="py-3 flex items-center justify-between gap-4">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900 truncate">{m.name}</p>
-                      <p className="text-xs text-slate-500 truncate">
-                        {m.email} · {m.role}
-                        {m.revokedAt ? ' · Revoked' : !m.active ? ' · Paused' : ''}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-4 shrink-0">
-                      <span className="text-sm font-mono tabular-nums font-medium text-slate-800">
-                        {formatCurrency(m.monthlyQuota, currency)}/mo
-                      </span>
-                      {allowTeamManagement ? (
-                        <>
-                          <button
-                            type="button"
-                            disabled={workspaceLocked}
-                            onClick={() => actions.updateTeamMember(m.id, { active: !m.active })}
-                            className={`text-xs font-medium cursor-pointer disabled:opacity-50 ${
-                              m.active ? 'text-emerald-700' : 'text-slate-400'
-                            }`}
-                          >
-                            {m.active ? 'Active' : 'Paused'}
-                          </button>
-                          {m.role !== 'Owner' && (
-                            <button
-                              type="button"
-                              data-testid={`remove-team-member-${m.id}`}
-                              onClick={() => actions.deleteTeamMember(m.id)}
-                              aria-label={`Remove ${m.name}`}
-                              className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
-                        </>
-                      ) : (
-                        <span
-                          className={`text-xs font-medium ${
-                            m.active ? 'text-emerald-700' : 'text-slate-400'
-                          }`}
-                        >
-                          {m.active ? 'Active' : 'Paused'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {!isDemoMode && allowTeamManagement && !workspaceLocked && (
-              <div
-                data-testid="settings-transfer-ownership-card"
-                className="border border-amber-200 bg-amber-50/40 rounded-xl p-4 sm:p-5 space-y-3"
-              >
-                <div>
-                  <h3 className="text-sm font-semibold text-slate-900 font-display">
-                    Transfer Workspace Ownership
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Promote an active verified Company Staff member to become the primary Company Admin. Your account will switch to Company Staff immediately.
-                  </p>
-                </div>
-
-                {transferError && (
-                  <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
-                    {transferError}
-                  </div>
-                )}
-
-                {transferNotice && (
-                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
-                    {transferNotice}
-                  </div>
-                )}
-
-                {(() => {
-                  const currentOwner = workspace?.ownerUid || workspace?.ownerId || accessContext.uid;
-                  const eligibleStaff = workspaceMembers.filter(
-                    (m) =>
-                      m.role === 'company_staff' &&
-                      m.status === 'active' &&
-                      m.uid &&
-                      m.uid !== currentOwner &&
-                      m.uid !== accessContext.uid
-                  );
-                  if (eligibleStaff.length === 0) {
-                    return (
-                      <p className="text-xs text-slate-500">
-                        No active verified Company Staff members are available for ownership transfer yet. Invite a staff member first.
-                      </p>
-                    );
-                  }
-                  return (
-                    <div className="divide-y divide-amber-200/60 border border-amber-200/80 bg-white rounded-lg px-3.5">
-                      {eligibleStaff.map((member) => (
-                        <div
-                          key={member.uid}
-                          className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-slate-900 truncate">
-                              {member.displayName}
-                            </p>
-                            <p className="text-xs text-slate-500 truncate">
-                              {member.email} · Active Company Staff
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            data-testid={`transfer-ownership-btn-${member.uid}`}
-                            onClick={() => {
-                              setTransferError(null);
-                              setTransferConfirmText('');
-                              setTransferCandidate(member);
-                            }}
-                            className="h-8 px-3 text-xs font-semibold text-amber-950 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                          >
-                            Transfer Ownership
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  );
-                })()}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 5: SECURITY & AUDIT LOG (or SECURITY & ACCOUNT DELETION when locked) */}
+      {/* TAB 4: SECURITY & AUDIT LOG (or SECURITY & ACCOUNT DELETION when locked) */}
       {currentTab === 'security' && (
         <div
           className="space-y-6"
@@ -3695,13 +3182,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           aria-label={workspaceLocked ? 'Security & Account Deletion' : 'Security & Audit Log'}
         >
           {/* Quick Tour & Isolation Summary */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-              <h2 className="text-base font-semibold text-slate-900 font-display flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-700" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
                 <span>Workspace Security &amp; Tenant Isolation</span>
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 All records and OAuth/SMTP secrets are strictly scoped to your organization ID. Tokens never leave session memory or server secrets.
               </p>
             </div>
@@ -3710,13 +3197,156 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 data-testid="settings-replay-walkthrough"
                 onClick={onReplayWalkthrough}
-                className="h-9 px-3.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                className="h-9 px-3.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <HelpCircle className="w-3.5 h-3.5" />
                 <span>Replay Quick Tour</span>
               </button>
             )}
           </div>
+
+          {/* Relocated: Staff Visibility Controls + Company Admin Ownership Transfer */}
+          {!workspaceLocked && allowTeamManagement && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
+                  Staff Visibility &amp; Company Admin Ownership Transfer
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Configure organization-wide staff visibility boundaries or transfer Company Admin ownership to an active team member. Manage invites and custom roles inside Team Hub.
+                </p>
+              </div>
+
+              <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Staff Visibility Mode
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Control whether Company Staff view all company deals or only assigned/shared deals.
+                  </p>
+                </div>
+                <div className="inline-flex border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 overflow-hidden shrink-0">
+                  <button
+                    type="button"
+                    disabled={savingVisibility}
+                    data-testid="visibility-mode-all"
+                    onClick={() => void handleToggleStaffVisibility('all')}
+                    className={`h-9 px-3 text-xs font-medium whitespace-nowrap cursor-pointer ${
+                      (workspace?.staffVisibilityMode || 'all') === 'all'
+                        ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    All Company Deals
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingVisibility}
+                    data-testid="visibility-mode-assigned"
+                    onClick={() => void handleToggleStaffVisibility('assigned')}
+                    className={`h-9 px-3 text-xs font-medium border-l border-slate-200 dark:border-slate-700 whitespace-nowrap cursor-pointer ${
+                      workspace?.staffVisibilityMode === 'assigned'
+                        ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    Assigned Deals Only
+                  </button>
+                </div>
+              </div>
+
+              {visibilityError && (
+                <div className="p-3 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
+                  {visibilityError}
+                </div>
+              )}
+
+              {visibilityNotice && (
+                <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                  {visibilityNotice}
+                </div>
+              )}
+
+              {!isDemoMode && (
+                <div
+                  data-testid="settings-transfer-ownership-card"
+                  className="border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/25 rounded-xl p-4 sm:p-5 space-y-3"
+                >
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
+                      Transfer Workspace Ownership
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                      Promote an active verified Company Staff member to become the primary Company Admin. Your account will switch to Company Staff immediately.
+                    </p>
+                  </div>
+
+                  {transferError && (
+                    <div className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
+                      {transferError}
+                    </div>
+                  )}
+
+                  {transferNotice && (
+                    <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                      {transferNotice}
+                    </div>
+                  )}
+
+                  {(() => {
+                    const currentOwner = workspace?.ownerUid || workspace?.ownerId || accessContext.uid;
+                    const eligibleStaff = workspaceMembers.filter(
+                      (m) =>
+                        m.role === 'company_staff' &&
+                        m.status === 'active' &&
+                        m.uid &&
+                        m.uid !== currentOwner &&
+                        m.uid !== accessContext.uid
+                    );
+                    if (eligibleStaff.length === 0) {
+                      return (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          No active verified Company Staff members are available for ownership transfer yet. Invite a staff member inside Team Hub first.
+                        </p>
+                      );
+                    }
+                    return (
+                      <div className="divide-y divide-amber-200/60 dark:divide-amber-800/40 border border-amber-200/80 dark:border-amber-800/60 bg-white dark:bg-slate-900 rounded-lg px-3.5">
+                        {eligibleStaff.map((member) => (
+                          <div
+                            key={member.uid}
+                            className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {member.displayName}
+                              </p>
+                              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                {member.email} · Active Company Staff
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid={`transfer-ownership-btn-${member.uid}`}
+                              onClick={() => {
+                                setTransferError(null);
+                                setTransferConfirmText('');
+                                setTransferCandidate(member);
+                              }}
+                              className="h-8 px-3 text-xs font-semibold text-amber-950 dark:text-amber-100 bg-amber-100 dark:bg-amber-900/60 hover:bg-amber-200 dark:hover:bg-amber-800 border border-amber-300 dark:border-amber-700 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              Transfer Ownership
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Privacy Notice, Data Flow & UK Data Rights */}
           <div
@@ -4118,31 +3748,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Permanent Delete Single Trash Item Confirmation Modal */}
       {confirmPermanentDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0"
             onClick={() => setConfirmPermanentDelete(null)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+          <div className="relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Delete Record Permanently?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 space-y-2">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300 space-y-2">
               <p>
                 This will permanently erase{' '}
-                <span className="font-semibold text-slate-900">{confirmPermanentDelete.label}</span>.
+                <span className="font-semibold text-slate-900 dark:text-slate-100">{confirmPermanentDelete.label}</span>.
                 This action cannot be undone.
               </p>
             </div>
-            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmPermanentDelete(null)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 cursor-pointer"
               >
                 Cancel
               </button>
@@ -4170,30 +3800,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Empty Entire Recycle Bin Confirmation Modal */}
       {confirmEmptyTrashOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0"
             onClick={() => setConfirmEmptyTrashOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+          <div className="relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Empty Recycle Bin?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 space-y-2">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300 space-y-2">
               <p>
                 All trashed Contacts, Companies, Deals, Tasks, and Quotes will be permanently purged.
                 This cannot be undone.
               </p>
             </div>
-            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmEmptyTrashOpen(false)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 cursor-pointer"
               >
                 Cancel
               </button>
@@ -4220,40 +3850,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Company Admin Ownership Transfer Confirmation Modal */}
       {transferCandidate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0"
             onClick={() => {
               if (!transferringOwnership) setTransferCandidate(null);
             }}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
+          <div className="relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Transfer Workspace Ownership?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 space-y-3">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300 space-y-3">
               <p>
                 You are transferring full Company Admin ownership of{' '}
-                <span className="font-semibold text-slate-900">{workspace?.name || 'this workspace'}</span>{' '}
+                <span className="font-semibold text-slate-900 dark:text-slate-100">{workspace?.name || 'this workspace'}</span>{' '}
                 to{' '}
-                <span className="font-semibold text-slate-900">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
                   {transferCandidate.displayName} ({transferCandidate.email})
                 </span>
                 .
               </p>
-              <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
+              <p className="text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg p-2.5">
                 Once confirmed, your account becomes Company Staff immediately and only the new owner can manage billing, team seats, or reverse this transfer.
               </p>
               <div>
                 <label
                   htmlFor="transfer-ownership-confirm-input"
-                  className="block text-xs font-medium text-slate-700 mb-1"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
                 >
-                  Type <span className="font-mono font-bold text-slate-900">TRANSFER</span> to confirm
+                  Type <span className="font-mono font-bold text-slate-900 dark:text-slate-100">TRANSFER</span> to confirm
                 </label>
                 <input
                   id="transfer-ownership-confirm-input"
@@ -4262,21 +3892,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   value={transferConfirmText}
                   onChange={(e) => setTransferConfirmText(e.target.value)}
                   placeholder="TRANSFER"
-                  className="w-full h-9 px-3 text-sm font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-slate-900"
+                  className="w-full h-9 px-3 text-sm font-mono bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
                 />
               </div>
               {transferError && (
-                <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                <div className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
                   {transferError}
                 </div>
               )}
             </div>
-            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
               <button
                 type="button"
                 disabled={transferringOwnership}
                 onClick={() => setTransferCandidate(null)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 cursor-pointer"
               >
                 Cancel
               </button>
@@ -4304,7 +3934,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     setTransferringOwnership(false);
                   }
                 }}
-                className="h-8 px-3.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-40 rounded-lg cursor-pointer"
+                className="h-8 px-3.5 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-40 rounded-lg cursor-pointer"
               >
                 {transferringOwnership ? 'Transferring...' : 'Confirm Transfer'}
               </button>

@@ -1,23 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Activity,
-  AlertTriangle,
   ArrowLeftRight,
   Award,
   Bell,
   Check,
-  CheckCircle2,
   Copy,
+  Edit3,
   Eye,
-  KeyRound,
   Lock,
   RefreshCw,
   Send,
   Share2,
   Shield,
-  ShieldAlert,
   ShieldCheck,
-  Sliders,
   Trash2,
   UserCheck,
   UserPlus,
@@ -30,13 +25,13 @@ import { canManageTeam, UserAccessContext } from '../lib/rbac';
 import {
   ALLOWED_CUSTOM_ROLE_PERMISSIONS,
   AuthoritativeSeatBreakdown,
+  CUSTOM_ROLE_PERMISSION_LABELS,
   Company,
   CompanyCustomRole,
   Contact,
   CurrencyCode,
   CustomRolePermissionKey,
   Deal,
-  FORBIDDEN_CUSTOM_ROLE_PERMISSIONS,
   InterfaceMode,
   LeadAssignmentRecord,
   MemberRevenueAttestation,
@@ -52,6 +47,7 @@ import {
   Workspace,
   WorkspaceMember,
 } from '../types/crm';
+import { convertToBaseCurrency } from '../utils/currency';
 import { formatCurrency, formatShortDate } from '../utils/formatters';
 
 export type TeamHubSectionId =
@@ -59,8 +55,7 @@ export type TeamHubSectionId =
   | 'team-members'
   | 'team-roles'
   | 'team-collaboration'
-  | 'team-performance'
-  | 'team-settings';
+  | 'team-performance';
 
 interface TeamHubViewProps {
   activeSection: TeamHubSectionId;
@@ -105,20 +100,7 @@ const SECTION_TABS: {
   { id: 'team-roles', label: 'Roles & Permissions', shortLabel: 'Roles', icon: Shield },
   { id: 'team-collaboration', label: 'Lead & Deal Collaboration', shortLabel: 'Collaborate', icon: Share2 },
   { id: 'team-performance', label: 'Performance & Revenue', shortLabel: 'Performance', icon: Award },
-  { id: 'team-settings', label: 'Team Activity & Settings', shortLabel: 'Settings', icon: Sliders },
 ];
-
-const PERMISSION_LABELS: Record<CustomRolePermissionKey, string> = {
-  view_team_overview: 'View Team Overview',
-  manage_leads: 'Manage Assigned Leads',
-  manage_deals: 'Manage Deals & Pipeline',
-  share_records: 'Create Scoped Record Shares',
-  assign_leads: 'Assign / Route Leads',
-  transfer_records: 'Initiate Ownership Transfers',
-  view_team_performance: 'View Team Performance Metrics',
-  view_team_activity: 'View Team Activity Log',
-  export_reports: 'Export Team Reports',
-};
 
 const SHAREABLE_FIELDS = ['title', 'firstName', 'lastName', 'email', 'phone', 'companyName', 'value', 'stage', 'status', 'notes'];
 
@@ -166,6 +148,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
   // Custom Role builder state
+  const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
   const [roleName, setRoleName] = useState('');
   const [roleDescription, setRoleDescription] = useState('');
   const [rolePermissions, setRolePermissions] = useState<CustomRolePermissionKey[]>([
@@ -203,10 +186,6 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     computedSha256: string;
     payload: Record<string, unknown>;
   } | null>(null);
-
-  // Performance attestation state
-  const [attestingPerf, setAttestingPerf] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
 
   const notify = (msg: string) => {
     setBannerError(null);
@@ -288,6 +267,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     return [ownerEntry, ...staffEntries];
   }, [teamDirectoryMembers, workspaceMembers, workspace, teamMembers]);
 
+  const currentUserUid = accessContext.uid || (isDemoMode ? 'local' : workspace?.ownerId || 'local');
+
   const activeTeammatePool = useMemo(() => {
     const others = directoryMembers.filter(
       (m) => m.status === 'active' && m.uid !== (workspace?.ownerId || 'local')
@@ -298,7 +279,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         {
           uid: 'rep_elena',
           email: 'elena@veylo-crm.local',
-          displayName: 'Elena Vance (Demo Rep)',
+          displayName: 'Elena Vance',
           workspaceId: workspace?.id || 'demo',
           companyId: workspace?.id || 'demo',
           systemRole: 'company_staff' as const,
@@ -309,7 +290,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         {
           uid: 'rep_marcus',
           email: 'marcus@veylo-crm.local',
-          displayName: 'Marcus Chen (Demo Rep)',
+          displayName: 'Marcus Chen',
           workspaceId: workspace?.id || 'demo',
           companyId: workspace?.id || 'demo',
           systemRole: 'company_staff' as const,
@@ -321,6 +302,28 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     }
     return directoryMembers.filter((m) => m.status === 'active');
   }, [directoryMembers, workspace?.ownerId, workspace?.id, isDemoMode]);
+
+  // Transfers support Staff -> Staff AND Staff -> Company Admin (any active member other than current user)
+  const transferTargetOptions = useMemo(() => {
+    const candidates = directoryMembers.filter(
+      (m) => m.status === 'active' && m.uid !== currentUserUid
+    );
+    if (candidates.length > 0) return candidates;
+    return activeTeammatePool;
+  }, [directoryMembers, currentUserUid, activeTeammatePool]);
+
+  const memberNameByUid = useMemo(() => {
+    const map = new Map<string, { displayName: string; email: string }>();
+    for (const m of directoryMembers) {
+      map.set(m.uid, { displayName: m.displayName || m.email, email: m.email });
+    }
+    for (const m of activeTeammatePool) {
+      if (!map.has(m.uid)) {
+        map.set(m.uid, { displayName: m.displayName || m.email, email: m.email });
+      }
+    }
+    return map;
+  }, [directoryMembers, activeTeammatePool]);
 
   const entityOptions = useMemo(() => {
     const buildList = (kind: 'deal' | 'contact' | 'company') => {
@@ -355,23 +358,95 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     [teamNotifications]
   );
 
-  // Local aggregate preview for Performance & Revenue
-  const localPerformanceSnapshot = useMemo(() => {
+  // Auto-calculated Closed-Won Revenue & Individual Revenue Breakdown across team members
+  const companyRevenueSummary = useMemo(() => {
+    const baseCurr = workspace?.baseCurrency || workspace?.currency || currency;
+    const toBase = (d: Deal): number =>
+      convertToBaseCurrency(
+        Number(d.value) || 0,
+        d.currencyCode || baseCurr,
+        d.exchangeRateSnapshot,
+        baseCurr
+      ).baseAmount;
+
     const wonDeals = deals.filter((d) => d.status === 'Won');
     const openDeals = deals.filter((d) => d.status === 'Open');
-    return {
-      closedWonValue: wonDeals.reduce((sum, d) => sum + (Number(d.value) || 0), 0),
-      closedWonCount: wonDeals.length,
-      openPipelineValue: openDeals.reduce((sum, d) => sum + (Number(d.value) || 0), 0),
-      openDealsCount: openDeals.length,
-      contactsCount: contacts.length,
-    };
-  }, [deals, contacts.length]);
+    const totalCompanyWonValue = wonDeals.reduce((sum, d) => sum + toBase(d), 0);
+    const totalCompanyOpenValue = openDeals.reduce((sum, d) => sum + toBase(d), 0);
 
-  const totalAttestedClosedWon = useMemo(
-    () => teamPerformanceAttestations.reduce((s, m) => s + m.closedWonValue, 0),
-    [teamPerformanceAttestations]
-  );
+    const memberStatsMap = new Map<
+      string,
+      {
+        uid: string;
+        displayName: string;
+        email: string;
+        roleLabel: string;
+        wonValue: number;
+        wonCount: number;
+        openValue: number;
+        openCount: number;
+        sharedCount: number;
+      }
+    >();
+
+    for (const m of directoryMembers) {
+      memberStatsMap.set(m.uid, {
+        uid: m.uid,
+        displayName: m.displayName || m.email,
+        email: m.email,
+        roleLabel:
+          m.customRoleName || (m.systemRole === 'company_admin' ? 'Company Admin' : 'Company Staff'),
+        wonValue: 0,
+        wonCount: 0,
+        openValue: 0,
+        openCount: 0,
+        sharedCount: 0,
+      });
+    }
+
+    for (const d of deals) {
+      const ownerKey = d.ownerId || workspace?.ownerId || 'local';
+      const existing = memberStatsMap.get(ownerKey) || {
+        uid: ownerKey,
+        displayName: d.ownerName || ownerKey,
+        email: '',
+        roleLabel: ownerKey === (workspace?.ownerId || 'local') ? 'Company Admin' : 'Team Member',
+        wonValue: 0,
+        wonCount: 0,
+        openValue: 0,
+        openCount: 0,
+        sharedCount: 0,
+      };
+      const baseVal = toBase(d);
+      if (d.status === 'Won') {
+        existing.wonValue += baseVal;
+        existing.wonCount += 1;
+      } else if (d.status === 'Open') {
+        existing.openValue += baseVal;
+        existing.openCount += 1;
+      }
+      memberStatsMap.set(ownerKey, existing);
+
+      for (const collabUid of d.sharedWithUids || []) {
+        if (collabUid && collabUid !== ownerKey) {
+          const collabRow = memberStatsMap.get(collabUid);
+          if (collabRow) collabRow.sharedCount += 1;
+        }
+      }
+    }
+
+    const memberRows = Array.from(memberStatsMap.values()).sort(
+      (a, b) => b.wonValue - a.wonValue || b.openValue - a.openValue
+    );
+
+    return {
+      totalCompanyWonValue,
+      totalCompanyWonCount: wonDeals.length,
+      totalCompanyOpenValue,
+      totalCompanyOpenCount: openDeals.length,
+      memberRows,
+    };
+  }, [deals, directoryMembers, workspace?.baseCurrency, workspace?.currency, workspace?.ownerId, currency]);
 
   const handleRefreshAll = async () => {
     setRefreshing(true);
@@ -430,10 +505,12 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     setSavingRole(true);
     try {
       const created = await actions.createCustomRole({
+        ...(editingRoleId ? { id: editingRoleId } : {}),
         name: roleName.trim(),
         description: roleDescription.trim(),
         permissions: rolePermissions,
       });
+      setEditingRoleId(null);
       setRoleName('');
       setRoleDescription('');
       notify(`Saved custom role "${created.name}".`);
@@ -542,7 +619,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       fail(new Error(`No ${transferEntityType} records available to transfer.`), 'Select a record.');
       return;
     }
-    const newOwnerUid = transferTargetUid || activeTeammatePool[0]?.uid;
+    const newOwnerUid = transferTargetUid || transferTargetOptions[0]?.uid;
     if (!newOwnerUid) {
       fail(new Error('Select a destination team member.'), 'Destination member required.');
       return;
@@ -620,32 +697,6 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     }
   };
 
-  const handleAttestPerformance = async () => {
-    if (guardLockWrite()) return;
-    setAttestingPerf(true);
-    try {
-      await actions.attestTeamPerformance();
-      notify('Published aggregate Closed-Won metrics from your BYOS workspace.');
-    } catch (err) {
-      fail(err, 'Unable to publish performance attestation.');
-    } finally {
-      setAttestingPerf(false);
-    }
-  };
-
-  const handleUpdateTeamSetting = async (patch: Partial<TeamSettingsDoc>) => {
-    if (guardLockWrite()) return;
-    setSavingSettings(true);
-    try {
-      await actions.updateTeamSettings(patch);
-      notify('Team settings saved to your BYOS workspace.');
-    } catch (err) {
-      fail(err, 'Unable to update team settings.');
-    } finally {
-      setSavingSettings(false);
-    }
-  };
-
   const activeTabMeta = SECTION_TABS.find((t) => t.id === activeSection) || SECTION_TABS[0];
 
   return (
@@ -664,7 +715,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               {unreadNotificationsCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => onSelectSection('team-settings')}
+                  onClick={() => onSelectSection('team-overview')}
                   className="px-2 py-0.5 text-[11px] font-medium rounded-sm bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Bell className="w-3 h-3" />
@@ -673,7 +724,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               )}
             </div>
             <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-              Private BYOS workspaces per rep with strict 4-role governance, scoped collaboration, and verified revenue attribution.
+              Manage team seats, flexible company roles, pending share &amp; transfer collaborations, and Closed-Won revenue across members.
             </p>
           </div>
 
@@ -702,7 +753,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
           </div>
         </div>
 
-        {/* 6 Identical Team Hub Sections (Always available in Simple & Complete Mode) */}
+        {/* 5 Team Hub Sections (Always available in Simple & Complete Mode) */}
         <div
           role="tablist"
           aria-label="Team Hub Sections"
@@ -810,15 +861,216 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
               <p className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Lead Routing Mode
+                Closed-Won Company Revenue
               </p>
-              <p className="text-lg font-semibold text-light-on-surface dark:text-dark-on-surface mt-1.5">
-                {teamSettings.roundRobinEnabled ? 'Round-Robin Active' : 'Manual & Manager'}
+              <p className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
+                {formatCurrency(companyRevenueSummary.totalCompanyWonValue, currency)}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {leadAssignments.length} recorded lead assignment{leadAssignments.length === 1 ? '' : 's'}
+                {companyRevenueSummary.totalCompanyWonCount} closed-won deal{companyRevenueSummary.totalCompanyWonCount === 1 ? '' : 's'}
               </p>
             </div>
+          </div>
+
+          {/* Shared & Transferred Leads & Deals Visibility */}
+          <div
+            data-testid="team-overview-shared-records"
+            className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
+                  <Share2 className="w-4 h-4 text-light-primary dark:text-dark-primary" />
+                  <span>Shared &amp; Transferred Leads &amp; Deals</span>
+                </h3>
+                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
+                  Shared leads/deals grant co-access upon recipient acceptance; transfers reassign record ownership once accepted and verified.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onSelectSection('team-collaboration')}
+                className="h-8 px-3 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share or Transfer</span>
+              </button>
+            </div>
+
+            {teamShares.length === 0 && ownershipTransfers.length === 0 ? (
+              <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                No shared or transferred leads or deals yet.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-light-outline-variant dark:border-dark-outline-variant text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      <th className="py-2 pr-3 font-medium">Lead / Deal</th>
+                      <th className="py-2 pr-3 font-medium">Type</th>
+                      <th className="py-2 pr-3 font-medium">From → To</th>
+                      <th className="py-2 pr-3 font-medium">Status</th>
+                      <th className="py-2 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+                    {teamShares.map((s) => {
+                      const fromLabel = memberNameByUid.get(s.senderUid)?.displayName || s.senderEmail;
+                      const toLabel = memberNameByUid.get(s.recipientUid)?.displayName || s.recipientEmail;
+                      return (
+                        <tr key={`ov-share-${s.id}`} data-testid={`overview-share-row-${s.id}`}>
+                          <td className="py-2.5 pr-3">
+                            <p className="font-semibold text-light-on-surface dark:text-dark-on-surface truncate max-w-[220px]">
+                              {s.entityLabel}
+                            </p>
+                            <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant capitalize">
+                              {s.entityType}
+                            </p>
+                          </td>
+                          <td className="py-2.5 pr-3 whitespace-nowrap">
+                            <span className="px-2 py-0.5 text-[10px] font-medium rounded bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800">
+                              Share (Co-access)
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-3 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            <span className="text-light-on-surface dark:text-dark-on-surface font-medium">{fromLabel}</span>
+                            {' → '}
+                            <span className="text-light-on-surface dark:text-dark-on-surface font-medium">{toLabel}</span>
+                          </td>
+                          <td className="py-2.5 pr-3 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 text-[10px] font-medium rounded border ${
+                                s.status === 'accepted'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
+                                  : s.status === 'pending'
+                                    ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800'
+                                    : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant'
+                              }`}
+                            >
+                              {s.status === 'accepted'
+                                ? 'Active Collaboration'
+                                : s.status === 'pending'
+                                  ? 'Pending Acceptance'
+                                  : s.status === 'rejected'
+                                    ? 'Declined'
+                                    : 'Revoked'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 text-right whitespace-nowrap">
+                            {s.status === 'pending' ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareAction(s.id, 'accept')}
+                                  className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
+                                >
+                                  Accept
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareAction(s.id, 'reject')}
+                                  className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                >
+                                  Decline
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => onSelectSection('team-collaboration')}
+                                className="text-[11px] font-medium text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
+                              >
+                                Details
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {ownershipTransfers.map((tx) => {
+                      const fromLabel =
+                        memberNameByUid.get(tx.previousOwnerUid)?.displayName || tx.previousOwnerUid;
+                      const toLabel =
+                        memberNameByUid.get(tx.newOwnerUid)?.displayName || tx.newOwnerEmail;
+                      return (
+                        <tr key={`ov-tx-${tx.id}`} data-testid={`overview-transfer-row-${tx.id}`}>
+                          <td className="py-2.5 pr-3">
+                            <p className="font-semibold text-light-on-surface dark:text-dark-on-surface truncate max-w-[220px]">
+                              {tx.entityLabel}
+                            </p>
+                            <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant capitalize">
+                              {tx.entityType}
+                            </p>
+                          </td>
+                          <td className="py-2.5 pr-3 whitespace-nowrap">
+                            <span className="px-2 py-0.5 text-[10px] font-medium rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800">
+                              Ownership Transfer
+                            </span>
+                          </td>
+                          <td className="py-2.5 pr-3 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            <span className="text-light-on-surface dark:text-dark-on-surface font-medium">{fromLabel}</span>
+                            {' → '}
+                            <span className="text-light-on-surface dark:text-dark-on-surface font-medium">{toLabel}</span>
+                          </td>
+                          <td className="py-2.5 pr-3 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 text-[10px] font-medium rounded border ${
+                                tx.status === 'completed'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800'
+                                  : tx.status === 'awaiting_destination_ack' ||
+                                      tx.status === 'destination_verified'
+                                    ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800'
+                                    : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant'
+                              }`}
+                            >
+                              {tx.status === 'completed'
+                                ? 'Transferred'
+                                : tx.status === 'awaiting_destination_ack'
+                                  ? 'Pending Acceptance'
+                                  : tx.status === 'destination_verified'
+                                    ? 'Verified'
+                                    : tx.status === 'cancelled'
+                                      ? 'Declined / Cancelled'
+                                      : 'Failed'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 text-right whitespace-nowrap">
+                            {tx.status === 'awaiting_destination_ack' ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={transferBusyId === tx.id}
+                                  onClick={() => void handleCommitTransfer(tx.id, tx.stagedSha256)}
+                                  className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
+                                >
+                                  Accept Transfer
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={transferBusyId === tx.id}
+                                  onClick={() => void handleCancelTransfer(tx.id)}
+                                  className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                >
+                                  Decline
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => onSelectSection('team-collaboration')}
+                                className="text-[11px] font-medium text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
+                              >
+                                Details
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -830,7 +1082,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 </h3>
               </div>
               <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
-                Each user owns their own Bring Your Own Storage folder (Google Drive, OneDrive, Dropbox, or Local Folder). Other team members never gain bulk read access to your private BYOS records—collaboration happens strictly through scoped record shares, explicit lead assignments, or SHA-256 verified ownership transfers.
+                Each user owns their own Bring Your Own Storage folder (Google Drive, OneDrive, Dropbox, or Local Folder). Collaboration happens cleanly through accepted scoped shares (co-access) or verified ownership transfers.
               </p>
               <div className="flex flex-wrap gap-2 pt-1">
                 <button
@@ -842,10 +1094,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onSelectSection('team-collaboration')}
-                  className="h-8 px-3 text-xs font-medium bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded-md cursor-pointer"
+                  onClick={() => onSelectSection('team-roles')}
+                  className="h-8 px-3 text-xs font-medium bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md cursor-pointer"
                 >
-                  Share or Transfer Record
+                  Configure Roles
                 </button>
               </div>
             </div>
@@ -1125,71 +1377,41 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       )}
 
       {/* =====================================================================
-          3. ROLES & PERMISSIONS
+          3. ROLES & PERMISSIONS (Unlocked Company-Wide Custom Roles)
          ===================================================================== */}
       {activeSection === 'team-roles' && (
         <div data-testid="team-section-roles" className="space-y-5">
-          {/* Strict 4-Role Hierarchy Card */}
-          <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4">
-            <div>
-              <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
-                <KeyRound className="w-4 h-4 text-light-primary dark:text-dark-primary" />
-                <span>System Role Hierarchy (Non-Overridable)</span>
-              </h3>
-              <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                Veylo enforces 4 fixed system roles. Custom roles operate strictly within <code className="font-mono">company_staff</code> bounds and can never escalate to owner or platform privileges.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-              {[
-                {
-                  role: 'master_admin',
-                  scope: 'Platform Operator',
-                  desc: 'Full SaaS governance, grants, and system configuration. Never creatable by tenants.',
-                },
-                {
-                  role: 'admin_staff',
-                  scope: 'Platform Support',
-                  desc: 'Bounded operational support. Blocked from accessing private tenant CRM files.',
-                },
-                {
-                  role: 'company_admin',
-                  scope: 'Company Owner',
-                  desc: 'Manages billing, seats, custom roles, and company-wide policies inside their company.',
-                },
-                {
-                  role: 'company_staff',
-                  scope: 'Company Rep / Staff',
-                  desc: 'Owns private BYOS workspace; receives scoped custom role capabilities.',
-                },
-              ].map((item) => (
-                <div
-                  key={item.role}
-                  className="p-3 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant space-y-1"
-                >
-                  <p className="font-mono font-semibold text-light-on-surface dark:text-dark-on-surface">
-                    {item.role}
-                  </p>
-                  <p className="text-[11px] font-medium text-light-primary dark:text-dark-primary">
-                    {item.scope}
-                  </p>
-                  <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
-                    {item.desc}
-                  </p>
-                </div>
-              ))}
-            </div>
-          </div>
-
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Custom Role Builder */}
             <div className="lg:col-span-7 studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4">
-              <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
-                Company Custom Role Builder
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
+                    <Shield className="w-4 h-4 text-light-primary dark:text-dark-primary" />
+                    <span>{editingRoleId ? 'Edit Custom Role' : 'Company Custom Role Builder'}</span>
+                  </h3>
+                  <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
+                    Configure any combination of company-scoped CRM, team, billing, and storage permissions with strict cross-tenant isolation.
+                  </p>
+                </div>
+                {editingRoleId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingRoleId(null);
+                      setRoleName('');
+                      setRoleDescription('');
+                      setRolePermissions(['view_team_overview', 'manage_leads', 'share_records']);
+                    }}
+                    className="h-7 px-2.5 text-xs font-medium border border-light-outline-variant dark:border-dark-outline-variant rounded cursor-pointer"
+                  >
+                    New Role
+                  </button>
+                )}
+              </div>
+
               {isCompanyAdmin ? (
-                <form onSubmit={handleSaveCustomRole} className="space-y-3">
+                <form onSubmit={handleSaveCustomRole} className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
@@ -1202,7 +1424,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         onChange={(e) => setRoleName(e.target.value)}
                         placeholder="e.g. Regional Team Lead"
                         data-testid="custom-role-name-input"
-                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md"
+                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface"
                       />
                     </div>
                     <div>
@@ -1214,22 +1436,44 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         value={roleDescription}
                         onChange={(e) => setRoleDescription(e.target.value)}
                         placeholder="Scoped lead routing & reporting"
-                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md"
+                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface"
                       />
                     </div>
                   </div>
 
                   <div>
-                    <p className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant mb-2">
-                      Allowed Company-Scoped Permissions
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <p className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        Workspace Permissions ({rolePermissions.length}/{ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} enabled)
+                      </p>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setRolePermissions([...ALLOWED_CUSTOM_ROLE_PERMISSIONS])}
+                          className="font-medium text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
+                        >
+                          Select All
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRolePermissions([])}
+                          className="font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant hover:underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {ALLOWED_CUSTOM_ROLE_PERMISSIONS.map((perm) => {
                         const checked = rolePermissions.includes(perm);
                         return (
                           <label
                             key={perm}
-                            className="flex items-center gap-2 p-2 rounded-md border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 text-xs cursor-pointer"
+                            className={`flex items-center gap-2 p-2.5 rounded-md border text-xs cursor-pointer transition-colors ${
+                              checked
+                                ? 'border-light-primary/40 dark:border-dark-primary/50 bg-light-primary-container/25 dark:bg-dark-primary-container/25 text-light-on-surface dark:text-dark-on-surface'
+                                : 'border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 text-light-on-surface dark:text-dark-on-surface'
+                            }`}
                           >
                             <input
                               type="checkbox"
@@ -1237,7 +1481,11 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                               onChange={() => toggleRolePermission(perm)}
                               className="rounded"
                             />
-                            <span>{isSimple ? PERMISSION_LABELS[perm] : `${PERMISSION_LABELS[perm]} (${perm})`}</span>
+                            <span className="truncate">
+                              {isSimple
+                                ? CUSTOM_ROLE_PERMISSION_LABELS[perm]
+                                : `${CUSTOM_ROLE_PERMISSION_LABELS[perm]} (${perm})`}
+                            </span>
                           </label>
                         );
                       })}
@@ -1250,25 +1498,17 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     data-testid="custom-role-submit-btn"
                     className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded-md cursor-pointer"
                   >
-                    {savingRole ? 'Saving Role...' : 'Save Company Custom Role'}
+                    {savingRole
+                      ? 'Saving Role...'
+                      : editingRoleId
+                        ? 'Update Custom Role'
+                        : 'Save Company Custom Role'}
                   </button>
                 </form>
               ) : (
                 <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                  Only the Company Owner / Company Admin can create or delete custom roles.
+                  Only the Company Owner / Company Admin can create, edit, or delete custom roles.
                 </p>
-              )}
-
-              {!isSimple && (
-                <div className="p-3 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 space-y-1">
-                  <p className="font-semibold flex items-center gap-1.5">
-                    <ShieldAlert className="w-3.5 h-3.5" />
-                    <span>Hard Privilege Ceiling (Blocked from Custom Roles)</span>
-                  </p>
-                  <p className="font-mono break-words">
-                    {FORBIDDEN_CUSTOM_ROLE_PERMISSIONS.join(', ')}
-                  </p>
-                </div>
               )}
             </div>
 
@@ -1279,7 +1519,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               </h3>
               {teamCustomRoles.length === 0 ? (
                 <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                  No custom roles created yet. Default <code className="font-mono">company_staff</code> bounds apply.
+                  No custom roles created yet. Create your first role on the left to tailor permissions for team members.
                 </p>
               ) : (
                 <div className="space-y-2.5">
@@ -1290,8 +1530,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                       className="p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 space-y-2"
                     >
                       <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface truncate">
                             {role.name}
                           </p>
                           {role.description && (
@@ -1301,20 +1541,42 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                           )}
                         </div>
                         {isCompanyAdmin && (
-                          <button
-                            type="button"
-                            aria-label={`Delete role ${role.name}`}
-                            onClick={() => {
-                              if (guardLockWrite()) return;
-                              void actions
-                                .deleteCustomRole(role.id)
-                                .then(() => notify(`Deleted custom role "${role.name}".`))
-                                .catch((err) => fail(err, 'Delete role failed.'));
-                            }}
-                            className="p-1 text-light-on-surface-variant hover:text-red-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              aria-label={`Edit role ${role.name}`}
+                              onClick={() => {
+                                setEditingRoleId(role.id);
+                                setRoleName(role.name);
+                                setRoleDescription(role.description || '');
+                                setRolePermissions(role.permissions);
+                              }}
+                              className="p-1 text-light-on-surface-variant hover:text-light-primary dark:hover:text-dark-primary cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Delete role ${role.name}`}
+                              onClick={() => {
+                                if (guardLockWrite()) return;
+                                void actions
+                                  .deleteCustomRole(role.id)
+                                  .then(() => {
+                                    if (editingRoleId === role.id) {
+                                      setEditingRoleId(null);
+                                      setRoleName('');
+                                      setRoleDescription('');
+                                    }
+                                    notify(`Deleted custom role "${role.name}".`);
+                                  })
+                                  .catch((err) => fail(err, 'Delete role failed.'));
+                              }}
+                              className="p-1 text-light-on-surface-variant hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         )}
                       </div>
                       <div className="flex flex-wrap gap-1">
@@ -1323,7 +1585,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             key={p}
                             className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant"
                           >
-                            {isSimple ? PERMISSION_LABELS[p] : p}
+                            {isSimple ? CUSTOM_ROLE_PERMISSION_LABELS[p] || p : p}
                           </span>
                         ))}
                       </div>
@@ -1739,15 +2001,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-medium mb-1">Destination Owner</label>
+                <label className="block text-[11px] font-medium mb-1">Destination Owner (Staff or Admin)</label>
                 <select
-                  value={transferTargetUid || activeTeammatePool[0]?.uid || ''}
+                  value={transferTargetUid || transferTargetOptions[0]?.uid || ''}
                   onChange={(e) => setTransferTargetUid(e.target.value)}
                   className="w-full h-9 px-2.5 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md"
                 >
-                  {activeTeammatePool.map((m) => (
+                  {transferTargetOptions.map((m) => (
                     <option key={m.uid} value={m.uid}>
-                      {m.displayName}
+                      {m.displayName} ({m.systemRole === 'company_admin' ? 'Admin' : 'Staff'})
                     </option>
                   ))}
                 </select>
@@ -1868,77 +2130,82 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       )}
 
       {/* =====================================================================
-          5. PERFORMANCE & REVENUE (Single Closed-Won Rule, Aggregate Only)
+          5. PERFORMANCE & REVENUE (Auto-Calculated Closed-Won Across Team)
          ===================================================================== */}
       {activeSection === 'team-performance' && (
         <div data-testid="team-section-performance" className="space-y-5">
-          <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-            <div>
-              <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
-                <Award className="w-4 h-4 text-emerald-600" />
-                <span>Revenue Attribution Rule: {teamSettings.attributionRule}</span>
-              </h3>
-              <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                Each member publishes verified aggregate totals from their own BYOS storage—private deal notes and client lists stay isolated.
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={attestingPerf}
-              data-testid="publish-performance-attestation-btn"
-              onClick={() => void handleAttestPerformance()}
-              className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded-md inline-flex items-center gap-1.5 cursor-pointer shrink-0"
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>{attestingPerf ? 'Publishing...' : 'Publish My Verified Metrics'}</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Your Local Closed-Won Revenue
+                Total Company Revenue (Closed-Won)
+              </p>
+              <p
+                data-testid="performance-total-company-revenue"
+                className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1"
+              >
+                {formatCurrency(companyRevenueSummary.totalCompanyWonValue, currency)}
+              </p>
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
+                Auto-calculated across all team members
+              </p>
+            </div>
+
+            <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                Closed-Won Deals
               </p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {formatCurrency(localPerformanceSnapshot.closedWonValue, currency)}
+                {companyRevenueSummary.totalCompanyWonCount}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {localPerformanceSnapshot.closedWonCount} won deal{localPerformanceSnapshot.closedWonCount === 1 ? '' : 's'}
+                Across active sales team
               </p>
             </div>
 
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Your Local Open Pipeline
+                Open Team Pipeline
               </p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {formatCurrency(localPerformanceSnapshot.openPipelineValue, currency)}
+                {formatCurrency(companyRevenueSummary.totalCompanyOpenValue, currency)}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {localPerformanceSnapshot.openDealsCount} open deal{localPerformanceSnapshot.openDealsCount === 1 ? '' : 's'}
+                {companyRevenueSummary.totalCompanyOpenCount} active deal{companyRevenueSummary.totalCompanyOpenCount === 1 ? '' : 's'}
               </p>
             </div>
 
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Attested Team Closed-Won
+                Contributing Team Members
               </p>
-              <p className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
-                {formatCurrency(totalAttestedClosedWon, currency)}
+              <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
+                {companyRevenueSummary.memberRows.length}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {teamPerformanceAttestations.length} reporting member{teamPerformanceAttestations.length === 1 ? '' : 's'}
+                Live attribution from Closed-Won deals
               </p>
             </div>
           </div>
 
           <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-3">
-            <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
-              Team Revenue Leaderboard (Aggregate Attestations)
-            </h3>
-            {teamPerformanceAttestations.length === 0 ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
+                  <Award className="w-4 h-4 text-emerald-600" />
+                  <span>Individual Revenue Breakdown</span>
+                </h3>
+                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
+                  Automatically computed from Closed-Won deals owned by each Company Admin and Staff member.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 text-[11px] font-mono rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                Live · Closed-Won Deal Value
+              </span>
+            </div>
+
+            {companyRevenueSummary.memberRows.length === 0 ? (
               <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Click &ldquo;Publish My Verified Metrics&rdquo; above to post your verified Closed-Won totals to the team leaderboard.
+                No team members or Closed-Won deals recorded yet.
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -1946,262 +2213,74 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   <thead>
                     <tr className="border-b border-light-outline-variant dark:border-dark-outline-variant text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
                       <th className="py-2 pr-3 font-medium">Member</th>
-                      <th className="py-2 pr-3 font-medium">Closed-Won Value</th>
+                      <th className="py-2 pr-3 font-medium">Role</th>
+                      <th className="py-2 pr-3 font-medium">Revenue Generated</th>
                       <th className="py-2 pr-3 font-medium">Won Deals</th>
+                      <th className="py-2 pr-3 font-medium">Share of Company Revenue</th>
                       {!isSimple && (
                         <>
                           <th className="py-2 pr-3 font-medium">Open Pipeline</th>
-                          <th className="py-2 pr-3 font-medium">Contacts</th>
-                          <th className="py-2 pr-3 font-medium">Completed Tasks</th>
+                          <th className="py-2 font-medium">Co-Access Deals</th>
                         </>
                       )}
-                      <th className="py-2 font-medium">Updated</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
-                    {teamPerformanceAttestations.map((row) => (
-                      <tr key={row.uid} data-testid={`performance-row-${row.uid}`}>
-                        <td className="py-2.5 pr-3">
-                          <p className="font-semibold text-light-on-surface dark:text-dark-on-surface">
-                            {row.displayName}
-                          </p>
-                          <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                            {row.email}
-                          </p>
-                        </td>
-                        <td className="py-2.5 pr-3 font-mono font-semibold text-emerald-700 dark:text-emerald-400">
-                          {formatCurrency(row.closedWonValue, currency)}
-                        </td>
-                        <td className="py-2.5 pr-3 font-mono">{row.closedWonCount}</td>
-                        {!isSimple && (
-                          <>
-                            <td className="py-2.5 pr-3 font-mono">
-                              {formatCurrency(row.openPipelineValue, currency)}
-                            </td>
-                            <td className="py-2.5 pr-3 font-mono">{row.contactsCount}</td>
-                            <td className="py-2.5 pr-3 font-mono">{row.activitiesCompletedCount}</td>
-                          </>
-                        )}
-                        <td className="py-2.5 text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                          {formatShortDate(row.updatedAt)}
-                        </td>
-                      </tr>
-                    ))}
+                    {companyRevenueSummary.memberRows.map((row) => {
+                      const sharePct =
+                        companyRevenueSummary.totalCompanyWonValue > 0
+                          ? Math.round((row.wonValue / companyRevenueSummary.totalCompanyWonValue) * 100)
+                          : 0;
+                      return (
+                        <tr key={row.uid} data-testid={`performance-row-${row.uid}`}>
+                          <td className="py-3 pr-3">
+                            <p className="font-semibold text-light-on-surface dark:text-dark-on-surface">
+                              {row.displayName}
+                            </p>
+                            {row.email && (
+                              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                                {row.email}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 pr-3">
+                            <span className="px-2 py-0.5 text-[10px] font-medium rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                              {row.roleLabel}
+                            </span>
+                          </td>
+                          <td className="py-3 pr-3 font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                            {formatCurrency(row.wonValue, currency)}
+                          </td>
+                          <td className="py-3 pr-3 font-mono">{row.wonCount}</td>
+                          <td className="py-3 pr-3 min-w-[140px]">
+                            <div className="flex items-center gap-2">
+                              <div className="flex-1 h-1.5 rounded-full bg-light-surface-container dark:bg-dark-surface-container overflow-hidden">
+                                <div
+                                  className="h-full bg-emerald-600 dark:bg-emerald-500 rounded-full"
+                                  style={{ width: `${sharePct}%` }}
+                                />
+                              </div>
+                              <span className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant w-8 text-right">
+                                {sharePct}%
+                              </span>
+                            </div>
+                          </td>
+                          {!isSimple && (
+                            <>
+                              <td className="py-3 pr-3 font-mono">
+                                {formatCurrency(row.openValue, currency)}
+                              </td>
+                              <td className="py-3 font-mono">{row.sharedCount}</td>
+                            </>
+                          )}
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             )}
           </div>
-        </div>
-      )}
-
-      {/* =====================================================================
-          6. TEAM ACTIVITY & SETTINGS (All Persisted in BYOS)
-         ===================================================================== */}
-      {activeSection === 'team-settings' && (
-        <div data-testid="team-section-settings" className="space-y-5">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* Team Policy Settings */}
-            <div className="lg:col-span-6 studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4">
-              <div>
-                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
-                  <Sliders className="w-4 h-4 text-light-primary dark:text-dark-primary" />
-                  <span>Team Governance &amp; BYOS Settings</span>
-                </h3>
-                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                  Team settings, notifications, and activity logs persist in your BYOS storage (`team_settings.json`, `team_notifications.json`, `team_activity.json`).
-                </p>
-              </div>
-
-              <div className="space-y-2.5 text-xs">
-                <label className="flex items-center justify-between gap-3 p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 cursor-pointer">
-                  <div>
-                    <p className="font-semibold text-light-on-surface dark:text-dark-on-surface">
-                      Enable Automated Round-Robin Lead Routing
-                    </p>
-                    <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                      Company Owner toggle allowing round-robin distribution across active team members.
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    disabled={!isCompanyAdmin || savingSettings}
-                    data-testid="team-round-robin-toggle"
-                    checked={teamSettings.roundRobinEnabled}
-                    onChange={(e) => {
-                      if (guardLockWrite()) return;
-                      void actions
-                        .toggleTeamRoundRobin(e.target.checked)
-                        .then(() =>
-                          notify(
-                            e.target.checked
-                              ? 'Enabled Round-Robin lead assignment.'
-                              : 'Disabled Round-Robin lead assignment.'
-                          )
-                        )
-                        .catch((err) => fail(err, 'Unable to update round-robin setting.'));
-                    }}
-                    className="h-4 w-4 rounded cursor-pointer"
-                  />
-                </label>
-
-                <label className="flex items-center justify-between gap-3 p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 cursor-pointer">
-                  <div>
-                    <p className="font-semibold text-light-on-surface dark:text-dark-on-surface">
-                      Require Share Preview Before Accepting
-                    </p>
-                    <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                      Inspect field payload &amp; SHA-256 hash prior to draining shared records.
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    disabled={savingSettings}
-                    checked={teamSettings.requireSharePreviewBeforeAccept}
-                    onChange={(e) =>
-                      void handleUpdateTeamSetting({
-                        requireSharePreviewBeforeAccept: e.target.checked,
-                      })
-                    }
-                    className="h-4 w-4 rounded cursor-pointer"
-                  />
-                </label>
-
-                {!isSimple && (
-                  <>
-                    <label className="flex items-center justify-between gap-3 p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 cursor-pointer">
-                      <span>Notify on Team Invitations</span>
-                      <input
-                        type="checkbox"
-                        disabled={savingSettings}
-                        checked={teamSettings.notifyOnInvite}
-                        onChange={(e) =>
-                          void handleUpdateTeamSetting({ notifyOnInvite: e.target.checked })
-                        }
-                        className="h-4 w-4 rounded cursor-pointer"
-                      />
-                    </label>
-                    <label className="flex items-center justify-between gap-3 p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 cursor-pointer">
-                      <span>Notify on Scoped Record Shares</span>
-                      <input
-                        type="checkbox"
-                        disabled={savingSettings}
-                        checked={teamSettings.notifyOnShare}
-                        onChange={(e) =>
-                          void handleUpdateTeamSetting({ notifyOnShare: e.target.checked })
-                        }
-                        className="h-4 w-4 rounded cursor-pointer"
-                      />
-                    </label>
-                    <label className="flex items-center justify-between gap-3 p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 cursor-pointer">
-                      <span>Notify on Ownership Transfers</span>
-                      <input
-                        type="checkbox"
-                        disabled={savingSettings}
-                        checked={teamSettings.notifyOnTransfer}
-                        onChange={(e) =>
-                          void handleUpdateTeamSetting({ notifyOnTransfer: e.target.checked })
-                        }
-                        className="h-4 w-4 rounded cursor-pointer"
-                      />
-                    </label>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* Notifications & Activity Audit Log */}
-            <div className="lg:col-span-6 space-y-5">
-              <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
-                    <Bell className="w-4 h-4 text-light-primary dark:text-dark-primary" />
-                    <span>Team Notifications ({teamNotifications.length})</span>
-                  </h3>
-                  {unreadNotificationsCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => actions.markTeamNotificationsRead()}
-                      className="text-xs font-medium text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
-                    >
-                      Mark all read
-                    </button>
-                  )}
-                </div>
-                {teamNotifications.length === 0 ? (
-                  <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    No notifications recorded yet.
-                  </p>
-                ) : (
-                  <div className="space-y-2 max-h-48 overflow-y-auto">
-                    {teamNotifications.map((n) => (
-                      <div
-                        key={n.id}
-                        className="p-2.5 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant text-xs flex items-start justify-between gap-2"
-                      >
-                        <div>
-                          <p className="font-semibold text-light-on-surface dark:text-dark-on-surface">
-                            {n.title}
-                          </p>
-                          <p className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                            {n.message}
-                          </p>
-                        </div>
-                        {!n.read && (
-                          <button
-                            type="button"
-                            onClick={() => actions.markTeamNotificationsRead(n.id)}
-                            className="text-[11px] font-semibold text-light-primary dark:text-dark-primary cursor-pointer"
-                          >
-                            Read
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-3">
-                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
-                  <Activity className="w-4 h-4 text-light-primary dark:text-dark-primary" />
-                  <span>BYOS Team Activity Log ({teamActivity.length})</span>
-                </h3>
-                {teamActivity.length === 0 ? (
-                  <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    Team governance, sharing, assignment, and transfer events appear here and sync to your BYOS folder.
-                  </p>
-                ) : (
-                  <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant max-h-64 overflow-y-auto">
-                    {teamActivity.map((act) => (
-                      <div key={act.id} className="py-2 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-light-on-surface dark:text-dark-on-surface">
-                            {act.summary}
-                          </span>
-                          <span className="text-[10px] font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0">
-                            {formatShortDate(act.createdAt)}
-                          </span>
-                        </div>
-                        {!isSimple && (
-                          <p className="text-[11px] font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                            {act.action} · {act.actorEmail}
-                          </p>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {!isCompanyAdmin && (
-            <div className="p-3 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-lg text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              <span>Some governance toggles are restricted to the Company Owner / Company Admin.</span>
-            </div>
-          )}
         </div>
       )}
     </div>

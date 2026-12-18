@@ -4,8 +4,6 @@ import {
   Building2,
   CalendarClock,
   CheckSquare,
-  ChevronDown,
-  ChevronRight,
   CreditCard,
   Download,
   FileText,
@@ -59,15 +57,6 @@ interface SidebarProps {
 }
 
 const SIDEBAR_COLLAPSE_KEY = 'kestrel_sidebar_collapsed';
-
-const TEAM_HUB_SUBMENU: { id: NavSection; label: string }[] = [
-  { id: 'team-overview', label: 'Team Overview' },
-  { id: 'team-members', label: 'Members & Invitations' },
-  { id: 'team-roles', label: 'Roles & Permissions' },
-  { id: 'team-collaboration', label: 'Lead & Deal Collaboration' },
-  { id: 'team-performance', label: 'Performance & Revenue' },
-  { id: 'team-settings', label: 'Team Activity & Settings' },
-];
 
 const COMPLETE_NAV_GROUPS: {
   label: string;
@@ -151,16 +140,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   unreadTeamNotifications = 0,
 }) => {
-  const [teamHubExpanded, setTeamHubExpanded] = useState<boolean>(() =>
-    activeSection.startsWith('team-')
-  );
-
-  React.useEffect(() => {
-    if (activeSection.startsWith('team-')) {
-      setTeamHubExpanded(true);
-    }
-  }, [activeSection]);
-
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -175,7 +154,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     try {
       const stored = window.localStorage.getItem('veylo_dark_mode');
       if (stored !== null) return stored === '1';
-      return true;
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     } catch {
       return true;
     }
@@ -188,9 +167,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
       if (isDarkMode) {
         document.documentElement.classList.add('dark');
         document.documentElement.classList.remove('light');
+        document.documentElement.setAttribute('data-theme', 'dark');
       } else {
         document.documentElement.classList.remove('dark');
         document.documentElement.classList.add('light');
+        document.documentElement.setAttribute('data-theme', 'light');
       }
     } catch {
       // ignore
@@ -226,6 +207,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const renderNavContent = (isMobileDrawer: boolean) => {
     const isRail = collapsed && !isMobileDrawer;
+    const isCustomWorkspace = Boolean(isAuthenticated && !isDemoMode && workspace?.name?.trim());
+    const brandWordmark = isCustomWorkspace ? workspace!.name.trim() : 'Veylo';
+    const brandSubtitle = isCustomWorkspace
+      ? workspace?.industry?.trim()
+        ? `${workspace.industry.trim()} CRM`
+        : 'Business Workspace'
+      : isDemoMode
+        ? 'Live Demo CRM'
+        : 'Veylo Business CRM';
 
     return (
       <div
@@ -241,13 +231,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }`}
         >
           {isRail ? (
-            <BrandLogo theme={isDarkMode ? 'dark' : 'light'} size="sm" compact />
+            <BrandLogo
+              theme={isDarkMode ? 'dark' : 'light'}
+              size="sm"
+              wordmarkText={brandWordmark}
+              compact
+            />
           ) : (
             <BrandLogo
               theme={isDarkMode ? 'dark' : 'light'}
               size="sm"
-              wordmarkText="Veylo"
-              subtitle={workspace?.name || 'Business Workspace'}
+              wordmarkText={brandWordmark}
+              subtitle={brandSubtitle}
               className="min-w-0 flex-1 pr-2"
             />
           )}
@@ -274,7 +269,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               type="button"
               onClick={onCloseMobile}
               aria-label="Close navigation"
-              className="p-1.5 text-slate-400 hover:text-white rounded-md cursor-pointer"
+              className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-white rounded-md cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -287,7 +282,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             isMobileDrawer ? 'space-y-3' : 'space-y-2'
           }`}
         >
-          {/* Single Expandable Team Hub Entry (Identical 6 sub-items in Simple & Complete modes) */}
+          {/* Single Flat Team Hub Entry (opens Team Overview + in-page horizontal tabs) */}
           {(() => {
             const isTeamHubActive = activeSection.startsWith('team-');
             return (
@@ -299,16 +294,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 )}
                 <button
                   type="button"
-                  data-testid="sidebar-team-hub-toggle"
-                  aria-expanded={teamHubExpanded}
+                  data-testid="sidebar-nav-team-hub"
                   title={isRail ? 'Team Hub' : undefined}
                   onClick={() => {
-                    if (isRail) {
-                      onSelectSection('team-overview');
-                      onCloseMobile();
-                      return;
-                    }
-                    setTeamHubExpanded((prev) => !prev);
+                    onSelectSection('team-overview');
+                    onCloseMobile();
                   }}
                   className={`w-full flex items-center ${
                     isRail ? 'justify-center px-0 py-1.5' : 'justify-between gap-2 px-2.5 py-1.5'
@@ -328,50 +318,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     />
                     {!isRail && <span className="whitespace-nowrap truncate">Team Hub</span>}
                   </span>
-                  {!isRail && (
-                    <span className="flex items-center gap-1 shrink-0">
-                      {unreadTeamNotifications > 0 && (
-                        <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-sm bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-semibold">
-                          {unreadTeamNotifications}
-                        </span>
-                      )}
-                      {teamHubExpanded ? (
-                        <ChevronDown className="w-3.5 h-3.5 opacity-75" />
-                      ) : (
-                        <ChevronRight className="w-3.5 h-3.5 opacity-75" />
-                      )}
+                  {!isRail && unreadTeamNotifications > 0 && (
+                    <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-sm bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-semibold shrink-0">
+                      {unreadTeamNotifications}
                     </span>
                   )}
                 </button>
-
-                {!isRail && teamHubExpanded && (
-                  <div
-                    data-testid="sidebar-team-hub-submenu"
-                    className="mt-0.5 ml-3 pl-2.5 border-l border-light-outline-variant dark:border-dark-outline-variant space-y-0.5"
-                  >
-                    {TEAM_HUB_SUBMENU.map((sub) => {
-                      const subActive = activeSection === sub.id;
-                      return (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          data-testid={`sidebar-nav-${sub.id}`}
-                          onClick={() => {
-                            onSelectSection(sub.id);
-                            onCloseMobile();
-                          }}
-                          className={`w-full text-left px-2 py-1 rounded-md text-xs transition-colors truncate cursor-pointer ${
-                            subActive
-                              ? 'bg-light-primary-container/80 dark:bg-dark-primary-container/80 text-light-on-primary-container dark:text-dark-on-primary-container font-semibold'
-                              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface'
-                          }`}
-                        >
-                          {sub.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
             );
           })()}

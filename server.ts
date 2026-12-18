@@ -5701,7 +5701,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         id: z.string().trim().max(128).optional(),
         name: z.string().trim().min(1).max(80),
         description: z.string().trim().max(240).optional(),
-        permissions: z.array(z.string().trim().max(64)).max(20),
+        permissions: z.array(z.string().trim().max(64)).max(32),
       })
       .strict();
     const parsed = schema.safeParse(req.body);

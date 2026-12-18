@@ -279,8 +279,8 @@ service cloud.firestore {
         && isValidId(data.companyId)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && (!('description' in data) || (data.description is string && data.description.size() <= 240))
-        && data.permissions is list && data.permissions.size() <= 9
-        && !data.permissions.hasAny(['master_admin', 'admin_staff', 'company_admin', 'delete_workspace', 'manage_billing', 'transfer_workspace_ownership', 'manage_system_roles', 'cross_company_access', 'view_private_rep_workspaces'])
+        && data.permissions is list && data.permissions.size() <= 32
+        && !data.permissions.hasAny(['master_admin', 'admin_staff', 'cross_company_access'])
         && (data.permissions.size() == 0 || (data.permissions[0] is string && data.permissions[0].size() <= 40))
         && isValidId(data.createdByUid)
         && data.createdAt is timestamp

@@ -76,7 +76,6 @@ const COMPLETE_TITLES: Record<NavSection, string> = {
   'team-roles': 'Team Hub · Roles & Permissions',
   'team-collaboration': 'Team Hub · Lead & Deal Collaboration',
   'team-performance': 'Team Hub · Performance & Revenue',
-  'team-settings': 'Team Hub · Activity & Settings',
   feedback: 'User Feedback & Bug Bounty',
   billing: 'Pricing & Billing',
   settings: 'Settings',
@@ -99,7 +98,6 @@ const SIMPLE_TITLES: Record<NavSection, string> = {
   'team-roles': 'Roles & Permissions',
   'team-collaboration': 'Team Collaboration',
   'team-performance': 'Performance',
-  'team-settings': 'Team Settings',
   feedback: 'Feedback',
   billing: 'Pricing & Billing',
   settings: 'Settings',
@@ -182,7 +180,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     interfaceMode === 'simple' ? SIMPLE_TITLES[activeSection] : COMPLETE_TITLES[activeSection];
 
   return (
-    <header className="h-14 sm:h-16 w-full bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-b border-light-outline-variant dark:border-dark-outline-variant px-2.5 sm:px-5 xl:px-6 flex items-center justify-between gap-1.5 sm:gap-3 sticky top-0 z-30 min-w-0">
+    <header className="h-14 sm:h-16 w-full max-w-full overflow-x-clip bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-b border-light-outline-variant dark:border-dark-outline-variant px-2.5 sm:px-5 xl:px-6 flex items-center justify-between gap-1.5 sm:gap-3 sticky top-0 z-30 min-w-0">
       {/* Left: Mobile Drawer Trigger & Page Title */}
       <div className="flex items-center gap-1 sm:gap-2 min-w-0 flex-1">
         <button
@@ -193,7 +191,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Menu className="w-4 h-4 sm:w-5 sm:h-5" />
         </button>
-        <h1 className="font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate text-xs sm:text-sm md:text-base min-w-0">
+        <h1 className="font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate text-xs sm:text-sm md:text-[15px] min-w-0">
           {title}
         </h1>
       </div>
@@ -250,7 +248,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             {/* Bounded Desktop Search Bar (>=640px) with embedded ⌘K trigger */}
             <div
               ref={searchRef}
-              className="relative hidden sm:block w-28 md:w-40 lg:w-48 xl:w-44 2xl:w-52 min-[1700px]:w-64 shrink-0"
+              className="relative hidden sm:block w-24 md:w-28 lg:w-32 xl:w-36 2xl:w-52 min-[1700px]:w-64 shrink-0"
             >
               <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 sm:left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -262,12 +260,12 @@ export const TopBar: React.FC<TopBarProps> = ({
                   setSearchOpen(true);
                 }}
                 placeholder={interfaceMode === 'simple' ? 'Search...' : 'Search CRM...'}
-                className="w-full min-w-0 h-8 sm:h-9 pl-8 sm:pl-9 pr-2.5 lg:pr-12 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30"
+                className="w-full min-w-0 h-8 sm:h-9 pl-8 sm:pl-9 pr-2 xl:pr-11 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30"
               />
               <button
                 type="button"
                 onClick={onOpenCommandPalette}
-                className="hidden lg:inline-flex items-center gap-0.5 px-1.5 py-0.5 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant text-[11px] font-mono font-medium rounded-sm absolute right-1.5 top-1/2 -translate-y-1/2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="hidden xl:inline-flex items-center gap-0.5 px-1.5 py-0.5 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant text-[11px] font-mono font-medium rounded-sm absolute right-1.5 top-1/2 -translate-y-1/2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 title="Open Command Palette (Cmd+K / Ctrl+K)"
                 aria-label="Open Command Palette"
               >
@@ -369,9 +367,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                   data-testid="topbar-sync-status"
                   data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                   title="Offline — changes are queued in local browser cache until connection returns."
-                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
-                  <CloudOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                   <span className="hidden 2xl:inline">Offline</span>
                 </span>
               ) : (
@@ -379,9 +377,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                   data-testid="topbar-sync-status"
                   data-unsynced="false"
                   title="Local Cache only — connect Google Drive, OneDrive, Dropbox, or Local Folder in Settings → BYOS Storage."
-                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
-                  <HardDrive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <HardDrive className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                   <span className="hidden 2xl:inline">Local Cache</span>
                 </span>
               )
@@ -414,9 +412,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                                     : 'Folder'
                             }`
                 }
-                className="h-9 px-2 2xl:px-2.5 bg-amber-50 border border-amber-300 hover:bg-amber-100 text-amber-900 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                className="h-9 px-2 2xl:px-2.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <CloudOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                <CloudOff className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
                 <span className="hidden 2xl:inline">
                   {syncStatus === 'conflict'
                     ? 'Sync Conflict'
@@ -442,9 +440,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                 data-testid="topbar-sync-status"
                 data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                 title="Syncing local IndexedDB changes — keep this tab open until saved."
-                className="h-9 px-2 2xl:px-2.5 bg-blue-50 border border-blue-200 text-blue-800 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="h-9 px-2 2xl:px-2.5 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
                 <span className="hidden 2xl:inline">Syncing...</span>
               </span>
             ) : syncStatus === 'offline-queued' ? (
@@ -452,9 +450,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                 data-testid="topbar-sync-status"
                 data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                 title="Offline — changes are queued in IndexedDB and will sync automatically when internet returns. Keep this tab open."
-                className="h-9 px-2 2xl:px-2.5 bg-slate-100 border border-slate-200 text-slate-700 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <CloudOff className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                 <span className="hidden 2xl:inline">Offline</span>
               </span>
             ) : (
@@ -470,9 +468,9 @@ export const TopBar: React.FC<TopBarProps> = ({
                         ? 'Saved to Dropbox'
                         : 'Saved to Local Folder'
                 }
-                className="h-9 px-2 2xl:px-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="h-9 px-2 2xl:px-2.5 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <Cloud className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <Cloud className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span className="hidden 2xl:inline">
                   {storageProvider === 'google-drive'
                     ? 'Drive Saved'
@@ -491,13 +489,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           const canNavigateOrUpgrade = !isAuthenticated || isCompanyAdmin || Boolean(onNavigateBilling);
           const isDemo = !isAuthenticated;
           let pillLabel = 'Pricing & Plans';
-          let pillTone = 'bg-slate-100 border-slate-200 text-slate-700';
+          let pillTone = 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200';
 
           if (!isDemo) {
             if (billingSummary.effectiveStatus === 'active') {
               if (billingSummary.inGracePeriod) {
                 pillLabel = `${billingSummary.planName} · Grace ${billingSummary.graceDaysRemaining ?? 1}d`;
-                pillTone = 'bg-amber-50 border-amber-300 text-amber-900';
+                pillTone = 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200';
               } else {
                 pillLabel =
                   billingSummary.daysRemaining !== null
@@ -506,21 +504,21 @@ export const TopBar: React.FC<TopBarProps> = ({
                 pillTone =
                   billingSummary.daysRemaining !== null &&
                   billingSummary.daysRemaining <= 7
-                    ? 'bg-amber-50 border-amber-300 text-amber-900'
-                    : 'bg-emerald-50 border-emerald-200 text-emerald-800';
+                    ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200';
               }
             } else if (billingSummary.effectiveStatus === 'expired') {
               pillLabel = 'Pass Expired';
-              pillTone = 'bg-red-50 border-red-200 text-red-800';
+              pillTone = 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200';
             } else if (billingSummary.effectiveStatus === 'refunded') {
               pillLabel = 'Pass Refunded';
-              pillTone = 'bg-amber-50 border-amber-300 text-amber-900';
+              pillTone = 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200';
             } else if (billingSummary.effectiveStatus === 'suspended') {
               pillLabel = 'Suspended';
-              pillTone = 'bg-red-50 border-red-200 text-red-800';
+              pillTone = 'bg-red-50 dark:bg-red-950/60 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200';
             } else {
               pillLabel = 'Pricing & Billing';
-              pillTone = 'bg-amber-50 border-amber-300 text-amber-900';
+              pillTone = 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200';
             }
           }
 
@@ -536,10 +534,10 @@ export const TopBar: React.FC<TopBarProps> = ({
                     ? 'View Pricing & Billing or sign up to activate a cloud workspace'
                     : `${pillLabel} — Open Pricing & Billing`
                 }
-                className={`h-9 px-2.5 border text-xs font-medium rounded-lg hidden md:inline-flex items-center gap-1.5 transition-colors hover:brightness-95 whitespace-nowrap shrink-0 cursor-pointer ${pillTone}`}
+                className={`h-8 sm:h-9 px-2 2xl:px-2.5 border text-xs font-medium rounded-lg hidden md:inline-flex items-center gap-1.5 transition-colors hover:brightness-95 whitespace-nowrap shrink-0 cursor-pointer ${pillTone}`}
               >
                 <CreditCard className="w-3.5 h-3.5 shrink-0" />
-                <span className="max-w-[140px] truncate">{pillLabel}</span>
+                <span className="hidden 2xl:inline max-w-[140px] truncate">{pillLabel}</span>
               </button>
             );
           }
@@ -548,10 +546,10 @@ export const TopBar: React.FC<TopBarProps> = ({
             <span
               data-testid="topbar-plan-pill"
               title={`${pillLabel} (Company Admin manages billing & upgrades)`}
-              className={`h-9 px-2.5 border text-xs font-medium rounded-lg hidden md:inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${pillTone}`}
+              className={`h-8 sm:h-9 px-2 2xl:px-2.5 border text-xs font-medium rounded-lg hidden md:inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${pillTone}`}
             >
               <CreditCard className="w-3.5 h-3.5 shrink-0" />
-              <span className="max-w-[140px] truncate">{pillLabel}</span>
+              <span className="hidden 2xl:inline max-w-[140px] truncate">{pillLabel}</span>
             </span>
           );
         })()}
@@ -561,11 +559,11 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             data-testid="topbar-ai-copilot-button"
             onClick={() => onOpenAiCopilot()}
-            className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:w-auto sm:h-9 sm:px-2 xl:px-3 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:border-blue-400 text-light-on-surface dark:text-dark-on-surface text-xs font-medium rounded-md inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:w-auto sm:h-9 sm:px-2 2xl:px-3 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:border-blue-400 text-light-on-surface dark:text-dark-on-surface text-xs font-medium rounded-md inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="AI Copilot — Chat or extract CRM records from notes, audio & photos"
           >
             <Sparkles className="w-3.5 h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
-            <span className="hidden xl:inline">AI Copilot</span>
+            <span className="hidden 2xl:inline">AI Copilot</span>
           </button>
         )}
 
@@ -607,10 +605,10 @@ export const TopBar: React.FC<TopBarProps> = ({
               onClick={() => setMenuOpen((prev) => !prev)}
               aria-label="New Record"
               title="New Record"
-              className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:w-auto sm:h-9 sm:px-2.5 xl:px-3 bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary text-xs sm:text-sm font-medium rounded-md inline-flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:w-auto sm:h-9 sm:px-2.5 2xl:px-3 bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary text-xs sm:text-sm font-medium rounded-md inline-flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4 shrink-0" />
-              <span className="hidden xl:inline">New Record</span>
+              <span className="hidden 2xl:inline">New Record</span>
               <ChevronDown className="hidden sm:inline w-3.5 h-3.5 opacity-80 shrink-0" />
             </button>
 

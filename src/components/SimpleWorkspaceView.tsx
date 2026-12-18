@@ -595,15 +595,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       />
       {/* Simple Top Bar: 3 essential numbers + 1-click quick actions */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
+        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] dark:hover:border-slate-700 transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
           <div className="min-w-0">
-            <span className="text-[11px] font-medium text-[#64748B]">Tasks To Do</span>
-            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] font-mono tabular-nums">
+            <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">Tasks To Do</span>
+            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
               {stats.tasksCount}
             </p>
-            <p className="mt-0.5 text-xs text-[#64748B] tabular-nums">
+            <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400 tabular-nums">
               {stats.overdueCount > 0 ? (
-                <span className="text-[#DC2626] font-medium">{stats.overdueCount} overdue</span>
+                <span className="text-[#DC2626] dark:text-rose-400 font-medium">{stats.overdueCount} overdue</span>
               ) : (
                 'All on schedule'
               )}
@@ -612,21 +612,21 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
           <button
             type="button"
             onClick={() => onQuickCreate('activity')}
-            className="h-9 px-3 text-xs font-medium text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="h-9 px-3 text-xs font-medium text-[#334155] dark:text-slate-200 dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Task</span>
           </button>
         </div>
 
-        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
+        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] dark:hover:border-slate-700 transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
           <div className="min-w-0">
-            <span className="text-[11px] font-medium text-[#64748B]">Active Deals</span>
-            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] font-mono tabular-nums truncate">
+            <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">Active Deals</span>
+            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] dark:text-slate-100 font-mono tabular-nums truncate">
               {formatCurrency(stats.openVal, currency)}
             </p>
-            <p className="mt-0.5 text-xs text-[#64748B] tabular-nums truncate">
-              {stats.openCount} open <span aria-hidden="true" className="text-[#94A3B8]">·</span> {formatCurrency(stats.wonVal, currency)} won
+            <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400 tabular-nums truncate">
+              {stats.openCount} open <span aria-hidden="true" className="text-[#94A3B8] dark:text-slate-500">·</span> {formatCurrency(stats.wonVal, currency)} won
             </p>
           </div>
           <button
@@ -639,18 +639,18 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
           </button>
         </div>
 
-        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
+        <div className="studio-card hover:border-[rgba(15,23,42,0.16)] dark:hover:border-slate-700 transition-colors p-5 flex items-center justify-between gap-4 min-w-0">
           <div className="min-w-0">
-            <span className="text-[11px] font-medium text-[#64748B]">People Directory</span>
-            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] font-mono tabular-nums">
+            <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">People Directory</span>
+            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
               {contacts.length}
             </p>
-            <p className="mt-0.5 text-xs text-[#64748B]">Saved contacts &amp; leads</p>
+            <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">Saved contacts &amp; leads</p>
           </div>
           <button
             type="button"
             onClick={() => onQuickCreate('contact')}
-            className="h-9 px-3 text-xs font-medium text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="h-9 px-3 text-xs font-medium text-[#334155] dark:text-slate-200 dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Contact</span>
@@ -662,12 +662,12 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       <section className="studio-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5 sm:mt-0" />
+            <AlertTriangle className="w-4 h-4 text-[#D97706] dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-[#0F172A] font-display">
+              <h2 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                 Deal Health Radar · Needs Attention Today
               </h2>
-              <p className="text-xs text-[#64748B]">
+              <p className="text-xs text-[#64748B] dark:text-slate-400">
                 Overdue invoices, won deals ready for onboarding, closing deals without next steps, and hot leads
               </p>
             </div>
@@ -677,16 +677,16 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             <button
               type="button"
               onClick={openWrapupModal}
-              className="h-8 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+              className="h-8 px-3 text-xs font-medium text-[#334155] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
             >
-              <CalendarClock className="w-3.5 h-3.5 text-[#059669]" />
+              <CalendarClock className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400" />
               <span>60-Sec Wrap-Up</span>
             </button>
 
             <button
               type="button"
               onClick={onOpenAiCopilot}
-              className="h-8 px-3 text-xs font-medium text-[#1D4ED8] bg-blue-50/70 border border-blue-200/80 hover:bg-blue-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+              className="h-8 px-3 text-xs font-medium text-[#1D4ED8] dark:text-blue-300 bg-blue-50/70 dark:bg-slate-800 border border-blue-200/80 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>AI Paste Call Note</span>
@@ -695,11 +695,11 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         </div>
 
         {radarAlerts.length === 0 ? (
-          <div className="p-3.5 bg-[#F4F7FA] rounded-lg text-xs text-[#334155]">
+          <div className="p-3.5 bg-[#F4F7FA] dark:bg-slate-800/70 rounded-lg text-xs text-[#334155] dark:text-slate-300">
             All deals, invoices, onboarding handoffs, and high-score leads have active follow-ups scheduled.
           </div>
         ) : (
-          <div className="divide-y divide-[rgba(15,23,42,0.06)] border-t border-[rgba(15,23,42,0.08)]">
+          <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800 border-t border-[rgba(15,23,42,0.08)] dark:border-slate-800">
             {radarAlerts.map((alert) => (
               <div
                 key={alert.id}
@@ -711,15 +711,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     onClick={() => alert.onInspect?.()}
                     className={`text-sm font-medium text-left truncate block ${
                       alert.kind === 'overdue_invoice'
-                        ? 'text-[#DC2626]'
+                        ? 'text-[#DC2626] dark:text-rose-400'
                         : alert.kind === 'won_onboarding'
-                          ? 'text-[#059669] hover:text-emerald-900'
-                          : 'text-[#0F172A] hover:text-[#2563EB]'
+                          ? 'text-[#059669] dark:text-emerald-400 hover:text-emerald-900 dark:hover:text-emerald-300'
+                          : 'text-[#0F172A] dark:text-slate-100 hover:text-[#2563EB] dark:hover:text-blue-400'
                     } ${alert.onInspect ? 'cursor-pointer' : ''}`}
                   >
                     {alert.title}
                   </button>
-                  <p className="text-xs text-[#64748B] mt-0.5 truncate">{alert.detail}</p>
+                  <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5 truncate">{alert.detail}</p>
                 </div>
                 <button
                   type="button"
@@ -727,7 +727,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                   className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer studio-press ${
                     alert.kind === 'won_onboarding'
                       ? 'text-white bg-[#059669] hover:bg-emerald-700'
-                      : 'text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-blue-50/70 hover:text-[#1D4ED8] hover:border-blue-200'
+                      : 'text-[#334155] dark:text-slate-200 dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-blue-50/70 dark:hover:bg-slate-700 hover:text-[#1D4ED8] dark:hover:text-blue-300 hover:border-blue-200 dark:hover:border-blue-600'
                   }`}
                 >
                   {alert.actionLabel}
@@ -744,17 +744,17 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         <div className="lg:col-span-6 studio-card p-5 space-y-4 min-w-0">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-[#0F172A] font-display">
+              <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                 Today&apos;s Follow-Ups
               </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
+              <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
                 Check off calls and reminders as you go
               </p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('activities')}
-              className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              className="text-xs font-medium text-[#2563EB] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
               All tasks
             </button>
@@ -771,7 +771,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             <button
               type="submit"
               disabled={addingTask || !quickTaskTitle.trim()}
-              className="h-9 px-3.5 bg-[#0B1120] hover:bg-[#111827] disabled:opacity-50 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+              className="h-9 px-3.5 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#111827] dark:hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
             >
               Add
             </button>
@@ -779,13 +779,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
           {openTasks.length === 0 ? (
             <div className="py-10 text-center">
-              <p className="text-sm font-medium text-slate-900">Nothing pending right now</p>
-              <p className="text-xs text-slate-500 mt-1">
+              <p className="text-sm font-medium text-slate-900 dark:text-slate-100">Nothing pending right now</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                 Add a task above to keep your day organized.
               </p>
             </div>
           ) : (
-            <div className="divide-y divide-slate-100">
+            <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {openTasks.slice(0, 8).map((task) => {
                 const overdue = isOverdue(task.dueDate);
                 const today = isDueToday(task.dueDate);
@@ -795,15 +795,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                   >
                     <div className="min-w-0">
-                      <p className="text-sm font-medium text-slate-900 truncate">{task.subject}</p>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{task.subject}</p>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
                         <span
                           className={`font-mono tabular-nums ${
                             overdue
-                              ? 'text-red-700 font-medium'
+                              ? 'text-red-700 dark:text-rose-400 font-medium'
                               : today
-                                ? 'text-amber-700 font-medium'
-                                : 'text-slate-500'
+                                ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                : 'text-slate-500 dark:text-slate-400'
                           }`}
                         >
                           {overdue ? 'Overdue · ' : today ? 'Today · ' : ''}
@@ -817,7 +817,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                               onClick={() =>
                                 onSelectRecord({ kind: 'contact', id: task.contactId })
                               }
-                              className="text-blue-600 hover:underline truncate cursor-pointer"
+                              className="text-blue-600 dark:text-blue-400 hover:underline truncate cursor-pointer"
                             >
                               {task.contactName}
                             </button>
@@ -828,7 +828,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     <button
                       type="button"
                       onClick={() => actions.completeActivity(task.id, 'Completed')}
-                      className="px-2.5 py-1.5 text-xs font-medium text-emerald-700 border border-slate-200 hover:bg-emerald-50 hover:border-emerald-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
+                      className="px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 dark:bg-slate-800 border border-slate-200 dark:border-emerald-700/70 hover:bg-emerald-50 dark:hover:bg-slate-700 hover:border-emerald-200 dark:hover:border-emerald-600 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
                     >
                       <Check className="w-3.5 h-3.5" />
                       <span>Done</span>
@@ -844,17 +844,17 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         <div className="lg:col-span-6 studio-card p-5 space-y-4 min-w-0">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-[#0F172A] font-display">
+              <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                 Deals In Progress
               </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
+              <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
                 Click a deal for details or advance it to the next step
               </p>
             </div>
             <button
               type="button"
               onClick={() => onNavigate('pipeline')}
-              className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              className="text-xs font-medium text-[#2563EB] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
               Open board
             </button>
@@ -862,7 +862,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
           {openDeals.length === 0 ? (
             <div className="py-10 text-center">
-              <p className="text-sm font-medium text-[#0F172A]">No open deals</p>
+              <p className="text-sm font-medium text-[#0F172A] dark:text-slate-100">No open deals</p>
               <button
                 type="button"
                 onClick={() => onQuickCreate('deal')}
@@ -872,7 +872,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
               </button>
             </div>
           ) : (
-            <div className="divide-y divide-[rgba(15,23,42,0.06)]">
+            <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800">
               {openDeals.slice(0, 7).map((deal) => {
                 const nextStage = getNextStage(deal);
                 return (
@@ -885,16 +885,16 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                       onClick={() => onSelectRecord({ kind: 'deal', id: deal.id })}
                       className="min-w-0 text-left flex-1 cursor-pointer group"
                     >
-                      <p className="text-sm font-medium text-[#0F172A] group-hover:text-[#1D4ED8] truncate">
+                      <p className="text-sm font-medium text-[#0F172A] dark:text-slate-100 group-hover:text-[#1D4ED8] dark:group-hover:text-blue-400 truncate">
                         {deal.title}
                       </p>
-                      <p className="mt-0.5 text-xs text-[#64748B] truncate">
+                      <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400 truncate">
                         {deal.companyName || deal.contactName || 'No contact'} · {deal.stage}
                       </p>
                     </button>
 
                     <div className="flex items-center gap-2.5 shrink-0 self-start sm:self-auto">
-                      <span className="text-sm font-semibold text-[#0F172A] font-mono tabular-nums">
+                      <span className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
                         {formatCurrency(deal.value, deal.currencyCode || currency)}
                       </span>
                       {nextStage && (
@@ -902,7 +902,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                           type="button"
                           onClick={() => actions.moveDealStage(deal.id, nextStage)}
                           title={`Move to ${nextStage}`}
-                          className="px-2.5 py-1.5 text-xs font-medium text-[#334155] border border-[rgba(15,23,42,0.12)] hover:bg-blue-50/70 hover:text-[#1D4ED8] hover:border-blue-200 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                          className="px-2.5 py-1.5 text-xs font-medium text-[#334155] dark:text-slate-200 dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-blue-50/70 dark:hover:bg-slate-700 hover:text-[#1D4ED8] dark:hover:text-blue-300 hover:border-blue-200 dark:hover:border-blue-600 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
                         >
                           <span className="max-w-[90px] truncate">{nextStage}</span>
                           <ArrowRight className="w-3 h-3" />
@@ -921,16 +921,16 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       <section className="studio-card p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-[#0F172A] font-display">
+            <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display">
               Quick Contacts
             </h2>
-            <p className="text-xs text-[#64748B] mt-0.5">
+            <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
               Reach out or click any person to log notes and see history
             </p>
           </div>
           <div className="flex items-center gap-3 w-full sm:w-auto">
             <div className="relative flex-1 sm:flex-initial min-w-0">
-              <Search className="w-4 h-4 text-[#94A3B8] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-[#94A3B8] dark:text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={contactSearch}
@@ -942,7 +942,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             <button
               type="button"
               onClick={() => onNavigate('contacts')}
-              className="text-xs font-medium text-[#2563EB] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              className="text-xs font-medium text-[#2563EB] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
             >
               All contacts
             </button>
@@ -950,11 +950,11 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         </div>
 
         {filteredContacts.length === 0 ? (
-          <div className="py-8 text-center border border-dashed border-[rgba(15,23,42,0.12)] rounded-xl space-y-2.5">
-            <p className="text-sm font-medium text-[#0F172A]">
+          <div className="py-8 text-center border border-dashed border-[rgba(15,23,42,0.12)] dark:border-slate-700 rounded-xl space-y-2.5">
+            <p className="text-sm font-medium text-[#0F172A] dark:text-slate-100">
               {contacts.length === 0 ? 'No contacts saved yet' : 'No contacts match your search'}
             </p>
-            <p className="text-xs text-[#64748B]">
+            <p className="text-xs text-[#64748B] dark:text-slate-400">
               {contacts.length === 0
                 ? 'Add your first lead or client to start tracking outreach and calls.'
                 : 'Clear or adjust your search term above.'}
@@ -977,26 +977,26 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 key={c.id}
                 type="button"
                 onClick={() => onSelectRecord({ kind: 'contact', id: c.id })}
-                className="p-3.5 text-left bg-[#F4F7FA] border border-[rgba(15,23,42,0.06)] hover:border-blue-400 hover:bg-white rounded-xl transition-colors flex items-start gap-3 cursor-pointer"
+                className="p-3.5 text-left bg-[#F4F7FA] dark:bg-slate-800/70 border border-[rgba(15,23,42,0.06)] dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-500 hover:bg-white dark:hover:bg-slate-800 rounded-xl transition-colors flex items-start gap-3 cursor-pointer"
               >
-                <div className="w-9 h-9 rounded-lg bg-white border border-[rgba(15,23,42,0.08)] flex items-center justify-center text-xs font-semibold text-[#334155] shrink-0">
+                <div className="w-9 h-9 rounded-lg bg-white dark:bg-slate-900 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 flex items-center justify-center text-xs font-semibold text-[#334155] dark:text-slate-200 shrink-0">
                   {getInitials(`${c.firstName} ${c.lastName}`)}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-[#0F172A] truncate">
+                  <p className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 truncate">
                     {c.firstName} {c.lastName}
                   </p>
-                  <p className="text-xs text-[#64748B] truncate">
+                  <p className="text-xs text-[#64748B] dark:text-slate-400 truncate">
                     {c.companyName || c.jobTitle || c.lifecycleStage}
                   </p>
-                  <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-[#334155]">
+                  <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-[#334155] dark:text-slate-300">
                     <span className="inline-flex items-center gap-1 truncate">
-                      <Mail className="w-3 h-3 text-[#94A3B8] shrink-0" />
+                      <Mail className="w-3 h-3 text-[#94A3B8] dark:text-slate-500 shrink-0" />
                       <span className="truncate">{c.email}</span>
                     </span>
                     {c.phone && (
                       <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                        <Phone className="w-3 h-3 text-[#94A3B8] shrink-0" />
+                        <Phone className="w-3 h-3 text-[#94A3B8] dark:text-slate-500 shrink-0" />
                         <span>{c.phone}</span>
                       </span>
                     )}
@@ -1012,15 +1012,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       {wrapupOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-[#0B1120]/45"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setWrapupOpen(false)}
             aria-hidden="true"
           />
-          <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
+          <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 min-w-0">
-                <CalendarClock className="w-4 h-4 text-[#059669] shrink-0" />
-                <h3 className="text-base font-semibold text-[#0F172A] font-display truncate">
+                <CalendarClock className="w-4 h-4 text-[#059669] dark:text-emerald-400 shrink-0" />
+                <h3 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display truncate">
                   60-Second Daily Wrap-Up
                 </h3>
               </div>
@@ -1028,21 +1028,21 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 type="button"
                 onClick={() => setWrapupOpen(false)}
                 aria-label="Close wrap-up modal"
-                className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg shrink-0 cursor-pointer"
+                className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white hover:bg-[#F1F5F9] dark:hover:bg-slate-800 rounded-lg shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5 bg-white dark:bg-slate-900">
               <div className="studio-segmented inline-flex items-center gap-1 w-fit">
                 <button
                   type="button"
                   onClick={() => setWrapupTab('triage')}
                   className={`px-3 py-1.5 text-xs font-medium rounded-[6px] cursor-pointer ${
                     wrapupTab === 'triage'
-                      ? 'bg-white text-[#0F172A] border border-[rgba(15,23,42,0.08)]'
-                      : 'text-[#64748B] hover:text-[#0F172A]'
+                      ? 'bg-white dark:bg-slate-800 text-[#0F172A] dark:text-slate-100 border border-[rgba(15,23,42,0.08)] dark:border-slate-700'
+                      : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                   }`}
                 >
                   Rapid-Fire Triage ({triageQueue.length})
@@ -1052,18 +1052,18 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                   onClick={() => setWrapupTab('brain_dump')}
                   className={`px-3 py-1.5 text-xs font-medium rounded-[6px] inline-flex items-center gap-1.5 cursor-pointer ${
                     wrapupTab === 'brain_dump'
-                      ? 'bg-white text-[#0F172A] border border-[rgba(15,23,42,0.08)]'
-                      : 'text-[#64748B] hover:text-[#0F172A]'
+                      ? 'bg-white dark:bg-slate-800 text-[#0F172A] dark:text-slate-100 border border-[rgba(15,23,42,0.08)] dark:border-slate-700'
+                      : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                   }`}
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
+                  <Sparkles className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
                   <span>AI Evening Brain Dump</span>
                 </button>
               </div>
 
               {wrapupTab === 'triage' ? (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between text-xs text-slate-500">
+                  <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                     <span>
                       Knock out open follow-ups one card at a time without clicking into records.
                     </span>
@@ -1073,17 +1073,17 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                   </div>
 
                   {currentTriageTask ? (
-                    <div className="p-5 border border-slate-200 rounded-xl bg-slate-50/70 space-y-4">
+                    <div className="p-5 border border-slate-200 dark:border-slate-700 rounded-xl bg-slate-50/70 dark:bg-slate-800/70 space-y-4">
                       <div className="flex items-start justify-between gap-3">
                         <div className="space-y-1">
-                          <span className="text-xs font-mono tabular-nums text-slate-500">
+                          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                             {currentTriageTask.type} · Due {formatShortDate(currentTriageTask.dueDate)}
                             {isOverdue(currentTriageTask.dueDate) ? ' (Overdue)' : ''}
                           </span>
-                          <h4 className="text-base font-semibold text-slate-900">
+                          <h4 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                             {currentTriageTask.subject}
                           </h4>
-                          <p className="text-xs text-slate-600">
+                          <p className="text-xs text-slate-600 dark:text-slate-300">
                             {[
                               currentTriageTask.contactName,
                               currentTriageTask.companyName,
@@ -1093,13 +1093,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                               .join(' · ') || 'General follow-up'}
                           </p>
                         </div>
-                        <span className="text-xs font-mono tabular-nums text-slate-500 shrink-0">
+                        <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
                           {triageQueue.length} left
                         </span>
                       </div>
 
                       {currentTriageTask.body && (
-                        <p className="text-xs text-slate-600 bg-white border border-slate-200 rounded-lg p-3">
+                        <p className="text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
                           {currentTriageTask.body}
                         </p>
                       )}
@@ -1128,7 +1128,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                             setTriageSkippedIds((prev) => [...prev, currentTriageTask.id]);
                             setTriagePushedCount((c) => c + 1);
                           }}
-                          className="h-9 px-3.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+                          className="h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
                         >
                           Push +2 Days
                         </button>
@@ -1137,19 +1137,19 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                           onClick={() =>
                             setTriageSkippedIds((prev) => [...prev, currentTriageTask.id])
                           }
-                          className="h-9 px-3 text-xs font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+                          className="h-9 px-3 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
                         >
                           Skip for now
                         </button>
                       </div>
                     </div>
                   ) : (
-                    <div className="p-8 border border-slate-200 rounded-xl bg-emerald-50/50 text-center space-y-2">
-                      <CheckCircle2 className="w-7 h-7 text-emerald-600 mx-auto" />
-                      <p className="text-sm font-semibold text-slate-900">
+                    <div className="p-8 border border-slate-200 dark:border-slate-800 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/30 text-center space-y-2">
+                      <CheckCircle2 className="w-7 h-7 text-emerald-600 dark:text-emerald-400 mx-auto" />
+                      <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                         Daily queue cleared!
                       </p>
-                      <p className="text-xs text-slate-600">
+                      <p className="text-xs text-slate-600 dark:text-slate-300">
                         You completed {triageCompletedCount} and rescheduled {triagePushedCount}{' '}
                         {triagePushedCount === 1 ? 'task' : 'tasks'}.
                       </p>
@@ -1159,13 +1159,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
               ) : (
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-medium text-slate-700">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
                       Write a 2-sentence recap of your day — Gemini updates tasks &amp; deals for you
                     </label>
                     <button
                       type="button"
                       onClick={loadSampleBrainDump}
-                      className="text-xs font-medium text-blue-600 hover:underline cursor-pointer"
+                      className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       Load sample using my open items
                     </button>
@@ -1176,13 +1176,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     value={dumpText}
                     onChange={(e) => setDumpText(e.target.value)}
                     placeholder="e.g. Called Maya and she loved the proposal—move Harbor Roasters to Negotiation. Finished sending the Northstar contract, push onboarding call out 2 days, and remind me tomorrow to follow up on invoice."
-                    className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                    className="w-full p-3 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600"
                   />
 
                   {isDemoMode ? (
                     <div
                       data-testid="simple-ai-demo-notice"
-                      className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2"
+                      className="p-3 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-lg text-xs text-blue-900 dark:text-blue-200 flex flex-wrap items-center justify-between gap-2"
                     >
                       <span>
                         <strong>Sample AI Demo Mode:</strong> Preview CRM updates from a sample note without an API key.
@@ -1190,19 +1190,19 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onRequireAuth?.('BYOK AI Copilot API Keys')}
-                        className="font-semibold underline text-blue-700 hover:text-blue-900 cursor-pointer"
+                        className="font-semibold underline text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-100 cursor-pointer"
                       >
                         Sign up to use your own API key
                       </button>
                     </div>
                   ) : aiDisabledByOptIn ? (
-                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                    <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
                       <span>AI Wrap-Up is turned off. Enable BYOK AI &amp; data sharing in Settings to parse notes.</span>
                       {onOpenAiSettings && (
                         <button
                           type="button"
                           onClick={onOpenAiSettings}
-                          className="font-semibold underline text-amber-900 cursor-pointer"
+                          className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
                         >
                           Enable in Settings
                         </button>
@@ -1237,24 +1237,24 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                   </div>
 
                   {dumpError && (
-                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                    <div className="p-3 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
                       {dumpError}
                     </div>
                   )}
 
                   {dumpAppliedNotice && (
-                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+                    <div className="p-3 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
                       {dumpAppliedNotice}
                     </div>
                   )}
 
                   {dumpPlan && (
-                    <div className="border border-slate-200 rounded-xl p-4 space-y-4 bg-slate-50">
-                      <p className="text-xs font-medium text-slate-800">{dumpPlan.summary}</p>
+                    <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 space-y-4 bg-slate-50 dark:bg-slate-800/70">
+                      <p className="text-xs font-medium text-slate-800 dark:text-slate-100">{dumpPlan.summary}</p>
 
                       {dumpPlan.tasksToComplete.length > 0 && (
                         <div className="space-y-1.5">
-                          <span className="text-xs font-semibold text-slate-700 block">
+                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                             Mark Tasks Completed
                           </span>
                           {dumpPlan.tasksToComplete.map((item) => {
@@ -1263,7 +1263,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                             return (
                               <label
                                 key={item.taskId}
-                                className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer"
+                                className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
                               >
                                 <input
                                   type="checkbox"
@@ -1278,7 +1278,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                                 />
                                 <span>
                                   {task?.subject || item.taskId} ·{' '}
-                                  <span className="text-slate-500">{item.outcome}</span>
+                                  <span className="text-slate-500 dark:text-slate-400">{item.outcome}</span>
                                 </span>
                               </label>
                             );
@@ -1288,7 +1288,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
                       {dumpPlan.tasksToReschedule.length > 0 && (
                         <div className="space-y-1.5">
-                          <span className="text-xs font-semibold text-slate-700 block">
+                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                             Reschedule Tasks
                           </span>
                           {dumpPlan.tasksToReschedule.map((item) => {
@@ -1297,7 +1297,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                             return (
                               <label
                                 key={item.taskId}
-                                className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer"
+                                className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
                               >
                                 <input
                                   type="checkbox"
@@ -1322,7 +1322,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
                       {dumpPlan.dealsToUpdate.length > 0 && (
                         <div className="space-y-1.5">
-                          <span className="text-xs font-semibold text-slate-700 block">
+                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                             Update Deals
                           </span>
                           {dumpPlan.dealsToUpdate.map((item) => {
@@ -1331,7 +1331,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                             return (
                               <label
                                 key={item.dealId}
-                                className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer"
+                                className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
                               >
                                 <input
                                   type="checkbox"
@@ -1359,7 +1359,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
                       {dumpPlan.newTasks.length > 0 && (
                         <div className="space-y-1.5">
-                          <span className="text-xs font-semibold text-slate-700 block">
+                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                             New Follow-Up Tasks
                           </span>
                           {dumpPlan.newTasks.map((nt, idx) => {
@@ -1367,7 +1367,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                             return (
                               <label
                                 key={idx}
-                                className="flex items-center gap-2 text-xs text-slate-800 cursor-pointer"
+                                className="flex items-center gap-2 text-xs text-slate-800 dark:text-slate-200 cursor-pointer"
                               >
                                 <input
                                   type="checkbox"
@@ -1387,7 +1387,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                         </div>
                       )}
 
-                      <div className="pt-2 border-t border-slate-200 flex justify-end">
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-700 flex justify-end">
                         <button
                           type="button"
                           disabled={dumpApplying}
@@ -1403,14 +1403,14 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
               )}
             </div>
 
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
-              <span className="text-xs text-slate-500 font-mono tabular-nums">
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-between gap-3">
+              <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                 {triageCompletedCount} completed · {triagePushedCount} pushed
               </span>
               <button
                 type="button"
                 onClick={() => setWrapupOpen(false)}
-                className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 rounded-lg cursor-pointer"
               >
                 Done
               </button>

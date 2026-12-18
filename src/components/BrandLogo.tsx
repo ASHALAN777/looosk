@@ -30,6 +30,8 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
 
   const iconCandidates = ['/logo.svg', '/logo.png'];
   const dims = SIZE_MAP[size];
+  const isVeyloBrand = wordmarkText.trim() === 'Veylo';
+  const workspaceInitial = (wordmarkText.trim().charAt(0) || 'W').toUpperCase();
 
   const handleIconError = () => {
     setIconSrcIndex((prev) => prev + 1);
@@ -42,7 +44,14 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
           theme === 'dark' ? 'ring-1 ring-white/15 shadow-xs' : 'shadow-xs'
         }`}
       >
-        {iconSrcIndex < iconCandidates.length ? (
+        {!isVeyloBrand ? (
+          <span
+            aria-label={wordmarkText}
+            className="w-full h-full bg-gradient-to-br from-blue-600 to-indigo-700 text-white font-display font-bold text-xs flex items-center justify-center"
+          >
+            {workspaceInitial}
+          </span>
+        ) : iconSrcIndex < iconCandidates.length ? (
           <img
             src={iconCandidates[iconSrcIndex]}
             alt="Veylo"
@@ -72,7 +81,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
 
       {!compact && showWordmark && (
         <div className="min-w-0 leading-tight">
-          {theme === 'light' && !wordmarkFailed && wordmarkText === 'Veylo' ? (
+          {theme === 'light' && !wordmarkFailed && isVeyloBrand ? (
             <img
               src="/wordmark.png"
               alt="Veylo"
