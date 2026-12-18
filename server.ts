@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import dns from 'node:dns/promises';
+import { Readable, Transform } from 'node:stream';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -151,11 +152,16 @@ import {
   MigrationHttpError,
 } from './src/lib/legacyMigrationService.ts';
 import {
+  ByosAttachmentCommitError,
   ByosBrokerError,
   createServerByosBroker,
 } from './src/lib/serverByosBroker.ts';
+import {
+  MAX_ATTACHMENT_SIZE_BYTES,
+  normalizeLinkedEntityType,
+} from './src/lib/byosAttachmentPolicy.ts';
 import { ByosTransportError } from './src/lib/byosPartitionEngine.ts';
-import { WorkspaceBackupSnapshot } from './src/types/crm.ts';
+import { AttachmentOrphanRecoveryRecord, WorkspaceBackupSnapshot } from './src/types/crm.ts';
 import {
   BASELINE_UNITS_PER_USD,
   getCurrencyMinorUnits,
@@ -1006,7 +1012,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
 
-    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+    const isBinaryAttachmentUpload =
+      req.method === 'POST' && /^\/workspaces\/[^/]+\/byos\/files\/upload$/.test(req.path);
+    if (
+      !isBinaryAttachmentUpload &&
+      (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH')
+    ) {
       const contentType = req.headers['content-type'] || '';
       if (!contentType.toLowerCase().includes('application/json')) {
         res.status(415).json({ error: 'Unsupported Media Type. Expected application/json.' });
@@ -5602,6 +5613,431 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       console.error('Server BYOS broker write failed:', redactSecretsForLog(err));
       res.status(500).json({ error: 'Unable to save workspace data to owner Cloud BYOS.' });
+    }
+  });
+
+  // 9b-3. Server-Brokered Streaming Cloud BYOS Attachment Routes
+  const safeDecodeHeader = (val: unknown): string => {
+    if (typeof val !== 'string') return '';
+    try {
+      return decodeURIComponent(val).trim();
+    } catch {
+      return val.trim();
+    }
+  };
+
+  const formatContentDisposition = (fileName: string, download: boolean): string => {
+    const disposition = download ? 'attachment' : 'inline';
+    const asciiFallback =
+      fileName
+        .replace(/[^\x20-\x7e]/g, '_')
+        .replace(/["\\;\r\n]/g, '_') || 'attachment';
+    const encoded = encodeURIComponent(fileName).replace(
+      /['()*]/g,
+      (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+    );
+    return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+  };
+
+  const orphanCommitBodySchema = z
+    .object({
+      recoveryRecord: z
+        .object({
+          attachmentId: z.string().trim().min(4).max(80),
+          workspaceKey: z.string().trim().min(1).max(128),
+          provider: z.enum(['google-drive', 'onedrive', 'dropbox', 'local-folder', 'demo-vault']),
+          externalId: z.string().trim().min(1).max(512),
+          relativePath: z.string().trim().min(1).max(512),
+          name: z.string().trim().min(1).max(240),
+          mimeType: z.string().trim().min(1).max(160),
+          sizeBytes: z.number().int().min(1).max(MAX_ATTACHMENT_SIZE_BYTES),
+          linkedEntityType: z.enum(['contact', 'company', 'deal', 'quote', 'invoice', 'workspace']),
+          linkedEntityId: z.string().trim().max(128).optional(),
+          linkedEntityName: z.string().trim().max(240).optional(),
+          uploadedByUid: z.string().trim().max(128).optional(),
+          uploadedByName: z.string().trim().max(160).optional(),
+          uploadedAt: z.string().trim().max(64),
+          reason: z.string().trim().max(400).optional(),
+          createdAt: z.string().trim().max(64).optional(),
+        })
+        .strict(),
+    })
+    .strict();
+
+  const attachmentRelinkBodySchema = z
+    .object({
+      linkedEntityType: z.enum(['contact', 'company', 'deal', 'quote', 'invoice', 'workspace']),
+      linkedEntityId: z.string().trim().max(128).optional(),
+      linkedEntityName: z.string().trim().max(240).optional(),
+    })
+    .strict();
+
+  app.get('/api/workspaces/:workspaceId/byos/files', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+    try {
+      const entityTypeRaw = typeof req.query.entityType === 'string' ? req.query.entityType.trim() : '';
+      const entityId = typeof req.query.entityId === 'string' ? req.query.entityId.trim() : undefined;
+      const result = await serverByosBroker.listBrokeredAttachments({
+        workspaceId,
+        caller: {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+        },
+        linkedEntityType: entityTypeRaw ? normalizeLinkedEntityType(entityTypeRaw) : undefined,
+        linkedEntityId: entityId || undefined,
+      });
+      res.json({
+        ok: true,
+        workspaceId,
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.error('Server BYOS attachment list failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to list workspace attachments.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/byos/files/upload', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+
+    const reqContentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (reqContentType.includes('application/json')) {
+      res.status(415).json({ error: 'Send raw binary attachment stream with Content-Type: application/octet-stream.' });
+      return;
+    }
+
+    const declaredLength = Number(req.headers['content-length'] || 0);
+    const headerSize = Number(req.headers['x-attachment-size'] || declaredLength || 0);
+    if (
+      (Number.isFinite(declaredLength) && declaredLength > MAX_ATTACHMENT_SIZE_BYTES) ||
+      (Number.isFinite(headerSize) && headerSize > MAX_ATTACHMENT_SIZE_BYTES)
+    ) {
+      req.resume();
+      res.status(413).json({
+        code: 'ATTACHMENT_TOO_LARGE',
+        error: 'Attachment exceeds the 25 MB maximum file size.',
+      });
+      return;
+    }
+
+    const fileName = safeDecodeHeader(req.headers['x-attachment-filename']);
+    const mimeType = safeDecodeHeader(req.headers['x-attachment-mime']);
+    const attachmentId = safeDecodeHeader(req.headers['x-attachment-id']) || undefined;
+    const linkedEntityType = safeDecodeHeader(req.headers['x-linked-entity-type']) || 'workspace';
+    const linkedEntityId = safeDecodeHeader(req.headers['x-linked-entity-id']) || undefined;
+    const linkedEntityName = safeDecodeHeader(req.headers['x-linked-entity-name']) || undefined;
+
+    let streamedBytes = 0;
+    const byteCounter = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        streamedBytes += chunk.byteLength;
+        if (streamedBytes > MAX_ATTACHMENT_SIZE_BYTES) {
+          const limitErr = Object.assign(
+            new Error('Attachment exceeds the 25 MB maximum file size.'),
+            { code: 'ATTACHMENT_TOO_LARGE' }
+          );
+          callback(limitErr);
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+
+    req.pipe(byteCounter);
+    const webStream = Readable.toWeb(byteCounter) as ReadableStream<Uint8Array>;
+
+    try {
+      const result = await serverByosBroker.uploadBrokeredAttachment({
+        workspaceId,
+        caller: {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+          name: auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email,
+          email: auth.caller.email,
+        },
+        fileName,
+        mimeType,
+        sizeBytes: headerSize,
+        attachmentId,
+        linkedEntityType,
+        linkedEntityId,
+        linkedEntityName,
+        bodyStream: webStream,
+      });
+      res.status(201).json({
+        ok: true,
+        workspaceId,
+        ...result,
+      });
+    } catch (err) {
+      req.unpipe(byteCounter);
+      byteCounter.destroy();
+      if (err instanceof ByosAttachmentCommitError) {
+        res.status(502).json({
+          code: err.code,
+          error: err.message,
+          cleanedUp: err.cleanedUp,
+          recoveryRecord: err.recoveryRecord,
+        });
+        return;
+      }
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      const errCode =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (errCode === 'ATTACHMENT_TOO_LARGE') {
+        res.status(413).json({
+          code: 'ATTACHMENT_TOO_LARGE',
+          error: 'Attachment exceeds the 25 MB maximum file size.',
+        });
+        return;
+      }
+      console.error('Server BYOS attachment upload failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to upload attachment to owner Cloud BYOS.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/byos/files/commit-metadata', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+    const parsed = orphanCommitBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid attachment recovery payload.' });
+      return;
+    }
+    try {
+      const result = await serverByosBroker.commitBrokeredAttachmentMetadata({
+        workspaceId,
+        caller: {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+          name: auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email,
+          email: auth.caller.email,
+        },
+        recoveryRecord: parsed.data.recoveryRecord as AttachmentOrphanRecoveryRecord,
+      });
+      res.json({
+        ok: true,
+        workspaceId,
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.error('Server BYOS attachment metadata commit failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to commit attachment metadata.' });
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/byos/files/:attachmentId/content', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const attachmentId = String(req.params.attachmentId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(attachmentId)) {
+      res.status(400).json({ error: 'Invalid workspaceId or attachmentId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+    try {
+      const result = await serverByosBroker.downloadBrokeredAttachmentStream({
+        workspaceId,
+        caller: {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+        },
+        attachmentId,
+      });
+      const forceDownload = req.query.download === '1' || req.query.download === 'true';
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Content-Type', result.link.mimeType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', formatContentDisposition(result.link.name, forceDownload));
+      const sizeHeader = result.download.contentLength ?? result.link.sizeBytes;
+      if (Number.isFinite(sizeHeader) && sizeHeader > 0) {
+        res.setHeader('Content-Length', String(sizeHeader));
+      }
+
+      if (result.download.stream) {
+        const nodeStream = Readable.fromWeb(
+          result.download.stream as unknown as import('node:stream/web').ReadableStream<Uint8Array>
+        );
+        nodeStream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(502).json({ error: 'Error streaming attachment from Cloud BYOS.' });
+          } else {
+            res.end();
+          }
+        });
+        nodeStream.pipe(res);
+        return;
+      }
+      if (result.download.arrayBufferFallback) {
+        const buf = Buffer.from(await result.download.arrayBufferFallback());
+        res.send(buf);
+        return;
+      }
+      res.status(502).json({ error: 'Storage provider returned an empty attachment stream.' });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status =
+          err.code === 'auth_expired'
+            ? 401
+            : err.code === 'not_found'
+              ? 404
+              : err.code === 'conflict'
+                ? 409
+                : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.error('Server BYOS attachment download failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to retrieve attachment from owner Cloud BYOS.' });
+    }
+  });
+
+  app.patch('/api/workspaces/:workspaceId/byos/files/:attachmentId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const attachmentId = String(req.params.attachmentId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(attachmentId)) {
+      res.status(400).json({ error: 'Invalid workspaceId or attachmentId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+    const parsed = attachmentRelinkBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid attachment link payload.' });
+      return;
+    }
+    try {
+      const result = await serverByosBroker.relinkBrokeredAttachment({
+        workspaceId,
+        caller: {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+        },
+        attachmentId,
+        linkedEntityType: parsed.data.linkedEntityType,
+        linkedEntityId: parsed.data.linkedEntityId,
+        linkedEntityName: parsed.data.linkedEntityName,
+      });
+      res.json({
+        ok: true,
+        workspaceId,
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.error('Server BYOS attachment relink failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to update attachment link.' });
+    }
+  });
+
+  app.delete('/api/workspaces/:workspaceId/byos/files/:attachmentId', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const attachmentId = String(req.params.attachmentId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(attachmentId)) {
+      res.status(400).json({ error: 'Invalid workspaceId or attachmentId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireActivePass: enforcePaidPassOnRoutes,
+    });
+    if (!auth) return;
+    try {
+      const result = await serverByosBroker.deleteBrokeredAttachment({
+        workspaceId,
+        caller: {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+        },
+        attachmentId,
+      });
+      res.json({
+        ok: true,
+        workspaceId,
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof ByosTransportError) {
+        const status = err.code === 'auth_expired' ? 401 : err.code === 'conflict' ? 409 : 502;
+        res.status(status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.error('Server BYOS attachment deletion failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to delete attachment.' });
     }
   });
 

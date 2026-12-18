@@ -973,6 +973,7 @@ export interface PartitionedStorageProvider extends StorageProvider {
     legacyFileName?: string
   ): Promise<StorageSaveResult>;
   getLastManifestVersionToken(): string | null;
+  setLastManifestVersionToken(token: string | null): void;
 }
 
 export function createPartitionedStorageProvider(params: {
@@ -1014,12 +1015,19 @@ export function createPartitionedStorageProvider(params: {
     },
     getSyncStatus: () => baseProvider.getSyncStatus(),
     listFiles: baseProvider.listFiles ? () => baseProvider.listFiles!() : undefined,
-    uploadFile: baseProvider.uploadFile ? (f) => baseProvider.uploadFile!(f) : undefined,
-    downloadFileBlob: baseProvider.downloadFileBlob
-      ? (id) => baseProvider.downloadFileBlob!(id)
+    uploadFile: baseProvider.uploadFile
+      ? (f, opts) => baseProvider.uploadFile!(f, opts)
       : undefined,
-    deleteFile: baseProvider.deleteFile ? (id) => baseProvider.deleteFile!(id) : undefined,
+    downloadFileBlob: baseProvider.downloadFileBlob
+      ? (id, opts) => baseProvider.downloadFileBlob!(id, opts)
+      : undefined,
+    deleteFile: baseProvider.deleteFile
+      ? (id, opts) => baseProvider.deleteFile!(id, opts)
+      : undefined,
     getLastManifestVersionToken: () => lastManifestVersionToken,
+    setLastManifestVersionToken: (token: string | null) => {
+      lastManifestVersionToken = token ?? null;
+    },
     async discoverFolder(): Promise<FolderDiscoveryResult> {
       const t = ensureTransport();
       return discoverStorageFolder(t, params.workspaceId, params.accountId);

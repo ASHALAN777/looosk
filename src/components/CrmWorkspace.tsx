@@ -28,6 +28,7 @@ import { useBackgroundJobs } from '../hooks/useBackgroundJobs';
 import { CrmActions, hasPendingOAuthRedirect, useCrmData } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { canOperateMasterConsole } from '../lib/adminConfig';
+import { filterVisibleFileLinksForCaller } from '../lib/byosAttachmentPolicy';
 import { useByokApiKey } from '../lib/byokKeyMemory';
 import { canManageTeam } from '../lib/rbac';
 import { DRIVE_FOLDER_NAME, DRIVE_WORKSPACE_FILE_NAME } from '../lib/storageProviders';
@@ -271,6 +272,8 @@ export function CrmWorkspace() {
     ownershipTransfers,
     teamPerformanceAttestations,
     pendingLegacyMigration,
+    attachmentOrphans,
+    byosConnectionState,
     actions,
   } = useCrmData({ isDemoMode: demoEntryActive });
 
@@ -787,6 +790,17 @@ export function CrmWorkspace() {
       connectStorageProvider: promptUpgradeVoid,
       disconnectStorageProvider: promptUpgradeVoid,
       retryByosSync: promptUpgradeVoid,
+      uploadAttachment: async () => {
+        setUpgradeModalOpen(true);
+        throw new Error('Activate a workspace pass to upload attachments.');
+      },
+      relinkAttachment: promptUpgradeVoid,
+      deleteAttachment: promptUpgradeVoid,
+      retryAttachmentRecovery: async () => {
+        setUpgradeModalOpen(true);
+        throw new Error('Activate a workspace pass to recover attachments.');
+      },
+      discardAttachmentRecovery: promptUpgradeVoid,
     };
   }, [actions, isPassLocked]);
 
@@ -853,6 +867,49 @@ export function CrmWorkspace() {
     [actions]
   );
 
+  const isCompanyAdmin = canManageTeam(accessContext);
+  const effectiveCurrentUid =
+    accessContext.uid || user?.uid || (demoEntryActive ? 'local' : workspace?.ownerId || 'local');
+  const effectiveIsAdmin = demoEntryActive || isCompanyAdmin;
+  const visibleFileLinks = useMemo(() => {
+    const rawLinks = workspace?.fileLinks || [];
+    if (!workspace || demoEntryActive) return rawLinks;
+    return filterVisibleFileLinksForCaller(
+      {
+        schemaVersion: 1,
+        exportedAt: '',
+        workspace: { ...workspace, fileLinks: rawLinks },
+        companies,
+        contacts,
+        deals,
+        activities,
+        campaigns,
+        quotes,
+        automations: [],
+        bookingLinks,
+        teamMembers: [],
+      },
+      {
+        uid: effectiveCurrentUid,
+        role: accessContext.systemRole || 'company_staff',
+        isMaster: accessContext.isMasterAdmin,
+      }
+    );
+  }, [
+    workspace,
+    demoEntryActive,
+    companies,
+    contacts,
+    deals,
+    activities,
+    campaigns,
+    quotes,
+    bookingLinks,
+    effectiveCurrentUid,
+    accessContext.systemRole,
+    accessContext.isMasterAdmin,
+  ]);
+
   const isAuthenticatedCloudHydrating = Boolean(
     !demoEntryActive && user && !needsEmailVerification && loadingData
   );
@@ -916,7 +973,6 @@ export function CrmWorkspace() {
     );
   }
 
-  const isCompanyAdmin = canManageTeam(accessContext);
   const shouldShowOnboardingSetup = Boolean(
     !demoEntryActive &&
       user &&
@@ -953,7 +1009,7 @@ export function CrmWorkspace() {
           companies: companies.length,
           openTasks: activities.filter((a) => a.status === 'Open').length,
           openQuotes: quotes.filter((q) => q.status !== 'Paid').length,
-          filesCount: workspace?.fileLinks?.length ?? 0,
+          filesCount: visibleFileLinks.length,
         }}
         isAuthenticated={Boolean(user)}
         isDemoMode={demoEntryActive}
@@ -1543,6 +1599,12 @@ export function CrmWorkspace() {
                         onOpenAiSettings={() => handleOpenSettingsTab('byok')}
                         isDemoMode={demoEntryActive}
                         onRequireAuth={requireAuthForDemo}
+                        fileLinks={visibleFileLinks}
+                        byosConnectionState={byosConnectionState}
+                        attachmentOrphans={attachmentOrphans}
+                        currentUid={effectiveCurrentUid}
+                        isCompanyAdmin={effectiveIsAdmin}
+                        onNavigateSettings={() => handleOpenSettingsTab('byos')}
                       />
                     )}
 
@@ -1612,14 +1674,21 @@ export function CrmWorkspace() {
 
                     {effectiveSection === 'files' && (
                       <FilesView
-                        fileLinks={workspace?.fileLinks || []}
+                        fileLinks={visibleFileLinks}
                         activeStorageProvider={activeStorageProvider}
                         contacts={contacts}
                         companies={companies}
                         deals={deals}
+                        quotes={quotes}
                         actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
+                        onNavigateQuotes={() => setActiveSection('quotes')}
                         onNavigateSettings={() => handleOpenSettingsTab('byos')}
+                        byosConnectionState={byosConnectionState}
+                        attachmentOrphans={attachmentOrphans}
+                        currentUid={effectiveCurrentUid}
+                        isCompanyAdmin={effectiveIsAdmin}
+                        readOnly={isPassLocked}
                         isDemoMode={demoEntryActive}
                         onRequireAuth={requireAuthForDemo}
                       />
@@ -1770,7 +1839,7 @@ export function CrmWorkspace() {
             defaultCountryCode={defaultCountryCode}
             activeEmailProvider={activeEmailProvider}
             activeStorageProvider={activeStorageProvider}
-            fileLinks={workspace?.fileLinks || []}
+            fileLinks={visibleFileLinks}
             aiLocked={effectiveWorkspaceAiLocked}
             aiEnabled={workspaceAiEnabled}
             onOpenAiSettings={() => handleOpenSettingsTab('byok')}
@@ -1779,8 +1848,11 @@ export function CrmWorkspace() {
             teamDirectoryMembers={teamDirectoryMembers}
             teamShares={teamShares}
             ownershipTransfers={ownershipTransfers}
-            currentUid={accessContext.uid || (demoEntryActive ? 'local' : workspace?.ownerId || 'local')}
-            isCompanyAdmin={demoEntryActive || isCompanyAdmin}
+            currentUid={effectiveCurrentUid}
+            isCompanyAdmin={effectiveIsAdmin}
+            byosConnectionState={byosConnectionState}
+            attachmentOrphans={attachmentOrphans}
+            onNavigateSettings={() => handleOpenSettingsTab('byos')}
           />
         )}
 

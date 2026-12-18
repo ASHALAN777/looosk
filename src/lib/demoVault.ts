@@ -1,4 +1,4 @@
-import type { CrmFileLink } from '../types/crm';
+import type { CrmFileLink, CrmFileLinkedEntityType } from '../types/crm';
 
 const inMemoryDemoBlobs = new Map<string, Blob>();
 
@@ -118,7 +118,7 @@ export function getDemoVaultBlob(externalId: string): Blob | null {
 export function saveDemoVaultFileInMemory(
   file: File,
   meta?: {
-    linkedEntityType?: 'contact' | 'company' | 'deal' | 'workspace';
+    linkedEntityType?: CrmFileLinkedEntityType;
     linkedEntityId?: string;
     linkedEntityName?: string;
   }

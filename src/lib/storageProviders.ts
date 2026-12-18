@@ -31,7 +31,54 @@ export const DRIVE_WORKSPACE_FILE_NAME = 'veylo-crm-data.json';
 export const LEGACY_WORKSPACE_FILE_NAME = 'veylo_workspace.json';
 
 function isWorkspaceSnapshotFilename(name: string): boolean {
-  return name === DRIVE_WORKSPACE_FILE_NAME || name === LEGACY_WORKSPACE_FILE_NAME;
+  return (
+    name === DRIVE_WORKSPACE_FILE_NAME ||
+    name === LEGACY_WORKSPACE_FILE_NAME ||
+    name === 'manifest.json'
+  );
+}
+
+function isProtectedByosPath(pathOrName: string): boolean {
+  const clean = String(pathOrName || '').replace(/^\/+/, '');
+  return (
+    isWorkspaceSnapshotFilename(clean) ||
+    clean === 'manifest.json' ||
+    clean.startsWith('collections/') ||
+    clean.startsWith('_journal/') ||
+    clean.startsWith('meta/') ||
+    clean === 'team-hub-001.json' ||
+    clean === 'team-settings.json'
+  );
+}
+
+export function parseSafeRelativePath(
+  fileName: string,
+  relativePath?: string
+): { dirParts: string[]; targetFileName: string; cleanRelativePath: string } {
+  const fallbackName = isWorkspaceSnapshotFilename(fileName) ? `upload_${fileName}` : fileName;
+  if (!relativePath) {
+    return {
+      dirParts: [],
+      targetFileName: fallbackName,
+      cleanRelativePath: fallbackName,
+    };
+  }
+  const normalized = String(relativePath).trim().replace(/^\/+/, '');
+  if (!normalized || normalized.includes('..') || normalized.includes('\\')) {
+    throw new Error('Invalid attachment storage path.');
+  }
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error('Invalid attachment storage path.');
+  }
+  const rawLeaf = parts.pop()!;
+  const targetFileName = isWorkspaceSnapshotFilename(rawLeaf) ? `upload_${rawLeaf}` : rawLeaf;
+  const cleanRelativePath = [...parts, targetFileName].join('/');
+  return {
+    dirParts: parts,
+    targetFileName,
+    cleanRelativePath,
+  };
 }
 
 export function sanitizeWorkspaceFolderSlug(workspaceId?: string | null): string | null {
@@ -67,6 +114,11 @@ export interface StorageConnectOptions {
   accessToken?: string;
 }
 
+export interface StorageUploadOptions {
+  relativePath?: string;
+  onProgress?: (pct: number) => void;
+}
+
 export interface ByosFileEntry {
   id: string;
   name: string;
@@ -74,6 +126,7 @@ export interface ByosFileEntry {
   sizeBytes: number;
   modifiedAt: string;
   provider: StorageProviderId;
+  relativePath?: string;
   webViewUrl?: string;
 }
 
@@ -87,9 +140,15 @@ export interface StorageProvider {
   saveWorkspace(snapshot: WorkspaceBackupSnapshot): Promise<StorageSaveResult>;
   getSyncStatus(): SyncStatus;
   listFiles?(): Promise<ByosFileEntry[]>;
-  uploadFile?(file: File): Promise<ByosFileEntry>;
-  downloadFileBlob?(externalId: string): Promise<Blob>;
-  deleteFile?(externalId: string): Promise<void>;
+  uploadFile?(file: File, options?: StorageUploadOptions): Promise<ByosFileEntry>;
+  downloadFileBlob?(
+    externalId: string,
+    options?: { relativePath?: string }
+  ): Promise<Blob>;
+  deleteFile?(
+    externalId: string,
+    options?: { relativePath?: string }
+  ): Promise<void>;
 }
 
 export class StorageAuthExpiredError extends Error {
@@ -247,6 +306,8 @@ export function createGoogleDriveStorageProvider(
     return created.id;
   };
 
+  const subFolderIdCache = new Map<string, string>();
+
   const findOrCreateDriveFolder = async (token: string): Promise<string> => {
     if (!cachedRootFolderId) {
       cachedRootFolderId = await findOrCreateFolderByName(token, DRIVE_FOLDER_NAME);
@@ -262,6 +323,26 @@ export function createGoogleDriveStorageProvider(
       );
     }
     return cachedWorkspaceFolderId;
+  };
+
+  const resolveNestedDriveFolder = async (
+    token: string,
+    dirParts: string[]
+  ): Promise<string> => {
+    let parentId = await findOrCreateDriveFolder(token);
+    for (const part of dirParts) {
+      if (!part) continue;
+      const cacheKey = `${parentId}/${part}`;
+      const cached = subFolderIdCache.get(cacheKey);
+      if (cached) {
+        parentId = cached;
+      } else {
+        const createdOrFound = await findOrCreateFolderByName(token, part, parentId);
+        subFolderIdCache.set(cacheKey, createdOrFound);
+        parentId = createdOrFound;
+      }
+    }
+    return parentId;
   };
 
   const findWorkspaceFileByName = async (
@@ -366,6 +447,7 @@ export function createGoogleDriveStorageProvider(
       cachedRootFolderId = null;
       cachedWorkspaceFolderId = null;
       cachedFileId = null;
+      subFolderIdCache.clear();
       await disconnectGoogleDriveServerSession(fetchImpl);
       syncStatus = 'needs-reconnect';
     },
@@ -530,32 +612,63 @@ export function createGoogleDriveStorageProvider(
           }));
       });
     },
-    async uploadFile(file: File): Promise<ByosFileEntry> {
+    async uploadFile(file: File, options?: StorageUploadOptions): Promise<ByosFileEntry> {
       return withDriveTokenRetry(async (token) => {
-        const folderId = await findOrCreateDriveFolder(token);
-        const safeName = isWorkspaceSnapshotFilename(file.name) ? `upload_${file.name}` : file.name;
-        const mimeType = file.type || 'application/octet-stream';
-        const boundary = 'veylo_file_upload_7m2';
-        const metadataPart =
-          `--${boundary}\r\n` +
-          'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-          JSON.stringify({ name: safeName, parents: [folderId], mimeType }) +
-          '\r\n';
-        const fileHeader = `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`;
-        const closing = `\r\n--${boundary}--`;
-        const payload = new Blob([metadataPart, fileHeader, file, closing]);
-
-        const resp = await fetchImpl(
-          'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,webViewLink',
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': `multipart/related; boundary=${boundary}`,
-            },
-            body: payload,
-          }
+        const { dirParts, targetFileName, cleanRelativePath } = parseSafeRelativePath(
+          file.name,
+          options?.relativePath
         );
+        options?.onProgress?.(15);
+        const folderId =
+          dirParts.length > 0
+            ? await resolveNestedDriveFolder(token, dirParts)
+            : await findOrCreateDriveFolder(token);
+        const mimeType = file.type || 'application/octet-stream';
+
+        // If a deterministic attachment path already exists (retry after interrupted attempt), overwrite cleanly
+        let existingTargetId: string | null = null;
+        if (options?.relativePath) {
+          const existing = await findWorkspaceFileByName(token, folderId, targetFileName, false);
+          existingTargetId = existing?.id || null;
+        }
+
+        options?.onProgress?.(40);
+        let resp: Response;
+        if (existingTargetId) {
+          resp = await fetchImpl(
+            `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingTargetId)}?uploadType=media&fields=id,name,mimeType,size,modifiedTime,webViewLink`,
+            {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': mimeType,
+              },
+              body: file,
+            }
+          );
+        } else {
+          const boundary = 'veylo_file_upload_7m2';
+          const metadataPart =
+            `--${boundary}\r\n` +
+            'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+            JSON.stringify({ name: targetFileName, parents: [folderId], mimeType }) +
+            '\r\n';
+          const fileHeader = `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`;
+          const closing = `\r\n--${boundary}--`;
+          const payload = new Blob([metadataPart, fileHeader, file, closing]);
+
+          resp = await fetchImpl(
+            'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,webViewLink',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': `multipart/related; boundary=${boundary}`,
+              },
+              body: payload,
+            }
+          );
+        }
         if (resp.status === 401) {
           clearInMemoryGoogleToken();
           syncStatus = 'needs-reconnect';
@@ -572,21 +685,33 @@ export function createGoogleDriveStorageProvider(
           modifiedTime?: string;
           webViewLink?: string;
         };
+        options?.onProgress?.(100);
         return {
           id: meta.id,
-          name: meta.name || safeName,
+          name: file.name || meta.name || targetFileName,
           mimeType: meta.mimeType || mimeType,
           sizeBytes: Number(meta.size) || file.size,
           modifiedAt: meta.modifiedTime || new Date().toISOString(),
           provider: 'google-drive',
+          relativePath: options?.relativePath ? cleanRelativePath : undefined,
           webViewUrl: meta.webViewLink,
         };
       });
     },
-    async downloadFileBlob(externalId: string): Promise<Blob> {
+    async downloadFileBlob(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<Blob> {
       return withDriveTokenRetry(async (token) => {
+        let targetId = externalId;
+        if ((!targetId || targetId.startsWith('attachments/')) && options?.relativePath) {
+          const { dirParts, targetFileName } = parseSafeRelativePath('file', options.relativePath);
+          const folderId = await resolveNestedDriveFolder(token, dirParts);
+          const found = await findWorkspaceFileByName(token, folderId, targetFileName, false);
+          if (found?.id) targetId = found.id;
+        }
         const resp = await fetchImpl(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(externalId)}?alt=media`,
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?alt=media`,
           { headers: { Authorization: `Bearer ${token}` } }
         );
         if (resp.status === 401) {
@@ -600,13 +725,24 @@ export function createGoogleDriveStorageProvider(
         return resp.blob();
       });
     },
-    async deleteFile(externalId: string): Promise<void> {
-      if (cachedFileId && externalId === cachedFileId) {
+    async deleteFile(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<void> {
+      if ((cachedFileId && externalId === cachedFileId) || isProtectedByosPath(externalId)) {
         throw new Error('Cannot delete CRM workspace snapshot file.');
       }
       await withDriveTokenRetry(async (token) => {
+        let targetId = externalId;
+        if ((!targetId || targetId.startsWith('attachments/')) && options?.relativePath) {
+          const { dirParts, targetFileName } = parseSafeRelativePath('file', options.relativePath);
+          const folderId = await resolveNestedDriveFolder(token, dirParts);
+          const found = await findWorkspaceFileByName(token, folderId, targetFileName, false);
+          if (!found?.id) return;
+          targetId = found.id;
+        }
         const resp = await fetchImpl(
-          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(externalId)}`,
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}`,
           {
             method: 'DELETE',
             headers: { Authorization: `Bearer ${token}` },
@@ -685,6 +821,8 @@ export function createOneDriveStorageProvider(
     }
   };
 
+  const ensuredSubDirs = new Set<string>();
+
   const ensureOneDriveFolder = async (token: string): Promise<void> => {
     await ensureOneDriveSingleFolder(
       token,
@@ -699,6 +837,28 @@ export function createOneDriveStorageProvider(
         `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${DRIVE_FOLDER_NAME}:/children`,
         workspaceFolderSlug
       );
+    }
+  };
+
+  const ensureOneDriveRelativeDirs = async (
+    token: string,
+    dirParts: string[]
+  ): Promise<void> => {
+    await ensureOneDriveFolder(token);
+    let currentPath = folderPath;
+    for (const part of dirParts) {
+      if (!part) continue;
+      const nextPath = `${currentPath}/${part}`;
+      if (!ensuredSubDirs.has(nextPath)) {
+        await ensureOneDriveSingleFolder(
+          token,
+          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${nextPath}`,
+          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${currentPath}:/children`,
+          part
+        );
+        ensuredSubDirs.add(nextPath);
+      }
+      currentPath = nextPath;
     }
   };
 
@@ -861,15 +1021,26 @@ export function createOneDriveStorageProvider(
           webViewUrl: f.webUrl,
         }));
     },
-    async uploadFile(file: File): Promise<ByosFileEntry> {
+    async uploadFile(file: File, options?: StorageUploadOptions): Promise<ByosFileEntry> {
       const token = requireToken();
-      if (workspaceFolderSlug) {
+      const { dirParts, targetFileName, cleanRelativePath } = parseSafeRelativePath(
+        file.name,
+        options?.relativePath
+      );
+      options?.onProgress?.(15);
+      if (dirParts.length > 0) {
+        await ensureOneDriveRelativeDirs(token, dirParts);
+      } else if (workspaceFolderSlug) {
         await ensureOneDriveFolder(token);
       }
-      const safeName = isWorkspaceSnapshotFilename(file.name) ? `upload_${file.name}` : file.name;
       const mimeType = file.type || 'application/octet-stream';
+      const encodedRel = cleanRelativePath
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      options?.onProgress?.(40);
       const resp = await fetchImpl(
-        `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${encodeURIComponent(safeName)}:/content`,
+        `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${encodedRel}:/content`,
         {
           method: 'PUT',
           headers: {
@@ -895,22 +1066,34 @@ export function createOneDriveStorageProvider(
         webUrl?: string;
         file?: { mimeType?: string };
       };
+      options?.onProgress?.(100);
       return {
         id: meta.id,
-        name: meta.name || safeName,
+        name: file.name || meta.name || targetFileName,
         mimeType: meta.file?.mimeType || mimeType,
         sizeBytes: Number(meta.size) || file.size,
         modifiedAt: meta.lastModifiedDateTime || new Date().toISOString(),
         provider: 'onedrive',
+        relativePath: options?.relativePath ? cleanRelativePath : undefined,
         webViewUrl: meta.webUrl,
       };
     },
-    async downloadFileBlob(externalId: string): Promise<Blob> {
+    async downloadFileBlob(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<Blob> {
       const token = requireToken();
-      const resp = await fetchImpl(
-        `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}/content`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
+      let url = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}/content`;
+      if ((!externalId || externalId.startsWith('attachments/')) && options?.relativePath) {
+        const cleanRel = options.relativePath.replace(/^\/+/, '');
+        url = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${cleanRel
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}:/content`;
+      }
+      const resp = await fetchImpl(url, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
       if (resp.status === 401) {
         externalTokenStore.setOneDriveToken(null);
         syncStatus = 'needs-reconnect';
@@ -921,18 +1104,26 @@ export function createOneDriveStorageProvider(
       }
       return resp.blob();
     },
-    async deleteFile(externalId: string): Promise<void> {
-      if (cachedWorkspaceItemId && externalId === cachedWorkspaceItemId) {
+    async deleteFile(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<void> {
+      if ((cachedWorkspaceItemId && externalId === cachedWorkspaceItemId) || isProtectedByosPath(externalId)) {
         throw new Error('Cannot delete CRM workspace snapshot file.');
       }
       const token = requireToken();
-      const resp = await fetchImpl(
-        `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}`,
-        {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
+      let url = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}`;
+      if ((!externalId || externalId.startsWith('attachments/')) && options?.relativePath) {
+        const cleanRel = options.relativePath.replace(/^\/+/, '');
+        url = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${cleanRel
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}`;
+      }
+      const resp = await fetchImpl(url, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
       if (resp.status === 401) {
         externalTokenStore.setOneDriveToken(null);
         syncStatus = 'needs-reconnect';
@@ -1152,23 +1343,37 @@ export function createDropboxStorageProvider(
           provider: 'dropbox' as const,
         }));
     },
-    async uploadFile(file: File): Promise<ByosFileEntry> {
+    async uploadFile(file: File, options?: StorageUploadOptions): Promise<ByosFileEntry> {
       const token = requireToken();
+      const { targetFileName, cleanRelativePath } = parseSafeRelativePath(
+        file.name,
+        options?.relativePath
+      );
+      options?.onProgress?.(15);
       if (workspaceFolderSlug) {
         await ensureDropboxFolder(token);
       }
-      const safeName = isWorkspaceSnapshotFilename(file.name) ? `upload_${file.name}` : file.name;
-      const targetPath = `${folderPath}/${safeName}`;
+      const isDeterministicAttachment = Boolean(options?.relativePath);
+      const targetPath = `${folderPath}/${cleanRelativePath}`;
+      options?.onProgress?.(40);
       const resp = await fetchImpl('https://content.dropboxapi.com/2/files/upload', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
-          'Dropbox-API-Arg': JSON.stringify({
-            path: targetPath,
-            mode: 'add',
-            autorename: true,
-            mute: true,
-          }),
+          'Dropbox-API-Arg': JSON.stringify(
+            isDeterministicAttachment
+              ? {
+                  path: targetPath,
+                  mode: 'overwrite',
+                  mute: true,
+                }
+              : {
+                  path: targetPath,
+                  mode: 'add',
+                  autorename: true,
+                  mute: true,
+                }
+          ),
           'Content-Type': 'application/octet-stream',
         },
         body: file,
@@ -1188,22 +1393,31 @@ export function createDropboxStorageProvider(
         size?: number;
         server_modified?: string;
       };
+      options?.onProgress?.(100);
       return {
         id: meta.path_display || meta.path_lower || targetPath,
-        name: meta.name || safeName,
+        name: file.name || meta.name || targetFileName,
         mimeType: file.type || 'application/octet-stream',
         sizeBytes: Number(meta.size) || file.size,
         modifiedAt: meta.server_modified || new Date().toISOString(),
         provider: 'dropbox',
+        relativePath: options?.relativePath ? cleanRelativePath : undefined,
       };
     },
-    async downloadFileBlob(externalId: string): Promise<Blob> {
+    async downloadFileBlob(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<Blob> {
       const token = requireToken();
+      const targetPath =
+        externalId && externalId.startsWith('/')
+          ? externalId
+          : `${folderPath}/${(options?.relativePath || externalId).replace(/^\/+/, '')}`;
       const resp = await fetchImpl('https://content.dropboxapi.com/2/files/download', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
-          'Dropbox-API-Arg': JSON.stringify({ path: externalId }),
+          'Dropbox-API-Arg': JSON.stringify({ path: targetPath }),
         },
       });
       if (resp.status === 401) {
@@ -1216,7 +1430,15 @@ export function createDropboxStorageProvider(
       }
       return resp.blob();
     },
-    async deleteFile(externalId: string): Promise<void> {
+    async deleteFile(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<void> {
+      const candidatePath =
+        externalId && externalId.startsWith('/')
+          ? externalId
+          : `${folderPath}/${(options?.relativePath || externalId).replace(/^\/+/, '')}`;
+      const normalizedRel = candidatePath.replace(new RegExp(`^${folderPath}/?`), '');
       const protectedPaths = new Set([
         `${folderPath}/${DRIVE_WORKSPACE_FILE_NAME}`,
         `${folderPath}/${LEGACY_WORKSPACE_FILE_NAME}`,
@@ -1225,7 +1447,7 @@ export function createDropboxStorageProvider(
         `/${DRIVE_WORKSPACE_FILE_NAME}`,
         `/${LEGACY_WORKSPACE_FILE_NAME}`,
       ]);
-      if (protectedPaths.has(externalId)) {
+      if (protectedPaths.has(externalId) || protectedPaths.has(candidatePath) || isProtectedByosPath(normalizedRel)) {
         throw new Error('Cannot delete CRM workspace snapshot file.');
       }
       const token = requireToken();
@@ -1235,7 +1457,7 @@ export function createDropboxStorageProvider(
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ path: externalId }),
+        body: JSON.stringify({ path: candidatePath }),
       });
       if (resp.status === 401) {
         externalTokenStore.setDropboxToken(null);
@@ -1284,11 +1506,103 @@ export function clearAllLocalFolderHandles(): void {
   localFolderSessions.clear();
 }
 
+export async function hydrateLocalFolderHandleConnection(
+  workspaceId?: string
+): Promise<{
+  connected: boolean;
+  permissionState: PermissionState | 'missing';
+  folderName?: string;
+}> {
+  const sessionKey = getLocalFolderSessionKey(workspaceId);
+  const existing = localFolderSessions.get(sessionKey);
+  if (existing?.workspaceFolderHandle || existing?.dataFolderHandle || existing?.rootHandle) {
+    return {
+      connected: true,
+      permissionState: 'granted',
+      folderName: existing.rootHandle?.name,
+    };
+  }
+  const persisted = await loadLocalDirectoryHandle(sessionKey);
+  if (!persisted) {
+    return { connected: false, permissionState: 'missing' };
+  }
+  const permCapable = persisted as FileSystemDirectoryHandle & {
+    queryPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  };
+  let permState: PermissionState = 'granted';
+  if (permCapable.queryPermission) {
+    try {
+      permState = await permCapable.queryPermission({ mode: 'readwrite' });
+    } catch {
+      permState = 'prompt';
+    }
+  }
+  if (permState !== 'granted') {
+    return {
+      connected: false,
+      permissionState: permState,
+      folderName: persisted.name,
+    };
+  }
+  const session = getOrCreateLocalFolderSession(sessionKey);
+  session.rootHandle = persisted;
+  session.explicitlyConnected = true;
+  return {
+    connected: true,
+    permissionState: 'granted',
+    folderName: persisted.name,
+  };
+}
+
+export async function requestLocalFolderPermission(workspaceId?: string): Promise<boolean> {
+  const sessionKey = getLocalFolderSessionKey(workspaceId);
+  const session = localFolderSessions.get(sessionKey);
+  const handle = session?.rootHandle || (await loadLocalDirectoryHandle(sessionKey));
+  if (!handle) return false;
+  const permCapable = handle as FileSystemDirectoryHandle & {
+    requestPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  };
+  let granted = true;
+  if (permCapable.requestPermission) {
+    try {
+      const state = await permCapable.requestPermission({ mode: 'readwrite' });
+      granted = state === 'granted';
+    } catch {
+      granted = false;
+    }
+  }
+  if (granted) {
+    const nextSession = getOrCreateLocalFolderSession(sessionKey);
+    nextSession.rootHandle = handle;
+    nextSession.explicitlyConnected = true;
+  }
+  return granted;
+}
+
+async function resolveLocalSubDirectory(
+  baseDir: FileSystemDirectoryHandle,
+  dirParts: string[],
+  createDirs: boolean
+): Promise<FileSystemDirectoryHandle> {
+  let current = baseDir;
+  for (const part of dirParts) {
+    if (!part) continue;
+    current = await current.getDirectoryHandle(part, { create: createDirs });
+  }
+  return current;
+}
+
 async function ensureLocalDataFolderHandle(
   sessionKey: string,
   workspaceFolderSlug: string | null
 ): Promise<FileSystemDirectoryHandle | null> {
   const session = getOrCreateLocalFolderSession(sessionKey);
+  if (!session.rootHandle) {
+    const hydrated = await hydrateLocalFolderHandleConnection(
+      workspaceFolderSlug ? workspaceFolderSlug.replace(/^ws_/, '') : undefined
+    );
+    if (!hydrated.connected) return null;
+  }
   if (!session.dataFolderHandle) {
     if (!session.rootHandle) return null;
     session.dataFolderHandle = await session.rootHandle.getDirectoryHandle(DRIVE_FOLDER_NAME, {
@@ -1449,64 +1763,111 @@ export function createLocalFolderStorageProvider(workspaceId?: string): StorageP
       const dataFolder = await ensureLocalDataFolderHandle(sessionKey, workspaceFolderSlug);
       if (!dataFolder) return [];
       const entries: ByosFileEntry[] = [];
-      const iterableHandle = dataFolder as FileSystemDirectoryHandle & {
-        values?: () => AsyncIterableIterator<FileSystemHandle>;
-      };
-      if (!iterableHandle.values) return [];
-      for await (const handle of iterableHandle.values()) {
-        if (handle.kind === 'file' && !isWorkspaceSnapshotFilename(handle.name)) {
-          const fileHandle = handle as FileSystemFileHandle;
-          const file = await fileHandle.getFile();
-          entries.push({
-            id: handle.name,
-            name: handle.name,
-            mimeType: file.type || 'application/octet-stream',
-            sizeBytes: file.size,
-            modifiedAt: new Date(file.lastModified).toISOString(),
-            provider: 'local-folder',
-          });
+      const walk = async (dir: FileSystemDirectoryHandle, relPrefix: string) => {
+        const iterableHandle = dir as FileSystemDirectoryHandle & {
+          values?: () => AsyncIterableIterator<FileSystemHandle>;
+        };
+        if (!iterableHandle.values) return;
+        for await (const handle of iterableHandle.values()) {
+          const relPath = relPrefix ? `${relPrefix}/${handle.name}` : handle.name;
+          if (handle.kind === 'directory') {
+            if (handle.name === 'collections' || handle.name === '_journal' || handle.name === 'meta') {
+              continue;
+            }
+            await walk(handle as FileSystemDirectoryHandle, relPath);
+          } else if (handle.kind === 'file' && !isProtectedByosPath(relPath)) {
+            const fileHandle = handle as FileSystemFileHandle;
+            const file = await fileHandle.getFile();
+            entries.push({
+              id: relPath,
+              name: handle.name,
+              mimeType: file.type || 'application/octet-stream',
+              sizeBytes: file.size,
+              modifiedAt: new Date(file.lastModified).toISOString(),
+              provider: 'local-folder',
+              relativePath: relPath,
+            });
+          }
         }
-      }
+      };
+      await walk(dataFolder, '');
       return entries.sort((a, b) => Date.parse(b.modifiedAt) - Date.parse(a.modifiedAt));
     },
-    async uploadFile(file: File): Promise<ByosFileEntry> {
+    async uploadFile(file: File, options?: StorageUploadOptions): Promise<ByosFileEntry> {
       const dataFolder = await ensureLocalDataFolderHandle(sessionKey, workspaceFolderSlug);
       if (!dataFolder) {
         throw new Error('Select a local folder first.');
       }
-      const safeName = isWorkspaceSnapshotFilename(file.name) ? `upload_${file.name}` : file.name;
-      const fileHandle = await dataFolder.getFileHandle(safeName, { create: true });
+      const { dirParts, targetFileName, cleanRelativePath } = parseSafeRelativePath(
+        file.name,
+        options?.relativePath
+      );
+      options?.onProgress?.(20);
+      const targetDir = await resolveLocalSubDirectory(dataFolder, dirParts, true);
+      const fileHandle = await targetDir.getFileHandle(targetFileName, { create: true });
       const writable = await fileHandle.createWritable();
-      await writable.write(await file.arrayBuffer());
-      await writable.close();
+      options?.onProgress?.(45);
+      const fileStream =
+        typeof file.stream === 'function' ? file.stream() : null;
+      if (
+        fileStream &&
+        typeof fileStream.pipeTo === 'function' &&
+        typeof WritableStream !== 'undefined' &&
+        writable instanceof WritableStream
+      ) {
+        await fileStream.pipeTo(writable);
+      } else {
+        await writable.write(await file.arrayBuffer());
+        await writable.close();
+      }
+      options?.onProgress?.(100);
       return {
-        id: safeName,
-        name: safeName,
+        id: cleanRelativePath,
+        name: file.name || targetFileName,
         mimeType: file.type || 'application/octet-stream',
         sizeBytes: file.size,
         modifiedAt: new Date().toISOString(),
         provider: 'local-folder',
+        relativePath: options?.relativePath ? cleanRelativePath : undefined,
       };
     },
-    async downloadFileBlob(externalId: string): Promise<Blob> {
+    async downloadFileBlob(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<Blob> {
       const dataFolder = await ensureLocalDataFolderHandle(sessionKey, workspaceFolderSlug);
       if (!dataFolder) {
         throw new Error('Local folder is not connected.');
       }
-      const fileHandle = await dataFolder.getFileHandle(externalId);
+      const targetPath = options?.relativePath || externalId;
+      const { dirParts, targetFileName } = parseSafeRelativePath(targetPath, targetPath);
+      const targetDir = await resolveLocalSubDirectory(dataFolder, dirParts, false);
+      const fileHandle = await targetDir.getFileHandle(targetFileName);
       const file = await fileHandle.getFile();
       return file;
     },
-    async deleteFile(externalId: string): Promise<void> {
-      if (isWorkspaceSnapshotFilename(externalId)) {
+    async deleteFile(
+      externalId: string,
+      options?: { relativePath?: string }
+    ): Promise<void> {
+      const targetPath = options?.relativePath || externalId;
+      if (isProtectedByosPath(targetPath) || isProtectedByosPath(externalId)) {
         throw new Error('Cannot delete CRM workspace snapshot file.');
       }
       const dataFolder = await ensureLocalDataFolderHandle(sessionKey, workspaceFolderSlug);
       if (!dataFolder) return;
-      const removable = dataFolder as FileSystemDirectoryHandle & {
-        removeEntry?: (name: string) => Promise<void>;
-      };
-      await removable.removeEntry?.(externalId);
+      try {
+        const { dirParts, targetFileName } = parseSafeRelativePath(targetPath, targetPath);
+        const targetDir = await resolveLocalSubDirectory(dataFolder, dirParts, false);
+        const removable = targetDir as FileSystemDirectoryHandle & {
+          removeEntry?: (name: string) => Promise<void>;
+        };
+        await removable.removeEntry?.(targetFileName);
+      } catch (err) {
+        const name = (err as { name?: string } | null)?.name;
+        if (name === 'NotFoundError') return;
+        throw err;
+      }
     },
   };
 }

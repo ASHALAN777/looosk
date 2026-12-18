@@ -9,6 +9,8 @@ import type { CrmFileLink } from '../types/crm';
 
 interface FilePreviewModalProps {
   file: CrmFileLink | null;
+  workspaceId?: string;
+  fetchBlob?: (file: CrmFileLink) => Promise<Blob>;
   onClose: () => void;
 }
 
@@ -43,7 +45,12 @@ function isImageFile(mime: string, name: string): boolean {
   );
 }
 
-export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClose }) => {
+export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
+  file,
+  workspaceId,
+  fetchBlob,
+  onClose,
+}) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
@@ -75,7 +82,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
     setTextPreview(null);
     setTextTruncated(false);
 
-    fetchCrmFileBlob(file)
+    const loader = fetchBlob
+      ? fetchBlob(file)
+      : fetchCrmFileBlob(file, { workspaceId });
+
+    loader
       .then(async (blob) => {
         if (!active) return;
         createdUrl = URL.createObjectURL(blob);
@@ -104,7 +115,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [file]);
+  }, [file, workspaceId, fetchBlob]);
 
   if (!file) return null;
 
@@ -166,14 +177,14 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
 
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 bg-slate-50 dark:bg-slate-950/60">
           {loading && (
-            <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-[#64748B]">
+            <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <Loader2 className="w-5 h-5 animate-spin text-[#2563EB]" />
               <span>Loading file preview...</span>
             </div>
           )}
 
           {!loading && error && (
-            <div className="p-4 bg-[#FEF2F2] border border-[#FCA5A5]/40 rounded-lg text-xs text-[#DC2626]">
+            <div className="p-4 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
               {error}
             </div>
           )}
@@ -182,12 +193,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
             <iframe
               src={objectUrl}
               title={file.name}
-              className="w-full h-[65vh] bg-white border border-[rgba(15,23,42,0.08)] rounded-xl"
+              className="w-full h-[65vh] bg-white border border-slate-200 dark:border-slate-700 rounded-xl"
             />
           )}
 
           {!loading && !error && objectUrl && img && (
-            <div className="flex items-center justify-center bg-white border border-[rgba(15,23,42,0.08)] rounded-xl p-4">
+            <div className="flex items-center justify-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
               <img
                 src={objectUrl}
                 alt={file.name}
@@ -199,25 +210,25 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({ file, onClos
           {!loading && !error && text && textPreview !== null && (
             <div className="space-y-2">
               {textTruncated && (
-                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                <p className="text-xs text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
                   Showing first 200 KB of file. Download for full contents.
                 </p>
               )}
-              <pre className="p-4 bg-white border border-[rgba(15,23,42,0.08)] rounded-xl text-xs font-mono text-[#0F172A] whitespace-pre-wrap overflow-x-auto max-h-[60vh]">
+              <pre className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-mono text-slate-900 dark:text-slate-100 whitespace-pre-wrap overflow-x-auto max-h-[60vh]">
                 {textPreview}
               </pre>
             </div>
           )}
 
           {!loading && !error && objectUrl && !pdf && !img && !text && (
-            <div className="py-12 text-center bg-white border border-[rgba(15,23,42,0.08)] rounded-xl space-y-3">
-              <FileText className="w-8 h-8 text-[#94A3B8] mx-auto" />
+            <div className="py-12 text-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-3">
+              <FileText className="w-8 h-8 text-slate-400 mx-auto" />
               <div className="space-y-1">
-                <p className="text-sm font-medium text-[#0F172A]">
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                   Preview unavailable for {file.mimeType || 'this file type'}
                 </p>
-                <p className="text-xs text-[#64748B]">
-                  Use the Download button above to open it locally.
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Use the Download button above to open the original file locally.
                 </p>
               </div>
               <a
