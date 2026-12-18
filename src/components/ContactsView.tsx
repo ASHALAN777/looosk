@@ -6,13 +6,20 @@ import {
   GitMerge,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import type { BulkContactsJobPayload } from '../hooks/useBackgroundJobs';
 import { CrmActions } from '../hooks/useCrmData';
+import {
+  AiJobError,
+  AiJobStatusResponse,
+  submitAndPollAiJob,
+} from '../lib/aiJobClient';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
+import { AiProgressPanel } from './AiProgressPanel';
 import {
   Company,
   Contact,
@@ -109,6 +116,60 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
   const [importOpen, setImportOpen] = useState(false);
   const [dedupeOpen, setDedupeOpen] = useState(false);
+  const [qualifyTarget, setQualifyTarget] = useState<Contact | null>(null);
+  const [qualifyLoading, setQualifyLoading] = useState(false);
+  const [qualifyError, setQualifyError] = useState<string | null>(null);
+  const [qualifyProgress, setQualifyProgress] = useState<AiJobStatusResponse | null>(null);
+  const [qualifyDraft, setQualifyDraft] = useState<{
+    score: number;
+    tier: 'Hot' | 'Warm' | 'Nurture';
+    rationale: string;
+    recommendedNextStep: string;
+    missingDetails: string[];
+  } | null>(null);
+
+  const handleQualifyLead = async (contact: Contact) => {
+    setQualifyTarget(contact);
+    setQualifyLoading(true);
+    setQualifyError(null);
+    setQualifyDraft(null);
+    setQualifyProgress(null);
+    try {
+      const outcome = await submitAndPollAiJob<{
+        score: number;
+        tier: 'Hot' | 'Warm' | 'Nurture';
+        rationale: string;
+        recommendedNextStep: string;
+        missingDetails: string[];
+      }>({
+        endpoint: '/api/ai/lead-qualification',
+        body: {
+          lead: {
+            name: `${contact.firstName} ${contact.lastName}`.trim(),
+            email: contact.email,
+            jobTitle: contact.jobTitle,
+            companyName: contact.companyName,
+            lifecycleStage: contact.lifecycleStage,
+            leadStatus: contact.leadStatus,
+            source: contact.source,
+            notes: contact.notes,
+          },
+        },
+        onProgress: (st) => setQualifyProgress(st),
+      });
+      setQualifyProgress(null);
+      setQualifyDraft(outcome.result);
+    } catch (err) {
+      if (err instanceof AiJobError) {
+        setQualifyError(err.message);
+        if (err.job) setQualifyProgress(err.job);
+      } else {
+        setQualifyError(err instanceof Error ? err.message : 'Unable to qualify lead.');
+      }
+    } finally {
+      setQualifyLoading(false);
+    }
+  };
 
   const [editingCell, setEditingCell] = useState<{
     id: string;
@@ -867,17 +928,32 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     </select>
                   </td>
                   <td className="py-2.5 px-4 text-right font-mono tabular-nums">
-                    <span
-                      className={
-                        c.leadScore >= 75
-                          ? 'font-semibold text-emerald-700 dark:text-emerald-400'
-                          : c.leadScore >= 45
-                            ? 'text-slate-900 dark:text-slate-100'
-                            : 'text-slate-500 dark:text-slate-400'
-                      }
-                    >
-                      {c.leadScore}
-                    </span>
+                    <div className="inline-flex items-center justify-end gap-1.5">
+                      <span
+                        className={
+                          c.leadScore >= 75
+                            ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                            : c.leadScore >= 45
+                              ? 'text-slate-900 dark:text-slate-100'
+                              : 'text-slate-500 dark:text-slate-400'
+                        }
+                      >
+                        {c.leadScore}
+                      </span>
+                      <button
+                        type="button"
+                        title="Qualify with Veylo AI (1 credit)"
+                        aria-label={`Qualify ${c.firstName} ${c.lastName} with Veylo AI`}
+                        data-testid={`qualify-lead-btn-${c.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleQualifyLead(c);
+                        }}
+                        className="p-1 text-slate-400 hover:text-[#2563EB] dark:hover:text-[#3B82F6] rounded cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </td>
                   <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-300">{c.source}</td>
                   <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -973,6 +1049,106 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 Move to Trash
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {qualifyTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/70"
+            onClick={() => setQualifyTarget(null)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-label="Veylo AI Lead Qualification"
+            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6]" />
+                <h3 className="text-sm font-semibold font-display">
+                  Lead Qualification · {qualifyTarget.firstName} {qualifyTarget.lastName}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQualifyTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {qualifyProgress && (
+              <AiProgressPanel status={qualifyProgress} taskLabel="Lead Qualification" compact />
+            )}
+            {qualifyError && (
+              <p className="text-xs text-[#E11D48] dark:text-[#FB7185]">{qualifyError}</p>
+            )}
+            {qualifyDraft && (
+              <div className="space-y-3 text-xs">
+                <div className="flex items-center gap-3">
+                  <label className="space-y-1 flex-1">
+                    <span className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                      Suggested Score (0–100)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={qualifyDraft.score}
+                      onChange={(e) =>
+                        setQualifyDraft({
+                          ...qualifyDraft,
+                          score: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-full h-8 px-2.5 font-mono tabular-nums studio-input rounded-[6px]"
+                    />
+                  </label>
+                  <div className="px-3 py-1.5 rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] font-semibold">
+                    {qualifyDraft.tier}
+                  </div>
+                </div>
+                <p className="text-[#475569] dark:text-[#94A3B8] leading-relaxed">
+                  {qualifyDraft.rationale}
+                </p>
+                <p>
+                  <strong>Next Step:</strong> {qualifyDraft.recommendedNextStep}
+                </p>
+                {qualifyDraft.missingDetails?.length > 0 && (
+                  <p className="text-[#475569] dark:text-[#94A3B8]">
+                    <strong>Missing discovery info:</strong> {qualifyDraft.missingDetails.join(', ')}
+                  </p>
+                )}
+                <div className="flex justify-end gap-2 pt-2 border-t border-[#E2E8F0] dark:border-[#1E293B]">
+                  <button
+                    type="button"
+                    onClick={() => setQualifyTarget(null)}
+                    className="px-3 py-1.5 text-xs text-[#475569] dark:text-[#94A3B8] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={qualifyLoading}
+                    onClick={async () => {
+                      await actions.updateContact(qualifyTarget.id, {
+                        leadScore: qualifyDraft.score,
+                        notes: qualifyTarget.notes
+                          ? `${qualifyTarget.notes}\n\n[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`
+                          : `[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`,
+                      });
+                      setQualifyTarget(null);
+                    }}
+                    className="px-3.5 py-1.5 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-medium cursor-pointer"
+                  >
+                    Apply Score &amp; Note
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

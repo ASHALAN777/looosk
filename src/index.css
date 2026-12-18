@@ -183,7 +183,7 @@
   background-color: #FFFFFF;
   color: #0F172A;
   border: 1px solid #E2E8F0;
-  border-radius: 0.75rem;
+  border-radius: 0.5rem;
 }
 
 html.dark .studio-card,
@@ -197,7 +197,7 @@ html.dark .studio-card,
   background-color: #F8FAFC;
   color: #0F172A;
   border: 1px solid #E2E8F0;
-  border-radius: 0.75rem;
+  border-radius: 0.5rem;
 }
 
 html.dark .studio-card-subtle,
@@ -211,7 +211,7 @@ html.dark .studio-card-subtle,
   background-color: #FFFFFF;
   color: #0F172A;
   border: 1px solid #E2E8F0;
-  border-radius: 0.75rem;
+  border-radius: 0.5rem;
 }
 
 html.dark .studio-modal,
@@ -224,9 +224,9 @@ html.dark .studio-modal,
 .studio-input {
   background-color: #FFFFFF;
   color: #0F172A;
-  border: 1px solid #CBD5E1;
-  border-radius: 0.5rem;
-  transition: border-color 140ms ease;
+  border: 1px solid #E2E8F0;
+  border-radius: 0.375rem;
+  transition: border-color 100ms ease;
 }
 
 .studio-input::placeholder {
@@ -277,7 +277,7 @@ html.dark .studio-segmented,
 }
 
 .studio-press {
-  transition: transform 100ms ease, background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: transform 100ms ease, background-color 100ms ease, border-color 100ms ease, color 100ms ease;
 }
 
 .studio-press:active:not(:disabled) {
@@ -296,7 +296,7 @@ html.dark .studio-segmented,
 }
 
 .studio-animate-in {
-  animation: studioModalIn 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: studioModalIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* Subtle custom scrollbars for dense data tables and Kanban lanes */

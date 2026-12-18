@@ -32,30 +32,13 @@ import {
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import {
-  AI_PROVIDER_PRESETS,
-  AiChatModelConfig,
-  AiModelCapability,
-  AiModelProvider,
-  AiProviderPresetId,
-  BUILT_IN_AI_MODELS,
-  BUILT_IN_SPEECH_MODELS,
-  fetchLiveProviderModels,
-  getCachedProviderModels,
-  loadSavedCustomModels,
-  loadSelectedEndpointUrl,
-  loadSelectedModelId,
-  loadSelectedProvider,
-  loadSelectedSpeechModelId,
-  saveCustomModels,
-  saveSelectedEndpointUrl,
-  saveSelectedModelId,
-  saveSelectedProvider,
-  saveSelectedSpeechModelId,
-  validateCustomModelInput,
-} from '../lib/aiModels';
-import { useByokApiKey } from '../lib/byokKeyMemory';
+  AiStatusResponse,
+  fetchAiStatus,
+  formatAiTaskBalanceText,
+} from '../lib/aiJobClient';
+import { VEYLO_AI_BRAND_NAME } from '../lib/aiModels';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
-import { ByokSessionKeyPanel } from './ByokSessionKeyPanel';
+import { AiTopUpModal } from './AiTopUpModal';
 import { INDUSTRY_BLUEPRINTS, IndustryBlueprint } from '../lib/blueprints';
 import {
   SMTP_PRESETS,
@@ -170,6 +153,7 @@ interface SettingsViewProps {
   activeTab?: SettingsTabId;
   onTabChange?: (tab: SettingsTabId) => void;
   onNavigateBilling?: () => void;
+  onNavigatePipeline?: () => void;
   onOpenUpgradeModal?: () => void;
   onLoadMoreAuditLogs?: () => void;
   isDemoMode?: boolean;
@@ -195,7 +179,7 @@ const SETTINGS_TABS: Array<{
 }> = [
   { id: 'general', label: 'General & Workspace', icon: Building2 },
   { id: 'byos', label: 'BYOS Storage', icon: Cloud },
-  { id: 'byok', label: 'BYOK AI & Integrations', icon: KeyRound },
+  { id: 'byok', label: 'Veylo AI & Integrations', icon: Sparkles },
   { id: 'security', label: 'Security & Audit Log', icon: ShieldCheck },
   { id: 'trash', label: 'Recycle Bin', icon: Trash2 },
 ];
@@ -246,6 +230,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   activeTab,
   onTabChange,
   onNavigateBilling,
+  onNavigatePipeline,
   onOpenUpgradeModal,
   onLoadMoreAuditLogs,
   isDemoMode = false,
@@ -299,41 +284,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [pendingRestore, setPendingRestore] = useState<WorkspaceBackupSnapshot | null>(null);
   const [restoring, setRestoring] = useState(false);
 
-  // Global AI Model & Speech-to-Text Routing State
-  const { apiKey: byokKey, hasKey: hasByokKey, setKey: setByokKey, clearKey: clearByokKey } =
-    useByokApiKey();
-  const [keyDraft, setKeyDraft] = useState(byokKey);
-  const [showKeyPassword, setShowKeyPassword] = useState(false);
-  const [selectedProvider, setSelectedProvider] = useState<AiProviderPresetId>(() =>
-    loadSelectedProvider({ isDemoMode })
-  );
-  const [customEndpointUrl, setCustomEndpointUrl] = useState<string>(() =>
-    loadSelectedEndpointUrl({ isDemoMode })
-  );
-  const [fetchingModels, setFetchingModels] = useState(false);
-  const [fetchError, setFetchError] = useState<string | null>(null);
-  const [showManualCustomModel, setShowManualCustomModel] = useState(false);
-
-  const [aiCustomModels, setAiCustomModels] = useState<AiChatModelConfig[]>(() =>
-    loadSavedCustomModels({ isDemoMode })
-  );
-  const [selectedGeneralModelId, setSelectedGeneralModelId] = useState<string>(() =>
-    loadSelectedModelId({ isDemoMode })
-  );
-  const [selectedSpeechModelId, setSelectedSpeechModelId] = useState<string>(() =>
-    loadSelectedSpeechModelId({ isDemoMode })
-  );
-  const [aiLabelDraft, setAiLabelDraft] = useState('');
-  const [aiModelIdDraft, setAiModelIdDraft] = useState('');
-  const [aiProviderDraft, setAiProviderDraft] = useState<AiModelProvider>('custom-api');
-  const [aiCapabilityDraft, setAiCapabilityDraft] = useState<AiModelCapability>('general');
-  const [aiEndpointDraft, setAiEndpointDraft] = useState('');
-  const [aiFormError, setAiFormError] = useState<string | null>(null);
+  // Veylo AI managed balance & status state
+  const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
+  const [aiStatusLoading, setAiStatusLoading] = useState(false);
+  const [aiStatusError, setAiStatusError] = useState<string | null>(null);
+  const [showAiTopUp, setShowAiTopUp] = useState(false);
   const [aiSavedNotice, setAiSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setKeyDraft(byokKey);
-  }, [byokKey]);
+    if (isDemoMode || rawTab !== 'byok') return;
+    let active = true;
+    setAiStatusLoading(true);
+    fetchAiStatus()
+      .then((res) => {
+        if (active) {
+          setAiStatus(res);
+          setAiStatusError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setAiStatusError(err instanceof Error ? err.message : 'Unable to load Veylo AI status.');
+        }
+      })
+      .finally(() => {
+        if (active) setAiStatusLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [rawTab, isDemoMode]);
 
   // BYOS Integrations, Email Adapters & WhatsApp Country Code State
   const [defaultCountryCode, setDefaultCountryCode] = useState(
@@ -608,141 +588,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleSelectProvider = (newProvider: AiProviderPresetId) => {
-    setSelectedProvider(newProvider);
-    saveSelectedProvider(newProvider, { isDemoMode });
-    setFetchError(null);
-
-    const preset = AI_PROVIDER_PRESETS[newProvider];
-    const cached = getCachedProviderModels(newProvider);
-
-    if (cached) {
-      const recGen =
-        cached.recommendedGeneralId ||
-        cached.generalModels[0]?.id ||
-        preset.recommendedGeneralId;
-      setSelectedGeneralModelId(recGen);
-      saveSelectedModelId(recGen, { isDemoMode });
-
-      const recSpeech =
-        cached.recommendedSpeechId ||
-        cached.speechModels[0]?.id ||
-        preset.recommendedSpeechId;
-      setSelectedSpeechModelId(recSpeech);
-      saveSelectedSpeechModelId(recSpeech, { isDemoMode });
-    } else {
-      setSelectedGeneralModelId(preset.recommendedGeneralId);
-      saveSelectedModelId(preset.recommendedGeneralId, { isDemoMode });
-
-      setSelectedSpeechModelId(preset.recommendedSpeechId);
-      saveSelectedSpeechModelId(preset.recommendedSpeechId, { isDemoMode });
-    }
-  };
-
-  const handleFetchModels = async (keyOverride?: string) => {
-    if (isDemoMode) {
-      onRequireAuth?.('BYOK Live Model Fetching');
-      return;
-    }
-    const keyToUse = (keyOverride ?? keyDraft ?? byokKey).trim();
-    if (!keyToUse) {
-      setFetchError(
-        `Please enter your ${AI_PROVIDER_PRESETS[selectedProvider].label} API key first.`
-      );
-      return;
-    }
-
-    setByokKey(keyToUse);
-    setFetchingModels(true);
-    setFetchError(null);
-
-    const result = await fetchLiveProviderModels({
-      provider: selectedProvider,
-      endpointUrl: selectedProvider === 'custom-api' ? customEndpointUrl : undefined,
-      apiKey: keyToUse,
-    });
-
-    setFetchingModels(false);
-
-    if (!result.ok) {
-      setFetchError(result.error || 'Failed to fetch models from provider.');
-      return;
-    }
-
-    if (result.recommendedGeneralId) {
-      setSelectedGeneralModelId(result.recommendedGeneralId);
-      saveSelectedModelId(result.recommendedGeneralId, { isDemoMode });
-    } else if (result.generalModels.length > 0) {
-      setSelectedGeneralModelId(result.generalModels[0].id);
-      saveSelectedModelId(result.generalModels[0].id, { isDemoMode });
-    }
-
-    if (result.recommendedSpeechId) {
-      setSelectedSpeechModelId(result.recommendedSpeechId);
-      saveSelectedSpeechModelId(result.recommendedSpeechId, { isDemoMode });
-    } else if (result.speechModels.length > 0) {
-      setSelectedSpeechModelId(result.speechModels[0].id);
-      saveSelectedSpeechModelId(result.speechModels[0].id, { isDemoMode });
-    }
-
-    setAiSavedNotice(
-      `Loaded live models from ${AI_PROVIDER_PRESETS[selectedProvider].label}.`
-    );
-    scheduleNoticeClear(() => setAiSavedNotice(null), 3500);
-  };
-
-  const handleSaveCustomAiModel = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isDemoMode) {
-      onRequireAuth?.('BYOK AI Model Configuration');
-      return;
-    }
-    if (workspaceLocked) return;
-    setAiFormError(null);
-    const res = validateCustomModelInput({
-      label: aiLabelDraft,
-      modelId: aiModelIdDraft,
-      provider: aiProviderDraft,
-      capability: aiCapabilityDraft,
-      endpointUrl: aiProviderDraft === 'custom-api' ? aiEndpointDraft : undefined,
-    });
-    if (!res.ok) {
-      setAiFormError(res.error);
-      return;
-    }
-    const updated = [...aiCustomModels, res.model];
-    setAiCustomModels(updated);
-    saveCustomModels(updated, { isDemoMode });
-    if (res.model.capability === 'speech') {
-      setSelectedSpeechModelId(res.model.id);
-      saveSelectedSpeechModelId(res.model.id, { isDemoMode });
-    } else {
-      setSelectedGeneralModelId(res.model.id);
-      saveSelectedModelId(res.model.id, { isDemoMode });
-    }
-    setAiLabelDraft('');
-    setAiModelIdDraft('');
-    setAiEndpointDraft('');
-    setAiSavedNotice(`Added "${res.model.label}" (${res.model.modelId}) and set as active.`);
-    scheduleNoticeClear(() => setAiSavedNotice(null), 3500);
-  };
-
-  const handleRemoveCustomAiModel = (id: string) => {
-    if (workspaceLocked) return;
-    const updated = aiCustomModels.filter((m) => m.id !== id);
-    setAiCustomModels(updated);
-    saveCustomModels(updated, { isDemoMode });
-    if (selectedGeneralModelId === id) {
-      const fallback = AI_PROVIDER_PRESETS[selectedProvider].recommendedGeneralId;
-      setSelectedGeneralModelId(fallback);
-      saveSelectedModelId(fallback, { isDemoMode });
-    }
-    if (selectedSpeechModelId === id) {
-      const fallback = AI_PROVIDER_PRESETS[selectedProvider].recommendedSpeechId;
-      setSelectedSpeechModelId(fallback);
-      saveSelectedSpeechModelId(fallback, { isDemoMode });
-    }
-  };
 
   const handleToggleStaffVisibility = async (mode: 'all' | 'assigned') => {
     if (isDemoMode) {
@@ -1299,179 +1144,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          {/* Drag-and-Drop Pipeline Stage Architect */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display">
-                  Pipeline Stage Architect (Drag &amp; Drop)
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Customize stage order, names, forecast probabilities, and deal outcome types per pipeline
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <select
-                  value={activePipeline?.id || 'pipe_sales'}
-                  onChange={(e) => setSelectedPipelineId(e.target.value)}
-                  aria-label="Select pipeline to edit"
-                  className="h-9 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-lg"
-                >
-                  {pipelines.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      Pipeline: {p.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={workspaceLocked}
-                  onClick={async () => {
-                    setStages(DEFAULT_PIPELINE_STAGES);
-                    await actions.updateCustomStages(DEFAULT_PIPELINE_STAGES, activePipeline?.id);
-                  }}
-                  className="h-9 px-3 text-xs font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset Defaults</span>
-                </button>
-              </div>
+          {/* Single-source link to canonical Pipeline Stage Architect inside Pipeline */}
+          <div className="bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] p-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-[#F8FAFC] font-display">
+                Pipeline Stages &amp; Probabilities
+              </h2>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                Stage order, names, forecast probabilities, and won/lost outcomes are managed directly inside the Pipeline view to keep one source of truth.
+              </p>
             </div>
-
-            <div className="space-y-2">
-              {stages.map((s, idx) => {
-                const inUse = deals.some((d) => d.stage === s.stage);
-                return (
-                  <div
-                    key={s.id}
-                    draggable={!workspaceLocked}
-                    onDragStart={() => setDragStageIdx(idx)}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={() => handleStageDrop(idx)}
-                    className="flex flex-wrap items-center gap-2.5 p-2.5 bg-slate-50 border border-slate-200 rounded-lg"
-                  >
-                    <GripVertical className="w-4 h-4 text-slate-400 cursor-grab shrink-0" />
-                    <input
-                      type="text"
-                      value={s.stage}
-                      maxLength={80}
-                      disabled={workspaceLocked}
-                      onChange={(e) =>
-                        setStages((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, stage: e.target.value } : item))
-                        )
-                      }
-                      className="flex-1 min-w-[160px] h-8 px-2.5 text-xs font-medium bg-white border border-slate-200 rounded-md"
-                    />
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs text-slate-500">Prob %</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        disabled={workspaceLocked}
-                        value={s.defaultProbability}
-                        onChange={(e) =>
-                          setStages((prev) =>
-                            prev.map((item, i) =>
-                              i === idx
-                                ? {
-                                    ...item,
-                                    defaultProbability: Math.max(
-                                      0,
-                                      Math.min(100, Number(e.target.value) || 0)
-                                    ),
-                                  }
-                                : item
-                            )
-                          )
-                        }
-                        className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
-                      />
-                    </div>
-                    <select
-                      value={s.kind}
-                      disabled={workspaceLocked}
-                      onChange={(e) =>
-                        setStages((prev) =>
-                          prev.map((item, i) =>
-                            i === idx
-                              ? { ...item, kind: e.target.value as PipelineStageConfig['kind'] }
-                              : item
-                          )
-                        )
-                      }
-                      className="h-8 px-2 text-xs bg-white border border-slate-200 rounded-md"
-                    >
-                      <option value="open">Open Stage</option>
-                      <option value="won">Closed Won</option>
-                      <option value="lost">Closed Lost</option>
-                    </select>
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || inUse || stages.length <= 2}
-                      onClick={async () => {
-                        const next = stages.filter((_, i) => i !== idx);
-                        setStages(next);
-                        await actions.updateCustomStages(next, activePipeline?.id);
-                      }}
-                      title={inUse ? 'Stage has active deals' : 'Delete stage'}
-                      className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-
-            <form
-              onSubmit={handleAddStage}
-              className="flex flex-wrap items-center justify-between gap-3 pt-2"
-            >
-              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-                <input
-                  type="text"
-                  placeholder="New stage name..."
-                  value={newStageName}
-                  disabled={workspaceLocked}
-                  onChange={(e) => setNewStageName(e.target.value)}
-                  maxLength={80}
-                  className="h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg w-full sm:w-48 focus:outline-none focus:bg-white focus:border-blue-600"
-                />
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  disabled={workspaceLocked}
-                  value={newStageProb}
-                  onChange={(e) => setNewStageProb(e.target.value)}
-                  className="w-16 h-9 px-2 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
-                />
-                <button
-                  type="submit"
-                  disabled={workspaceLocked}
-                  className="h-9 px-3 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 disabled:opacity-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Stage</span>
-                </button>
-              </div>
-
-              <div className="flex items-center gap-3">
-                {stageNotice && (
-                  <span className="text-xs font-medium text-emerald-700">Stages saved.</span>
-                )}
-                <button
-                  type="button"
-                  disabled={workspaceLocked}
-                  onClick={handleSaveStages}
-                  className="h-9 px-4 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Save Stage Changes
-                </button>
-              </div>
-            </form>
+            {onNavigatePipeline && (
+              <button
+                type="button"
+                data-testid="settings-open-pipeline-architect-btn"
+                onClick={onNavigatePipeline}
+                className="h-9 px-4 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[6px] cursor-pointer shrink-0"
+              >
+                Open Pipeline View
+              </button>
+            )}
           </div>
 
           {/* Drag-and-Drop Custom Fields Builder */}
@@ -2390,504 +2082,140 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: BYOK AI & INTEGRATIONS */}
+      {/* TAB 3: VEYLO AI & INTEGRATIONS */}
       {!workspaceLocked && currentTab === 'byok' && (
-        <div className="space-y-6" role="tabpanel" aria-label="BYOK AI & Integrations">
-          {/* Global AI Models & Speech-to-Text Routing */}
+        <div className="space-y-6" role="tabpanel" aria-label="Veylo AI & Integrations">
+          {/* Managed Veylo AI Credits & Access */}
           <div
             data-testid="settings-ai-models-card"
-            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
+            className="bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] p-5 sm:p-6 space-y-5"
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-blue-600" />
-                  <span>BYOK AI Models &amp; Speech-to-Text Routing</span>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-[#F8FAFC] font-display flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6]" />
+                  <span>{VEYLO_AI_BRAND_NAME} Credits &amp; Workspace Controls</span>
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Configure models for AI Chat, Note/Email Paste, Photo OCR, Outreach Drafts, Quotes, and Voice Memo Speech-to-Text
+                <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                  Built-in managed AI for chat, note capture, voice transcription, outreach drafts, quotes, invoices, briefings, lead qualification, and CSV column suggestions. No external keys required.
                 </p>
               </div>
               {aiSavedNotice && (
-                <span className="text-xs font-medium text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-md border border-emerald-200">
+                <span className="text-xs font-medium text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-[6px] border border-emerald-200">
                   {aiSavedNotice}
                 </span>
               )}
             </div>
 
-            {/* Explicit Workspace AI Opt-In & Data Sharing Toggle */}
-            <div
-              data-testid="settings-ai-enabled-card"
-              className="p-4 border border-slate-200 bg-white rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-            >
-              <div className="space-y-0.5">
-                <p className="text-xs font-semibold text-slate-900">
-                  Enable BYOK AI Features &amp; CRM Data Sharing
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-3.5 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30]">
+                <p className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                  Available Requests
                 </p>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  Off by default. Turning this on lets AI Copilot, Quote Builder, Deal Coach, and Brain Dump send selected prompts or CRM record context to your chosen AI provider. Turning it off blocks AI calls and immediately wipes your RAM session key.
+                <p className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-[#F8FAFC] mt-1">
+                  {aiStatusLoading ? '…' : formatAiTaskBalanceText(aiStatus)}
                 </p>
               </div>
-              <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  data-testid="settings-ai-enabled-toggle"
-                  disabled={workspaceLocked || togglingAi}
-                  checked={Boolean(workspace?.aiEnabled)}
-                  onChange={async (e) => {
-                    if (isDemoMode) {
-                      onRequireAuth?.('BYOK AI Features');
-                      return;
-                    }
-                    const nextVal = e.target.checked;
-                    setTogglingAi(true);
-                    try {
-                      if (!nextVal) {
-                        clearByokKey();
-                        setKeyDraft('');
-                        setShowKeyPassword(false);
-                      }
-                      await actions.updateWorkspace({ aiEnabled: nextVal });
-                      setAiSavedNotice(
-                        nextVal
-                          ? 'BYOK AI features enabled for this workspace.'
-                          : 'BYOK AI disabled and session API key cleared.'
-                      );
-                      scheduleNoticeClear(() => setAiSavedNotice(null), 4000);
-                    } finally {
-                      setTogglingAi(false);
-                    }
-                  }}
-                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
-                />
-                <span className="text-xs font-semibold text-slate-800">
-                  {workspace?.aiEnabled ? 'Enabled' : 'Disabled'}
-                </span>
-              </label>
-            </div>
-
-            {/* Step 1: Provider Selector + Session Key + Fetch */}
-            <div className="p-4 bg-slate-50/80 border border-slate-200 rounded-xl space-y-3.5">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-                {/* Provider Dropdown */}
-                <div className="lg:col-span-5">
-                  <label
-                    htmlFor="settings-ai-provider-select"
-                    className="block text-xs font-semibold text-slate-800 mb-1"
-                  >
-                    AI Provider
-                  </label>
-                  <select
-                    id="settings-ai-provider-select"
-                    data-testid="settings-ai-provider-select"
-                    disabled={workspaceLocked || fetchingModels}
-                    value={selectedProvider}
-                    onChange={(e) => handleSelectProvider(e.target.value as AiProviderPresetId)}
-                    className="w-full h-9 px-3 text-xs font-medium bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 cursor-pointer"
-                  >
-                    <option value="gemini">Google Gemini (https://generativelanguage.googleapis.com)</option>
-                    <option value="openai">OpenAI (ChatGPT) (https://api.openai.com/v1)</option>
-                    <option value="groq">Groq (https://api.groq.com/openai/v1)</option>
-                    <option value="openrouter">OpenRouter (https://openrouter.ai/api/v1)</option>
-                    <option value="custom-api">Custom OpenAI-Compatible (reveals HTTPS Base URL)</option>
-                  </select>
-                </div>
-
-                {/* Session API Key Input + Fetch Button */}
-                <div className="lg:col-span-7">
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label
-                      htmlFor="settings-session-api-key"
-                      className="block text-xs font-semibold text-slate-800"
-                    >
-                      Session API Key <span className="font-normal text-slate-500">(Browser RAM Only)</span>
-                    </label>
-                    {hasByokKey && (
-                      <button
-                        type="button"
-                        data-testid="clear-byok-key-button"
-                        onClick={() => {
-                          clearByokKey();
-                          setKeyDraft('');
-                          setShowKeyPassword(false);
-                          setFetchError(null);
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-red-600 hover:text-red-700 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Clear Key</span>
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <div className="relative flex-1">
-                      <KeyRound className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        id="settings-session-api-key"
-                        type={showKeyPassword ? 'text' : 'password'}
-                        data-testid="byok-api-key-input"
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={workspaceLocked || fetchingModels}
-                        value={keyDraft}
-                        placeholder={AI_PROVIDER_PRESETS[selectedProvider]?.keyPlaceholder || 'Paste API key...'}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setKeyDraft(val);
-                          const cleaned = val.trim();
-                          const minLen = AI_PROVIDER_PRESETS[selectedProvider]?.keyMinLength || 20;
-                          if (cleaned.length >= minLen && cleaned !== byokKey) {
-                            handleFetchModels(cleaned);
-                          }
-                        }}
-                        onPaste={(e) => {
-                          const pasted = e.clipboardData.getData('text').trim();
-                          const minLen = AI_PROVIDER_PRESETS[selectedProvider]?.keyMinLength || 20;
-                          if (pasted.length >= minLen) {
-                            setKeyDraft(pasted);
-                            handleFetchModels(pasted);
-                          }
-                        }}
-                        className="w-full h-9 pl-8 pr-8 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                      />
-                      <button
-                        type="button"
-                        aria-label={showKeyPassword ? 'Hide API key' : 'Show API key'}
-                        onClick={() => setShowKeyPassword((prev) => !prev)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                      >
-                        {showKeyPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="fetch-models-button"
-                      disabled={workspaceLocked || fetchingModels || !keyDraft.trim()}
-                      onClick={() => handleFetchModels()}
-                      className="h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer shadow-sm transition-colors"
-                    >
-                      {fetchingModels ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Fetching...</span>
-                        </>
-                      ) : (
-                        <>
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>Fetch Available Models</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
+              <div className="p-3.5 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30]">
+                <p className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                  Purchased Remaining
+                </p>
+                <p className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-[#F8FAFC] mt-1">
+                  {aiStatusLoading ? '…' : aiStatus?.purchasedRemaining ?? 0}
+                </p>
               </div>
-
-              {/* Optional HTTPS Base URL for Custom API */}
-              {selectedProvider === 'custom-api' && (
-                <div className="pt-1">
-                  <label
-                    htmlFor="settings-custom-endpoint-url"
-                    className="block text-xs font-semibold text-slate-800 mb-1"
-                  >
-                    Custom HTTPS Base URL
-                  </label>
-                  <input
-                    id="settings-custom-endpoint-url"
-                    type="url"
-                    data-testid="custom-endpoint-url-input"
-                    disabled={workspaceLocked || fetchingModels}
-                    value={customEndpointUrl}
-                    onChange={(e) => {
-                      setCustomEndpointUrl(e.target.value);
-                      saveSelectedEndpointUrl(e.target.value, { isDemoMode });
-                    }}
-                    placeholder="https://your-custom-llm-host.example.com/v1"
-                    className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  />
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Provide the base endpoint URL. Veylo will query /models for discovery and /chat/completions or /audio/transcriptions for routing.
-                  </p>
-                </div>
-              )}
-
-              {/* Status / Error Banner */}
-              {fetchError ? (
-                <div
-                  data-testid="fetch-models-error-banner"
-                  className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center justify-between gap-2"
-                >
-                  <div className="flex items-center gap-2">
-                    <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
-                    <span>{fetchError}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleFetchModels()}
-                    className="px-2 py-1 text-[11px] font-medium text-red-800 bg-white border border-red-200 rounded hover:bg-red-50 cursor-pointer shrink-0"
-                  >
-                    Retry
-                  </button>
-                </div>
-              ) : getCachedProviderModels(selectedProvider) ? (
-                <div className="flex items-center gap-2 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>
-                    Live models active for {AI_PROVIDER_PRESETS[selectedProvider].label} (
-                    {(getCachedProviderModels(selectedProvider)?.generalModels.length || 0) +
-                      (getCachedProviderModels(selectedProvider)?.speechModels.length || 0)}{' '}
-                    models discovered from API).
-                  </span>
-                </div>
-              ) : (
-                <p className="text-[11px] text-slate-500 leading-relaxed">
-                  Active Provider: <strong className="text-slate-700">{AI_PROVIDER_PRESETS[selectedProvider].label}</strong>. Built-in presets are ready immediately below, or paste your session API key above to discover all live models from this provider. Keys live only in volatile RAM for this tab session.
+              <div className="p-3.5 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30]">
+                <p className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                  Lifetime Used
                 </p>
-              )}
+                <p className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-[#F8FAFC] mt-1">
+                  {aiStatusLoading ? '…' : aiStatus?.totalUsed ?? 0}
+                </p>
+              </div>
             </div>
 
-            {/* Step 2: Dual Model Dropdowns */}
-            {(() => {
-              const currentPreset = AI_PROVIDER_PRESETS[selectedProvider] || AI_PROVIDER_PRESETS.gemini;
-              const cached = getCachedProviderModels(selectedProvider);
-
-              return (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label
-                      htmlFor="settings-general-ai-select"
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      Default AI Model (Chat, Paste, Photo, Drafts, Quotes)
-                    </label>
-                    <select
-                      id="settings-general-ai-select"
-                      data-testid="settings-general-ai-select"
-                      disabled={workspaceLocked || fetchingModels}
-                      value={selectedGeneralModelId}
-                      onChange={(e) => {
-                        setSelectedGeneralModelId(e.target.value);
-                        saveSelectedModelId(e.target.value, { isDemoMode });
-                      }}
-                      className="w-full h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 disabled:opacity-60 cursor-pointer"
-                    >
-                      {cached && cached.generalModels.length > 0 && (
-                        <optgroup label={`Live Fetched Models (${currentPreset.label})`}>
-                          {cached.generalModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                      <optgroup label={`Built-In Presets (${currentPreset.label})`}>
-                        {currentPreset.builtInGeneralModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label} — {m.modelId}
-                          </option>
-                        ))}
-                      </optgroup>
-                      {aiCustomModels.filter((m) => m.capability !== 'speech').length > 0 && (
-                        <optgroup label="Manually Added Custom Models">
-                          {aiCustomModels
-                            .filter((m) => m.capability !== 'speech')
-                            .map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.label} ({m.provider === 'custom-api' ? 'Custom API' : 'Gemini'}) — {m.modelId}
-                              </option>
-                            ))}
-                        </optgroup>
-                      )}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="settings-speech-ai-select"
-                      className="block text-xs font-semibold text-slate-700 mb-1"
-                    >
-                      Speech-to-Text Model (Voice Memos)
-                    </label>
-                    <select
-                      id="settings-speech-ai-select"
-                      data-testid="settings-speech-ai-select"
-                      disabled={workspaceLocked || fetchingModels}
-                      value={selectedSpeechModelId}
-                      onChange={(e) => {
-                        setSelectedSpeechModelId(e.target.value);
-                        saveSelectedSpeechModelId(e.target.value, { isDemoMode });
-                      }}
-                      className="w-full h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 disabled:opacity-60 cursor-pointer"
-                    >
-                      {cached && cached.speechModels.length > 0 && (
-                        <optgroup label={`Live Speech Models (${currentPreset.label})`}>
-                          {cached.speechModels.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                      <optgroup label={`Built-In Speech Presets (${currentPreset.label})`}>
-                        {currentPreset.builtInSpeechModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label} — {m.modelId}
-                          </option>
-                        ))}
-                      </optgroup>
-                      {aiCustomModels.filter((m) => m.capability === 'speech').length > 0 && (
-                        <optgroup label="Manually Added Speech Models">
-                          {aiCustomModels
-                            .filter((m) => m.capability === 'speech')
-                            .map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.label} ({m.provider === 'custom-api' ? 'Custom API' : 'Gemini'}) — {m.modelId}
-                              </option>
-                            ))}
-                        </optgroup>
-                      )}
-                    </select>
-                  </div>
-                </div>
-              );
-            })()}
-
-            {/* Step 3: Collapsible Advanced Manual Custom Model Option */}
-            <div className="pt-1">
-              <button
-                type="button"
-                data-testid="toggle-manual-custom-model"
-                disabled={workspaceLocked}
-                onClick={() => setShowManualCustomModel(!showManualCustomModel)}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 hover:text-blue-600 bg-slate-50 hover:bg-slate-100 px-3 py-1.5 rounded-lg border border-slate-200 transition-colors cursor-pointer"
-              >
-                {showManualCustomModel ? (
-                  <>
-                    <ChevronUp className="w-3.5 h-3.5" />
-                    <span>Hide Manual Custom Model Form</span>
-                  </>
-                ) : (
-                  <>
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>+ Add Custom Model Manually</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            {showManualCustomModel && (
-              <form
-                data-testid="manual-custom-model-form"
-                onSubmit={handleSaveCustomAiModel}
-                className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
-              >
-                <p className="text-xs font-semibold text-slate-800">
-                  Add Custom AI or Speech-to-Text Model
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                  <input
-                    type="text"
-                    required
-                    disabled={workspaceLocked}
-                    value={aiLabelDraft}
-                    onChange={(e) => setAiLabelDraft(e.target.value)}
-                    placeholder="Display Name (e.g. Whisper Large)"
-                    className="h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  />
-                  <input
-                    type="text"
-                    required
-                    disabled={workspaceLocked}
-                    value={aiModelIdDraft}
-                    onChange={(e) => setAiModelIdDraft(e.target.value)}
-                    placeholder="Model ID (e.g. whisper-large-v3)"
-                    className="h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  />
-                  <select
-                    value={aiProviderDraft}
-                    disabled={workspaceLocked}
-                    onChange={(e) => setAiProviderDraft(e.target.value as AiModelProvider)}
-                    className="h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  >
-                    <option value="custom-api">Custom OpenAI-Compatible API</option>
-                    <option value="gemini">Gemini (@google/genai)</option>
-                  </select>
-                  <select
-                    value={aiCapabilityDraft}
-                    disabled={workspaceLocked}
-                    onChange={(e) => setAiCapabilityDraft(e.target.value as AiModelCapability)}
-                    className="h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  >
-                    <option value="general">Chat, Paste, Photo &amp; Drafts</option>
-                    <option value="speech">Speech-to-Text (Voice Memos)</option>
-                  </select>
-                </div>
-
-                {aiProviderDraft === 'custom-api' && (
-                  <input
-                    type="url"
-                    disabled={workspaceLocked}
-                    value={aiEndpointDraft}
-                    onChange={(e) => setAiEndpointDraft(e.target.value)}
-                    placeholder="Optional HTTPS Base URL (e.g. https://api.groq.com/openai/v1)"
-                    className="w-full h-9 px-3 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-                  />
-                )}
-
-                {aiFormError && (
-                  <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
-                    {aiFormError}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-slate-500">
-                    Your BYOK API key lives in browser RAM for this tab session only and is never written to localStorage or Firestore.
-                  </span>
-                  <button
-                    type="submit"
-                    disabled={workspaceLocked}
-                    className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Save Model</span>
-                  </button>
-                </div>
-              </form>
+            {aiStatusError && (
+              <div className="p-3 rounded-[6px] border border-[#E11D48]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185]">
+                {aiStatusError}
+              </div>
             )}
 
-            {aiCustomModels.length > 0 && (
-              <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
-                <div className="px-3.5 py-2 bg-slate-50/50 text-[11px] font-semibold text-slate-600">
-                  Manually Saved Custom Models ({aiCustomModels.length})
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E2E8F0] dark:border-[#1E293B]">
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+                {accessContext.isCompanyAdmin
+                  ? 'New workspaces receive a one-time lifetime starter allowance exclusively for the Company Admin. Buy non-expiring packs to allocate requests to yourself or staff.'
+                  : 'Purchased AI requests are managed and allocated by your Company Admin.'}
+              </p>
+              {accessContext.isCompanyAdmin && (
+                <button
+                  type="button"
+                  data-testid="settings-buy-ai-credits-btn"
+                  onClick={() => setShowAiTopUp(true)}
+                  className="h-9 px-4 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[6px] inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Buy AI Request Pack</span>
+                </button>
+              )}
+            </div>
+
+            {accessContext.isCompanyAdmin && (
+              <div
+                data-testid="settings-ai-enabled-card"
+                className="p-4 border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F8FAFC] dark:bg-[#090D16] rounded-[8px] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="space-y-0.5">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-[#F8FAFC]">
+                    Enable {VEYLO_AI_BRAND_NAME} Across Workspace
+                  </p>
+                  <p className="text-xs text-[#475569] dark:text-[#94A3B8] leading-relaxed">
+                    When enabled, authorized workspace members can run Veylo AI tasks using their allocated request balance. All requests are processed server-side with temporary encrypted payload handling.
+                  </p>
                 </div>
-                {aiCustomModels.map((m) => (
-                  <div key={m.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
-                    <div className="min-w-0">
-                      <p className="font-medium text-slate-900 truncate">
-                        {m.label}{' '}
-                        <span className="font-mono text-slate-500 font-normal">({m.modelId})</span>
-                      </p>
-                      <p className="text-xs text-slate-500 truncate">
-                        {m.capability === 'speech' ? 'Speech-to-Text' : 'General AI'} ·{' '}
-                        {m.provider === 'custom-api'
-                          ? m.endpointUrl || 'Server CUSTOM_AI_API_URL'
-                          : 'Gemini (@google/genai)'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={workspaceLocked}
-                      onClick={() => handleRemoveCustomAiModel(m.id)}
-                      className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-40 rounded-md cursor-pointer shrink-0"
-                      title="Remove custom model"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="settings-ai-enabled-toggle"
+                    disabled={workspaceLocked || togglingAi}
+                    checked={workspace?.aiEnabled !== false}
+                    onChange={async (e) => {
+                      if (isDemoMode) {
+                        onRequireAuth?.(VEYLO_AI_BRAND_NAME);
+                        return;
+                      }
+                      const nextVal = e.target.checked;
+                      setTogglingAi(true);
+                      try {
+                        await actions.updateWorkspace({ aiEnabled: nextVal });
+                        setAiSavedNotice(
+                          nextVal
+                            ? `${VEYLO_AI_BRAND_NAME} enabled for this workspace.`
+                            : `${VEYLO_AI_BRAND_NAME} paused for this workspace.`
+                        );
+                        scheduleNoticeClear(() => setAiSavedNotice(null), 4000);
+                      } finally {
+                        setTogglingAi(false);
+                      }
+                    }}
+                    className="h-4 w-4 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB] cursor-pointer"
+                  />
+                  <span className="text-xs font-semibold text-slate-800 dark:text-[#F8FAFC]">
+                    {workspace?.aiEnabled !== false ? 'Enabled' : 'Disabled'}
+                  </span>
+                </label>
               </div>
             )}
           </div>
+
+          {showAiTopUp && (
+            <AiTopUpModal
+              isAdmin={accessContext.isCompanyAdmin}
+              currentUid={accessContext.uid || ''}
+              members={workspaceMembers}
+              packs={aiStatus?.packs}
+              onClose={() => setShowAiTopUp(false)}
+            />
+          )}
 
           {/* Email Provider Adapters + WhatsApp */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
@@ -3375,9 +2703,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </p>
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <p className="font-semibold text-slate-900">BYOK AI Keys &amp; Data Sharing</p>
+                <p className="font-semibold text-slate-900">{VEYLO_AI_BRAND_NAME} &amp; Temporary Processing</p>
                 <p className="text-slate-600 leading-relaxed">
-                  AI API keys exist strictly in browser RAM for your active tab and are never stored in Firestore or localStorage. CRM data is only sent to your chosen AI provider when AI features are explicitly enabled.
+                  Veylo AI requests run strictly server-side with temporary encrypted payload handling and are cleared once completed or expired. CRM records remain exclusively in your connected BYOS storage.
                 </p>
               </div>
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">

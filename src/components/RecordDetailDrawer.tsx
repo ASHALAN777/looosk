@@ -24,10 +24,13 @@ import {
   X,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
-import { getActiveAiSelection } from '../lib/aiModels';
-import { getAiAuthRequestHeaders, getAuthRequestHeaders } from '../lib/authHeaders';
-import { useByokApiKey } from '../lib/byokKeyMemory';
-import { ByokSessionKeyPanel } from './ByokSessionKeyPanel';
+import {
+  AiJobError,
+  AiJobStatusResponse,
+  submitAndPollAiJob,
+} from '../lib/aiJobClient';
+import { getAuthRequestHeaders } from '../lib/authHeaders';
+import { AiProgressPanel } from './AiProgressPanel';
 import { ByosConnectionState, getProviderDisplayLabel } from '../lib/byosFiles';
 import { SyncedEmailItem, createEmailProvider } from '../lib/emailProviders';
 import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
@@ -153,9 +156,9 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   attachmentOrphans = [],
   onNavigateSettings,
 }) => {
-  const { hasKey: hasByokKey } = useByokApiKey();
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
-  const effectiveDrawerAiLocked = isDemoMode ? false : aiDisabledByOptIn || (!hasByokKey && aiLocked);
+  const effectiveDrawerAiLocked = isDemoMode ? false : aiDisabledByOptIn;
+  const [aiJobProgress, setAiJobProgress] = useState<AiJobStatusResponse | null>(null);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'files'>('overview');
   const [composerType, setComposerType] = useState<ActivityType>('Note');
   const [composerSubject, setComposerSubject] = useState('');
@@ -166,7 +169,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   const [lostReasonInput, setLostReasonInput] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  // Gemini AI Deal Coach & Outreach Drafter state
+  // Veylo AI Deal Coach & Outreach Drafter state
   const [coachLoading, setCoachLoading] = useState(false);
   const [coachError, setCoachError] = useState<string | null>(null);
   const [coachResult, setCoachResult] = useState<{
@@ -356,26 +359,30 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setCoachLoading(true);
     setCoachError(null);
     try {
-      const headers = await getAiAuthRequestHeaders({ 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/deal-coach', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
+      const outcome = await submitAndPollAiJob<{
+        riskLevel: string;
+        summary: string;
+        riskFactors: string[];
+        recommendedActions: string[];
+      }>({
+        endpoint: '/api/ai/deal-coach',
+        body: {
           deal,
           contact: targetContactForOutreach,
           company: companies.find((c) => c.id === deal.companyId) || null,
           activities: relatedActivities.slice(0, 8),
-          aiModel: getActiveAiSelection({ isDemoMode }),
-        }),
+        },
+        onProgress: (st) => setAiJobProgress(st),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setCoachError(data?.error || 'Unable to run AI deal coach.');
-        return;
+      setAiJobProgress(null);
+      setCoachResult(outcome.result);
+    } catch (err) {
+      if (err instanceof AiJobError) {
+        setCoachError(err.message);
+        if (err.job) setAiJobProgress(err.job);
+      } else {
+        setCoachError(err instanceof Error ? err.message : 'Unable to run Veylo AI deal coach.');
       }
-      setCoachResult(data);
-    } catch {
-      setCoachError('Network error contacting AI deal coach.');
     } finally {
       setCoachLoading(false);
     }
@@ -402,11 +409,13 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setDraftError(null);
     setDraftSavedNotice(null);
     try {
-      const headers = await getAiAuthRequestHeaders({ 'Content-Type': 'application/json' });
-      const res = await fetch('/api/ai/draft-outreach', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
+      const outcome = await submitAndPollAiJob<{
+        subject: string;
+        body: string;
+        nextBestStep: string;
+      }>({
+        endpoint: '/api/ai/draft-outreach',
+        body: {
           channel: draftChannel,
           customInstruction: draftGoal.trim(),
           contact: targetContactForOutreach || {
@@ -419,17 +428,18 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             dueDate: a.dueDate,
             status: a.status,
           })),
-          aiModel: getActiveAiSelection({ isDemoMode }),
-        }),
+        },
+        onProgress: (st) => setAiJobProgress(st),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setDraftError(data?.error || 'Unable to generate outreach draft.');
-        return;
+      setAiJobProgress(null);
+      setDraftResult(outcome.result);
+    } catch (err) {
+      if (err instanceof AiJobError) {
+        setDraftError(err.message);
+        if (err.job) setAiJobProgress(err.job);
+      } else {
+        setDraftError(err instanceof Error ? err.message : 'Unable to generate outreach draft.');
       }
-      setDraftResult(data);
-    } catch {
-      setDraftError('Network error contacting AI outreach drafter.');
     } finally {
       setDraftLoading(false);
     }
@@ -1789,10 +1799,10 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </button>
                 )}
               </div>
-            ) : (
-              effectiveDrawerAiLocked && (
-                <ByokSessionKeyPanel compact providerLabel="Gemini / Custom AI" />
-              )
+            ) : null}
+
+            {aiJobProgress && (
+              <AiProgressPanel status={aiJobProgress} taskLabel="Veylo AI" compact />
             )}
 
             {coachError && (

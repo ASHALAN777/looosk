@@ -13,22 +13,28 @@ import {
   Share2,
   Shield,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UserCheck,
+  UserMinus,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
+import { TeamAiAllocationPanel } from './TeamAiAllocationPanel';
+import { TeamDepartureWizard } from './TeamDepartureWizard';
 import type { CrmActions } from '../hooks/useCrmData';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
 import { canManageTeam, UserAccessContext } from '../lib/rbac';
 import {
+  Activity,
   ALLOWED_CUSTOM_ROLE_PERMISSIONS,
   AuthoritativeSeatBreakdown,
   CUSTOM_ROLE_PERMISSION_LABELS,
   Company,
   CompanyCustomRole,
   Contact,
+  CrmFileLink,
   CurrencyCode,
   CustomRolePermissionKey,
   Deal,
@@ -37,6 +43,7 @@ import {
   MemberRevenueAttestation,
   NavSection,
   OwnershipTransferCoordination,
+  Quote,
   ScopedShareCoordination,
   StaffInvite,
   TeamActivityItem,
@@ -80,6 +87,10 @@ interface TeamHubViewProps {
   contacts: Contact[];
   deals: Deal[];
   companies: Company[];
+  activities?: Activity[];
+  quotes?: Quote[];
+  fileLinks?: CrmFileLink[];
+  byosConnected?: boolean;
   actions: CrmActions;
   currency: CurrencyCode;
   isDemoMode?: boolean;
@@ -89,15 +100,19 @@ interface TeamHubViewProps {
   onOpenUpgradeModal?: () => void;
 }
 
+type TeamHubSubTabId = TeamHubSectionId | 'team-ai' | 'team-departure';
+
 const SECTION_TABS: {
-  id: TeamHubSectionId;
+  id: TeamHubSubTabId;
   label: string;
   shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: 'team-overview', label: 'Team Overview', shortLabel: 'Overview', icon: Users },
-  { id: 'team-members', label: 'Members & Invitations', shortLabel: 'Members', icon: UserPlus },
+  { id: 'team-overview', label: 'Team Activity & Audit History', shortLabel: 'Activity', icon: Users },
+  { id: 'team-members', label: 'Members & Invites', shortLabel: 'Members', icon: UserPlus },
   { id: 'team-roles', label: 'Roles & Permissions', shortLabel: 'Roles', icon: Shield },
+  { id: 'team-ai', label: 'AI Access & Allocation', shortLabel: 'AI Access', icon: Sparkles },
+  { id: 'team-departure', label: 'Team Departure & Reassignment', shortLabel: 'Departure', icon: UserMinus },
   { id: 'team-collaboration', label: 'Lead & Deal Collaboration', shortLabel: 'Collaborate', icon: Share2 },
   { id: 'team-performance', label: 'Performance & Revenue', shortLabel: 'Performance', icon: Award },
 ];
@@ -127,6 +142,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   contacts,
   deals,
   companies,
+  activities = [],
+  quotes = [],
+  fileLinks = [],
+  byosConnected = false,
   actions,
   currency,
   isDemoMode = false,
@@ -137,6 +156,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 }) => {
   const isSimple = interfaceMode === 'simple';
   const isCompanyAdmin = isDemoMode || canManageTeam(accessContext);
+  const [localSubTab, setLocalSubTab] = useState<'team-ai' | 'team-departure' | null>(null);
+  const displayedSection: TeamHubSubTabId = localSubTab || activeSection;
 
   const [refreshing, setRefreshing] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -697,7 +718,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     }
   };
 
-  const activeTabMeta = SECTION_TABS.find((t) => t.id === activeSection) || SECTION_TABS[0];
+  const activeTabMeta = SECTION_TABS.find((t) => t.id === displayedSection) || SECTION_TABS[0];
 
   return (
     <div data-testid="team-hub-view" className="space-y-5">
@@ -761,7 +782,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         >
           {SECTION_TABS.map((tab) => {
             const Icon = tab.icon;
-            const selected = activeSection === tab.id;
+            const selected = displayedSection === tab.id;
             return (
               <button
                 key={tab.id}
@@ -769,7 +790,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 role="tab"
                 aria-selected={selected}
                 data-testid={`team-hub-tab-${tab.id}`}
-                onClick={() => onSelectSection(tab.id)}
+                onClick={() => {
+                  if (tab.id === 'team-ai' || tab.id === 'team-departure') {
+                    setLocalSubTab(tab.id);
+                  } else {
+                    setLocalSubTab(null);
+                    onSelectSection(tab.id);
+                  }
+                }}
                 className={`h-8 px-3 text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   selected
                     ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border border-light-primary/30 dark:border-dark-primary/40 font-semibold'
@@ -836,10 +864,40 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         </div>
       )}
 
+      {displayedSection === 'team-ai' && (
+        <div data-testid="team-section-ai">
+          <TeamAiAllocationPanel
+            workspaceId={workspace?.id || 'local'}
+            isAdmin={isCompanyAdmin}
+            currentUid={currentUserUid}
+            workspaceMembers={workspaceMembers}
+          />
+        </div>
+      )}
+
+      {displayedSection === 'team-departure' && (
+        <div data-testid="team-section-departure">
+          <TeamDepartureWizard
+            workspaceId={workspace?.id || 'local'}
+            isAdmin={isCompanyAdmin}
+            currentUid={currentUserUid}
+            workspaceMembers={workspaceMembers}
+            contacts={contacts}
+            companies={companies}
+            deals={deals}
+            activities={activities}
+            quotes={quotes}
+            fileLinks={fileLinks}
+            byosConnected={byosConnected || Boolean(workspace?.storageConnected)}
+            actions={actions}
+          />
+        </div>
+      )}
+
       {/* =====================================================================
           1. TEAM OVERVIEW
          ===================================================================== */}
-      {activeSection === 'team-overview' && (
+      {displayedSection === 'team-overview' && (
         <div data-testid="team-section-overview" className="space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
@@ -1188,7 +1246,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       {/* =====================================================================
           2. MEMBERS & INVITATIONS
          ===================================================================== */}
-      {activeSection === 'team-members' && (
+      {displayedSection === 'team-members' && (
         <div data-testid="team-section-members" className="space-y-5">
           {/* Authoritative Seat Pool Card */}
           <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4">
@@ -1405,7 +1463,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       {/* =====================================================================
           3. ROLES & PERMISSIONS (Unlocked Company-Wide Custom Roles)
          ===================================================================== */}
-      {activeSection === 'team-roles' && (
+      {displayedSection === 'team-roles' && (
         <div data-testid="team-section-roles" className="space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
             {/* Custom Role Builder */}
@@ -1627,7 +1685,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       {/* =====================================================================
           4. LEAD & DEAL COLLABORATION (Share + Assign + Recoverable Transfer)
          ===================================================================== */}
-      {activeSection === 'team-collaboration' && (
+      {displayedSection === 'team-collaboration' && (
         <div data-testid="team-section-collaboration" className="space-y-5">
           {/* Panel A: Scoped Lead & Deal Sharing */}
           <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4">
@@ -2158,7 +2216,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       {/* =====================================================================
           5. PERFORMANCE & REVENUE (Auto-Calculated Closed-Won Across Team)
          ===================================================================== */}
-      {activeSection === 'team-performance' && (
+      {displayedSection === 'team-performance' && (
         <div data-testid="team-section-performance" className="space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">

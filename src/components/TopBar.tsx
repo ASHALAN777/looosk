@@ -7,6 +7,7 @@ import {
   CreditCard,
   HardDrive,
   Layers,
+  LayoutGrid,
   LogIn,
   Menu,
   Plus,
@@ -70,9 +71,10 @@ const COMPLETE_TITLES: Record<NavSection, string> = {
   campaigns: 'Outreach & Forms',
   scheduler: 'Meeting Scheduler',
   files: 'BYOS Files & Contracts',
+  history: 'CRM Record History',
   reports: 'Sales & Funnel Reports',
   'team-overview': 'Team Hub · Overview',
-  'team-members': 'Team Hub · Members & Invitations',
+  'team-members': 'Team Hub · Members & Invites',
   'team-roles': 'Team Hub · Roles & Permissions',
   'team-collaboration': 'Team Hub · Lead & Deal Collaboration',
   'team-performance': 'Team Hub · Performance & Revenue',
@@ -84,14 +86,15 @@ const COMPLETE_TITLES: Record<NavSection, string> = {
 const SIMPLE_TITLES: Record<NavSection, string> = {
   dashboard: "Today's Workspace",
   pipeline: 'Deals',
-  contacts: 'Contacts',
+  contacts: 'Contacts & Leads',
   companies: 'Companies',
   quotes: 'Quotes & Bills',
   activities: 'Tasks',
   outreach: 'Outreach & Forms',
   campaigns: 'Outreach & Forms',
-  scheduler: 'Booking Links',
+  scheduler: 'Scheduler',
   files: 'Files',
+  history: 'CRM Record History',
   reports: 'Reports',
   'team-overview': 'Team Overview',
   'team-members': 'Members & Invites',
@@ -213,7 +216,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
           }`}
         >
-          <Sparkles className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
+          <LayoutGrid className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
           <span>Simple</span>
         </button>
         <button
@@ -306,7 +309,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                         </div>
                       )}
 
-                      {interfaceMode === 'complete' && searchResults.companies.length > 0 && (
+                      {searchResults.companies.length > 0 && (
                         <div className="p-2">
                           <p className="px-2 py-1 text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">Companies</p>
                           {searchResults.companies.map((c) => (
@@ -560,10 +563,10 @@ export const TopBar: React.FC<TopBarProps> = ({
             data-testid="topbar-ai-copilot-button"
             onClick={() => onOpenAiCopilot()}
             className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:w-auto sm:h-9 sm:px-2 2xl:px-3 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:border-blue-400 text-light-on-surface dark:text-dark-on-surface text-xs font-medium rounded-md inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="AI Copilot — Chat or extract CRM records from notes, audio & photos"
+            title="Veylo AI — Chat or extract CRM records from notes, audio & photos"
           >
             <Sparkles className="w-3.5 h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
-            <span className="hidden 2xl:inline">AI Copilot</span>
+            <span className="hidden 2xl:inline">Veylo AI</span>
           </button>
         )}
 
@@ -634,18 +637,16 @@ export const TopBar: React.FC<TopBarProps> = ({
                 >
                   New Contact
                 </button>
-                {interfaceMode === 'complete' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onQuickCreate('company');
-                    }}
-                    className="w-full text-left px-3.5 py-2 text-sm text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
-                  >
-                    New Company
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onQuickCreate('company');
+                  }}
+                  className="w-full text-left px-3.5 py-2 text-sm text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
+                >
+                  New Company
+                </button>
                 <button
                   type="button"
                   onClick={() => {

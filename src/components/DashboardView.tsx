@@ -7,11 +7,18 @@ import {
   DollarSign,
   Layers,
   Plus,
+  Sparkles,
   TrendingUp,
   Verified,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
+import {
+  AiJobError,
+  AiJobStatusResponse,
+  submitAndPollAiJob,
+} from '../lib/aiJobClient';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
+import { AiProgressPanel } from './AiProgressPanel';
 import {
   Activity,
   Company,
@@ -74,6 +81,78 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const [hoveredStage, setHoveredStage] = useState<string | null>(null);
   const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(5); // default Dec
+  const [briefingLoading, setBriefingLoading] = useState(false);
+  const [briefingError, setBriefingError] = useState<string | null>(null);
+  const [briefingProgress, setBriefingProgress] = useState<AiJobStatusResponse | null>(null);
+  const [briefing, setBriefing] = useState<{
+    headline: string;
+    topPriorities: Array<{ title: string; reason: string; suggestedAction: string }>;
+    risksToWatch: string[];
+  } | null>(null);
+
+  const handleGenerateMorningBriefing = async () => {
+    if (briefingLoading) return;
+    setBriefingError(null);
+    if (isDemoMode) {
+      setBriefing({
+        headline: `${metrics.openCount} active deals totaling ${formatCurrency(metrics.totalOpenValue, currency)} (${metrics.overdueCount} overdue tasks).`,
+        topPriorities: [
+          {
+            title: 'Follow up overdue tasks first',
+            reason: `${metrics.overdueCount} task(s) are past due.`,
+            suggestedAction: 'Complete or reschedule today to keep deal velocity steady.',
+          },
+          {
+            title: 'Advance top open opportunity',
+            reason: 'Focus on the highest-value deal nearing expected close.',
+            suggestedAction: 'Send a concise decision-maker check-in with next steps.',
+          },
+        ],
+        risksToWatch: ['Preview sample briefing — sign in for live Veylo AI analysis.'],
+      });
+      return;
+    }
+    setBriefingLoading(true);
+    try {
+      const outcome = await submitAndPollAiJob<{
+        headline: string;
+        topPriorities: Array<{ title: string; reason: string; suggestedAction: string }>;
+        risksToWatch: string[];
+      }>({
+        endpoint: '/api/ai/morning-briefing',
+        body: {
+          snapshot: {
+            currency,
+            openDealsCount: metrics.openCount,
+            totalOpenValue: metrics.totalOpenValue,
+            weightedForecast: metrics.weightedForecast,
+            overdueTasksCount: metrics.overdueCount,
+            openTasksCount: metrics.openTasksCount,
+            topDeals: deals
+              .filter((d) => d.status === 'Open')
+              .slice(0, 8)
+              .map((d) => ({ title: d.title, stage: d.stage, value: d.value, expectedCloseDate: d.expectedCloseDate })),
+            urgentTasks: activities
+              .filter((a) => a.status === 'Open' && (isOverdue(a.dueDate) || isDueToday(a.dueDate)))
+              .slice(0, 8)
+              .map((a) => ({ subject: a.subject, dueDate: a.dueDate, dealTitle: a.dealTitle })),
+          },
+        },
+        onProgress: (st) => setBriefingProgress(st),
+      });
+      setBriefingProgress(null);
+      setBriefing(outcome.result);
+    } catch (err) {
+      if (err instanceof AiJobError) {
+        setBriefingError(err.message);
+        if (err.job) setBriefingProgress(err.job);
+      } else {
+        setBriefingError(err instanceof Error ? err.message : 'Unable to generate morning briefing.');
+      }
+    } finally {
+      setBriefingLoading(false);
+    }
+  };
 
   const metrics = useMemo(() => {
     const toBase = (d: Deal) =>
@@ -241,6 +320,70 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
         )}
+
+      {/* On-demand Veylo AI Morning Briefing (never auto-runs on page load) */}
+      <section className={`${CARD_SURFACE_CLASS} p-4 space-y-3`} data-testid="morning-briefing-card">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                Veylo AI Morning Briefing
+              </p>
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                On-demand summary of today&apos;s priorities, overdue tasks, and pipeline risks. Never auto-spends on load.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="generate-morning-briefing-btn"
+            disabled={briefingLoading}
+            onClick={() => void handleGenerateMorningBriefing()}
+            className="h-8 px-3 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] dark:bg-[#3B82F6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>
+              {briefingLoading
+                ? 'Generating…'
+                : isDemoMode
+                  ? 'Preview Briefing'
+                  : 'Generate Briefing (1 credit)'}
+            </span>
+          </button>
+        </div>
+
+        {briefingProgress && (
+          <AiProgressPanel status={briefingProgress} taskLabel="Morning Briefing" compact />
+        )}
+
+        {briefingError && (
+          <p className="text-xs text-[#E11D48] dark:text-[#FB7185]">{briefingError}</p>
+        )}
+
+        {briefing && (
+          <div className="pt-2 border-t border-light-outline-variant dark:border-dark-outline-variant space-y-2 text-xs">
+            <p className="font-medium text-light-on-surface dark:text-dark-on-surface">
+              {briefing.headline}
+            </p>
+            {briefing.topPriorities?.length > 0 && (
+              <ul className="space-y-1.5">
+                {briefing.topPriorities.map((p, idx) => (
+                  <li
+                    key={idx}
+                    className="px-2.5 py-1.5 rounded-[6px] bg-light-surface-container-low dark:bg-dark-surface-container-low"
+                  >
+                    <strong className="text-light-on-surface dark:text-dark-on-surface">{p.title}:</strong>{' '}
+                    <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      {p.suggestedAction || p.reason}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* Top 4-Card KPI Strip (Single elevation, zero card nesting) */}
       <section

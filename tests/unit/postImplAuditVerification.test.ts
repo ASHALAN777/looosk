@@ -21,7 +21,6 @@ import {
 } from '../../src/lib/storageProviders';
 import { clearInMemoryGoogleToken, setInMemoryGoogleToken } from '../../src/lib/googleWorkspaceAuth';
 import { setClientAuthContext } from '../../src/lib/authHeaders';
-import { clearByokApiKey, getByokApiKey, setByokApiKey } from '../../src/lib/byokKeyMemory';
 import type { WorkspaceBackupSnapshot } from '../../src/types/crm';
 
 function makeSnapshot(
@@ -209,17 +208,7 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
     }
   });
 
-  it('BYOK Memory-Only Isolation & Un-persisted Queue Check: confirms API key stays strictly in RAM', () => {
-    clearByokApiKey();
-    expect(getByokApiKey()).toBe('');
-
-    setByokApiKey('  sk-test-memory-only-secret-123  ');
-    expect(getByokApiKey()).toBe('sk-test-memory-only-secret-123');
-
-    clearByokApiKey();
-    expect(getByokApiKey()).toBe('');
-
-    // Verify Quota warning listener cleanup API
+  it('Storage Quota Listener Cleanup Check: confirms quota warning listener lifecycle', () => {
     clearStorageQuotaWarning();
     const statuses: boolean[] = [];
     const unsub = onStorageQuotaChange((s) => statuses.push(s.exceeded));

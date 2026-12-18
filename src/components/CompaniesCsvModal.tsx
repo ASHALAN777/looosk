@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ShieldAlert, Upload, X } from 'lucide-react';
+import { CheckCircle2, ShieldAlert, Sparkles, Upload, X } from 'lucide-react';
 import type { BulkCompaniesJobPayload } from '../hooks/useBackgroundJobs';
 import { CrmActions } from '../hooks/useCrmData';
+import { submitAndPollAiJob } from '../lib/aiJobClient';
 import { Company, CurrencyCode, CustomFieldDefinition } from '../types/crm';
 import {
   CsvColumnMapping,
@@ -42,6 +43,8 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
   const [skipExistingDuplicates, setSkipExistingDuplicates] = useState(true);
   const [importing, setImporting] = useState(false);
   const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [aiMappingLoading, setAiMappingLoading] = useState(false);
+  const [aiMappingError, setAiMappingError] = useState<string | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
   const handleClose = () => {
@@ -304,14 +307,67 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
               <span className="text-xs font-semibold text-[#0F172A] block">
                 Header Mapping ({parsedCsv.headers.length} columns)
               </span>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {parsedCsv.headers.map((header, idx) => {
-                  const mapped = columnMappings[idx] || 'unmapped';
-                  const isUnmapped = mapped === 'unmapped';
-                  return (
-                    <div
-                      key={`${header}_${idx}`}
-                      className={`p-2.5 border rounded-xl space-y-1 ${
+                {columnMappings.some((m) => m === 'unmapped') && (
+                  <button
+                    type="button"
+                    data-testid="companies-csv-ai-map-btn"
+                    disabled={aiMappingLoading}
+                    onClick={async () => {
+                      setAiMappingLoading(true);
+                      setAiMappingError(null);
+                      try {
+                        const outcome = await submitAndPollAiJob<{
+                          mappings?: Array<{ header: string; targetField: string }>;
+                        }>({
+                          endpoint: '/api/ai/csv-mapping',
+                          body: {
+                            entityType: 'company',
+                            headers: parsedCsv.headers,
+                            sampleRows: parsedCsv.rows.slice(0, 3),
+                            allowedFields: mappingOptions
+                              .map((o) => o.value)
+                              .filter((v) => v !== 'unmapped'),
+                          },
+                        });
+                        const suggestions = outcome.result?.mappings || [];
+                        const allowedSet = new Set(mappingOptions.map((o) => o.value));
+                        setColumnMappings((prev) =>
+                          parsedCsv.headers.map((h, i) => {
+                            if (prev[i] && prev[i] !== 'unmapped') return prev[i];
+                            const found = suggestions.find(
+                              (s) => s.header.trim().toLowerCase() === h.trim().toLowerCase()
+                            );
+                            if (found && allowedSet.has(found.targetField as CsvColumnMapping)) {
+                              return found.targetField as CsvColumnMapping;
+                            }
+                            return prev[i] || 'unmapped';
+                          })
+                        );
+                      } catch (err) {
+                        setAiMappingError(
+                          err instanceof Error ? err.message : 'Unable to suggest column mappings.'
+                        );
+                      } finally {
+                        setAiMappingLoading(false);
+                      }
+                    }}
+                    className="h-7 px-2.5 text-[11px] font-medium rounded-[6px] border border-[#2563EB]/30 bg-blue-50 text-[#1D4ED8] hover:bg-blue-100 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 mb-2"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>{aiMappingLoading ? 'Suggesting…' : 'Suggest Mappings with Veylo AI'}</span>
+                  </button>
+                )}
+                {aiMappingError && (
+                  <p className="text-[11px] text-[#E11D48] mb-2">{aiMappingError}</p>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {parsedCsv.headers.map((header, idx) => {
+                    const mapped = columnMappings[idx] || 'unmapped';
+                    const isUnmapped = mapped === 'unmapped';
+                    return (
+                      <div
+                        key={`${header}_${idx}`}
+                        className={`p-2.5 border rounded-xl space-y-1 ${
                         isUnmapped
                           ? 'border-[#FCA5A5]/60 bg-[#FEF2F2]'
                           : 'border-[rgba(15,23,42,0.08)] bg-white'

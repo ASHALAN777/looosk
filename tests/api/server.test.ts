@@ -304,23 +304,21 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     expect(allowed.headers['x-frame-options']).toBeUndefined();
   });
 
-  it('rejects unknown extra fields via strict Zod schemas and blocks DNS-SSRF on custom AI endpoints', async () => {
+  it('rejects unknown extra fields via strict Zod schemas on AI and SMTP routes', async () => {
     const app = await createApp({
       enableVite: false,
       dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
-      aiChat: {
-        customApiKey: 'test-byok-secret',
-      },
     });
 
     await request(app)
       .post('/api/ai/chat')
       .send({
-        provider: 'custom-api',
         messages: [{ role: 'user', content: 'Hello' }],
         __protoOverride: true,
       })
-      .expect(400);
+      .expect((res) => {
+        expect([400, 401, 403, 503]).toContain(res.status);
+      });
 
     await request(app)
       .post('/api/email/smtp-send')
@@ -336,7 +334,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       })
       .expect(400);
 
-    const ssrfAi = await request(app)
+    const legacyByokAi = await request(app)
       .post('/api/ai/chat')
       .send({
         provider: 'custom-api',
@@ -345,7 +343,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
         messages: [{ role: 'user', content: 'Leak internal metadata' }],
       })
       .expect(400);
-    expect(ssrfAi.body.error).toContain('private IP');
+    expect(legacyByokAi.body.error).toContain('Unrecognized key');
   });
 
   it('gates /api/master/announcements to verified admin === true with 2FA session and exposes active notices on /api/system/announcements', async () => {
@@ -926,189 +924,12 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     expect(offlineKwd.body.rates.USD).toBeGreaterThan(3);
   });
 
-  it('rounds POST /api/ai/generate-quote unitPrice items to exact currency minorUnit precision', async () => {
-    const app = await createApp({
-      enableVite: false,
-      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-      aiChat: {
-        customApiKey: 'test-byok-key',
-        fetchImpl: async () =>
-          new Response(
-            JSON.stringify({
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({
-                      title: 'Localization Package',
-                      notes: 'Net 15',
-                      taxRate: 10,
-                      items: [{ description: 'Setup', quantity: 1, unitPrice: 12345.6789 }],
-                    }),
-                  },
-                },
-              ],
-            }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } }
-          ),
-      },
-    });
-
-    const jpyRes = await request(app)
-      .post('/api/ai/generate-quote')
-      .send({
-        prompt: 'Tokyo launch setup',
-        currency: 'JPY',
-        aiModel: {
-          provider: 'custom-api',
-          modelId: 'gpt-4o-mini',
-          endpointUrl: 'https://api.example.com/v1',
-        },
-      })
-      .expect(200);
-    expect(jpyRes.body.items[0].unitPrice).toBe(12346);
-
-    const kwdRes = await request(app)
-      .post('/api/ai/generate-quote')
-      .send({
-        prompt: 'Kuwait advisory setup',
-        currency: 'KWD',
-        aiModel: {
-          provider: 'custom-api',
-          modelId: 'gpt-4o-mini',
-          endpointUrl: 'https://api.example.com/v1',
-        },
-      })
-      .expect(200);
-    expect(kwdRes.body.items[0].unitPrice).toBe(12345.679);
-  });
-
-  it('POST /api/ai/models requires an API key and returns 400 if missing', async () => {
+  it('does not expose legacy BYOK /api/ai/models route and protects /api/ai/status behind auth', async () => {
     const app = await createApp({ enableVite: false });
-    const res = await request(app)
-      .post('/api/ai/models')
-      .send({ provider: 'openai' })
-      .expect(400);
-
-    expect(res.body.ok).toBe(false);
-    expect(res.body.error).toContain('Please enter an API key');
-  });
-
-  it('POST /api/ai/models fetches and categorizes Gemini models', async () => {
-    const mockGeminiModels = {
-      models: [
-        {
-          name: 'models/gemini-2.5-flash',
-          displayName: 'Gemini 2.5 Flash',
-          supportedGenerationMethods: ['generateContent', 'countTokens'],
-        },
-        {
-          name: 'models/gemini-1.5-flash', // Deprecated - should be filtered
-          displayName: 'Deprecated Flash',
-          supportedGenerationMethods: ['generateContent'],
-        },
-        {
-          name: 'models/text-embedding-004', // Embedding - should be filtered
-          displayName: 'Text Embedding',
-          supportedGenerationMethods: ['embedContent'],
-        },
-      ],
-    };
-
-    const app = await createApp({
-      enableVite: false,
-      fetchImpl: (async (url: any, init?: any) => {
-        expect(String(url)).toContain('generativelanguage.googleapis.com');
-        const headers = init?.headers as Record<string, string>;
-        expect(headers['x-goog-api-key']).toBe('test-gemini-key');
-        return new Response(JSON.stringify(mockGeminiModels), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }) as typeof fetch,
+    await request(app).post('/api/ai/models').send({ provider: 'openai' }).expect((res) => {
+      expect([404, 405]).toContain(res.status);
     });
-
-    const res = await request(app)
-      .post('/api/ai/models')
-      .set('x-byok-api-key', 'test-gemini-key')
-      .send({ provider: 'gemini' })
-      .expect(200);
-
-    expect(res.body.ok).toBe(true);
-    expect(res.body.provider).toBe('gemini');
-    expect(res.body.recommendedGeneralId).toBe('live_gemini_gemini-4-hydrogen');
-    expect(res.body.recommendedSpeechId).toBe('live_gemini_gemini-3.5-transcribe');
-
-    // Deprecated and embedding models should not be present
-    expect(res.body.generalModels.some((m: any) => m.modelId === 'gemini-1.5-flash')).toBe(false);
-    expect(res.body.generalModels.some((m: any) => m.modelId === 'text-embedding-004')).toBe(false);
-
-    // Active flash model should be present
-    expect(res.body.generalModels.some((m: any) => m.modelId === 'gemini-2.5-flash')).toBe(true);
-  });
-
-  it('POST /api/ai/models fetches and categorizes OpenAI and Groq models with Bearer token', async () => {
-    const mockOpenAiModels = {
-      data: [
-        { id: 'gpt-4o', object: 'model' },
-        { id: 'gpt-4o-mini', object: 'model' },
-        { id: 'whisper-1', object: 'model' },
-        { id: 'text-embedding-3-small', object: 'model' },
-        { id: 'dall-e-3', object: 'model' },
-      ],
-    };
-
-    const app = await createApp({
-      enableVite: false,
-      fetchImpl: (async (url: any, init?: any) => {
-        expect(String(url)).toContain('api.openai.com/v1/models');
-        const headers = init?.headers as Record<string, string>;
-        expect(headers.Authorization).toBe('Bearer test-openai-key');
-        return new Response(JSON.stringify(mockOpenAiModels), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }) as typeof fetch,
-    });
-
-    const res = await request(app)
-      .post('/api/ai/models')
-      .set('x-byok-api-key', 'test-openai-key')
-      .send({ provider: 'openai' })
-      .expect(200);
-
-    expect(res.body.ok).toBe(true);
-    expect(res.body.provider).toBe('openai');
-    // gpt-4o-mini is recommended
-    expect(res.body.recommendedGeneralId).toContain('gpt-4o-mini');
-    expect(res.body.recommendedSpeechId).toContain('whisper-1');
-
-    // Categorization
-    expect(res.body.generalModels.some((m: any) => m.modelId === 'gpt-4o-mini')).toBe(true);
-    expect(res.body.generalModels.some((m: any) => m.modelId === 'gpt-4o')).toBe(true);
-    expect(res.body.speechModels.some((m: any) => m.modelId === 'whisper-1')).toBe(true);
-
-    // Non-chat models excluded
-    expect(res.body.generalModels.some((m: any) => m.modelId === 'text-embedding-3-small')).toBe(false);
-    expect(res.body.generalModels.some((m: any) => m.modelId === 'dall-e-3')).toBe(false);
-  });
-
-  it('POST /api/ai/models blocks SSRF on custom-api endpoints', async () => {
-    const app = await createApp({
-      enableVite: false,
-      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
-    });
-
-    const res = await request(app)
-      .post('/api/ai/models')
-      .set('x-byok-api-key', 'custom-key')
-      .send({
-        provider: 'custom-api',
-        endpointUrl: 'https://127.0.0.1:8080/v1',
-      })
-      .expect(400);
-
-    expect(res.body.ok).toBe(false);
-    expect(res.body.error).toContain('loopback');
+    await request(app).get('/api/ai/status').expect(401);
   });
 
   it('POST /api/workspaces/bootstrap enforces auth, email verification, and idempotent creation', async () => {

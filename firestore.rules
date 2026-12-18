@@ -195,7 +195,7 @@ service cloud.firestore {
     // Minimal SaaS Workspace Metadata Validator (zero CRM records or business configs in Firestore)
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'companyId', 'storageProvider', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'activeMigrationJobId', 'migrationLockExpiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'companyId', 'storageProvider', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'activeMigrationJobId', 'migrationLockExpiresAt', 'aiFreeStarterRemaining', 'aiFreeStarterTotalGranted', 'aiFreeStarterGranted', 'aiFreeStarterGrantedAt', 'aiEnabled', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
@@ -217,6 +217,11 @@ service cloud.firestore {
         && (!('activatedLicenseKey' in data) || (data.activatedLicenseKey is string && data.activatedLicenseKey.size() <= 64))
         && (!('activeMigrationJobId' in data) || data.activeMigrationJobId == null || (data.activeMigrationJobId is string && data.activeMigrationJobId.size() <= 128))
         && (!('migrationLockExpiresAt' in data) || data.migrationLockExpiresAt == null || data.migrationLockExpiresAt is timestamp)
+        && (!('aiFreeStarterRemaining' in data) || (isNum(data.aiFreeStarterRemaining) && data.aiFreeStarterRemaining >= 0 && data.aiFreeStarterRemaining <= 100000))
+        && (!('aiFreeStarterTotalGranted' in data) || (isNum(data.aiFreeStarterTotalGranted) && data.aiFreeStarterTotalGranted >= 0 && data.aiFreeStarterTotalGranted <= 100000))
+        && (!('aiFreeStarterGranted' in data) || data.aiFreeStarterGranted is bool)
+        && (!('aiFreeStarterGrantedAt' in data) || data.aiFreeStarterGrantedAt == null || data.aiFreeStarterGrantedAt is timestamp)
+        && (!('aiEnabled' in data) || data.aiEnabled is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -244,7 +249,12 @@ service cloud.firestore {
         && (!('activatedAt' in changed) || data.activatedAt == null || data.activatedAt is timestamp)
         && (!('lastPaymentId' in changed) || (data.lastPaymentId is string && data.lastPaymentId.size() <= 160))
         && (!('dodoSubscriptionId' in changed) || (data.dodoSubscriptionId is string && data.dodoSubscriptionId.size() <= 160))
-        && (!('activatedLicenseKey' in changed) || (data.activatedLicenseKey is string && data.activatedLicenseKey.size() <= 64));
+        && (!('activatedLicenseKey' in changed) || (data.activatedLicenseKey is string && data.activatedLicenseKey.size() <= 64))
+        && !('aiFreeStarterRemaining' in changed)
+        && !('aiFreeStarterTotalGranted' in changed)
+        && !('aiFreeStarterGranted' in changed)
+        && !('aiFreeStarterGrantedAt' in changed)
+        && !('aiEnabled' in changed);
     }
 
     function isValidStaffInvite(data) {
@@ -605,6 +615,11 @@ service cloud.firestore {
           && !('lastPaymentId' in incoming())
           && !('dodoSubscriptionId' in incoming())
           && !('activatedLicenseKey' in incoming())
+          && !('aiFreeStarterRemaining' in incoming())
+          && !('aiFreeStarterTotalGranted' in incoming())
+          && !('aiFreeStarterGranted' in incoming())
+          && !('aiFreeStarterGrantedAt' in incoming())
+          && !('aiEnabled' in incoming())
         )
       );
       allow update: if isValidWorkspaceUpdate(incoming(), existing()) && (
@@ -693,6 +708,39 @@ service cloud.firestore {
       match /entitlements/{entitlementId} {
         allow get: if isPlatformOperator() || (isValidId(entitlementId) && isCompanyMember(workspaceId));
         allow list: if isPlatformOperator() || isCompanyMember(workspaceId);
+        allow create, update, delete: if false;
+      }
+
+      // Isolated per-user purchased Veylo AI wallets (Admin reads workspace wallets; Staff reads own only; zero client writes)
+      match /ai_wallets/{memberUid} {
+        allow get: if isPlatformOperator()
+          || isCompanyAdmin(workspaceId)
+          || (isCompanyMember(workspaceId) && isValidId(memberUid) && memberUid == request.auth.uid);
+        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
+        allow create, update, delete: if false;
+      }
+
+      // Server-managed Veylo AI credit reservations (zero prompts/outputs stored; zero client writes)
+      match /ai_reservations/{reservationId} {
+        allow get: if isPlatformOperator()
+          || isCompanyAdmin(workspaceId)
+          || (isCompanyMember(workspaceId) && resource != null && resource.data.uid == request.auth.uid);
+        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
+        allow create, update, delete: if false;
+      }
+
+      // Immutable server-written Veylo AI credit ledger (zero client writes)
+      match /ai_credit_ledger/{ledgerId} {
+        allow get: if isPlatformOperator()
+          || isCompanyAdmin(workspaceId)
+          || (isCompanyMember(workspaceId) && resource != null && resource.data.uid == request.auth.uid);
+        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
+        allow create, update, delete: if false;
+      }
+
+      // Departure reassignment batches (Admin SDK writes only; Company Admin read)
+      match /departure_batches/{batchId} {
+        allow get, list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
         allow create, update, delete: if false;
       }
 
@@ -793,7 +841,12 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // Zero-Trust BYOS: customer business configurations such as 'aiEnabled' are stored in BYOS, never in Firestore.
+    // Global platform control flags (e.g., global Veylo AI kill switch; Admin SDK writes only)
+    match /platform_settings/{settingId} {
+      allow get: if isPlatformOperator() || (isSignedIn() && isVerified() && settingId == 'ai_control');
+      allow list, create, update, delete: if false;
+    }
+
     // Legacy nested audit logs blocked across any path in Firestore (client writes strictly forbidden)
     match /{path=**}/auditLogs/{logId} {
       allow read, write: if false;

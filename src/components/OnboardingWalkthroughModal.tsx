@@ -76,16 +76,16 @@ const WALKTHROUGH_STEPS: WalkthroughStep[] = [
   },
   {
     id: 'copilot',
-    title: 'AI Copilot (BYOK)',
+    title: 'Veylo AI Copilot',
     subtitle: 'Turn pasted call notes, voice memos, or card photos into linked CRM records.',
     icon: Sparkles,
-    ctaLabel: 'Open AI Copilot',
+    ctaLabel: 'Open Veylo AI',
     howToAdd: [
-      'Paste your own Gemini or Custom AI API key in AI Copilot or Settings (held in browser RAM only).',
-      'Open AI Copilot from the Top Bar and pick Chat, Call Note, Voice, or Photo.',
+      'No API key setup needed — Veylo AI runs out of the box using your workspace credits.',
+      'Open Veylo AI from the Top Bar and pick Chat, Call Note, Voice, or Photo.',
       'Review the extracted Contact, Company, Deal, and Task before saving in 1 click.',
     ],
-    demoTitle: 'BYOK Capture Workflow',
+    demoTitle: 'Managed Veylo AI Workflow',
   },
   {
     id: 'tasks',
@@ -290,8 +290,8 @@ export const OnboardingWalkthroughModal: React.FC<OnboardingWalkthroughModalProp
                     <CheckCircle2 className="w-3.5 h-3.5" />
                     <span>Extracts Contact + Company + Deal + Task</span>
                   </div>
-                  <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2">
-                    Customer BYOK: Enter your own Gemini or Custom AI key in browser RAM (never stored on disk).
+                  <p className="text-[11px] text-blue-900 bg-blue-50 border border-blue-200 rounded-lg p-2">
+                    Powered by Veylo AI: Company Admins receive 5 lifetime starter requests; add request packs anytime for your team.
                   </p>
                 </div>
               )}

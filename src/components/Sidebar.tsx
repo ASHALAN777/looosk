@@ -9,6 +9,7 @@ import {
   FileText,
   FolderOpen,
   HelpCircle,
+  History,
   Kanban,
   LayoutDashboard,
   LogIn,
@@ -18,6 +19,7 @@ import {
   PanelLeftOpen,
   Send,
   Sliders,
+  Sparkles,
   Sun,
   UserPlus,
   Users,
@@ -51,6 +53,8 @@ interface SidebarProps {
   onSignOut: () => Promise<void>;
   onExportBackup: () => void;
   onReplayWalkthrough?: () => void;
+  onOpenAiCopilot?: () => void;
+  isCompanyAdmin?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   unreadTeamNotifications?: number;
@@ -70,11 +74,12 @@ const COMPLETE_NAV_GROUPS: {
     label: 'Sales CRM',
     items: [
       { id: 'pipeline', label: 'Pipeline', icon: Kanban },
-      { id: 'contacts', label: 'Contacts', icon: Users },
+      { id: 'contacts', label: 'Contacts & Leads', icon: Users },
       { id: 'companies', label: 'Companies', icon: Building2 },
       { id: 'quotes', label: 'Quotes & Invoices', icon: FileText },
       { id: 'activities', label: 'Activities', icon: CheckSquare },
       { id: 'files', label: 'Files', icon: FolderOpen },
+      { id: 'history', label: 'History', icon: History },
     ],
   },
   {
@@ -104,9 +109,11 @@ const SIMPLE_NAV_GROUPS: {
     items: [
       { id: 'dashboard', label: 'Today', icon: Sun },
       { id: 'pipeline', label: 'Deals', icon: Kanban },
-      { id: 'contacts', label: 'Contacts', icon: Users },
+      { id: 'contacts', label: 'Contacts & Leads', icon: Users },
+      { id: 'companies', label: 'Companies', icon: Building2 },
       { id: 'quotes', label: 'Quotes & Bills', icon: FileText },
       { id: 'activities', label: 'Tasks', icon: CheckSquare },
+      { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
       { id: 'outreach', label: 'Outreach & Forms', icon: Send },
     ],
   },
@@ -136,6 +143,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSignOut,
   onExportBackup,
   onReplayWalkthrough,
+  onOpenAiCopilot,
+  isCompanyAdmin = true,
   mobileOpen,
   onCloseMobile,
   unreadTeamNotifications = 0,
@@ -202,7 +211,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return null;
   };
 
-  const navGroups = interfaceMode === 'simple' ? SIMPLE_NAV_GROUPS : COMPLETE_NAV_GROUPS;
+  const baseNavGroups = interfaceMode === 'simple' ? SIMPLE_NAV_GROUPS : COMPLETE_NAV_GROUPS;
+  const navGroups = baseNavGroups.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => {
+      if (item.id === 'billing' && isAuthenticated && !isDemoMode && !isCompanyAdmin) {
+        return false;
+      }
+      return true;
+    }),
+  }));
   const canUseTools = isDemoMode || !isAuthenticated || isPlanActive;
 
   const renderNavContent = (isMobileDrawer: boolean) => {
@@ -282,6 +300,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
             isMobileDrawer ? 'space-y-3' : 'space-y-2'
           }`}
         >
+          {/* Dedicated Veylo AI Entry (Simple & Complete + Rail Tooltip + Mobile) */}
+          {onOpenAiCopilot && canUseTools && (
+            <div className="mb-1">
+              <button
+                type="button"
+                data-testid="sidebar-nav-veylo-ai"
+                title={isRail ? 'Veylo AI' : undefined}
+                onClick={() => {
+                  onOpenAiCopilot();
+                  onCloseMobile();
+                }}
+                className={`w-full flex items-center ${
+                  isRail ? 'justify-center px-0 py-1.5' : 'justify-between gap-2 px-2.5 py-1.5'
+                } rounded-md text-[13px] font-semibold transition-colors cursor-pointer bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border border-light-primary/25 dark:border-dark-primary/30 hover:brightness-95`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Sparkles className="w-4 h-4 shrink-0 text-light-primary dark:text-dark-primary" />
+                  {!isRail && <span className="whitespace-nowrap truncate">Veylo AI</span>}
+                </span>
+              </button>
+            </div>
+          )}
+
           {/* Single Flat Team Hub Entry (opens Team Overview + in-page horizontal tabs) */}
           {(() => {
             const isTeamHubActive = activeSection.startsWith('team-');
