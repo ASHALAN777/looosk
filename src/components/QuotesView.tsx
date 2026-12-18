@@ -21,12 +21,16 @@ import { CrmActions, computeQuoteTotal } from '../hooks/useCrmData';
 import { getActiveAiSelection } from '../lib/aiModels';
 import { getAiAuthRequestHeaders } from '../lib/authHeaders';
 import { useByokApiKey } from '../lib/byokKeyMemory';
+import { ByosConnectionState } from '../lib/byosFiles';
 import { createEmailProvider } from '../lib/emailProviders';
 import { ByokSessionKeyPanel } from './ByokSessionKeyPanel';
+import { RecordAttachmentsPanel } from './RecordAttachmentsPanel';
 import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
 import {
+  AttachmentOrphanRecoveryRecord,
   Company,
   Contact,
+  CrmFileLink,
   CurrencyCode,
   DEFAULT_SERVICE_CATALOG,
   Deal,
@@ -79,6 +83,12 @@ interface QuotesViewProps {
   onOpenAiSettings?: () => void;
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
+  fileLinks?: CrmFileLink[];
+  byosConnectionState?: ByosConnectionState;
+  attachmentOrphans?: AttachmentOrphanRecoveryRecord[];
+  currentUid?: string;
+  isCompanyAdmin?: boolean;
+  onNavigateSettings?: () => void;
 }
 
 type FilterTab = 'All' | 'Quote' | 'Invoice' | 'Overdue' | 'Paid';
@@ -118,6 +128,12 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   onOpenAiSettings,
   isDemoMode = false,
   onRequireAuth,
+  fileLinks = [],
+  byosConnectionState,
+  attachmentOrphans = [],
+  currentUid = 'local',
+  isCompanyAdmin = true,
+  onNavigateSettings,
 }) => {
   const { hasKey: hasByokKey } = useByokApiKey();
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
@@ -1441,6 +1457,30 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   className="w-full p-2.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
                 />
               </div>
+
+              {byosConnectionState && (
+                editingQuote ? (
+                  <RecordAttachmentsPanel
+                    entityType={editingQuote.kind === 'Invoice' ? 'invoice' : 'quote'}
+                    entityId={editingQuote.id}
+                    entityName={`${editingQuote.number} · ${editingQuote.title}`}
+                    fileLinks={fileLinks}
+                    actions={actions}
+                    byosConnectionState={byosConnectionState}
+                    attachmentOrphans={attachmentOrphans}
+                    currentUid={currentUid}
+                    isCompanyAdmin={isCompanyAdmin}
+                    compact
+                    isDemoMode={isDemoMode}
+                    onNavigateSettings={onNavigateSettings}
+                    onRequireAuth={onRequireAuth}
+                  />
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Save this {kind.toLowerCase()} to attach supporting contracts or files.
+                  </p>
+                )
+              )}
               </div>
 
               <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-between gap-3">
@@ -1763,7 +1803,27 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               )}
 
               {previewMode === 'internal' && (
-                <div className="pt-2 flex justify-between items-center print:hidden">
+                <>
+                  {byosConnectionState && (
+                    <div className="print:hidden pt-1">
+                      <RecordAttachmentsPanel
+                        entityType={previewQuote.kind === 'Invoice' ? 'invoice' : 'quote'}
+                        entityId={previewQuote.id}
+                        entityName={`${previewQuote.number} · ${previewQuote.title}`}
+                        fileLinks={fileLinks}
+                        actions={actions}
+                        byosConnectionState={byosConnectionState}
+                        attachmentOrphans={attachmentOrphans}
+                        currentUid={currentUid}
+                        isCompanyAdmin={isCompanyAdmin}
+                        compact
+                        isDemoMode={isDemoMode}
+                        onNavigateSettings={onNavigateSettings}
+                        onRequireAuth={onRequireAuth}
+                      />
+                    </div>
+                  )}
+                  <div className="pt-2 flex justify-between items-center print:hidden">
                   <div className="flex items-center gap-2">
                     {previewQuote.status === 'Draft' && (
                       <button
@@ -1802,7 +1862,8 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   >
                     Move to Trash
                   </button>
-                </div>
+                  </div>
+                </>
               )}
             </div>
 

@@ -1,13 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   Building2,
   Calendar,
   Check,
   Copy,
-  Download,
   Edit3,
-  Eye,
   FileText,
   FolderOpen,
   Inbox,
@@ -21,7 +19,6 @@ import {
   Share2,
   Sparkles,
   Trash2,
-  Upload,
   User,
   UsersRound,
   X,
@@ -31,18 +28,13 @@ import { getActiveAiSelection } from '../lib/aiModels';
 import { getAiAuthRequestHeaders, getAuthRequestHeaders } from '../lib/authHeaders';
 import { useByokApiKey } from '../lib/byokKeyMemory';
 import { ByokSessionKeyPanel } from './ByokSessionKeyPanel';
-import {
-  deleteCrmFileRemote,
-  fetchCrmFileBlob,
-  formatFileSize,
-  getProviderDisplayLabel,
-  uploadCrmFile,
-} from '../lib/byosFiles';
+import { ByosConnectionState, getProviderDisplayLabel } from '../lib/byosFiles';
 import { SyncedEmailItem, createEmailProvider } from '../lib/emailProviders';
 import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
 import {
   Activity,
   ActivityType,
+  AttachmentOrphanRecoveryRecord,
   Company,
   Contact,
   CrmFileLink,
@@ -63,7 +55,7 @@ import {
   StorageProviderId,
   TeamMemberDirectoryEntry,
 } from '../types/crm';
-import { FilePreviewModal } from './FilePreviewModal';
+import { RecordAttachmentsPanel } from './RecordAttachmentsPanel';
 import {
   convertToBaseCurrency,
   getCurrencyPlaceholder,
@@ -118,6 +110,9 @@ interface RecordDetailDrawerProps {
   ownershipTransfers?: OwnershipTransferCoordination[];
   currentUid?: string;
   isCompanyAdmin?: boolean;
+  byosConnectionState?: ByosConnectionState;
+  attachmentOrphans?: AttachmentOrphanRecoveryRecord[];
+  onNavigateSettings?: () => void;
 }
 
 export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
@@ -154,16 +149,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   ownershipTransfers = [],
   currentUid = 'local',
   isCompanyAdmin = true,
+  byosConnectionState,
+  attachmentOrphans = [],
+  onNavigateSettings,
 }) => {
   const { hasKey: hasByokKey } = useByokApiKey();
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
   const effectiveDrawerAiLocked = isDemoMode ? false : aiDisabledByOptIn || (!hasByokKey && aiLocked);
   const [drawerTab, setDrawerTab] = useState<'overview' | 'files'>('overview');
-  const [uploadingFile, setUploadingFile] = useState(false);
-  const [fileError, setFileError] = useState<string | null>(null);
-  const [previewFile, setPreviewFile] = useState<CrmFileLink | null>(null);
-  const [confirmDeleteFileId, setConfirmDeleteFileId] = useState<string | null>(null);
-  const drawerFileInputRef = useRef<HTMLInputElement>(null);
   const [composerType, setComposerType] = useState<ActivityType>('Note');
   const [composerSubject, setComposerSubject] = useState('');
   const [composerBody, setComposerBody] = useState('');
@@ -232,8 +225,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setConfirmEmailSend(false);
     setEmailSendNotice(null);
     setDrawerTab('overview');
-    setFileError(null);
-    setConfirmDeleteFileId(null);
     setCollabNotice(null);
     setCollabError(null);
     setCollabBusy(null);
@@ -306,9 +297,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   const linkedFiles = fileLinks.filter(
     (item) => item.linkedEntityType === selected.kind && item.linkedEntityId === selected.id
   );
-  const unlinkedFiles = fileLinks.filter(
-    (item) => item.linkedEntityId !== selected.id || item.linkedEntityType !== selected.kind
-  );
 
   const currentRecordDisplayName = contact
     ? `${contact.firstName} ${contact.lastName}`.trim()
@@ -316,87 +304,20 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
       ? company.name
       : deal?.title || '';
 
-  const handleUploadDrawerFile = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setUploadingFile(true);
-    setFileError(null);
-    try {
-      const uploaded: CrmFileLink[] = [];
-      for (const f of Array.from(files)) {
-        const link = await uploadCrmFile({
-          file: f,
-          activeProviderId: activeStorageProvider,
-          linkedEntityType: selected.kind,
-          linkedEntityId: selected.id,
-          linkedEntityName: currentRecordDisplayName,
-          isDemoMode,
-        });
-        uploaded.push(link);
-      }
-      await actions.updateFileLinks([...uploaded, ...fileLinks]);
-    } catch (err) {
-      setFileError(err instanceof Error ? err.message : 'Unable to upload file.');
-    } finally {
-      setUploadingFile(false);
-      if (drawerFileInputRef.current) drawerFileInputRef.current.value = '';
-    }
-  };
-
-  const handleAttachExistingFile = async (fileId: string) => {
-    if (!fileId) return;
-    const next = fileLinks.map((item) =>
-      item.id === fileId
-        ? {
-            ...item,
-            linkedEntityType: selected.kind,
-            linkedEntityId: selected.id,
-            linkedEntityName: currentRecordDisplayName,
-          }
-        : item
-    );
-    await actions.updateFileLinks(next);
-  };
-
-  const handleUnlinkFile = async (fileId: string) => {
-    const next = fileLinks.map((item) =>
-      item.id === fileId
-        ? {
-            ...item,
-            linkedEntityType: 'workspace' as const,
-            linkedEntityId: undefined,
-            linkedEntityName: undefined,
-          }
-        : item
-    );
-    await actions.updateFileLinks(next);
-  };
-
-  const handleDownloadDrawerFile = async (link: CrmFileLink) => {
-    setFileError(null);
-    try {
-      const blob = await fetchCrmFileBlob(link);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = link.name;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (err) {
-      setFileError(err instanceof Error ? err.message : 'Unable to download file.');
-    }
-  };
-
-  const handleConfirmDeleteDrawerFile = async (link: CrmFileLink) => {
-    setFileError(null);
-    try {
-      await deleteCrmFileRemote(link);
-      await actions.updateFileLinks(fileLinks.filter((item) => item.id !== link.id));
-      setConfirmDeleteFileId(null);
-    } catch (err) {
-      setFileError(err instanceof Error ? err.message : 'Unable to delete file.');
-    }
+  const fallbackConnectionState: ByosConnectionState = byosConnectionState || {
+    mode: isDemoMode
+      ? 'demo'
+      : activeStorageProvider === 'none'
+        ? 'disconnected'
+        : activeStorageProvider === 'local-folder'
+          ? 'local-folder'
+          : 'cloud-direct',
+    provider: isDemoMode ? 'demo-vault' : activeStorageProvider,
+    label: isDemoMode
+      ? 'Sample Demo Vault (In-Memory)'
+      : getProviderDisplayLabel(activeStorageProvider),
+    isSingleDevice: isDemoMode || activeStorageProvider === 'local-folder',
+    canUpload: isDemoMode || activeStorageProvider !== 'none',
   };
 
   const dealStages: PipelineStageConfig[] = deal
@@ -823,150 +744,21 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
         {/* Drawer Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
           {drawerTab === 'files' && (
-            <section className="space-y-4">
-              <div className="studio-card-subtle p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
-                      Attached Contracts &amp; Documents
-                    </h3>
-                    <p className="text-[11px] text-[#64748B] dark:text-slate-400">
-                      Uploads go to your active BYOS folder or Local Demo Vault.
-                    </p>
-                  </div>
-                  {!readOnly && (
-                    <div>
-                      <input
-                        ref={drawerFileInputRef}
-                        type="file"
-                        multiple
-                        className="hidden"
-                        onChange={(e) => void handleUploadDrawerFile(e.target.files)}
-                      />
-                      <button
-                        type="button"
-                        disabled={uploadingFile}
-                        onClick={() => drawerFileInputRef.current?.click()}
-                        className="h-8 px-3 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 studio-press"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>{uploadingFile ? 'Uploading...' : 'Upload File'}</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {!readOnly && unlinkedFiles.length > 0 && (
-                  <div className="pt-2 border-t border-[rgba(15,23,42,0.08)] dark:border-slate-800 flex items-center gap-2">
-                    <select
-                      aria-label="Attach existing workspace file"
-                      defaultValue=""
-                      onChange={(e) => {
-                        if (e.target.value) {
-                          void handleAttachExistingFile(e.target.value);
-                          e.target.value = '';
-                        }
-                      }}
-                      className="flex-1 h-8 px-2.5 text-xs studio-input"
-                    >
-                      <option value="">Attach an existing workspace file...</option>
-                      {unlinkedFiles.map((uf) => (
-                        <option key={uf.id} value={uf.id}>
-                          {uf.name} ({formatFileSize(uf.sizeBytes)})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                {fileError && (
-                  <div className="p-2.5 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
-                    {fileError}
-                  </div>
-                )}
-              </div>
-
-              {linkedFiles.length === 0 ? (
-                <div className="border border-[rgba(15,23,42,0.08)] dark:border-slate-800 rounded-xl p-8 text-center text-xs text-[#64748B] dark:text-slate-400">
-                  No files attached to {currentRecordDisplayName || 'this record'} yet.
-                </div>
-              ) : (
-                <div className="border border-[rgba(15,23,42,0.08)] dark:border-slate-800 rounded-xl divide-y divide-[rgba(15,23,42,0.06)] dark:divide-slate-800 bg-white dark:bg-slate-900">
-                  {linkedFiles.map((item) => (
-                    <div key={item.id} className="p-3.5 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewFile(item)}
-                          className="text-sm font-medium text-[#0F172A] dark:text-slate-100 hover:text-[#2563EB] dark:hover:text-blue-400 truncate block text-left cursor-pointer"
-                        >
-                          {item.name}
-                        </button>
-                        <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
-                          <span>{getProviderDisplayLabel(item.provider)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {formatFileSize(item.sizeBytes)}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {formatShortDate(item.uploadedAt)}
-                          </span>
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => setPreviewFile(item)}
-                          title="Preview"
-                          className="p-1.5 text-[#64748B] dark:text-blue-300 dark:bg-slate-800 dark:border dark:border-blue-700/60 hover:text-[#2563EB] hover:bg-blue-50 dark:hover:bg-slate-700 rounded-md cursor-pointer studio-press"
-                        >
-                          <Eye className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDownloadDrawerFile(item)}
-                          title="Download"
-                          className="p-1.5 text-[#64748B] dark:text-slate-200 dark:bg-slate-800 dark:border dark:border-slate-600 hover:text-[#0F172A] hover:bg-[#F1F5F9] dark:hover:bg-slate-700 rounded-md cursor-pointer studio-press"
-                        >
-                          <Download className="w-4 h-4" />
-                        </button>
-                        {!readOnly && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => void handleUnlinkFile(item.id)}
-                              className="px-2 py-1 text-[11px] font-medium text-[#334155] dark:text-slate-200 dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 hover:bg-[#F1F5F9] dark:hover:bg-slate-700 rounded cursor-pointer studio-press"
-                            >
-                              Unlink
-                            </button>
-                            {confirmDeleteFileId === item.id ? (
-                              <button
-                                type="button"
-                                onClick={() => void handleConfirmDeleteDrawerFile(item)}
-                                className="px-2 py-1 text-[11px] font-semibold text-white bg-[#DC2626] hover:bg-red-700 rounded cursor-pointer studio-press"
-                              >
-                                Confirm
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteFileId(item.id)}
-                                title="Delete file"
-                                className="p-1.5 text-[#94A3B8] dark:text-rose-300 dark:bg-slate-800 dark:border dark:border-rose-700/60 hover:text-[#DC2626] hover:bg-red-50 dark:hover:bg-slate-700 rounded-md cursor-pointer studio-press"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
+            <RecordAttachmentsPanel
+              entityType={selected.kind}
+              entityId={selected.id}
+              entityName={currentRecordDisplayName || 'Record'}
+              fileLinks={fileLinks}
+              actions={actions}
+              byosConnectionState={fallbackConnectionState}
+              attachmentOrphans={attachmentOrphans}
+              currentUid={currentUid}
+              isCompanyAdmin={isCompanyAdmin}
+              readOnly={readOnly}
+              isDemoMode={isDemoMode}
+              onNavigateSettings={onNavigateSettings}
+              onRequireAuth={onRequireAuth}
+            />
           )}
 
           {drawerTab === 'overview' && (
@@ -2502,8 +2294,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           </>
           )}
         </div>
-
-        <FilePreviewModal file={previewFile} onClose={() => setPreviewFile(null)} />
 
         {/* Sticky Drawer Footer */}
         <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/80 flex flex-wrap items-center justify-between gap-3">

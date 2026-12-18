@@ -1,4 +1,15 @@
 import {
+  AttachmentValidationError,
+  buildAttachmentRelativePath,
+  canCallerAccessLinkedEntity,
+  canCallerDeleteAttachment,
+  filterVisibleFileLinksForCaller,
+  generateAttachmentId,
+  mergeFileLinksConcurrent,
+  normalizeLinkedEntityType,
+  validateAttachmentFileMeta,
+} from './byosAttachmentPolicy.ts';
+import {
   ByosFileTransport,
   ByosReadResult,
   ByosTransportError,
@@ -14,6 +25,7 @@ import {
 } from './googleByosTokens.ts';
 import {
   DRIVE_FOLDER_NAME,
+  parseSafeRelativePath,
   sanitizeWorkspaceFolderSlug,
 } from './storageProviders.ts';
 import type {
@@ -24,6 +36,9 @@ import type {
   ScopedShareCoordination,
 } from './teamHubService.ts';
 import type {
+  AttachmentOrphanRecoveryRecord,
+  CrmFileLink,
+  CrmFileLinkedEntityType,
   TeamNotificationItem,
   TeamSettingsDoc,
   WorkspaceBackupSnapshot,
@@ -66,6 +81,36 @@ export interface TeamHubByosPersistenceAdapter {
   ) => Promise<{ saved: boolean; mode: ByosPersistenceMode; provider: CloudByosProviderId | null }>;
 }
 
+export interface ServerBinaryUploadParams {
+  relativePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  bodyStream: ReadableStream<Uint8Array> | Uint8Array | Buffer;
+}
+
+export interface ServerBinaryUploadResult {
+  externalId: string;
+  relativePath: string;
+  sizeBytes: number;
+  modifiedAt: string;
+}
+
+export interface ServerBinaryDownloadResult {
+  stream: ReadableStream<Uint8Array> | null;
+  arrayBufferFallback?: () => Promise<ArrayBuffer>;
+  contentType?: string;
+  contentLength?: number;
+}
+
+export interface ServerCloudByosTransport extends ByosFileTransport {
+  uploadBinaryStream(params: ServerBinaryUploadParams): Promise<ServerBinaryUploadResult>;
+  downloadBinaryStream(params: {
+    externalId: string;
+    relativePath?: string;
+  }): Promise<ServerBinaryDownloadResult>;
+  deleteBinaryFile(params: { externalId: string; relativePath?: string }): Promise<void>;
+}
+
 export interface ServerByosBrokerOptions {
   tokenStore: GoogleByosTokenStore;
   oauthFetch?: typeof fetch;
@@ -78,7 +123,10 @@ export interface ServerByosBrokerOptions {
     dropboxClientId?: string;
     dropboxClientSecret?: string;
   };
-  transportFactory?: (workspaceId: string, provider: CloudByosProviderId) => Promise<ByosFileTransport | null>;
+  transportFactory?: (
+    workspaceId: string,
+    provider: CloudByosProviderId
+  ) => Promise<ByosFileTransport | ServerCloudByosTransport | null>;
 }
 
 export class ByosBrokerError extends Error {
@@ -92,12 +140,26 @@ export class ByosBrokerError extends Error {
   }
 }
 
+export class ByosAttachmentCommitError extends ByosBrokerError {
+  cleanedUp: boolean;
+  recoveryRecord: AttachmentOrphanRecoveryRecord;
+  constructor(
+    message: string,
+    details: { cleanedUp: boolean; recoveryRecord: AttachmentOrphanRecoveryRecord }
+  ) {
+    super(502, 'ATTACHMENT_METADATA_COMMIT_FAILED', message);
+    this.name = 'ByosAttachmentCommitError';
+    this.cleanedUp = details.cleanedUp;
+    this.recoveryRecord = details.recoveryRecord;
+  }
+}
+
 export function createFullServerCloudByosTransport(params: {
   workspaceId: string;
   provider: CloudByosProviderId;
   accessToken: string;
   fetchImpl?: typeof fetch;
-}): ByosFileTransport {
+}): ServerCloudByosTransport {
   const fetchImpl = params.fetchImpl ?? fetch;
   const slug = sanitizeWorkspaceFolderSlug(params.workspaceId);
 
@@ -292,6 +354,112 @@ export function createFullServerCloudByosTransport(params: {
           { method: 'DELETE', headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
       },
+      async uploadBinaryStream(upload): Promise<ServerBinaryUploadResult> {
+        const { dirParts, targetFileName, cleanRelativePath } = parseSafeRelativePath(
+          upload.relativePath,
+          upload.relativePath
+        );
+        const parentId = await resolveDirId(dirParts);
+        const existing = await lookup(cleanRelativePath);
+        const initUrl = existing.file
+          ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.file.id)}?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime`
+          : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime';
+        const initResp = await fetchImpl(initUrl, {
+          method: existing.file ? 'PATCH' : 'POST',
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
+            'X-Upload-Content-Type': upload.mimeType,
+            'X-Upload-Content-Length': String(upload.sizeBytes),
+          },
+          body: JSON.stringify(
+            existing.file
+              ? { name: targetFileName, mimeType: upload.mimeType }
+              : { name: targetFileName, parents: [parentId], mimeType: upload.mimeType }
+          ),
+        });
+        if (initResp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+        }
+        if (!initResp.ok) {
+          throw new Error(`Google Drive upload session initiation failed (${initResp.status}).`);
+        }
+        const uploadUri = initResp.headers.get('Location');
+        let meta: { id?: string; size?: string | number; modifiedTime?: string } = {};
+        if (uploadUri) {
+          const putResp = await fetchImpl(uploadUri, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': upload.mimeType,
+              'Content-Length': String(upload.sizeBytes),
+            },
+            body: upload.bodyStream as unknown as BodyInit,
+            duplex: 'half',
+          } as RequestInit);
+          if (putResp.status === 401) {
+            throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+          }
+          if (!putResp.ok) {
+            throw new Error(`Google Drive resumable binary upload failed (${putResp.status}).`);
+          }
+          meta = (await putResp.json().catch(() => ({}))) as typeof meta;
+        } else {
+          meta = (await initResp.json().catch(() => ({}))) as typeof meta;
+        }
+        if (!meta.id && !existing.file?.id) {
+          throw new Error('Google Drive did not return a file identifier for the uploaded attachment.');
+        }
+        return {
+          externalId: meta.id || existing.file!.id,
+          relativePath: cleanRelativePath,
+          sizeBytes: Number(meta.size) || upload.sizeBytes,
+          modifiedAt: meta.modifiedTime || new Date().toISOString(),
+        };
+      },
+      async downloadBinaryStream({ externalId, relativePath }): Promise<ServerBinaryDownloadResult> {
+        let targetId = externalId;
+        if ((!targetId || targetId.startsWith('attachments/')) && relativePath) {
+          const found = await lookup(relativePath);
+          if (found.file?.id) targetId = found.file.id;
+        }
+        const resp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?alt=media`,
+          { headers: { Authorization: `Bearer ${params.accessToken}` } }
+        );
+        if (resp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+        }
+        if (resp.status === 404) {
+          throw new ByosTransportError('not_found', 'Attachment binary not found on Google Drive.');
+        }
+        if (!resp.ok) {
+          throw new Error(`Google Drive attachment download failed (${resp.status}).`);
+        }
+        return {
+          stream: resp.body,
+          arrayBufferFallback: () => resp.arrayBuffer(),
+          contentType: resp.headers.get('content-type') || undefined,
+          contentLength: Number(resp.headers.get('content-length')) || undefined,
+        };
+      },
+      async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
+        let targetId = externalId;
+        if ((!targetId || targetId.startsWith('attachments/')) && relativePath) {
+          const found = await lookup(relativePath);
+          if (!found.file?.id) return;
+          targetId = found.file.id;
+        }
+        const resp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}`,
+          { method: 'DELETE', headers: { Authorization: `Bearer ${params.accessToken}` } }
+        );
+        if (resp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+        }
+        if (!resp.ok && resp.status !== 404) {
+          throw new Error(`Google Drive attachment deletion failed (${resp.status}).`);
+        }
+      },
     };
   }
 
@@ -359,6 +527,131 @@ export function createFullServerCloudByosTransport(params: {
           `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanPath}`,
           { method: 'DELETE', headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
+      },
+      async uploadBinaryStream(upload): Promise<ServerBinaryUploadResult> {
+        const { dirParts, cleanRelativePath } = parseSafeRelativePath(
+          upload.relativePath,
+          upload.relativePath
+        );
+        // Ensure nested folder path under AppFolder
+        let curPath = '';
+        const ensureSegs = [DRIVE_FOLDER_NAME, ...(slug ? [slug] : []), ...dirParts];
+        for (const seg of ensureSegs) {
+          const nextPath = curPath ? `${curPath}/${seg}` : seg;
+          const checkResp = await fetchImpl(
+            `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${nextPath
+              .split('/')
+              .map(encodeURIComponent)
+              .join('/')}`,
+            { headers: { Authorization: `Bearer ${params.accessToken}` } }
+          );
+          if (checkResp.status === 401) {
+            throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
+          }
+          if (checkResp.status === 404) {
+            const parentEndpoint = curPath
+              ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${curPath
+                  .split('/')
+                  .map(encodeURIComponent)
+                  .join('/')}:/children`
+              : 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children';
+            await fetchImpl(parentEndpoint, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${params.accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                name: seg,
+                folder: {},
+                '@microsoft.graph.conflictBehavior': 'fail',
+              }),
+            });
+          }
+          curPath = nextPath;
+        }
+        const encodedRel = cleanRelativePath.split('/').map(encodeURIComponent).join('/');
+        const resp = await fetchImpl(
+          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${encodedRel}:/content`,
+          {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bearer ${params.accessToken}`,
+              'Content-Type': upload.mimeType,
+              'Content-Length': String(upload.sizeBytes),
+            },
+            body: upload.bodyStream as unknown as BodyInit,
+            duplex: 'half',
+          } as RequestInit
+        );
+        if (resp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
+        }
+        if (!resp.ok) {
+          throw new Error(`OneDrive binary upload failed (${resp.status}).`);
+        }
+        const meta = (await resp.json()) as {
+          id?: string;
+          size?: number;
+          lastModifiedDateTime?: string;
+        };
+        if (!meta.id) {
+          throw new Error('OneDrive did not return an item identifier for the uploaded attachment.');
+        }
+        return {
+          externalId: meta.id,
+          relativePath: cleanRelativePath,
+          sizeBytes: Number(meta.size) || upload.sizeBytes,
+          modifiedAt: meta.lastModifiedDateTime || new Date().toISOString(),
+        };
+      },
+      async downloadBinaryStream({ externalId, relativePath }): Promise<ServerBinaryDownloadResult> {
+        const cleanRel = relativePath ? relativePath.replace(/^\/+/, '') : '';
+        const url =
+          (!externalId || externalId.startsWith('attachments/')) && cleanRel
+            ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanRel
+                .split('/')
+                .map(encodeURIComponent)
+                .join('/')}:/content`
+            : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}/content`;
+        const resp = await fetchImpl(url, {
+          headers: { Authorization: `Bearer ${params.accessToken}` },
+        });
+        if (resp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
+        }
+        if (resp.status === 404) {
+          throw new ByosTransportError('not_found', 'Attachment binary not found on OneDrive.');
+        }
+        if (!resp.ok) {
+          throw new Error(`OneDrive attachment download failed (${resp.status}).`);
+        }
+        return {
+          stream: resp.body,
+          arrayBufferFallback: () => resp.arrayBuffer(),
+          contentType: resp.headers.get('content-type') || undefined,
+          contentLength: Number(resp.headers.get('content-length')) || undefined,
+        };
+      },
+      async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
+        const cleanRel = relativePath ? relativePath.replace(/^\/+/, '') : '';
+        const url =
+          (!externalId || externalId.startsWith('attachments/')) && cleanRel
+            ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanRel
+                .split('/')
+                .map(encodeURIComponent)
+                .join('/')}`
+            : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}`;
+        const resp = await fetchImpl(url, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${params.accessToken}` },
+        });
+        if (resp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
+        }
+        if (!resp.ok && resp.status !== 404) {
+          throw new Error(`OneDrive attachment deletion failed (${resp.status}).`);
+        }
       },
     };
   }
@@ -451,6 +744,98 @@ export function createFullServerCloudByosTransport(params: {
         body: JSON.stringify({ path: targetPath }),
       });
     },
+    async uploadBinaryStream(upload): Promise<ServerBinaryUploadResult> {
+      const { cleanRelativePath } = parseSafeRelativePath(
+        upload.relativePath,
+        upload.relativePath
+      );
+      const targetPath = `${dbxBase}/${cleanRelativePath}`;
+      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          'Dropbox-API-Arg': JSON.stringify({
+            path: targetPath,
+            mode: 'overwrite',
+            mute: true,
+          }),
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(upload.sizeBytes),
+        },
+        body: upload.bodyStream as unknown as BodyInit,
+        duplex: 'half',
+      } as RequestInit);
+      if (resp.status === 401) {
+        throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
+      }
+      if (!resp.ok) {
+        throw new Error(`Dropbox binary upload failed (${resp.status}).`);
+      }
+      const meta = (await resp.json()) as {
+        path_display?: string;
+        path_lower?: string;
+        size?: number;
+        server_modified?: string;
+      };
+      return {
+        externalId: meta.path_display || meta.path_lower || targetPath,
+        relativePath: cleanRelativePath,
+        sizeBytes: Number(meta.size) || upload.sizeBytes,
+        modifiedAt: meta.server_modified || new Date().toISOString(),
+      };
+    },
+    async downloadBinaryStream({ externalId, relativePath }): Promise<ServerBinaryDownloadResult> {
+      const targetPath =
+        externalId && externalId.startsWith('/')
+          ? externalId
+          : `${dbxBase}/${(relativePath || externalId).replace(/^\/+/, '')}`;
+      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/download', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          'Dropbox-API-Arg': JSON.stringify({ path: targetPath }),
+        },
+      });
+      if (resp.status === 401) {
+        throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
+      }
+      if (resp.status === 409) {
+        const errText = await resp.text().catch(() => '');
+        if (!errText || errText.includes('not_found')) {
+          throw new ByosTransportError('not_found', 'Attachment binary not found on Dropbox.');
+        }
+        throw new Error(`Dropbox download failed (409): ${errText.slice(0, 120)}`);
+      }
+      if (!resp.ok) {
+        throw new Error(`Dropbox attachment download failed (${resp.status}).`);
+      }
+      return {
+        stream: resp.body,
+        arrayBufferFallback: () => resp.arrayBuffer(),
+        contentType: resp.headers.get('content-type') || undefined,
+        contentLength: Number(resp.headers.get('content-length')) || undefined,
+      };
+    },
+    async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
+      const targetPath =
+        externalId && externalId.startsWith('/')
+          ? externalId
+          : `${dbxBase}/${(relativePath || externalId).replace(/^\/+/, '')}`;
+      const resp = await fetchImpl('https://api.dropboxapi.com/2/files/delete_v2', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ path: targetPath }),
+      });
+      if (resp.status === 401) {
+        throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
+      }
+      if (!resp.ok && resp.status !== 409) {
+        throw new Error(`Dropbox attachment deletion failed (${resp.status}).`);
+      }
+    },
   };
 }
 
@@ -486,6 +871,14 @@ export function filterSnapshotForCallerVisibility(
 
   return {
     ...snapshot,
+    ...(snapshot.workspace
+      ? {
+          workspace: {
+            ...snapshot.workspace,
+            fileLinks: filterVisibleFileLinksForCaller(snapshot, caller),
+          },
+        }
+      : {}),
     companies: filterArr(snapshot.companies),
     contacts: filterArr(snapshot.contacts),
     deals: filterArr(snapshot.deals),
@@ -495,131 +888,163 @@ export function filterSnapshotForCallerVisibility(
   };
 }
 
-export function createServerByosBroker(options: ServerByosBrokerOptions) {
-  const oauthFetch = options.oauthFetch ?? fetch;
+function isServerBinaryTransport(
+  transport: ByosFileTransport
+): transport is ServerCloudByosTransport {
+  const cand = transport as Partial<ServerCloudByosTransport>;
+  return (
+    typeof cand.uploadBinaryStream === 'function' &&
+    typeof cand.downloadBinaryStream === 'function' &&
+    typeof cand.deleteBinaryFile === 'function'
+  );
+}
 
-  const resolveActiveCloudConnection = async (workspaceId: string): Promise<{
-    provider: CloudByosProviderId;
-    transport: ByosFileTransport;
-  } | null> => {
+async function readStreamToBuffer(
+  stream: ReadableStream<Uint8Array> | Uint8Array | Buffer
+): Promise<Uint8Array> {
+  if (stream instanceof Uint8Array) return stream;
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+const TEAM_HUB_BUNDLE_PATH = 'meta/teamHub.json';
+const TEAM_SETTINGS_PATH = 'meta/teamSettings.json';
+
+export function createServerByosBroker(options: ServerByosBrokerOptions) {
+  const fetchImpl = options.oauthFetch ?? fetch;
+
+  const refreshCloudAccessToken = async (
+    stored: import('./googleByosTokens.ts').StoredGoogleByosToken
+  ): Promise<string | null> => {
+    const expiresMs = stored.accessTokenExpiresAtIso
+      ? Date.parse(stored.accessTokenExpiresAtIso)
+      : 0;
+    if (stored.accessToken && (!expiresMs || expiresMs > Date.now() + 30_000)) {
+      return stored.accessToken;
+    }
+
+    const creds = options.getOAuthCreds?.() || {};
+    let refreshedToken: string | null = null;
+    let refreshedExpiresIn = 3500;
+
+    if (stored.provider === 'google-drive' && creds.googleClientId && creds.googleClientSecret && stored.refreshToken) {
+      const resp = await fetchImpl('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: creds.googleClientId,
+          client_secret: creds.googleClientSecret,
+          refresh_token: stored.refreshToken,
+          grant_type: 'refresh_token',
+        }).toString(),
+      });
+      if (resp.ok) {
+        const data = (await resp.json().catch(() => ({}))) as {
+          access_token?: string;
+          expires_in?: number;
+        };
+        if (data.access_token) {
+          refreshedToken = data.access_token;
+          refreshedExpiresIn = Number(data.expires_in) || 3500;
+        }
+      }
+    } else if (stored.provider === 'onedrive' && creds.microsoftClientId && stored.refreshToken) {
+      const tenant = creds.microsoftTenantId || 'common';
+      const resp = await fetchImpl(
+        `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: creds.microsoftClientId,
+            ...(creds.microsoftClientSecret ? { client_secret: creds.microsoftClientSecret } : {}),
+            refresh_token: stored.refreshToken,
+            grant_type: 'refresh_token',
+          }).toString(),
+        }
+      );
+      if (resp.ok) {
+        const data = (await resp.json().catch(() => ({}))) as {
+          access_token?: string;
+          expires_in?: number;
+        };
+        if (data.access_token) {
+          refreshedToken = data.access_token;
+          refreshedExpiresIn = Number(data.expires_in) || 3500;
+        }
+      }
+    } else if (stored.provider === 'dropbox' && creds.dropboxClientId && creds.dropboxClientSecret && stored.refreshToken) {
+      const resp = await fetchImpl('https://api.dropboxapi.com/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: creds.dropboxClientId,
+          client_secret: creds.dropboxClientSecret,
+          refresh_token: stored.refreshToken,
+          grant_type: 'refresh_token',
+        }).toString(),
+      });
+      if (resp.ok) {
+        const data = (await resp.json().catch(() => ({}))) as {
+          access_token?: string;
+          expires_in?: number;
+        };
+        if (data.access_token) {
+          refreshedToken = data.access_token;
+          refreshedExpiresIn = Number(data.expires_in) || 3500;
+        }
+      }
+    }
+
+    if (refreshedToken) {
+      await options.tokenStore
+        .saveToken({
+          workspaceId: stored.workspaceId,
+          uid: stored.uid,
+          email: stored.email,
+          refreshToken: stored.refreshToken,
+          provider: stored.provider,
+          credentialScope: stored.credentialScope,
+          accessToken: refreshedToken,
+          accessTokenExpiresAtIso: new Date(Date.now() + refreshedExpiresIn * 1000).toISOString(),
+        })
+        .catch(() => undefined);
+      return refreshedToken;
+    }
+
+    return stored.accessToken || null;
+  };
+
+  const resolveActiveCloudConnection = async (
+    workspaceId: string
+  ): Promise<{ provider: CloudByosProviderId; transport: ByosFileTransport } | null> => {
     const providers: CloudByosProviderId[] = ['google-drive', 'onedrive', 'dropbox'];
     for (const provider of providers) {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId, provider })
+        .catch(() => null);
+      if (!stored) continue;
       if (options.transportFactory) {
         const customTransport = await options.transportFactory(workspaceId, provider);
         if (customTransport) return { provider, transport: customTransport };
       }
-
-      const stored = await options.tokenStore.getWorkspaceSharedToken({ workspaceId, provider });
-      if (!stored) continue;
-
-      let accessToken = stored.accessToken || '';
-      const expiresMs = stored.accessTokenExpiresAtIso ? Date.parse(stored.accessTokenExpiresAtIso) : 0;
-      const isFresh = Boolean(accessToken && (!expiresMs || expiresMs > Date.now() + 60_000));
-
-      if (!isFresh) {
-        const creds = options.getOAuthCreds?.() ?? {};
-        if (provider === 'google-drive' && creds.googleClientId && creds.googleClientSecret) {
-          const resp = await oauthFetch('https://oauth2.googleapis.com/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-              client_id: creds.googleClientId,
-              client_secret: creds.googleClientSecret,
-              refresh_token: stored.refreshToken,
-              grant_type: 'refresh_token',
-            }).toString(),
-          });
-          const data = (await resp.json().catch(() => ({}))) as { access_token?: string; expires_in?: number };
-          if (!resp.ok || !data.access_token) {
-            throw new ByosBrokerError(
-              401,
-              'BYOS_OWNER_TOKEN_EXPIRED',
-              'Workspace owner Google Drive authorization expired. Ask the workspace owner to reconnect.'
-            );
-          }
-          accessToken = data.access_token;
-          await options.tokenStore.saveToken({
-            workspaceId,
-            uid: stored.uid,
-            provider,
-            credentialScope: 'owner_workspace_shared',
-            email: stored.email,
-            refreshToken: stored.refreshToken,
-            accessToken,
-            accessTokenExpiresAtIso: new Date(
-              Date.now() + (Number(data.expires_in) || 3500) * 1000
-            ).toISOString(),
-          });
-        } else if (provider === 'onedrive' && creds.microsoftClientId && creds.microsoftClientSecret && stored.refreshToken !== stored.accessToken) {
-          const tenant = creds.microsoftTenantId || 'common';
-          const resp = await oauthFetch(
-            `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-              body: new URLSearchParams({
-                client_id: creds.microsoftClientId,
-                client_secret: creds.microsoftClientSecret,
-                refresh_token: stored.refreshToken,
-                grant_type: 'refresh_token',
-              }).toString(),
-            }
-          );
-          const data = (await resp.json().catch(() => ({}))) as {
-            access_token?: string;
-            refresh_token?: string;
-            expires_in?: number;
-          };
-          if (resp.ok && data.access_token) {
-            accessToken = data.access_token;
-            await options.tokenStore.saveToken({
-              workspaceId,
-              uid: stored.uid,
-              provider,
-              credentialScope: 'owner_workspace_shared',
-              email: stored.email,
-              refreshToken: data.refresh_token || stored.refreshToken,
-              accessToken,
-              accessTokenExpiresAtIso: new Date(
-                Date.now() + (Number(data.expires_in) || 3500) * 1000
-              ).toISOString(),
-            });
-          }
-        } else if (provider === 'dropbox' && creds.dropboxClientId && creds.dropboxClientSecret && stored.refreshToken !== stored.accessToken) {
-          const resp = await oauthFetch('https://api.dropboxapi.com/oauth2/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-              client_id: creds.dropboxClientId,
-              client_secret: creds.dropboxClientSecret,
-              refresh_token: stored.refreshToken,
-              grant_type: 'refresh_token',
-            }).toString(),
-          });
-          const data = (await resp.json().catch(() => ({}))) as {
-            access_token?: string;
-            expires_in?: number;
-          };
-          if (resp.ok && data.access_token) {
-            accessToken = data.access_token;
-            await options.tokenStore.saveToken({
-              workspaceId,
-              uid: stored.uid,
-              provider,
-              credentialScope: 'owner_workspace_shared',
-              email: stored.email,
-              refreshToken: stored.refreshToken,
-              accessToken,
-              accessTokenExpiresAtIso: new Date(
-                Date.now() + (Number(data.expires_in) || 14400) * 1000
-              ).toISOString(),
-            });
-          }
-        } else if (!accessToken) {
-          accessToken = stored.refreshToken;
-        }
-      }
-
+      const accessToken = await refreshCloudAccessToken(stored);
       if (!accessToken) continue;
       return {
         provider,
@@ -627,25 +1052,45 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           workspaceId,
           provider,
           accessToken,
-          fetchImpl: oauthFetch,
+          fetchImpl,
         }),
       };
+    }
+    if (options.transportFactory) {
+      for (const provider of providers) {
+        const customTransport = await options.transportFactory(workspaceId, provider);
+        if (customTransport) return { provider, transport: customTransport };
+      }
     }
     return null;
   };
 
+  const workspaceLinkLocks = new Map<string, Promise<unknown>>();
+
+  const withWorkspaceLock = async <T>(workspaceId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = workspaceLinkLocks.get(workspaceId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    workspaceLinkLocks.set(workspaceId, run);
+    try {
+      return await run;
+    } finally {
+      if (workspaceLinkLocks.get(workspaceId) === run) {
+        workspaceLinkLocks.delete(workspaceId);
+      }
+    }
+  };
+
   const teamHubAdapter: TeamHubByosPersistenceAdapter = {
     async getPersistenceMode(workspaceId, storageProvider) {
+      const conn = await resolveActiveCloudConnection(workspaceId);
+      if (conn) {
+        return { mode: 'cloud_byos_server_brokered', provider: conn.provider };
+      }
       if (storageProvider === 'local-folder') {
         return { mode: 'single_device_local_only', provider: 'local-folder' };
       }
-      const conn = await resolveActiveCloudConnection(workspaceId);
-      if (!conn) {
-        return { mode: 'byos_disconnected', provider: 'none' };
-      }
-      return { mode: 'cloud_byos_server_brokered', provider: conn.provider };
+      return { mode: 'byos_disconnected', provider: 'none' };
     },
-
     async loadTeamHubBundle(workspaceId) {
       const conn = await resolveActiveCloudConnection(workspaceId);
       if (!conn) {
@@ -656,22 +1101,19 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           teamSettings: null,
         };
       }
+      const [bundleRes, settingsRes] = await Promise.all([
+        conn.transport.readFile(TEAM_HUB_BUNDLE_PATH).catch(() => null),
+        conn.transport.readFile(TEAM_SETTINGS_PATH).catch(() => null),
+      ]);
       let bundle: TeamHubByosBundle | null = null;
       let teamSettings: TeamSettingsDoc | null = null;
-
-      const hubRes = await conn.transport.readFile('team-hub-001.json').catch(() => null);
-      if (hubRes?.content) {
+      if (bundleRes?.content) {
         try {
-          const parsed = JSON.parse(hubRes.content) as TeamHubByosBundle;
-          if (parsed && (!parsed.workspaceId || parsed.workspaceId === workspaceId)) {
-            bundle = parsed;
-          }
+          bundle = JSON.parse(bundleRes.content) as TeamHubByosBundle;
         } catch {
           bundle = null;
         }
       }
-
-      const settingsRes = await conn.transport.readFile('team-settings.json').catch(() => null);
       if (settingsRes?.content) {
         try {
           teamSettings = JSON.parse(settingsRes.content) as TeamSettingsDoc;
@@ -679,7 +1121,6 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           teamSettings = null;
         }
       }
-
       return {
         mode: 'cloud_byos_server_brokered',
         provider: conn.provider,
@@ -687,25 +1128,155 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         teamSettings,
       };
     },
-
     async saveTeamHubBundle(workspaceId, bundle, teamSettings) {
-      const conn = await resolveActiveCloudConnection(workspaceId);
-      if (!conn) {
-        return { saved: false, mode: 'byos_disconnected', provider: null };
-      }
-      await conn.transport.writeFileConditional(
-        'team-hub-001.json',
-        JSON.stringify({ ...bundle, workspaceId, schemaVersion: 2 })
-      );
-      if (teamSettings) {
-        await conn.transport.writeFileConditional('team-settings.json', JSON.stringify(teamSettings));
-      }
-      return {
-        saved: true,
-        mode: 'cloud_byos_server_brokered',
-        provider: conn.provider,
-      };
+      return withWorkspaceLock(workspaceId, async () => {
+        const conn = await resolveActiveCloudConnection(workspaceId);
+        if (!conn) {
+          return { saved: false, mode: 'byos_disconnected', provider: null };
+        }
+        await conn.transport.writeFileConditional(
+          TEAM_HUB_BUNDLE_PATH,
+          JSON.stringify(bundle)
+        );
+        if (teamSettings) {
+          await conn.transport.writeFileConditional(
+            TEAM_SETTINGS_PATH,
+            JSON.stringify(teamSettings)
+          );
+        }
+        return {
+          saved: true,
+          mode: 'cloud_byos_server_brokered',
+          provider: conn.provider,
+        };
+      });
     },
+  };
+
+  const mutateBrokeredFileLinksWithRetry = async <T>(params: {
+    workspaceId: string;
+    mutate: (params: {
+      snapshot: WorkspaceBackupSnapshot;
+      conn: { provider: CloudByosProviderId; transport: ByosFileTransport };
+    }) => {
+      nextLinks: CrmFileLink[];
+      result: T;
+    };
+  }): Promise<{
+    provider: CloudByosProviderId;
+    manifestVersionToken: string | null;
+    fileLinks: CrmFileLink[];
+    result: T;
+  }> =>
+    withWorkspaceLock(params.workspaceId, async () => {
+      const conn = await resolveActiveCloudConnection(params.workspaceId);
+      if (!conn) {
+        throw new ByosBrokerError(
+          404,
+          'BYOS_CLOUD_DISCONNECTED',
+          'Workspace owner Cloud BYOS storage is not connected.'
+        );
+      }
+      const maxAttempts = 6;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
+        if (!loaded) {
+          throw new ByosBrokerError(
+            409,
+            'BYOS_WORKSPACE_NOT_INITIALIZED',
+            'Sync workspace metadata to your Cloud BYOS folder before modifying attachments.'
+          );
+        }
+        const mutation = params.mutate({ snapshot: loaded.snapshot, conn });
+        const updatedSnapshot: WorkspaceBackupSnapshot = {
+          ...loaded.snapshot,
+          exportedAt: new Date().toISOString(),
+          workspace: {
+            ...loaded.snapshot.workspace,
+            id: params.workspaceId,
+            fileLinks: mutation.nextLinks,
+          },
+        };
+        try {
+          const saved = await savePartitionedWorkspace(conn.transport, updatedSnapshot, {
+            workspaceId: params.workspaceId,
+            expectedManifestVersionToken: loaded.manifestVersionToken ?? null,
+          });
+          return {
+            provider: conn.provider,
+            manifestVersionToken: saved.manifestVersionToken ?? null,
+            fileLinks: mutation.nextLinks,
+            result: mutation.result,
+          };
+        } catch (err) {
+          lastError = err;
+          if (err instanceof ByosTransportError && err.code === 'conflict' && attempt < maxAttempts - 1) {
+            await new Promise((r) => setTimeout(r, 35 + Math.floor(Math.random() * 65)));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastError instanceof Error
+        ? lastError
+        : new ByosBrokerError(409, 'BYOS_CONFLICT', 'Concurrent attachment metadata update conflict.');
+    });
+
+  const binaryUploadForTransport = async (
+    transport: ByosFileTransport,
+    upload: ServerBinaryUploadParams
+  ): Promise<ServerBinaryUploadResult> => {
+    if (isServerBinaryTransport(transport)) {
+      return transport.uploadBinaryStream(upload);
+    }
+    const bytes = await readStreamToBuffer(upload.bodyStream);
+    const encoded = Buffer.from(bytes).toString('base64');
+    const writeRes = await transport.writeFileConditional(upload.relativePath, encoded);
+    return {
+      externalId: upload.relativePath,
+      relativePath: upload.relativePath,
+      sizeBytes: bytes.byteLength,
+      modifiedAt: writeRes.modifiedAt || new Date().toISOString(),
+    };
+  };
+
+  const binaryDownloadForTransport = async (
+    transport: ByosFileTransport,
+    target: { externalId: string; relativePath?: string }
+  ): Promise<ServerBinaryDownloadResult> => {
+    if (isServerBinaryTransport(transport)) {
+      return transport.downloadBinaryStream(target);
+    }
+    const pathKey = target.relativePath || target.externalId;
+    const readRes = await transport.readFile(pathKey);
+    if (!readRes) {
+      throw new ByosTransportError('not_found', 'Attachment binary not found.');
+    }
+    const buf = Buffer.from(readRes.content, 'base64');
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(buf));
+        controller.close();
+      },
+    });
+    return {
+      stream,
+      arrayBufferFallback: async () =>
+        buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+      contentLength: buf.byteLength,
+    };
+  };
+
+  const binaryDeleteForTransport = async (
+    transport: ByosFileTransport,
+    target: { externalId: string; relativePath?: string }
+  ): Promise<void> => {
+    if (isServerBinaryTransport(transport)) {
+      await transport.deleteBinaryFile(target);
+      return;
+    }
+    await transport.deleteFile(target.relativePath || target.externalId);
   };
 
   return {
@@ -742,6 +1313,36 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       snapshot: WorkspaceBackupSnapshot;
       expectedManifestVersionToken?: string | null;
     }) {
+      return withWorkspaceLock(params.workspaceId, async () => {
+        const conn = await resolveActiveCloudConnection(params.workspaceId);
+        if (!conn) {
+          throw new ByosBrokerError(
+            404,
+            'BYOS_CLOUD_DISCONNECTED',
+            'Workspace owner Cloud BYOS storage is not connected.'
+          );
+        }
+        const serializedSize = utf8ByteLength(JSON.stringify(params.snapshot));
+        if (serializedSize > 32 * 1024 * 1024) {
+          throw new ByosBrokerError(413, 'SNAPSHOT_TOO_LARGE', 'Brokered snapshot exceeds 32 MB request limit.');
+        }
+        const saved = await savePartitionedWorkspace(conn.transport, params.snapshot, {
+          workspaceId: params.workspaceId,
+          expectedManifestVersionToken: params.expectedManifestVersionToken,
+        });
+        return {
+          provider: conn.provider,
+          manifest: saved.manifest,
+          manifestVersionToken: saved.manifestVersionToken ?? null,
+        };
+      });
+    },
+    async listBrokeredAttachments(params: {
+      workspaceId: string;
+      caller: { uid: string; role: string; isMaster?: boolean };
+      linkedEntityType?: CrmFileLinkedEntityType;
+      linkedEntityId?: string;
+    }) {
       const conn = await resolveActiveCloudConnection(params.workspaceId);
       if (!conn) {
         throw new ByosBrokerError(
@@ -750,18 +1351,404 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           'Workspace owner Cloud BYOS storage is not connected.'
         );
       }
-      const serializedSize = utf8ByteLength(JSON.stringify(params.snapshot));
-      if (serializedSize > 32 * 1024 * 1024) {
-        throw new ByosBrokerError(413, 'SNAPSHOT_TOO_LARGE', 'Brokered snapshot exceeds 32 MB request limit.');
+      const loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
+      if (!loaded) {
+        return {
+          provider: conn.provider,
+          files: [] as CrmFileLink[],
+          manifestVersionToken: null,
+        };
       }
-      const saved = await savePartitionedWorkspace(conn.transport, params.snapshot, {
-        workspaceId: params.workspaceId,
-        expectedManifestVersionToken: params.expectedManifestVersionToken,
-      });
+      let visible = filterVisibleFileLinksForCaller(loaded.snapshot, params.caller);
+      if (params.linkedEntityType) {
+        visible = visible.filter((f) => (f.linkedEntityType || 'workspace') === params.linkedEntityType);
+      }
+      if (params.linkedEntityId) {
+        visible = visible.filter((f) => f.linkedEntityId === params.linkedEntityId);
+      }
       return {
         provider: conn.provider,
-        manifest: saved.manifest,
-        manifestVersionToken: saved.manifestVersionToken ?? null,
+        files: visible,
+        manifestVersionToken: loaded.manifestVersionToken ?? null,
+      };
+    },
+    async uploadBrokeredAttachment(params: {
+      workspaceId: string;
+      caller: { uid: string; role: string; isMaster?: boolean; name?: string; email?: string };
+      fileName: string;
+      mimeType?: string;
+      sizeBytes: number;
+      attachmentId?: string;
+      linkedEntityType?: string;
+      linkedEntityId?: string;
+      linkedEntityName?: string;
+      bodyStream: ReadableStream<Uint8Array> | Uint8Array | Buffer;
+    }) {
+      const validated = (() => {
+        try {
+          return validateAttachmentFileMeta({
+            name: params.fileName,
+            mimeType: params.mimeType,
+            sizeBytes: params.sizeBytes,
+          });
+        } catch (err) {
+          if (err instanceof AttachmentValidationError) {
+            throw new ByosBrokerError(400, err.code, err.message);
+          }
+          throw err;
+        }
+      })();
+
+      const conn = await resolveActiveCloudConnection(params.workspaceId);
+      if (!conn) {
+        throw new ByosBrokerError(
+          404,
+          'BYOS_CLOUD_DISCONNECTED',
+          'Workspace owner Cloud BYOS storage is not connected.'
+        );
+      }
+
+      const preLoaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
+      if (!preLoaded) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_WORKSPACE_NOT_INITIALIZED',
+          'Sync workspace metadata to your Cloud BYOS folder before uploading attachments.'
+        );
+      }
+
+      const entityType = normalizeLinkedEntityType(params.linkedEntityType);
+      const entityId = params.linkedEntityId?.trim() || undefined;
+      const entityName = params.linkedEntityName?.trim() || undefined;
+      if (
+        !canCallerAccessLinkedEntity(
+          preLoaded.snapshot,
+          params.caller,
+          entityType,
+          entityId
+        )
+      ) {
+        throw new ByosBrokerError(
+          403,
+          'ATTACHMENT_ACCESS_DENIED',
+          'Forbidden: you do not have access to attach files to this CRM record.'
+        );
+      }
+
+      const attachmentId =
+        params.attachmentId && /^att_[a-zA-Z0-9_-]{4,64}$/.test(params.attachmentId)
+          ? params.attachmentId
+          : generateAttachmentId();
+      const relativePath = buildAttachmentRelativePath({
+        attachmentId,
+        fileName: validated.originalName,
+        linkedEntityType: entityType,
+        linkedEntityId: entityId,
+      });
+
+      // Phase 1: Stream binary file to customer BYOS storage provider
+      const uploadRes = await binaryUploadForTransport(conn.transport, {
+        relativePath,
+        mimeType: validated.canonicalMimeType,
+        sizeBytes: validated.sizeBytes,
+        bodyStream: params.bodyStream,
+      });
+
+      const uploadedAt = new Date().toISOString();
+      const newLink: CrmFileLink = {
+        id: attachmentId,
+        name: validated.originalName,
+        mimeType: validated.canonicalMimeType,
+        sizeBytes: uploadRes.sizeBytes || validated.sizeBytes,
+        provider: conn.provider,
+        externalId: uploadRes.externalId,
+        relativePath,
+        uploadedByUid: params.caller.uid,
+        uploadedByName: params.caller.name || params.caller.email || '',
+        uploadedAt,
+        linkedEntityType: entityType,
+        linkedEntityId: entityId,
+        linkedEntityName: entityName,
+      };
+
+      // Phase 2: Concurrency-safe metadata commit; cleanup orphaned binary on failure
+      try {
+        const committed = await mutateBrokeredFileLinksWithRetry({
+          workspaceId: params.workspaceId,
+          mutate: ({ snapshot }) => {
+            if (
+              !canCallerAccessLinkedEntity(snapshot, params.caller, entityType, entityId)
+            ) {
+              throw new ByosBrokerError(
+                403,
+                'ATTACHMENT_ACCESS_DENIED',
+                'Forbidden: record access revoked during upload.'
+              );
+            }
+            const nextLinks = mergeFileLinksConcurrent({
+              existingLinks: snapshot.workspace?.fileLinks || [],
+              upsertLink: newLink,
+            });
+            return { nextLinks, result: newLink };
+          },
+        });
+        return {
+          provider: committed.provider,
+          fileLink: committed.result,
+          manifestVersionToken: committed.manifestVersionToken,
+        };
+      } catch (commitErr) {
+        let cleanedUp = false;
+        try {
+          await binaryDeleteForTransport(conn.transport, {
+            externalId: uploadRes.externalId,
+            relativePath,
+          });
+          cleanedUp = true;
+        } catch {
+          cleanedUp = false;
+        }
+        const reason =
+          commitErr instanceof Error ? commitErr.message : 'Unable to commit attachment metadata.';
+        const recoveryRecord: AttachmentOrphanRecoveryRecord = {
+          attachmentId: newLink.id,
+          workspaceKey: params.workspaceId,
+          provider: conn.provider,
+          externalId: newLink.externalId,
+          relativePath,
+          name: newLink.name,
+          mimeType: newLink.mimeType,
+          sizeBytes: newLink.sizeBytes,
+          linkedEntityType: entityType,
+          linkedEntityId: newLink.linkedEntityId,
+          linkedEntityName: newLink.linkedEntityName,
+          uploadedByUid: newLink.uploadedByUid,
+          uploadedByName: newLink.uploadedByName,
+          uploadedAt: newLink.uploadedAt,
+          reason,
+          createdAt: new Date().toISOString(),
+        };
+        throw new ByosAttachmentCommitError(
+          cleanedUp
+            ? `Attachment metadata failed to save (${reason}). The uploaded file was safely cleaned up—please retry.`
+            : `Attachment uploaded to storage but metadata failed to save (${reason}). Recovery entry saved so you can retry without re-uploading.`,
+          { cleanedUp, recoveryRecord }
+        );
+      }
+    },
+    async commitBrokeredAttachmentMetadata(params: {
+      workspaceId: string;
+      caller: { uid: string; role: string; isMaster?: boolean; name?: string; email?: string };
+      recoveryRecord: AttachmentOrphanRecoveryRecord;
+    }) {
+      const rec = params.recoveryRecord;
+      const entityType = normalizeLinkedEntityType(rec.linkedEntityType);
+      const link: CrmFileLink = {
+        id: rec.attachmentId,
+        name: rec.name,
+        mimeType: rec.mimeType,
+        sizeBytes: rec.sizeBytes,
+        provider: rec.provider,
+        externalId: rec.externalId,
+        relativePath: rec.relativePath,
+        uploadedByUid: rec.uploadedByUid || params.caller.uid,
+        uploadedByName: rec.uploadedByName || params.caller.name || params.caller.email || '',
+        uploadedAt: rec.uploadedAt || new Date().toISOString(),
+        linkedEntityType: entityType,
+        linkedEntityId: rec.linkedEntityId,
+        linkedEntityName: rec.linkedEntityName,
+      };
+      const committed = await mutateBrokeredFileLinksWithRetry({
+        workspaceId: params.workspaceId,
+        mutate: ({ snapshot }) => {
+          if (
+            !canCallerAccessLinkedEntity(
+              snapshot,
+              params.caller,
+              entityType,
+              rec.linkedEntityId,
+              link
+            )
+          ) {
+            throw new ByosBrokerError(
+              403,
+              'ATTACHMENT_ACCESS_DENIED',
+              'Forbidden: you do not have access to this CRM record.'
+            );
+          }
+          const nextLinks = mergeFileLinksConcurrent({
+            existingLinks: snapshot.workspace?.fileLinks || [],
+            upsertLink: link,
+          });
+          return { nextLinks, result: link };
+        },
+      });
+      return {
+        provider: committed.provider,
+        fileLink: committed.result,
+        manifestVersionToken: committed.manifestVersionToken,
+      };
+    },
+    async downloadBrokeredAttachmentStream(params: {
+      workspaceId: string;
+      caller: { uid: string; role: string; isMaster?: boolean };
+      attachmentId: string;
+    }) {
+      const conn = await resolveActiveCloudConnection(params.workspaceId);
+      if (!conn) {
+        throw new ByosBrokerError(
+          404,
+          'BYOS_CLOUD_DISCONNECTED',
+          'Workspace owner Cloud BYOS storage is not connected.'
+        );
+      }
+      const loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
+      if (!loaded) {
+        throw new ByosBrokerError(404, 'ATTACHMENT_NOT_FOUND', 'Attachment not found.');
+      }
+      const link = (loaded.snapshot.workspace?.fileLinks || []).find(
+        (item) => item.id === params.attachmentId
+      );
+      if (!link) {
+        throw new ByosBrokerError(404, 'ATTACHMENT_NOT_FOUND', 'Attachment not found.');
+      }
+      if (
+        !canCallerAccessLinkedEntity(
+          loaded.snapshot,
+          params.caller,
+          link.linkedEntityType,
+          link.linkedEntityId,
+          link
+        )
+      ) {
+        throw new ByosBrokerError(
+          403,
+          'ATTACHMENT_ACCESS_DENIED',
+          'Forbidden: you do not have permission to access this attachment.'
+        );
+      }
+      const download = await binaryDownloadForTransport(conn.transport, {
+        externalId: link.externalId,
+        relativePath: link.relativePath,
+      });
+      return { provider: conn.provider, link, download };
+    },
+    async relinkBrokeredAttachment(params: {
+      workspaceId: string;
+      caller: { uid: string; role: string; isMaster?: boolean };
+      attachmentId: string;
+      linkedEntityType?: string;
+      linkedEntityId?: string;
+      linkedEntityName?: string;
+    }) {
+      const targetType = normalizeLinkedEntityType(params.linkedEntityType);
+      const targetId = params.linkedEntityId?.trim() || undefined;
+      const targetName = params.linkedEntityName?.trim() || undefined;
+      const committed = await mutateBrokeredFileLinksWithRetry({
+        workspaceId: params.workspaceId,
+        mutate: ({ snapshot }) => {
+          const existing = (snapshot.workspace?.fileLinks || []).find(
+            (item) => item.id === params.attachmentId
+          );
+          if (!existing) {
+            throw new ByosBrokerError(404, 'ATTACHMENT_NOT_FOUND', 'Attachment not found.');
+          }
+          if (
+            !canCallerAccessLinkedEntity(
+              snapshot,
+              params.caller,
+              existing.linkedEntityType,
+              existing.linkedEntityId,
+              existing
+            ) ||
+            !canCallerAccessLinkedEntity(snapshot, params.caller, targetType, targetId, existing)
+          ) {
+            throw new ByosBrokerError(
+              403,
+              'ATTACHMENT_ACCESS_DENIED',
+              'Forbidden: you cannot link this attachment to that record.'
+            );
+          }
+          const updated: CrmFileLink = {
+            ...existing,
+            linkedEntityType: targetType,
+            linkedEntityId: targetId,
+            linkedEntityName: targetName,
+          };
+          const nextLinks = mergeFileLinksConcurrent({
+            existingLinks: snapshot.workspace?.fileLinks || [],
+            upsertLink: updated,
+          });
+          return { nextLinks, result: updated };
+        },
+      });
+      return {
+        provider: committed.provider,
+        fileLink: committed.result,
+        manifestVersionToken: committed.manifestVersionToken,
+      };
+    },
+    async deleteBrokeredAttachment(params: {
+      workspaceId: string;
+      caller: { uid: string; role: string; isMaster?: boolean };
+      attachmentId: string;
+    }) {
+      const conn = await resolveActiveCloudConnection(params.workspaceId);
+      if (!conn) {
+        throw new ByosBrokerError(
+          404,
+          'BYOS_CLOUD_DISCONNECTED',
+          'Workspace owner Cloud BYOS storage is not connected.'
+        );
+      }
+      const initialLoaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
+      if (!initialLoaded) {
+        throw new ByosBrokerError(404, 'ATTACHMENT_NOT_FOUND', 'Attachment not found.');
+      }
+      const existingLink = (initialLoaded.snapshot.workspace?.fileLinks || []).find(
+        (item) => item.id === params.attachmentId
+      );
+      if (!existingLink) {
+        throw new ByosBrokerError(404, 'ATTACHMENT_NOT_FOUND', 'Attachment not found.');
+      }
+      if (!canCallerDeleteAttachment(existingLink, initialLoaded.snapshot, params.caller)) {
+        throw new ByosBrokerError(
+          403,
+          'ATTACHMENT_DELETE_DENIED',
+          'Forbidden: only workspace admins or the original uploader can delete this attachment.'
+        );
+      }
+
+      // Remove remote binary first; 404 is treated idempotently
+      await binaryDeleteForTransport(conn.transport, {
+        externalId: existingLink.externalId,
+        relativePath: existingLink.relativePath,
+      });
+
+      const committed = await mutateBrokeredFileLinksWithRetry({
+        workspaceId: params.workspaceId,
+        mutate: ({ snapshot }) => {
+          const target = (snapshot.workspace?.fileLinks || []).find(
+            (item) => item.id === params.attachmentId
+          );
+          if (target && !canCallerDeleteAttachment(target, snapshot, params.caller)) {
+            throw new ByosBrokerError(
+              403,
+              'ATTACHMENT_DELETE_DENIED',
+              'Forbidden: only workspace admins or the original uploader can delete this attachment.'
+            );
+          }
+          const nextLinks = mergeFileLinksConcurrent({
+            existingLinks: snapshot.workspace?.fileLinks || [],
+            removeAttachmentId: params.attachmentId,
+          });
+          return { nextLinks, result: target || existingLink };
+        },
+      });
+      return {
+        provider: committed.provider,
+        deletedAttachmentId: params.attachmentId,
+        manifestVersionToken: committed.manifestVersionToken,
       };
     },
   };

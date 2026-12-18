@@ -56,10 +56,20 @@ describe('BYOS File Manager adapter & Sample Demo Vault fallback', () => {
     expect(getProviderDisplayLabel('demo-vault')).toBe('Sample Demo Vault');
   });
 
-  it('stores, reads, and deletes files in Sample Demo Vault when remote BYOS is disconnected', async () => {
+  it('stores, reads, and deletes files in Sample Demo Vault in Demo Mode and blocks disconnected live BYOS', async () => {
     const sampleFile = new File(['Kestrel CRM Signed Contract'], 'Agreement.pdf', {
       type: 'application/pdf',
     });
+
+    await expect(
+      uploadCrmFile({
+        file: sampleFile,
+        activeProviderId: 'google-drive',
+        linkedEntityType: 'deal',
+        linkedEntityId: 'deal_123',
+        linkedEntityName: 'Acme Expansion',
+      })
+    ).rejects.toThrow(/Connect Google Drive/i);
 
     const link = await uploadCrmFile({
       file: sampleFile,
@@ -67,6 +77,7 @@ describe('BYOS File Manager adapter & Sample Demo Vault fallback', () => {
       linkedEntityType: 'deal',
       linkedEntityId: 'deal_123',
       linkedEntityName: 'Acme Expansion',
+      isDemoMode: true,
     });
 
     expect(link.provider).toBe('demo-vault');
@@ -78,7 +89,7 @@ describe('BYOS File Manager adapter & Sample Demo Vault fallback', () => {
     const blob = await fetchCrmFileBlob(link);
     expect(blob.size).toBe(sampleFile.size);
 
-    await deleteCrmFileRemote(link);
+    await deleteCrmFileRemote(link, { isDemoMode: true });
     await expect(fetchCrmFileBlob(link)).rejects.toThrow();
   });
 });

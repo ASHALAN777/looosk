@@ -84,6 +84,14 @@ export interface SavedCustomView {
   pinned: boolean;
 }
 
+export type CrmFileLinkedEntityType =
+  | 'contact'
+  | 'company'
+  | 'deal'
+  | 'quote'
+  | 'invoice'
+  | 'workspace';
+
 export interface CrmFileLink {
   id: string;
   name: string;
@@ -91,10 +99,32 @@ export interface CrmFileLink {
   sizeBytes: number;
   provider: StorageProviderId | 'demo-vault';
   externalId: string;
+  relativePath?: string;
   uploadedAt: string;
-  linkedEntityType?: 'contact' | 'company' | 'deal' | 'workspace';
+  uploadedByUid?: string;
+  uploadedByName?: string;
+  linkedEntityType?: CrmFileLinkedEntityType;
   linkedEntityId?: string;
   linkedEntityName?: string;
+}
+
+export interface AttachmentOrphanRecoveryRecord {
+  attachmentId: string;
+  workspaceKey: string;
+  provider: 'google-drive' | 'onedrive' | 'dropbox' | 'local-folder';
+  externalId: string;
+  relativePath: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  linkedEntityType: CrmFileLinkedEntityType;
+  linkedEntityId?: string;
+  linkedEntityName?: string;
+  uploadedByUid?: string;
+  uploadedByName?: string;
+  uploadedAt: string;
+  reason: string;
+  createdAt: string;
 }
 
 export type DashboardWidgetId =
@@ -939,7 +969,9 @@ export type AuditLogAction =
   | 'MASTER_PLAN_SUSPENDED'
   | 'MASTER_ACCOUNT_SUSPENDED'
   | 'MASTER_ACCOUNT_REACTIVATED'
-  | 'OWNERSHIP_TRANSFERRED';
+  | 'OWNERSHIP_TRANSFERRED'
+  | 'FILE_ATTACHED'
+  | 'FILE_DELETED';
 
 export type AuditLogEntityType =
   | 'account'
@@ -952,7 +984,8 @@ export type AuditLogEntityType =
   | 'backup'
   | 'team'
   | 'billing'
-  | 'settings';
+  | 'settings'
+  | 'file';
 
 export interface AuditLogEntry {
   id: string;

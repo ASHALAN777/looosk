@@ -44,7 +44,22 @@ import {
 } from '../lib/billingPlans';
 import { requestDodoCheckoutSession } from '../lib/clientCheckout';
 import { IndustryBlueprint } from '../lib/blueprints';
-import { setClientAuthContext } from '../lib/authHeaders';
+import { getAuthRequestHeaders, setClientAuthContext } from '../lib/authHeaders';
+import {
+  canCallerDeleteAttachment,
+  mergeFileLinksConcurrent,
+} from '../lib/byosAttachmentPolicy';
+import {
+  ByosConnectionState,
+  deleteCrmFileRemote,
+  discardOrphanAttachmentRecovery,
+  fetchCrmFileBlob,
+  relinkCrmAttachmentRemote,
+  resolveByosConnectionState,
+  retryOrphanAttachmentRecovery,
+  syncRemoteByosFiles,
+  uploadCrmAttachment,
+} from '../lib/byosFiles';
 import { clearByokApiKey } from '../lib/byokKeyMemory';
 import { disconnectOutlookEmail, setSmtpRuntimeConfig } from '../lib/emailProviders';
 import { canOperateMasterConsole, isMasterAdminSession } from '../lib/adminConfig';
@@ -65,6 +80,7 @@ import {
 } from '../lib/googleWorkspaceAuth';
 import {
   clearCachedWorkspace,
+  clearPreviewBlobCache,
   clearStorageQuotaWarning,
   clearVaultMemoryCache,
   clearWorkspaceConflicts,
@@ -75,6 +91,7 @@ import {
   enqueueSyncOperation,
   getDependencyOrderedSyncOperations,
   getPendingSyncOperations,
+  listAttachmentOrphanRecoveries,
   listConflictCopies,
   loadCachedWorkspace,
   markWorkspaceSynced,
@@ -118,6 +135,8 @@ import {
   clearAllExternalByosTokens,
   clearAllLocalFolderHandles,
   createAutoSyncController,
+  hydrateLocalFolderHandleConnection,
+  requestLocalFolderPermission,
   resolveRemotePullWithConflictCopy,
 } from '../lib/storageProviders';
 import {
@@ -131,6 +150,7 @@ import {
   ACTIVITY_TYPES,
   AccountType,
   Activity,
+  AttachmentOrphanRecoveryRecord,
   AuditLogAction,
   AuditLogEntry,
   AuditLogEntityType,
@@ -147,6 +167,7 @@ import {
   ConflictCopyRecord,
   Contact,
   CrmFileLink,
+  CrmFileLinkedEntityType,
   CurrencyCode,
   CustomFieldDefinition,
   CustomRolePermissionKey,
@@ -477,10 +498,10 @@ function sanitizeFileLinks(
   links: CrmFileLink[] | undefined | null
 ): CrmFileLink[] {
   if (!Array.isArray(links)) return [];
-  return links.slice(0, 100).map((link, idx) => ({
-    id: clampString(link.id || `file_${idx + 1}`, 64) || `file_${idx + 1}`,
-    name: clampString(link.name || 'Untitled file', 180) || 'Untitled file',
-    mimeType: clampString(link.mimeType || 'application/octet-stream', 120) || 'application/octet-stream',
+  return links.slice(0, 500).map((link, idx) => ({
+    id: clampString(link.id || `file_${idx + 1}`, 80) || `file_${idx + 1}`,
+    name: clampString(link.name || 'Untitled file', 200) || 'Untitled file',
+    mimeType: clampString(link.mimeType || 'application/octet-stream', 140) || 'application/octet-stream',
     sizeBytes: Math.max(0, Math.min(1000000000, Math.round(Number(link.sizeBytes) || 0))),
     provider:
       link.provider === 'onedrive' ||
@@ -489,16 +510,27 @@ function sanitizeFileLinks(
       link.provider === 'demo-vault'
         ? link.provider
         : 'google-drive',
-    externalId: clampString(link.externalId || '', 240),
+    externalId: clampString(link.externalId || '', 512),
+    ...(typeof link.relativePath === 'string' && link.relativePath.trim()
+      ? { relativePath: clampString(link.relativePath.trim(), 512) }
+      : {}),
+    ...(typeof link.uploadedByUid === 'string' && link.uploadedByUid.trim()
+      ? { uploadedByUid: clampString(link.uploadedByUid.trim(), 128) }
+      : {}),
+    ...(typeof link.uploadedByName === 'string' && link.uploadedByName.trim()
+      ? { uploadedByName: clampString(link.uploadedByName.trim(), 160) }
+      : {}),
     uploadedAt: clampString(link.uploadedAt || new Date().toISOString(), 40) || new Date().toISOString(),
     linkedEntityType:
       link.linkedEntityType === 'contact' ||
       link.linkedEntityType === 'company' ||
-      link.linkedEntityType === 'deal'
+      link.linkedEntityType === 'deal' ||
+      link.linkedEntityType === 'quote' ||
+      link.linkedEntityType === 'invoice'
         ? link.linkedEntityType
         : 'workspace',
     linkedEntityId: clampString(link.linkedEntityId || '', 128),
-    linkedEntityName: clampString(link.linkedEntityName || '', 160),
+    linkedEntityName: clampString(link.linkedEntityName || '', 200),
   }));
 }
 
@@ -993,6 +1025,25 @@ export interface CrmActions {
     entityType?: string;
     entityId?: string;
   }) => void;
+  uploadAttachment: (params: {
+    file: File;
+    linkedEntityType?: CrmFileLinkedEntityType;
+    linkedEntityId?: string;
+    linkedEntityName?: string;
+    onProgress?: (percent: number) => void;
+  }) => Promise<CrmFileLink>;
+  relinkAttachment: (params: {
+    attachmentId: string;
+    linkedEntityType: CrmFileLinkedEntityType;
+    linkedEntityId?: string;
+    linkedEntityName?: string;
+  }) => Promise<void>;
+  deleteAttachment: (link: CrmFileLink) => Promise<void>;
+  retryAttachmentRecovery: (record: AttachmentOrphanRecoveryRecord) => Promise<CrmFileLink>;
+  discardAttachmentRecovery: (record: AttachmentOrphanRecoveryRecord) => Promise<void>;
+  refreshAttachments: () => Promise<CrmFileLink[]>;
+  reconnectLocalFolder: () => Promise<boolean>;
+  fetchAttachmentBlob: (link: CrmFileLink, opts?: { skipCache?: boolean }) => Promise<Blob>;
 }
 
 const LOCAL_STORAGE_KEY = 'kestrel_crm_local_v1';
@@ -1547,6 +1598,18 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [storageQuotaWarning, setStorageQuotaWarning] = useState<StorageQuotaStatus>({
     exceeded: false,
   });
+  const [attachmentOrphans, setAttachmentOrphans] = useState<AttachmentOrphanRecoveryRecord[]>([]);
+  const [serverBrokerStatus, setServerBrokerStatus] = useState<{
+    connected: boolean | null;
+    provider: StorageProviderId | null;
+  }>({ connected: null, provider: null });
+  const [byosConnectionState, setByosConnectionState] = useState<ByosConnectionState>(() => ({
+    mode: isDemoMode ? 'demo' : 'disconnected',
+    provider: isDemoMode ? 'demo-vault' : initialLocal.workspace.storageProvider || 'none',
+    label: isDemoMode ? 'Sample Demo Vault (In-Memory)' : 'Checking BYOS status...',
+    isSingleDevice: isDemoMode,
+    canUpload: isDemoMode,
+  }));
   const [pageLimits, setPageLimits] = useState({
     companies: 200,
     contacts: 200,
@@ -1558,6 +1621,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   const [oauthRedirectCompleted, setOauthRedirectCompleted] = useState(false);
 
+  const workspaceRef = useRef<Workspace | null>(workspace);
+  workspaceRef.current = workspace;
   const pendingLocalStateRef = useRef<ReturnType<typeof createDefaultLocalState> | null>(null);
   const pendingLegacySnapshotRef = useRef<{
     snapshot: WorkspaceBackupSnapshot;
@@ -2805,7 +2870,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               onboardingSetupCompleted: effectiveOnboardingSetupCompleted,
             });
           }
-          setWorkspace({
+          setWorkspace((prev) => ({
             id: snap.id,
             ownerId: data.ownerId,
             ownerEmail: data.ownerEmail,
@@ -2823,7 +2888,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               : DEFAULT_CUSTOM_FIELDS,
             serviceCatalog: sanitizeServiceCatalog(data.serviceCatalog),
             savedViews: sanitizeSavedViews(data.savedViews),
-            fileLinks: sanitizeFileLinks(data.fileLinks),
+            fileLinks:
+              Array.isArray(data.fileLinks) && data.fileLinks.length > 0
+                ? sanitizeFileLinks(data.fileLinks)
+                : prev?.id === snap.id && Array.isArray(prev.fileLinks)
+                  ? prev.fileLinks
+                  : [],
             dashboardLayout: sanitizeDashboardLayout(data.dashboardLayout),
             seeded: Boolean(data.seeded),
             companyId:
@@ -2870,7 +2940,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               typeof data.activatedLicenseKey === 'string' ? data.activatedLicenseKey : undefined,
             createdAt: toDate(data.createdAt),
             updatedAt: toDate(data.updatedAt),
-          });
+          }));
           setActiveStorageProvider(resolvedStorageProvider);
         }
         setLoadingData(false);
@@ -3130,6 +3200,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         }
         if (Array.isArray(snap.teamActivity)) {
           setTeamActivity(snap.teamActivity);
+        }
+        if (Array.isArray(snap.workspace?.fileLinks)) {
+          const hydratedLinks = sanitizeFileLinks(snap.workspace.fileLinks);
+          setWorkspace((prev) =>
+            prev && prev.id === wsId ? { ...prev, fileLinks: hydratedLinks } : prev
+          );
         }
       })
       .catch(() => undefined);
@@ -3785,6 +3861,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     setSmtpRuntimeConfig(null);
     clearAllLocalFolderHandles();
     clearVaultMemoryCache();
+    void clearPreviewBlobCache();
+    setAttachmentOrphans([]);
+    setServerBrokerStatus({ connected: null, provider: null });
     clearByokApiKey();
     await fetch('/api/master/session', { method: 'DELETE' }).catch(() => undefined);
     const currentUid = isFirebaseConfigured && auth ? auth.currentUser?.uid : undefined;
@@ -7751,6 +7830,106 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     };
   }, [workspaceKey, activeStorageProvider, isDemoMode, makePartitionedProvider, workspace?.storageConnected]);
 
+  // Hydrate server Cloud BYOS status + attachments and durable IndexedDB orphan queue across refresh/login
+  useEffect(() => {
+    if (isDemoMode) {
+      setAttachmentOrphans([]);
+      setServerBrokerStatus({ connected: null, provider: null });
+      return;
+    }
+    let cancelled = false;
+    void listAttachmentOrphanRecoveries(workspaceKey)
+      .then((orphans) => {
+        if (!cancelled) setAttachmentOrphans(orphans);
+      })
+      .catch(() => undefined);
+
+    if (!authReady || !user || !activeWorkspaceId) {
+      setServerBrokerStatus({ connected: null, provider: null });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const wsId = activeWorkspaceId;
+    async function hydrateServerByosAndAttachments() {
+      const headers = await getAuthRequestHeaders();
+      if (!headers.Authorization || cancelled) return;
+      try {
+        const statusResp = await fetch(`/api/byos/${encodeURIComponent(wsId)}/status`, { headers });
+        if (statusResp.ok) {
+          const statusData = (await statusResp.json()) as {
+            connected?: boolean;
+            activeProvider?: StorageProviderId | null;
+          };
+          if (cancelled) return;
+          const brokerConnected = Boolean(statusData.connected);
+          const brokerProvider = statusData.activeProvider ?? null;
+          setServerBrokerStatus({ connected: brokerConnected, provider: brokerProvider });
+          if (brokerConnected) {
+            const filesResp = await fetch(
+              `/api/workspaces/${encodeURIComponent(wsId)}/byos/files`,
+              { headers }
+            );
+            if (filesResp.ok) {
+              const filesJson = (await filesResp.json()) as {
+                files?: CrmFileLink[];
+                manifestVersionToken?: string | null;
+              };
+              if (!cancelled && Array.isArray(filesJson.files)) {
+                const sanitized = sanitizeFileLinks(filesJson.files);
+                if (typeof filesJson.manifestVersionToken === 'string') {
+                  storageProviderRef.current?.setLastManifestVersionToken(
+                    filesJson.manifestVersionToken
+                  );
+                }
+                setWorkspace((prev) =>
+                  prev && prev.id === wsId ? { ...prev, fileLinks: sanitized } : prev
+                );
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal while offline
+      }
+    }
+
+    void hydrateServerByosAndAttachments();
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemoMode, authReady, user, activeWorkspaceId, workspaceKey, activeStorageProvider, workspace?.storageConnected]);
+
+  // Recompute BYOS connection status dynamically (including Local Folder permission checks and online/offline transitions)
+  useEffect(() => {
+    let cancelled = false;
+    const refreshConnection = () => {
+      void resolveByosConnectionState({
+        activeProviderId: activeStorageProvider,
+        workspaceId: workspaceKey,
+        isDemoMode,
+        serverBrokerConnected: serverBrokerStatus.connected,
+        serverBrokerProvider: serverBrokerStatus.provider,
+      }).then((nextState) => {
+        if (!cancelled) setByosConnectionState(nextState);
+      });
+    };
+    refreshConnection();
+    if (typeof window === 'undefined') {
+      return () => {
+        cancelled = true;
+      };
+    }
+    window.addEventListener('online', refreshConnection);
+    window.addEventListener('offline', refreshConnection);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('online', refreshConnection);
+      window.removeEventListener('offline', refreshConnection);
+    };
+  }, [activeStorageProvider, workspaceKey, isDemoMode, serverBrokerStatus, syncStatus]);
+
   // Queue local IndexedDB edits + debounced 5s BYOS/Firestore sync only after baseline load
   useEffect(() => {
     if (isDemoMode || !workspace || loadingData || seeding || hydrating) {
@@ -9606,6 +9785,356 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [accessContext, teamSettings.roundRobinEnabled, toggleTeamRoundRobin, recordTeamActivity]
   );
 
+  const commitAttachmentLinksLocally = useCallback(
+    (
+      nextLinks: CrmFileLink[],
+      opts?: { suppressAutoSync?: boolean; manifestVersionToken?: string | null }
+    ) => {
+      const sanitized = sanitizeFileLinks(nextLinks);
+      if (opts?.suppressAutoSync && opts.manifestVersionToken !== undefined) {
+        storageProviderRef.current?.setLastManifestVersionToken(opts.manifestVersionToken);
+      }
+      const currentWs = workspaceRef.current;
+      if (opts?.suppressAutoSync && currentWs) {
+        const currentSnapshot = buildSnapshotPure();
+        const nextSnapshot: WorkspaceBackupSnapshot = {
+          ...currentSnapshot,
+          workspace: {
+            ...currentSnapshot.workspace,
+            fileLinks: sanitized,
+          },
+        };
+        baselineSnapshotRef.current = {
+          workspaceKey,
+          fingerprint: getSnapshotFingerprint(nextSnapshot),
+        };
+      }
+      setWorkspace((prev) => (prev ? { ...prev, fileLinks: sanitized } : prev));
+    },
+    [buildSnapshotPure, workspaceKey]
+  );
+
+  const refreshOrphanQueue = useCallback(async () => {
+    if (isDemoMode) {
+      setAttachmentOrphans([]);
+      return;
+    }
+    const list = await listAttachmentOrphanRecoveries(workspaceKey).catch(() => []);
+    setAttachmentOrphans(list);
+  }, [isDemoMode, workspaceKey]);
+
+  const reconnectLocalFolder = useCallback<CrmActions['reconnectLocalFolder']>(async () => {
+    const granted = await requestLocalFolderPermission(workspaceKey);
+    const nextState = await resolveByosConnectionState({
+      activeProviderId: activeStorageProvider,
+      workspaceId: workspaceKey,
+      isDemoMode,
+      serverBrokerConnected: serverBrokerStatus.connected,
+      serverBrokerProvider: serverBrokerStatus.provider,
+    });
+    setByosConnectionState(nextState);
+    if (granted) {
+      setSyncStatus('saved');
+    }
+    return granted;
+  }, [workspaceKey, activeStorageProvider, isDemoMode, serverBrokerStatus]);
+
+  const uploadAttachment = useCallback<CrmActions['uploadAttachment']>(
+    async (params) => {
+      if (!isDemoMode) {
+        assertActivePaidPlan('upload attachments');
+      }
+      const effectiveProvider: StorageProviderId =
+        serverBrokerStatus.connected && serverBrokerStatus.provider
+          ? serverBrokerStatus.provider
+          : activeStorageProvider;
+
+      try {
+        const uploaded = await uploadCrmAttachment({
+          file: params.file,
+          activeProviderId: effectiveProvider,
+          workspaceId: workspaceKey,
+          linkedEntityType: params.linkedEntityType,
+          linkedEntityId: params.linkedEntityId,
+          linkedEntityName: params.linkedEntityName,
+          uploadedByUid: accessContext.uid || (isDemoMode ? 'demo' : 'local'),
+          uploadedByName: ownerName,
+          isDemoMode,
+          serverBrokerConnected: serverBrokerStatus.connected,
+          serverBrokerProvider: serverBrokerStatus.provider,
+          onProgress: params.onProgress,
+          commitMetadata: async (newLink) => {
+            const existing = workspaceRef.current?.fileLinks || [];
+            const nextLinks = mergeFileLinksConcurrent({
+              existingLinks: existing,
+              upsertLink: newLink,
+            });
+            if (!isDemoMode && effectiveProvider === 'local-folder') {
+              await hydrateLocalFolderHandleConnection(workspaceKey);
+              const provider =
+                storageProviderRef.current?.id === 'local-folder'
+                  ? storageProviderRef.current
+                  : makePartitionedProvider('local-folder');
+              const snap = buildSnapshotPure();
+              const nextSnap: WorkspaceBackupSnapshot = {
+                ...snap,
+                workspace: { ...snap.workspace, fileLinks: sanitizeFileLinks(nextLinks) },
+              };
+              await provider.saveWorkspace(nextSnap);
+              baselineSnapshotRef.current = {
+                workspaceKey,
+                fingerprint: getSnapshotFingerprint(nextSnap),
+              };
+              setWorkspace((prev) => (prev ? { ...prev, fileLinks: sanitizeFileLinks(nextLinks) } : prev));
+              return;
+            }
+            commitAttachmentLinksLocally(nextLinks);
+          },
+        });
+
+        const existing = workspaceRef.current?.fileLinks || [];
+        const merged = mergeFileLinksConcurrent({
+          existingLinks: existing,
+          upsertLink: uploaded.link,
+        });
+        if (!isDemoMode && effectiveProvider !== 'local-folder') {
+          commitAttachmentLinksLocally(merged, {
+            suppressAutoSync: true,
+            manifestVersionToken: uploaded.manifestVersionToken,
+          });
+        } else if (isDemoMode) {
+          commitAttachmentLinksLocally(merged);
+        }
+
+        void recordAuditLog({
+          action: 'FILE_ATTACHED',
+          entityType: 'file',
+          entityId: uploaded.link.id,
+          entityName: uploaded.link.name,
+          metadata: {
+            provider: uploaded.link.provider,
+            linkedEntityType: uploaded.link.linkedEntityType || 'workspace',
+            linkedEntityId: uploaded.link.linkedEntityId || '',
+          },
+        });
+
+        return uploaded.link;
+      } finally {
+        await refreshOrphanQueue();
+      }
+    },
+    [
+      isDemoMode,
+      assertActivePaidPlan,
+      serverBrokerStatus,
+      activeStorageProvider,
+      workspaceKey,
+      accessContext.uid,
+      ownerName,
+      makePartitionedProvider,
+      buildSnapshotPure,
+      commitAttachmentLinksLocally,
+      recordAuditLog,
+      refreshOrphanQueue,
+    ]
+  );
+
+  const relinkAttachment = useCallback<CrmActions['relinkAttachment']>(
+    async (params) => {
+      if (!isDemoMode) {
+        assertActivePaidPlan('update attachment links');
+      }
+      const existing = workspaceRef.current?.fileLinks || [];
+      const target = existing.find((item) => item.id === params.attachmentId);
+      if (!target) return;
+      const remoteRes = await relinkCrmAttachmentRemote({
+        attachmentId: params.attachmentId,
+        workspaceId: workspaceKey,
+        linkedEntityType: params.linkedEntityType,
+        linkedEntityId: params.linkedEntityId,
+        linkedEntityName: params.linkedEntityName,
+        isDemoMode,
+        provider: target.provider,
+      });
+      const updatedLink: CrmFileLink = remoteRes.fileLink || {
+        ...target,
+        linkedEntityType: params.linkedEntityType,
+        linkedEntityId: params.linkedEntityId,
+        linkedEntityName: params.linkedEntityName,
+      };
+      const nextLinks = mergeFileLinksConcurrent({
+        existingLinks: existing,
+        upsertLink: updatedLink,
+      });
+      if (!isDemoMode && target.provider !== 'local-folder' && target.provider !== 'demo-vault') {
+        commitAttachmentLinksLocally(nextLinks, {
+          suppressAutoSync: true,
+          manifestVersionToken: remoteRes.manifestVersionToken,
+        });
+      } else {
+        commitAttachmentLinksLocally(nextLinks);
+      }
+    },
+    [isDemoMode, assertActivePaidPlan, workspaceKey, commitAttachmentLinksLocally]
+  );
+
+  const deleteAttachment = useCallback<CrmActions['deleteAttachment']>(
+    async (link) => {
+      if (!isDemoMode) {
+        assertActivePaidPlan('delete attachments');
+        const snap = buildSnapshotPure();
+        const caller = {
+          uid: accessContext.uid || user?.uid || '',
+          role: accessContext.systemRole,
+          isMaster: accessContext.isMasterAdmin,
+        };
+        if (!canCallerDeleteAttachment(link, snap, caller)) {
+          throw new Error(
+            'Only workspace admins or the original uploader can delete this attachment.'
+          );
+        }
+      }
+      const remoteRes = await deleteCrmFileRemote(link, {
+        isDemoMode,
+        workspaceId: workspaceKey,
+      });
+      const existing = workspaceRef.current?.fileLinks || [];
+      const nextLinks = mergeFileLinksConcurrent({
+        existingLinks: existing,
+        removeAttachmentId: link.id,
+      });
+      if (!isDemoMode && link.provider !== 'local-folder' && link.provider !== 'demo-vault') {
+        commitAttachmentLinksLocally(nextLinks, {
+          suppressAutoSync: true,
+          manifestVersionToken: remoteRes.manifestVersionToken,
+        });
+      } else {
+        commitAttachmentLinksLocally(nextLinks);
+      }
+      void recordAuditLog({
+        action: 'FILE_DELETED',
+        entityType: 'file',
+        entityId: link.id,
+        entityName: link.name,
+        metadata: {
+          provider: link.provider,
+          linkedEntityType: link.linkedEntityType || 'workspace',
+          linkedEntityId: link.linkedEntityId || '',
+        },
+      });
+    },
+    [
+      isDemoMode,
+      assertActivePaidPlan,
+      buildSnapshotPure,
+      accessContext,
+      user?.uid,
+      workspaceKey,
+      commitAttachmentLinksLocally,
+      recordAuditLog,
+    ]
+  );
+
+  const retryAttachmentRecovery = useCallback<CrmActions['retryAttachmentRecovery']>(
+    async (record) => {
+      if (!isDemoMode) {
+        assertActivePaidPlan('recover pending attachments');
+      }
+      try {
+        const recovered = await retryOrphanAttachmentRecovery({
+          record,
+          workspaceId: workspaceKey,
+          commitLocalMetadata: async (link) => {
+            const existing = workspaceRef.current?.fileLinks || [];
+            const nextLinks = mergeFileLinksConcurrent({
+              existingLinks: existing,
+              upsertLink: link,
+            });
+            await hydrateLocalFolderHandleConnection(workspaceKey);
+            const provider =
+              storageProviderRef.current?.id === 'local-folder'
+                ? storageProviderRef.current
+                : makePartitionedProvider('local-folder');
+            const snap = buildSnapshotPure();
+            const nextSnap: WorkspaceBackupSnapshot = {
+              ...snap,
+              workspace: { ...snap.workspace, fileLinks: sanitizeFileLinks(nextLinks) },
+            };
+            await provider.saveWorkspace(nextSnap);
+            baselineSnapshotRef.current = {
+              workspaceKey,
+              fingerprint: getSnapshotFingerprint(nextSnap),
+            };
+            setWorkspace((prev) => (prev ? { ...prev, fileLinks: sanitizeFileLinks(nextLinks) } : prev));
+          },
+        });
+        if (record.provider !== 'local-folder') {
+          const existing = workspaceRef.current?.fileLinks || [];
+          const nextLinks = mergeFileLinksConcurrent({
+            existingLinks: existing,
+            upsertLink: recovered.link,
+          });
+          commitAttachmentLinksLocally(nextLinks, {
+            suppressAutoSync: true,
+            manifestVersionToken: recovered.manifestVersionToken,
+          });
+        }
+        return recovered.link;
+      } finally {
+        await refreshOrphanQueue();
+      }
+    },
+    [
+      isDemoMode,
+      assertActivePaidPlan,
+      workspaceKey,
+      makePartitionedProvider,
+      buildSnapshotPure,
+      commitAttachmentLinksLocally,
+      refreshOrphanQueue,
+    ]
+  );
+
+  const discardAttachmentRecovery = useCallback<CrmActions['discardAttachmentRecovery']>(
+    async (record) => {
+      await discardOrphanAttachmentRecovery({ record, workspaceId: workspaceKey });
+      await refreshOrphanQueue();
+    },
+    [workspaceKey, refreshOrphanQueue]
+  );
+
+  const refreshAttachments = useCallback<CrmActions['refreshAttachments']>(async () => {
+    const existing = workspaceRef.current?.fileLinks || [];
+    const effectiveProvider: StorageProviderId =
+      serverBrokerStatus.connected && serverBrokerStatus.provider
+        ? serverBrokerStatus.provider
+        : activeStorageProvider;
+    const synced = await syncRemoteByosFiles({
+      activeProviderId: effectiveProvider,
+      workspaceId: workspaceKey,
+      existingLinks: existing,
+      isDemoMode,
+    });
+    const sanitized = sanitizeFileLinks(synced);
+    commitAttachmentLinksLocally(sanitized, { suppressAutoSync: true });
+    return sanitized;
+  }, [
+    serverBrokerStatus,
+    activeStorageProvider,
+    workspaceKey,
+    isDemoMode,
+    commitAttachmentLinksLocally,
+  ]);
+
+  const fetchAttachmentBlob = useCallback<CrmActions['fetchAttachmentBlob']>(
+    async (link, opts) =>
+      fetchCrmFileBlob(link, {
+        workspaceId: workspaceKey,
+        skipCache: opts?.skipCache,
+      }),
+    [workspaceKey]
+  );
+
   const actions: CrmActions = useMemo(
     () => ({
       signInWithGoogle,
@@ -9711,6 +10240,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       updateTeamSettings,
       markTeamNotificationsRead,
       recordTeamActivity,
+      uploadAttachment,
+      relinkAttachment,
+      deleteAttachment,
+      retryAttachmentRecovery,
+      discardAttachmentRecovery,
+      refreshAttachments,
+      reconnectLocalFolder,
+      fetchAttachmentBlob,
     }),
     [
       signInWithGoogle,
@@ -9816,6 +10353,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       updateTeamSettings,
       markTeamNotificationsRead,
       recordTeamActivity,
+      uploadAttachment,
+      relinkAttachment,
+      deleteAttachment,
+      retryAttachmentRecovery,
+      discardAttachmentRecovery,
+      refreshAttachments,
+      reconnectLocalFolder,
+      fetchAttachmentBlob,
     ]
   );
 
@@ -9928,6 +10473,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     ownershipTransfers,
     teamPerformanceAttestations,
     pendingLegacyMigration,
+    attachmentOrphans,
+    byosConnectionState,
     actions,
   };
 }
