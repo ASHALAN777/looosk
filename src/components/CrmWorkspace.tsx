@@ -156,7 +156,6 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'team-roles',
   'team-collaboration',
   'team-performance',
-  'team-settings',
   'billing',
   'feedback',
   'settings',
@@ -179,7 +178,6 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'team-roles',
   'team-collaboration',
   'team-performance',
-  'team-settings',
   'billing',
   'feedback',
   'settings',
@@ -200,9 +198,13 @@ function parseSectionFromLocation(): NavSection | null {
   if (typeof window === 'undefined') return null;
   if (isLegacyAutomationsLocation()) return 'dashboard';
   const params = new URLSearchParams(window.location.search);
-  const querySec = params.get('section') as NavSection | null;
+  const queryRaw = params.get('section');
+  if (queryRaw === 'team-settings') return 'team-overview';
+  const querySec = queryRaw as NavSection | null;
   if (querySec && VALID_NAV_SECTIONS.has(querySec)) return querySec;
-  const hashClean = window.location.hash.replace(/^#\/?/, '') as NavSection;
+  const hashRaw = window.location.hash.replace(/^#\/?/, '');
+  if (hashRaw === 'team-settings') return 'team-overview';
+  const hashClean = hashRaw as NavSection;
   if (hashClean && VALID_NAV_SECTIONS.has(hashClean)) return hashClean;
   return null;
 }
@@ -885,17 +887,17 @@ export function CrmWorkspace() {
 
   if (!demoEntryActive && user && workspace?.suspended === true) {
     return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
+      <div className="min-h-screen bg-[#F8FAFC] dark:bg-slate-950 flex items-center justify-center p-4">
         <div
           data-testid="workspace-suspended-screen"
           className="studio-card max-w-md w-full p-6 space-y-4"
         >
           <div className="space-y-1">
-            <h1 className="text-lg font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+            <h1 className="text-lg font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
               Workspace Suspended
             </h1>
-            <p className="text-xs text-[#64748B] leading-relaxed">
-              Access to <strong>{workspace.name}</strong> has been temporarily suspended by the
+            <p className="text-xs text-[#64748B] dark:text-slate-400 leading-relaxed">
+              Access to <strong className="text-[#0F172A] dark:text-slate-100">{workspace.name}</strong> has been temporarily suspended by the
               platform administrator. Your BYOS files remain in your own storage; contact platform
               support to restore workspace access.
             </p>
@@ -904,7 +906,7 @@ export function CrmWorkspace() {
             <button
               type="button"
               onClick={() => void actions.signOut()}
-              className="studio-press px-4 py-2 text-xs font-semibold text-white bg-[#0B1120] hover:bg-[#1E293B] rounded-lg cursor-pointer"
+              className="studio-press px-4 py-2 text-xs font-semibold text-white bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 rounded-lg cursor-pointer"
             >
               Sign Out
             </button>
@@ -970,7 +972,7 @@ export function CrmWorkspace() {
         unreadTeamNotifications={teamNotifications.filter((n) => !n.read).length}
       />
 
-      <div className="flex-1 min-w-0 w-full flex flex-col">
+      <div className="flex-1 min-w-0 w-full flex flex-col overflow-x-clip">
         {demoEntryActive && (
           <div
             data-testid="live-demo-banner"
@@ -996,7 +998,7 @@ export function CrmWorkspace() {
           activeSection={effectiveSection}
           interfaceMode={interfaceMode}
           onChangeInterfaceMode={handleChangeInterfaceMode}
-          workspaceName={workspace?.name || 'Veylo CRM'}
+          workspaceName={workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')}
           currency={currency}
           contacts={contacts}
           companies={companies}
@@ -1050,7 +1052,7 @@ export function CrmWorkspace() {
         {billingSuccessBanner && (
           <div
             data-testid="billing-success-banner"
-            className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-900 flex items-center justify-between gap-3"
+            className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-3"
           >
             <span>
               {billingSummary.isPlanActive
@@ -1074,11 +1076,11 @@ export function CrmWorkspace() {
           effectiveSection !== 'billing' && (
             <div
               data-testid="readonly-upgrade-banner"
-              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
             >
               <div className="min-w-0">
                 <span className="font-semibold">Read-Only Mode</span>
-                <span className="text-amber-900">
+                <span className="text-amber-900 dark:text-amber-200">
                   {' '}
                   — You can inspect all workspace records. Activate a pass to create, edit, export, or sync BYOS files.
                 </span>
@@ -1087,7 +1089,7 @@ export function CrmWorkspace() {
                 <button
                   type="button"
                   onClick={() => setUpgradeModalOpen(true)}
-                  className="studio-press h-8 px-3 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                  className="studio-press h-8 px-3 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-slate-700 text-amber-950 dark:text-amber-200 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
                 >
                   Compare Passes
                 </button>
@@ -1095,7 +1097,7 @@ export function CrmWorkspace() {
                   type="button"
                   data-testid="readonly-activate-pass-btn"
                   onClick={() => setActiveSection('billing')}
-                  className="studio-press h-8 px-3.5 bg-[#0B1120] hover:bg-[#1E293B] text-white font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                  className="studio-press h-8 px-3.5 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 text-white font-semibold rounded-lg whitespace-nowrap cursor-pointer"
                 >
                   Activate Pass
                 </button>
@@ -1104,7 +1106,7 @@ export function CrmWorkspace() {
           )}
 
         {needsEmailVerification && (
-          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex flex-wrap items-center justify-between gap-3">
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
             <span>
               Email verification required for cloud sync. We sent a link to{' '}
               <strong>{user?.email}</strong> — changes currently save locally until verified.
@@ -1120,7 +1122,7 @@ export function CrmWorkspace() {
         )}
 
         {authError && (
-          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
             {authError}
           </div>
         )}
@@ -1131,19 +1133,19 @@ export function CrmWorkspace() {
             <div
               role="alert"
               data-testid="byos-storage-alert-banner"
-              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 rounded-xl text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
             >
               <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
                 <div className="min-w-0">
-                  <p className="font-semibold text-amber-950">
+                  <p className="font-semibold text-amber-950 dark:text-amber-100">
                     {syncStatus === 'conflict'
                       ? 'BYOS Sync Conflict Detected'
                       : syncStatus === 'read-only'
                         ? 'BYOS Storage Folder Is Read-Only'
                         : 'BYOS or Browser Storage Quota Exceeded'}
                   </p>
-                  <p className="text-amber-900 mt-0.5 leading-relaxed">
+                  <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
                     {syncStatus === 'conflict'
                       ? 'Remote storage changed concurrently. Local changes remain safely queued; inspect conflict copies or retry sync.'
                       : syncStatus === 'read-only'
@@ -1157,7 +1159,7 @@ export function CrmWorkspace() {
                 <button
                   type="button"
                   onClick={() => handleOpenSettingsTab('byos')}
-                  className="studio-press h-8 px-3 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                  className="studio-press h-8 px-3 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-slate-700 text-amber-950 dark:text-amber-200 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
                 >
                   Open Storage Settings
                 </button>
@@ -1177,17 +1179,17 @@ export function CrmWorkspace() {
           <div
             role="status"
             data-testid="byos-sync-paused-banner"
-            className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+            className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
           >
             <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+              <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
               <div className="min-w-0">
-                <p className="font-semibold text-amber-950">
+                <p className="font-semibold text-amber-950 dark:text-amber-100">
                   Cloud sync paused — click Retry Sync to load your existing{' '}
                   <span className="font-mono">{DRIVE_FOLDER_NAME}</span>
                 </p>
                 {byosSyncPausedReason && (
-                  <p className="text-amber-900 mt-0.5 leading-relaxed">
+                  <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
                     {byosSyncPausedReason} · Local edits remain cached in this browser until cloud data is verified.
                   </p>
                 )}
@@ -1207,7 +1209,7 @@ export function CrmWorkspace() {
         )}
 
         {inviteError && (
-          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex items-center justify-between gap-2">
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
             <span>{inviteError}</span>
             <button
               type="button"
@@ -1220,7 +1222,7 @@ export function CrmWorkspace() {
         )}
 
         {inviteNotice && (
-          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800 flex items-center justify-between gap-2">
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
             <span>{inviteNotice}</span>
             <div className="flex items-center gap-3 shrink-0">
               <button
@@ -1243,7 +1245,7 @@ export function CrmWorkspace() {
               data-testid={`system-announcement-${ann.id}`}
               className={`mx-4 lg:mx-6 mt-4 px-4 py-3 border rounded-xl text-xs flex items-center justify-between gap-3 ${
                 isWarning
-                  ? 'bg-amber-50 border-amber-300 text-amber-950'
+                  ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-100'
                   : 'bg-[#0B1120] border-white/10 text-white'
               }`}
             >
@@ -1251,7 +1253,7 @@ export function CrmWorkspace() {
                 <span
                   className={`w-7 h-7 rounded-lg inline-flex items-center justify-center shrink-0 ${
                     isWarning
-                      ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                      ? 'bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-700'
                       : 'bg-sky-500/20 text-sky-300 border border-sky-400/30'
                   }`}
                 >
@@ -1265,7 +1267,7 @@ export function CrmWorkspace() {
                   <p className="font-semibold text-xs leading-snug">{ann.title}</p>
                   <p
                     className={`text-xs mt-0.5 leading-relaxed ${
-                      isWarning ? 'text-amber-900' : 'text-slate-300'
+                      isWarning ? 'text-amber-900 dark:text-amber-200' : 'text-slate-300'
                     }`}
                   >
                     {ann.message}
@@ -1278,7 +1280,7 @@ export function CrmWorkspace() {
                 onClick={() => handleDismissAnnouncement(ann.id, ann.updatedAt)}
                 className={`studio-press px-2.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer ${
                   isWarning
-                    ? 'bg-amber-100 hover:bg-amber-200 text-amber-950'
+                    ? 'bg-amber-100 dark:bg-amber-900/60 hover:bg-amber-200 dark:hover:bg-amber-900 text-amber-950 dark:text-amber-100'
                     : 'bg-white/10 hover:bg-white/15 text-slate-100 border border-white/10'
                 }`}
               >
@@ -1290,12 +1292,12 @@ export function CrmWorkspace() {
         })}
 
         {backupToast && (
-          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800 flex items-center justify-between gap-2">
+          <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
             <span>{backupToast}</span>
             <button
               type="button"
               onClick={() => setBackupToast(null)}
-              className="text-emerald-700 hover:text-emerald-950 font-semibold cursor-pointer"
+              className="text-emerald-700 dark:text-emerald-300 hover:text-emerald-950 dark:hover:text-emerald-100 font-semibold cursor-pointer"
             >
               Dismiss
             </button>
@@ -1319,6 +1321,7 @@ export function CrmWorkspace() {
                   isCompanyAdmin={isCompanyAdmin}
                   onOpenAuth={(mode) => openAuthPortal(mode)}
                   onOpenSettingsTab={handleOpenSettingsTab}
+                  onOpenTeamHubMembers={() => handleSelectSection('team-members')}
                   onStartCheckout={actions.startDodoCheckout}
                   onRequestRefund={actions.requestSelfServeRefund}
                   onOverridePass={actions.overrideScheduledPass}
@@ -1528,7 +1531,7 @@ export function CrmWorkspace() {
                         companies={companies}
                         serviceCatalog={workspace?.serviceCatalog}
                         currency={currency}
-                        workspaceName={workspace?.name || 'Veylo CRM'}
+                        workspaceName={workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')}
                         actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
                         defaultDealIdToCreate={quoteDealIdToCreate}
@@ -1637,13 +1640,18 @@ export function CrmWorkspace() {
                     {effectiveSection.startsWith('team-') && (
                       <TeamHubView
                         activeSection={
-                          effectiveSection as
+                          (effectiveSection === 'team-overview' ||
+                          effectiveSection === 'team-members' ||
+                          effectiveSection === 'team-roles' ||
+                          effectiveSection === 'team-collaboration' ||
+                          effectiveSection === 'team-performance'
+                            ? effectiveSection
+                            : 'team-overview') as
                             | 'team-overview'
                             | 'team-members'
                             | 'team-roles'
                             | 'team-collaboration'
                             | 'team-performance'
-                            | 'team-settings'
                         }
                         interfaceMode={interfaceMode}
                         onSelectSection={handleSelectSection}
@@ -1768,6 +1776,11 @@ export function CrmWorkspace() {
             onOpenAiSettings={() => handleOpenSettingsTab('byok')}
             isDemoMode={demoEntryActive}
             onRequireAuth={requireAuthForDemo}
+            teamDirectoryMembers={teamDirectoryMembers}
+            teamShares={teamShares}
+            ownershipTransfers={ownershipTransfers}
+            currentUid={accessContext.uid || (demoEntryActive ? 'local' : workspace?.ownerId || 'local')}
+            isCompanyAdmin={demoEntryActive || isCompanyAdmin}
           />
         )}
 
@@ -1776,7 +1789,7 @@ export function CrmWorkspace() {
             pipelines={pipelines}
             companies={companies}
             actions={actions}
-            crmContextSummary={`Workspace: ${workspace?.name || 'Veylo CRM'} (${currency}). Contacts: ${contacts.length}, Companies: ${companies.length}, Open Deals: ${deals.filter((d) => d.status === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => d.status === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => a.status === 'Open').length}.`}
+            crmContextSummary={`Workspace: ${workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')} (${currency}). Contacts: ${contacts.length}, Companies: ${companies.length}, Open Deals: ${deals.filter((d) => d.status === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => d.status === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => a.status === 'Open').length}.`}
             aiLocked={effectiveWorkspaceAiLocked}
             aiEnabled={workspaceAiEnabled}
             onOpenAiSettings={() => handleOpenSettingsTab('byok')}
@@ -1833,13 +1846,13 @@ export function CrmWorkspace() {
             open={upgradeModalOpen}
             onClose={() => setUpgradeModalOpen(false)}
             billingSummary={billingSummary}
-            workspaceName={workspace?.name || 'Veylo CRM'}
+            workspaceName={workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')}
             isAuthenticated={Boolean(user)}
             isDemoMode={demoEntryActive}
             isCompanyAdmin={isCompanyAdmin}
             activeStaffCount={activeStaffCount}
             pendingInvitesCount={pendingInvitesCount}
-            onOpenSettingsTab={(tab) => handleOpenSettingsTab(tab)}
+            onOpenTeamHubMembers={() => handleSelectSection('team-members')}
             onOpenAuth={(mode) => openAuthPortal(mode)}
             onStartCheckout={actions.startDodoCheckout}
           />
@@ -1931,7 +1944,7 @@ export function CrmWorkspace() {
       {driveConfirmOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-[#0B1120]/45"
+            className="fixed inset-0 bg-black/65"
             onClick={() => resolveDriveSetupConfirmation(false)}
             aria-hidden="true"
           />
@@ -1939,26 +1952,26 @@ export function CrmWorkspace() {
             role="dialog"
             aria-modal="true"
             aria-label="Confirm Google Drive Workspace Setup"
-            className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh]"
+            className="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
           >
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white">
-              <h3 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
                 Create Dedicated Google Drive Folder?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6">
-              <p className="text-xs text-[#64748B] leading-relaxed">
-                Veylo CRM requests strictly the <span className="font-mono">drive.file</span> scope
-                and will create folder <strong className="text-[#0F172A]">{DRIVE_FOLDER_NAME}</strong>{' '}
-                containing <strong className="text-[#0F172A]">{DRIVE_WORKSPACE_FILE_NAME}</strong> in
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 bg-white dark:bg-slate-900">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                This workspace requests strictly the <span className="font-mono">drive.file</span> scope
+                and will create folder <strong className="text-slate-900 dark:text-white">{DRIVE_FOLDER_NAME}</strong>{' '}
+                containing <strong className="text-slate-900 dark:text-white">{DRIVE_WORKSPACE_FILE_NAME}</strong> in
                 your Google Drive, then auto-sync edits every 5 seconds.
               </p>
             </div>
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex justify-end gap-2.5">
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex justify-end gap-2.5">
               <button
                 type="button"
                 onClick={() => resolveDriveSetupConfirmation(false)}
-                className="studio-press h-9 px-3.5 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg cursor-pointer"
+                className="studio-press h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
               >
                 Cancel
               </button>
@@ -1976,7 +1989,7 @@ export function CrmWorkspace() {
       {demoLockFeature && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-[#0B1120]/45"
+            className="fixed inset-0 bg-black/65"
             onClick={() => setDemoLockFeature(null)}
             aria-hidden="true"
           />
@@ -1985,29 +1998,29 @@ export function CrmWorkspace() {
             aria-modal="true"
             aria-label="Sign up to unlock"
             data-testid="demo-lock-modal"
-            className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh]"
+            className="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
           >
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center gap-2.5">
-              <span className="w-8 h-8 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center shrink-0">
-                <Lock className="w-4 h-4 text-[#2563EB]" />
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-2.5">
+              <span className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
+                <Lock className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
               </span>
               <div>
-                <h3 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
                   Sign up to unlock
                 </h3>
-                <p className="text-[11px] text-[#64748B]">{demoLockFeature}</p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">{demoLockFeature}</p>
               </div>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-2.5">
-              <p className="text-xs text-[#64748B] leading-relaxed">
-                <strong className="text-[#0F172A]">{demoLockFeature}</strong> is disabled inside the ephemeral Interactive Live Demo. Create a free cloud account to connect your own OAuth storage, SMTP/email providers, BYOK AI keys, billing, and team invites.
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-2.5 bg-white dark:bg-slate-900">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                <strong className="text-slate-900 dark:text-white">{demoLockFeature}</strong> is disabled inside the ephemeral Interactive Live Demo. Create a free cloud account to connect your own OAuth storage, SMTP/email providers, BYOK AI keys, billing, and team invites.
               </p>
             </div>
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex flex-wrap items-center justify-end gap-2">
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setDemoLockFeature(null)}
-                className="studio-press h-9 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg cursor-pointer"
+                className="studio-press h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
               >
                 Keep Exploring Demo
               </button>
@@ -2017,7 +2030,7 @@ export function CrmWorkspace() {
                   setDemoLockFeature(null);
                   openAuthPortal('login');
                 }}
-                className="studio-press h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[rgba(15,23,42,0.14)] hover:bg-[#F1F5F9] rounded-lg cursor-pointer"
+                className="studio-press h-9 px-3 text-xs font-medium text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
               >
                 Sign In
               </button>
@@ -2028,7 +2041,7 @@ export function CrmWorkspace() {
                   setDemoLockFeature(null);
                   openAuthPortal('signup');
                 }}
-                className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#0B1120] hover:bg-[#1E293B] rounded-lg cursor-pointer"
+                className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
               >
                 Create Free Account
               </button>
@@ -2041,7 +2054,7 @@ export function CrmWorkspace() {
           pendingLegacyMigration.status === 'migrating') && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
             <div
-              className="fixed inset-0 bg-[#0B1120]/45"
+              className="fixed inset-0 bg-black/65"
               onClick={() => {
                 if (pendingLegacyMigration.status !== 'migrating') {
                   actions.dismissLegacyMigration();
@@ -2054,25 +2067,25 @@ export function CrmWorkspace() {
               aria-modal="true"
               aria-label="Migrate Legacy BYOS File"
               data-testid="legacy-migration-modal"
-              className="studio-modal studio-animate-in relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh]"
+              className="studio-modal studio-animate-in relative z-10 w-full max-w-lg mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
             >
-              <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-2">
-                <h3 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+              <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
                   Legacy <span className="font-mono">{pendingLegacyMigration.legacyFileName}</span> Detected
                 </h3>
               </div>
-              <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-3 text-xs text-[#475569]">
+              <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-3 text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900">
                 <p className="leading-relaxed">
                   We found an existing monolithic backup at{' '}
-                  <code className="font-mono text-[#0F172A]">{pendingLegacyMigration.sourcePath}</code>.
-                  Migrate non-destructively to Veylo&apos;s partitioned JSON layout (500 records / 512 KB per partition, rebuildable indexes, and journaled recovery). Your legacy file will remain untouched for safety.
+                  <code className="font-mono text-slate-900 dark:text-white">{pendingLegacyMigration.sourcePath}</code>.
+                  Migrate non-destructively to the partitioned JSON layout (500 records / 512 KB per partition, rebuildable indexes, and journaled recovery). Your legacy file will remain untouched for safety.
                 </p>
                 {!pendingLegacyMigration.workspaceIdMatch && (
-                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-amber-900">
+                  <div className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-amber-900 dark:text-amber-200">
                     Note: The legacy file&apos;s workspace ID differs from your active workspace. Review counts before migrating.
                   </div>
                 )}
-                <div className="grid grid-cols-3 gap-2 p-3 bg-[#F8FAFC] border border-slate-200 rounded-lg font-mono text-[11px] text-[#0F172A]">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 p-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg font-mono text-[11px] text-slate-900 dark:text-slate-100">
                   <span>Contacts: {pendingLegacyMigration.recordCounts.contacts}</span>
                   <span>Companies: {pendingLegacyMigration.recordCounts.companies}</span>
                   <span>Deals: {pendingLegacyMigration.recordCounts.deals}</span>
@@ -2081,15 +2094,15 @@ export function CrmWorkspace() {
                   <span>Campaigns: {pendingLegacyMigration.recordCounts.campaigns}</span>
                 </div>
                 {pendingLegacyMigration.error && (
-                  <p className="text-red-600 font-medium">{pendingLegacyMigration.error}</p>
+                  <p className="text-red-600 dark:text-red-400 font-medium">{pendingLegacyMigration.error}</p>
                 )}
               </div>
-              <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex justify-end gap-2.5">
+              <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex justify-end gap-2.5">
                 <button
                   type="button"
                   disabled={pendingLegacyMigration.status === 'migrating'}
                   onClick={() => actions.dismissLegacyMigration()}
-                  className="studio-press h-9 px-3.5 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg cursor-pointer disabled:opacity-50"
+                  className="studio-press h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
                 >
                   Remind Me Later
                 </button>

@@ -307,10 +307,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     <div
       data-testid="auth-standalone-page"
       data-auth-mode={mode}
-      className="min-h-screen w-full overflow-x-hidden bg-[#F8FAFC] flex flex-col lg:flex-row"
+      className="min-h-screen w-full overflow-x-hidden bg-[#F8FAFC] dark:bg-[#090D16] flex flex-col lg:flex-row"
     >
       {/* Left Brand / Security Panel */}
-      <div className="hidden lg:flex lg:w-[44%] xl:w-[42%] bg-[#0B1120] text-white relative overflow-hidden flex-col justify-between p-8 xl:p-10 shrink-0">
+      <div className="hidden lg:flex lg:w-[44%] xl:w-[42%] bg-[#0B1120] dark:bg-[#090D16] border-r border-transparent dark:border-[#1E293B] text-white relative overflow-hidden flex-col justify-between p-8 xl:p-10 shrink-0">
         <img
           src={heroImg}
           alt="Veylo CRM workspace"
@@ -334,7 +334,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         </div>
 
         <div className="relative z-10 space-y-6 max-w-md">
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-[#0B1120]/80 border border-[rgba(255,255,255,0.1)] rounded-lg text-xs font-medium text-emerald-400">
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-[#0B1120]/80 dark:bg-[#161F30] border border-[rgba(255,255,255,0.1)] dark:border-[#1E293B] rounded-lg text-xs font-medium text-emerald-400">
             <ShieldCheck className="w-4 h-4" />
             <span>
               {mode === 'signup'
@@ -373,7 +373,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       </div>
 
       {/* Right Auth Form Column */}
-      <div className="flex-1 min-w-0 flex flex-col justify-center px-5 py-5 sm:px-8 lg:px-12 lg:py-6 bg-[#F8FAFC]">
+      <div className="flex-1 min-w-0 flex flex-col justify-center px-5 py-5 sm:px-8 lg:px-12 lg:py-6 bg-[#F8FAFC] dark:bg-[#090D16]">
         <div className="w-full max-w-md mx-auto">
           <div className="flex items-center justify-between gap-3 mb-4 lg:hidden">
             <BrandLogo theme="light" size="md" wordmarkText="Veylo" />
@@ -388,28 +388,28 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           </div>
 
           {needsEmailVerification ? (
-            <div className="studio-card p-6 sm:p-8 space-y-5 rounded-2xl">
-              <div className="w-10 h-10 rounded-lg bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-700">
+            <div className="studio-card p-6 sm:p-8 space-y-5 rounded-2xl bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B]">
+              <div className="w-10 h-10 rounded-lg bg-amber-500/10 dark:bg-[#451A03] border border-amber-500/20 dark:border-[#451A03] flex items-center justify-center text-amber-700 dark:text-[#FCD34D]">
                 <Mail className="w-5 h-5" />
               </div>
               <div>
-                <h2 className="text-xl font-bold text-[#0F172A] font-display">
+                <h2 className="text-xl font-bold text-[#0F172A] dark:text-[#F8FAFC] font-display">
                   Verify your email address
                 </h2>
-                <p className="text-sm text-[#64748B] mt-1.5">
+                <p className="text-sm text-[#64748B] dark:text-[#94A3B8] mt-1.5">
                   You&apos;re signed in as{' '}
-                  <span className="font-semibold text-[#0F172A]">{pendingEmail || email}</span>. For
+                  <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">{pendingEmail || email}</span>. For
                   security, cloud Firestore sync requires a verified email address.
                 </p>
               </div>
 
               {(error || inviteError) && (
-                <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-xs text-[#DC2626]">
+                <div className="p-3 bg-red-500/10 dark:bg-[#4C0519] border border-red-500/20 dark:border-[#4C0519] rounded-lg text-xs text-[#DC2626] dark:text-[#FDA4AF]">
                   {error || inviteError}
                 </div>
               )}
               {(notice || inviteNotice) && (
-                <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 rounded-lg text-xs font-medium text-[#059669]">
+                <div className="p-3 bg-emerald-500/10 dark:bg-[#064E3B] border border-emerald-500/20 dark:border-[#064E3B] rounded-lg text-xs font-medium text-[#059669] dark:text-[#6EE7B7]">
                   {notice || inviteNotice}
                 </div>
               )}
@@ -433,17 +433,17 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   type="button"
                   disabled={submitting}
                   onClick={handleResendVerification}
-                  className="w-full h-10 px-4 bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] disabled:opacity-50 text-[#0F172A] text-sm font-medium rounded-lg cursor-pointer studio-press"
+                  className="w-full h-10 px-4 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-50 text-[#0F172A] dark:text-[#F8FAFC] text-sm font-medium rounded-lg cursor-pointer studio-press"
                 >
                   Resend Verification Email
                 </button>
               </div>
 
-              <div className="pt-4 border-t border-[rgba(15,23,42,0.06)] flex items-center justify-between text-xs">
+              <div className="pt-4 border-t border-[rgba(15,23,42,0.06)] dark:border-[#1E293B] flex items-center justify-between text-xs">
                 <button
                   type="button"
                   onClick={() => actions.signOut()}
-                  className="text-[#64748B] hover:text-[#0F172A] font-medium cursor-pointer"
+                  className="text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] font-medium cursor-pointer"
                 >
                   Sign out &amp; switch account
                 </button>
@@ -457,11 +457,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               </div>
             </div>
           ) : (
-            <div className="studio-card p-5 sm:p-6 space-y-3.5 border border-[rgba(15,23,42,0.08)] rounded-2xl">
+            <div className="studio-card p-5 sm:p-6 space-y-3.5 border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-[#0F172A] dark:text-[#F8FAFC] rounded-2xl">
               {!isFirebaseConfigured && (
                 <div
                   data-testid="firebase-env-missing-banner"
-                  className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg text-xs text-amber-900 space-y-1"
+                  className="p-3 bg-amber-500/10 dark:bg-[#451A03] border border-amber-500/20 dark:border-[#451A03] rounded-lg text-xs text-amber-900 dark:text-[#FCD34D] space-y-1"
                 >
                   <p className="font-semibold">Firebase Environment Configuration Needed</p>
                   <p className="text-[11px] leading-relaxed">
@@ -477,7 +477,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               <div
                 role="tablist"
                 aria-label="Authentication mode"
-                className="studio-segmented grid grid-cols-3 p-1"
+                className="studio-segmented grid grid-cols-3 p-1 bg-[#F1F5F9] dark:bg-[#161F30] border border-[#E2E8F0] dark:border-[#1E293B]"
               >
                 <button
                   type="button"
@@ -486,8 +486,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   onClick={() => switchMode('login')}
                   className={`py-1.5 text-xs font-semibold rounded-[6px] transition-colors cursor-pointer ${
                     mode === 'login'
-                      ? 'bg-white text-[#0B1120] shadow-sm'
-                      : 'text-[#64748B] hover:text-[#0F172A]'
+                      ? 'bg-white dark:bg-[#1E293B] text-[#0B1120] dark:text-[#F8FAFC] shadow-sm'
+                      : 'text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
                   }`}
                 >
                   Sign In
@@ -499,8 +499,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   onClick={() => switchMode('signup')}
                   className={`py-1.5 text-xs font-semibold rounded-[6px] transition-colors cursor-pointer ${
                     mode === 'signup'
-                      ? 'bg-white text-[#0B1120] shadow-sm'
-                      : 'text-[#64748B] hover:text-[#0F172A]'
+                      ? 'bg-white dark:bg-[#1E293B] text-[#0B1120] dark:text-[#F8FAFC] shadow-sm'
+                      : 'text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
                   }`}
                 >
                   Sign Up
@@ -512,8 +512,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   onClick={() => switchMode('reset')}
                   className={`py-1.5 text-xs font-semibold rounded-[6px] transition-colors cursor-pointer ${
                     mode === 'reset'
-                      ? 'bg-white text-[#0B1120] shadow-sm'
-                      : 'text-[#64748B] hover:text-[#0F172A]'
+                      ? 'bg-white dark:bg-[#1E293B] text-[#0B1120] dark:text-[#F8FAFC] shadow-sm'
+                      : 'text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
                   }`}
                 >
                   Reset
@@ -521,14 +521,14 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               </div>
 
               <div>
-                <h2 className="text-lg font-bold text-[#0F172A] font-display leading-snug">
+                <h2 className="text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC] font-display leading-snug">
                   {mode === 'login'
                     ? 'Welcome back'
                     : mode === 'signup'
                       ? 'Create your Veylo account'
                       : 'Reset your password'}
                 </h2>
-                <p className="text-xs text-[#64748B] mt-0.5">
+                <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-0.5">
                   {mode === 'login'
                     ? 'Sign in with Google or your workspace email and password.'
                     : mode === 'signup'
@@ -544,7 +544,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       type="button"
                       disabled={googleLoading || microsoftLoading || submitting}
                       onClick={handleGoogleSignIn}
-                      className="studio-press w-full h-9 px-4 bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] disabled:opacity-60 text-[#0F172A] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                      className="studio-press w-full h-9 px-4 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-60 text-[#0F172A] dark:text-[#F8FAFC] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
                       {googleLoading ? (
                         <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[#2563EB]" />
@@ -576,7 +576,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       data-testid="microsoft-signin-btn"
                       disabled={microsoftLoading || googleLoading || submitting}
                       onClick={handleMicrosoftSignIn}
-                      className="studio-press w-full h-9 px-4 bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F4F7FA] disabled:opacity-60 text-[#0F172A] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                      className="studio-press w-full h-9 px-4 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-60 text-[#0F172A] dark:text-[#F8FAFC] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
                       {microsoftLoading ? (
                         <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[#2563EB]" />
@@ -595,9 +595,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   </div>
 
                   <div className="relative flex items-center">
-                    <div className="flex-1 border-t border-[rgba(15,23,42,0.08)]" />
-                    <span className="px-3 text-[11px] text-[#94A3B8] bg-white">or with email</span>
-                    <div className="flex-1 border-t border-[rgba(15,23,42,0.08)]" />
+                    <div className="flex-1 border-t border-[rgba(15,23,42,0.08)] dark:border-[#1E293B]" />
+                    <span className="px-3 text-[11px] text-[#94A3B8] bg-white dark:bg-[#0F1623]">or with email</span>
+                    <div className="flex-1 border-t border-[rgba(15,23,42,0.08)] dark:border-[#1E293B]" />
                   </div>
                 </>
               )}
@@ -645,7 +645,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <label
                         htmlFor="auth-fullname"
-                        className="block text-xs font-medium text-[#0F172A]"
+                        className="block text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]"
                       >
                         Full Name
                       </label>
@@ -668,7 +668,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="Alex Rivera"
-                      className="studio-input w-full h-9 px-3 text-sm text-[#0F172A]"
+                      className="studio-input w-full h-9 px-3 text-sm text-[#0F172A] dark:text-[#F8FAFC]"
                     />
                   </div>
                 )}
@@ -678,7 +678,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     <div className="flex items-center justify-between gap-2 mb-1">
                       <label
                         htmlFor="auth-invite-code"
-                        className="block text-xs font-medium text-[#0F172A]"
+                        className="block text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]"
                       >
                         Team Invite Code (Optional)
                       </label>
@@ -686,7 +686,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         <button
                           type="button"
                           onClick={() => setShowInviteInput(false)}
-                          className="text-[11px] text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                          className="text-[11px] text-[#64748B] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] cursor-pointer"
                         >
                           Hide
                         </button>
@@ -703,7 +703,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         applyInviteCodeChange(next);
                       }}
                       placeholder="KST-XXXXXXXX"
-                      className="studio-input w-full h-9 px-3 text-sm font-mono text-[#0F172A]"
+                      className="studio-input w-full h-9 px-3 text-sm font-mono text-[#0F172A] dark:text-[#F8FAFC]"
                     />
                   </div>
                 )}
@@ -711,7 +711,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 <div>
                   <label
                     htmlFor="auth-email"
-                    className="block text-xs font-medium text-[#0F172A] mb-1"
+                    className="block text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC] mb-1"
                   >
                     Work Email
                   </label>
@@ -724,7 +724,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="you@company.com"
-                    className="studio-input w-full h-9 px-3 text-sm text-[#0F172A]"
+                    className="studio-input w-full h-9 px-3 text-sm text-[#0F172A] dark:text-[#F8FAFC]"
                   />
                 </div>
 
@@ -733,7 +733,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     <div className="flex items-center justify-between mb-1">
                       <label
                         htmlFor="auth-password"
-                        className="block text-xs font-medium text-[#0F172A]"
+                        className="block text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC]"
                       >
                         Password
                       </label>
@@ -756,13 +756,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="studio-input w-full h-9 pl-3 pr-10 text-sm text-[#0F172A]"
+                        className="studio-input w-full h-9 pl-3 pr-10 text-sm text-[#0F172A] dark:text-[#F8FAFC]"
                       />
                       <button
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#94A3B8] hover:text-[#0F172A] cursor-pointer"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] cursor-pointer"
                       >
                         {showPassword ? (
                           <EyeOff className="w-4 h-4" />
@@ -779,7 +779,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     <div>
                       <label
                         htmlFor="auth-confirm-password"
-                        className="block text-xs font-medium text-[#0F172A] mb-1"
+                        className="block text-xs font-medium text-[#0F172A] dark:text-[#F8FAFC] mb-1"
                       >
                         Confirm Password
                       </label>
@@ -791,7 +791,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="Repeat password"
-                        className="studio-input w-full h-9 px-3 text-sm text-[#0F172A]"
+                        className="studio-input w-full h-9 px-3 text-sm text-[#0F172A] dark:text-[#F8FAFC]"
                       />
                     </div>
 

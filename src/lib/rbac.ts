@@ -102,22 +102,30 @@ export function canAccessMasterAdmin(ctx: UserAccessContext): boolean {
 export function canAccessAssignedRecord(
   ctx: UserAccessContext,
   recordOwnerId: string | undefined | null,
-  staffVisibilityMode: 'all' | 'assigned' | undefined
+  staffVisibilityMode: 'all' | 'assigned' | undefined,
+  sharedWithUids?: string[] | null
 ): boolean {
   if (!ctx.isCompanyStaff) return true;
   if (staffVisibilityMode !== 'assigned') return true;
   if (!ctx.uid) return false;
-  return recordOwnerId === ctx.uid;
+  if (recordOwnerId === ctx.uid) return true;
+  return Array.isArray(sharedWithUids) && sharedWithUids.includes(ctx.uid);
 }
 
-export function filterRecordsForStaffVisibility<T extends { ownerId: string }>(
+export function filterRecordsForStaffVisibility<
+  T extends { ownerId: string; sharedWithUids?: string[] | null }
+>(
   records: T[],
   ctx: UserAccessContext,
   staffVisibilityMode: 'all' | 'assigned' | undefined
 ): T[] {
   if (!ctx.isCompanyStaff || staffVisibilityMode !== 'assigned') return records;
   if (!ctx.uid) return [];
-  return records.filter((item) => item.ownerId === ctx.uid);
+  return records.filter(
+    (item) =>
+      item.ownerId === ctx.uid ||
+      (Array.isArray(item.sharedWithUids) && item.sharedWithUids.includes(ctx.uid!))
+  );
 }
 
 export function canInviteOrDeleteAdminStaff(

@@ -456,7 +456,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 }
                 aria-label="Lead form status"
                 data-testid="lead-form-status-select"
-                className="h-9 px-3 text-xs font-medium text-[#0F172A] border border-[rgba(15,23,42,0.12)] rounded-lg bg-white focus:outline-none focus:border-[#2563EB] cursor-pointer"
+                className="h-9 px-3 text-xs font-medium text-[#0F172A] dark:text-slate-100 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 focus:outline-none focus:border-[#2563EB] cursor-pointer"
               >
                 <option value="Active">Active</option>
                 <option value="Paused">Paused</option>
@@ -468,7 +468,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 onClick={() => actions.deleteCampaign(activeForm.id)}
                 aria-label="Delete lead form"
                 title="Delete this form"
-                className="studio-press h-9 w-9 inline-flex items-center justify-center text-[#94A3B8] hover:text-[#DC2626] border border-[rgba(15,23,42,0.12)] rounded-lg hover:bg-[#F4F7FA] cursor-pointer"
+                className="studio-press h-9 w-9 inline-flex items-center justify-center text-[#94A3B8] dark:text-slate-400 hover:text-[#DC2626] dark:hover:text-red-400 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 rounded-lg hover:bg-[#F4F7FA] dark:hover:bg-slate-800 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -517,7 +517,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Form Title *
                 </label>
                 <input
@@ -527,11 +527,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder="e.g. Website Request-a-Quote Form"
-                  className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg focus:outline-none focus:border-blue-600"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Visitor Headline
                 </label>
                 <input
@@ -540,13 +540,13 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   value={newHeadline}
                   onChange={(e) => setNewHeadline(e.target.value)}
                   placeholder="Request a Tailored Proposal"
-                  className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg focus:outline-none focus:border-blue-600"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Form Subtitle / Description
               </label>
               <textarea
@@ -555,20 +555,20 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 value={newSubtitle}
                 onChange={(e) => setNewSubtitle(e.target.value)}
                 placeholder="Tell us about your team and goals—we reply within one business day."
-                className="w-full p-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                className="w-full p-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg focus:outline-none focus:border-blue-600"
               />
             </div>
 
             {contactCustomFields.length > 0 && (
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                <span className="text-xs font-semibold text-slate-700 block">
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg space-y-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
                   Map Custom Contact Fields onto Walk-In Intake
                 </span>
                 <div className="flex flex-wrap gap-3">
                   {contactCustomFields.map((cf) => (
                     <label
                       key={cf.id}
-                      className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
                     >
                       <input
                         type="checkbox"
@@ -590,7 +590,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setCreating(false)}
-                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
               >
                 Cancel
               </button>
@@ -651,10 +651,10 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       setCopiedLink(true);
                       setTimeout(() => setCopiedLink(false), 2000);
                     }}
-                    className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F1F5F9] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#334155] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F1F5F9] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {copiedLink ? (
-                      <Check className="w-3.5 h-3.5 text-[#059669]" />
+                      <Check className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400" />
                     ) : (
                       <Copy className="w-3.5 h-3.5" />
                     )}
@@ -665,7 +665,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       href={localPreviewUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#2563EB] bg-[#EFF6FF] border border-[#BFDBFE] hover:bg-blue-100 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#2563EB] dark:text-blue-400 bg-[#EFF6FF] dark:bg-blue-950/50 border border-[#BFDBFE] dark:border-blue-900 hover:bg-blue-100 dark:hover:bg-blue-900/50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                     >
                       <span>Open Form</span>
                       <ExternalLink className="w-3 h-3" />
@@ -674,20 +674,20 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 </div>
               </div>
 
-              <div className="px-3 py-2 bg-white border border-[rgba(15,23,42,0.08)] rounded-lg text-xs font-mono text-[#334155] truncate">
+              <div className="px-3 py-2 bg-white dark:bg-slate-900 border border-[rgba(15,23,42,0.08)] dark:border-slate-800 rounded-lg text-xs font-mono text-[#334155] dark:text-slate-300 truncate">
                 {publicShareUrl}
               </div>
 
               {isDemoMode && (
-                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 rounded-lg px-3 py-2">
                   Public form URLs publish to Firestore when signed in to a live workspace. Use the Split-Screen Preview or Walk-In Intake Form below to test locally.
                 </p>
               )}
 
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[#334155] inline-flex items-center gap-1">
-                    <Code2 className="w-3.5 h-3.5 text-[#64748B]" />
+                  <span className="text-[11px] font-semibold text-[#334155] dark:text-slate-300 inline-flex items-center gap-1">
+                    <Code2 className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
                     <span>Auto-Resize &lt;iframe&gt; Website Embed</span>
                   </span>
                   <button
@@ -698,7 +698,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       setCopiedEmbed(true);
                       setTimeout(() => setCopiedEmbed(false), 2000);
                     }}
-                    className="studio-press px-2.5 py-1 text-[11px] font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.12)] hover:bg-[#F1F5F9] rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="studio-press px-2.5 py-1 text-[11px] font-medium text-[#334155] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F1F5F9] dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {copiedEmbed ? (
                       <Check className="w-3 h-3 text-[#059669]" />
@@ -1203,23 +1203,23 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
             {/* Quick Walk-In / Phone Lead Intake Form (Synced to Contacts & Open Inbound Deals) */}
             <form
               onSubmit={handleLeadFormSubmit}
-              className="bg-slate-50 border border-slate-200 rounded-xl p-5 space-y-3.5"
+              className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3.5"
             >
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
-                  <h4 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-                    <PhoneCall className="w-4 h-4 text-blue-600 shrink-0" />
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                    <PhoneCall className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                     <span>Quick Walk-In / Phone Lead Intake Form</span>
                   </h4>
-                  <p className="text-xs text-slate-500 mt-0.5">
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     Log an inquiry right from a phone call or front desk — creates Contact, Open Inbound Deal, and High-Priority Follow-Up Task.
                   </p>
                 </div>
               </div>
 
               {contactCustomFields.length > 0 && (
-                <div className="p-3 bg-white border border-slate-200 rounded-lg flex flex-wrap items-center gap-3">
-                  <span className="text-[11px] font-semibold text-slate-600">
+                <div className="p-3 bg-white dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-lg flex flex-wrap items-center gap-3">
+                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                     Mapped Custom Fields:
                   </span>
                   {contactCustomFields.map((cf) => {
@@ -1227,7 +1227,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     return (
                       <label
                         key={cf.id}
-                        className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer"
                       >
                         <input
                           type="checkbox"
@@ -1248,7 +1248,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   placeholder="First Name *"
                   value={formFirst}
                   onChange={(e) => setFormFirst(e.target.value)}
-                  className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg min-w-0"
+                  className="h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg min-w-0"
                 />
                 <input
                   type="text"
@@ -1256,7 +1256,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   placeholder="Last Name *"
                   value={formLast}
                   onChange={(e) => setFormLast(e.target.value)}
-                  className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg min-w-0"
+                  className="h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg min-w-0"
                 />
                 <input
                   type="email"
@@ -1264,7 +1264,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   placeholder="Work Email *"
                   value={formEmail}
                   onChange={(e) => setFormEmail(e.target.value)}
-                  className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg min-w-0"
+                  className="h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg min-w-0"
                 />
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1273,20 +1273,20 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   placeholder="Company Name"
                   value={formCompany}
                   onChange={(e) => setFormCompany(e.target.value)}
-                  className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg min-w-0"
+                  className="h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg min-w-0"
                 />
                 <input
                   type="text"
                   placeholder="Phone"
                   value={formPhone}
                   onChange={(e) => setFormPhone(e.target.value)}
-                  className="h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg min-w-0"
+                  className="h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg min-w-0"
                 />
               </div>
 
               {mappedFormFields.map((cf) => (
                 <div key={cf.id}>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
                     {cf.label}
                   </label>
                   {cf.type === 'select' ? (
@@ -1295,7 +1295,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       onChange={(e) =>
                         setFormCustomValues((prev) => ({ ...prev, [cf.id]: e.target.value }))
                       }
-                      className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg"
+                      className="w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg"
                     >
                       <option value="">Select {cf.label}...</option>
                       {cf.options.map((opt) => (
@@ -1311,7 +1311,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       onChange={(e) =>
                         setFormCustomValues((prev) => ({ ...prev, [cf.id]: e.target.value }))
                       }
-                      className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg"
+                      className="w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-lg"
                     />
                   )}
                 </div>
@@ -1322,7 +1322,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 placeholder="Call summary or project inquiry notes..."
                 value={formNotes}
                 onChange={(e) => setFormNotes(e.target.value)}
-                className="w-full p-3 text-sm bg-white border border-slate-200 rounded-lg"
+                className="w-full p-3 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-3">

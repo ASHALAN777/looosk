@@ -462,10 +462,10 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       </div>
 
       {duplicateGroups.length > 0 && (
-        <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="bg-amber-50/70 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start sm:items-center gap-2.5">
-            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
-            <div className="text-xs text-amber-900">
+            <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+            <div className="text-xs text-amber-900 dark:text-amber-200">
               <span className="font-semibold">
                 Duplicate Radar found {duplicateGroups.length}{' '}
                 {duplicateGroups.length === 1 ? 'duplicate cluster' : 'duplicate clusters'}
@@ -476,7 +476,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           <button
             type="button"
             onClick={() => setDedupeOpen(true)}
-            className="px-3 py-1.5 text-xs font-medium text-amber-900 bg-white border border-amber-300 hover:bg-amber-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
+            className="px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-200 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700/70 hover:bg-amber-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-auto cursor-pointer"
           >
             <GitMerge className="w-3.5 h-3.5" />
             <span>Review &amp; Merge ({duplicateGroups.length})</span>
@@ -497,14 +497,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       />
 
       {tagFilter.trim() && (
-        <div className="flex items-center gap-2 text-xs text-slate-600 px-1">
+        <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 px-1">
           <span>
-            Tag filter: <strong className="text-slate-900">#{tagFilter}</strong>
+            Tag filter: <strong className="text-slate-900 dark:text-slate-100">#{tagFilter}</strong>
           </span>
           <button
             type="button"
             onClick={() => setTagFilter('')}
-            className="text-blue-600 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+            className="text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
           >
             <X className="w-3 h-3" />
             Clear
@@ -515,16 +515,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       {selectedIds.size > 0 && (
         <div
           data-testid="contacts-bulk-action-bar"
-          className="bg-blue-50/90 border border-blue-200 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
+          className="bg-blue-50/90 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex items-center gap-3">
-            <span className="text-xs font-semibold text-blue-900 font-mono tabular-nums">
+            <span className="text-xs font-semibold text-blue-900 dark:text-blue-200 font-mono tabular-nums">
               {selectedIds.size} selected
             </span>
             <button
               type="button"
               onClick={() => setSelectedIds(new Set())}
-              className="text-xs text-blue-700 hover:underline cursor-pointer"
+              className="text-xs text-blue-700 dark:text-blue-300 hover:underline cursor-pointer"
             >
               Clear
             </button>
@@ -536,7 +536,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 value={bulkStageDraft}
                 onChange={(e) => setBulkStageDraft(e.target.value as LifecycleStage)}
                 aria-label="Bulk lifecycle stage"
-                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md"
+                className="h-8 px-2 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-blue-200 dark:border-slate-700 rounded-md"
               >
                 {LIFECYCLE_STAGES.map((st) => (
                   <option key={st} value={st}>
@@ -558,7 +558,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-blue-200 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md cursor-pointer disabled:opacity-50"
               >
                 Apply Stage
               </button>
@@ -572,7 +572,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 onChange={(e) => setBulkOwnerDraft(e.target.value)}
                 placeholder="Assign owner..."
                 aria-label="Bulk assign owner"
-                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md w-32"
+                className="h-8 px-2 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-blue-200 dark:border-slate-700 rounded-md w-32"
               />
               <datalist id="contacts-bulk-owners">
                 {ownerSuggestions.map((owner) => (
@@ -594,7 +594,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-blue-200 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md cursor-pointer disabled:opacity-50"
               >
                 Assign
               </button>
@@ -608,7 +608,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 placeholder="Add tag..."
                 aria-label="Bulk add tag"
                 maxLength={40}
-                className="h-8 px-2 text-xs bg-white border border-blue-200 rounded-md w-28"
+                className="h-8 px-2 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-blue-200 dark:border-slate-700 rounded-md w-28"
               />
               <button
                 type="button"
@@ -625,7 +625,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     setBulkBusy(false);
                   }
                 }}
-                className="h-8 px-2.5 text-xs font-medium text-slate-800 bg-white border border-blue-200 hover:bg-slate-50 rounded-md cursor-pointer disabled:opacity-50"
+                className="h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-blue-200 dark:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md cursor-pointer disabled:opacity-50"
               >
                 Add Tag
               </button>
@@ -644,16 +644,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         </div>
       )}
 
-      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md overflow-hidden">
+      <div className="bg-light-surface-container-lowest dark:bg-[#0F1623] border border-light-outline-variant dark:border-[#1E293B] rounded-lg overflow-hidden">
         <VirtualizedTable
           items={filtered}
           getRowKey={(c) => c.id}
-          estimateSize={60}
+          estimateSize={44}
           colSpan={interfaceMode === 'simple' ? 6 : 8}
           resetScrollKey={`${segment}:${debouncedQuery}:${tagFilter}:${interfaceMode}`}
           dataTestId="contacts-virtualized-table"
           header={
-            <tr className="bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant text-xs font-label text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            <tr className="bg-light-surface-container-low dark:bg-[#0F1623] border-b border-light-outline-variant dark:border-[#1E293B] text-xs font-label text-light-on-surface-variant dark:text-[#94A3B8]">
               <th className="py-2.5 px-3 w-10">
                 <input
                   type="checkbox"
@@ -684,14 +684,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           }
           emptyState={
             <>
-              <p className="text-sm font-medium text-slate-900">No contacts found</p>
-              <p className="text-xs text-slate-500 mt-1">
+              <p className="text-sm font-medium text-slate-900 dark:text-[#F8FAFC]">No contacts found</p>
+              <p className="text-xs text-slate-500 dark:text-[#94A3B8] mt-1">
                 Add your first lead or import an existing CSV list.
               </p>
               <button
                 type="button"
                 onClick={onNewContact}
-                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer studio-press"
               >
                 Add Contact
               </button>
@@ -700,8 +700,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           renderRow={(c) => (
             <tr
               onClick={() => onSelectRecord({ kind: 'contact', id: c.id })}
-              className={`h-[60px] hover:bg-slate-50 cursor-pointer ${
-                selectedIds.has(c.id) ? 'bg-blue-50/40' : ''
+              className={`h-11 hover:bg-slate-50/80 dark:hover:bg-[#161F30]/70 cursor-pointer transition-colors ${
+                selectedIds.has(c.id) ? 'bg-blue-50/40 dark:bg-blue-950/30' : ''
               }`}
             >
               <td className="py-2.5 px-3 w-10" onClick={(e) => e.stopPropagation()}>
@@ -710,16 +710,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   checked={selectedIds.has(c.id)}
                   onChange={() => toggleSelectRow(c.id)}
                   aria-label={`Select ${c.firstName} ${c.lastName}`}
-                  className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                  className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 dark:bg-slate-800 text-blue-600 focus:ring-blue-500 cursor-pointer"
                 />
               </td>
               <td className="py-2.5 px-4">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-md bg-slate-100 border border-slate-200 flex items-center justify-center text-xs font-semibold text-slate-700 shrink-0">
+                  <div className="w-7 h-7 rounded-md bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-xs font-semibold text-slate-700 dark:text-slate-200 shrink-0">
                     {getInitials(`${c.firstName} ${c.lastName}`)}
                   </div>
                   <div className="min-w-0">
-                    <p className="font-medium text-slate-900 truncate">
+                    <p className="font-medium text-slate-900 dark:text-[#F8FAFC] truncate">
                       {c.firstName} {c.lastName}
                     </p>
                     {editingCell?.id === c.id && editingCell.field === 'email' ? (
@@ -734,14 +734,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                           if (e.key === 'Enter') void commitInlineEdit(c);
                           if (e.key === 'Escape') setEditingCell(null);
                         }}
-                        className="mt-0.5 h-6 px-1.5 text-xs bg-white border border-blue-500 rounded w-48 focus:outline-none"
+                        className="mt-0.5 h-6 px-1.5 text-xs bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-blue-500 rounded w-48 focus:outline-none"
                       />
                     ) : (
                       <button
                         type="button"
                         onClick={(e) => startInlineEdit(e, c.id, 'email', c.email)}
                         title="Click to edit email inline"
-                        className="text-xs text-slate-500 hover:text-blue-700 hover:underline truncate block text-left cursor-text"
+                        className="text-xs text-slate-500 dark:text-[#94A3B8] hover:text-blue-700 dark:hover:text-[#3B82F6] hover:underline truncate block text-left cursor-text"
                       >
                         {c.email}
                       </button>
@@ -750,7 +750,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 </div>
               </td>
               <td className="py-2.5 px-4">
-                <p className="text-slate-900 truncate max-w-[200px]">
+                <p className="text-slate-900 dark:text-[#F8FAFC] truncate max-w-[200px]">
                   {c.companyName || '—'}
                 </p>
                 {editingCell?.id === c.id && editingCell.field === 'jobTitle' ? (
@@ -765,14 +765,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                       if (e.key === 'Enter') void commitInlineEdit(c);
                       if (e.key === 'Escape') setEditingCell(null);
                     }}
-                    className="mt-0.5 h-6 px-1.5 text-xs bg-white border border-blue-500 rounded w-40 focus:outline-none"
+                    className="mt-0.5 h-6 px-1.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-blue-500 rounded w-40 focus:outline-none"
                   />
                 ) : (
                   <button
                     type="button"
                     onClick={(e) => startInlineEdit(e, c.id, 'jobTitle', c.jobTitle)}
                     title="Click to edit title inline"
-                    className="text-xs text-slate-500 hover:text-blue-700 hover:underline truncate max-w-[200px] block text-left cursor-text"
+                    className="text-xs text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:underline truncate max-w-[200px] block text-left cursor-text"
                   >
                     {c.jobTitle || 'Add title...'}
                   </button>
@@ -780,7 +780,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </td>
               {interfaceMode === 'simple' ? (
                 <>
-                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-700">
+                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
                     {editingCell?.id === c.id && editingCell.field === 'phone' ? (
                       <input
                         type="text"
@@ -793,14 +793,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                           if (e.key === 'Enter') void commitInlineEdit(c);
                           if (e.key === 'Escape') setEditingCell(null);
                         }}
-                        className="h-7 px-2 text-xs font-mono bg-white border border-blue-500 rounded w-36 focus:outline-none"
+                        className="h-7 px-2 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-blue-500 rounded w-36 focus:outline-none"
                       />
                     ) : (
                       <button
                         type="button"
                         onClick={(e) => startInlineEdit(e, c.id, 'phone', c.phone)}
                         title="Click to edit phone inline"
-                        className="hover:text-blue-700 hover:underline cursor-text"
+                        className="hover:text-blue-700 dark:hover:text-blue-400 hover:underline cursor-text"
                       >
                         {c.phone || 'Add phone...'}
                       </button>
@@ -815,7 +815,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                         })
                       }
                       aria-label={`Stage for ${c.firstName}`}
-                      className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
                     >
                       {LIFECYCLE_STAGES.map((s) => (
                         <option key={s} value={s}>
@@ -824,7 +824,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                       ))}
                     </select>
                   </td>
-                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                     {formatShortDate(c.lastContactedAt)}
                   </td>
                 </>
@@ -839,7 +839,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                         })
                       }
                       aria-label={`Lifecycle stage for ${c.firstName}`}
-                      className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-800 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
                     >
                       {LIFECYCLE_STAGES.map((s) => (
                         <option key={s} value={s}>
@@ -857,7 +857,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                         })
                       }
                       aria-label={`Lead status for ${c.firstName}`}
-                      className="h-7 px-2 text-xs border border-slate-200 rounded-md bg-white text-slate-700 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
                     >
                       {LEAD_STATUSES.map((s) => (
                         <option key={s} value={s}>
@@ -870,17 +870,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     <span
                       className={
                         c.leadScore >= 75
-                          ? 'font-semibold text-emerald-700'
+                          ? 'font-semibold text-emerald-700 dark:text-emerald-400'
                           : c.leadScore >= 45
-                            ? 'text-slate-900'
-                            : 'text-slate-500'
+                            ? 'text-slate-900 dark:text-slate-100'
+                            : 'text-slate-500 dark:text-slate-400'
                       }
                     >
                       {c.leadScore}
                     </span>
                   </td>
-                  <td className="py-2.5 px-4 text-xs text-slate-600">{c.source}</td>
-                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500">
+                  <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-300">{c.source}</td>
+                  <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                     {formatShortDate(c.lastContactedAt)}
                   </td>
                 </>
@@ -890,7 +890,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         />
 
         {(filtered.length > 0 || contacts.length >= pageLimit) && (
-          <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <div className="px-4 py-2.5 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
             <span className="font-mono tabular-nums">
               {filtered.length} {filtered.length === 1 ? 'contact' : 'contacts'} (virtualized viewport)
             </span>
@@ -898,7 +898,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               <button
                 type="button"
                 onClick={() => actions.loadMoreCollection('contacts')}
-                className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium text-blue-700 cursor-pointer"
+                className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md font-medium text-blue-700 dark:text-blue-300 cursor-pointer"
               >
                 Load next 200 from cloud
               </button>
@@ -931,27 +931,27 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       {confirmBulkTrashOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setConfirmBulkTrashOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-red-600 dark:text-rose-400 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Move <span className="font-mono tabular-nums">{selectedIds.size}</span>{' '}
                 {selectedIds.size === 1 ? 'Contact' : 'Contacts'} to Trash?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300">
               Selected contacts will be moved to the 30-day Recycle Bin in Settings, where they can
               be restored at any time before auto-purge.
             </div>
-            <div className="shrink-0 px-5 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+            <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmBulkTrashOpen(false)}
-                className="h-8 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg bg-white cursor-pointer"
+                className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-200 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
               >
                 Cancel
               </button>

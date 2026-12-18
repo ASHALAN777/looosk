@@ -138,14 +138,14 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
       className="grid grid-cols-1 xl:grid-cols-12 gap-4"
     >
       {/* Left Column: Featured Interactive Vertical Bar Chart */}
-      <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
+      <div className="xl:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <div
                 role="tablist"
                 aria-label="Hero chart metric"
-                className="inline-flex items-center p-0.5 bg-slate-100 border border-slate-200/80 rounded-lg"
+                className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 rounded-lg"
               >
                 <button
                   type="button"
@@ -157,8 +157,8 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
                   }}
                   className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     metricMode === 'revenue'
-                      ? 'bg-white text-blue-600 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
                   Net Revenue
@@ -173,15 +173,15 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
                   }}
                   className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     metricMode === 'signups'
-                      ? 'bg-white text-blue-600 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
                   Workspace Signups
                 </button>
               </div>
             </div>
-            <p className="text-xs text-slate-500 mt-2">
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
               {metricMode === 'revenue'
                 ? 'Settled Dodo checkouts minus refunds in USD (excludes $0 giveaway grants).'
                 : 'New verified customer workspaces provisioned across the selected window.'}
@@ -191,7 +191,7 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
           <div
             role="tablist"
             aria-label="Chart timeframe"
-            className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 border border-slate-200/80 rounded-lg self-start shrink-0"
+            className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 rounded-lg self-start shrink-0"
           >
             {(
               [
@@ -212,7 +212,7 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
                 className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   timeframe === opt.id
                     ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 {opt.label}
@@ -224,14 +224,14 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
         {/* Highlighted Headline Summary */}
         <div className="flex flex-wrap items-baseline justify-between gap-3">
           <div className="flex items-baseline gap-3">
-            <span className="text-2xl font-bold text-slate-900 font-mono tabular-nums tracking-tight">
+            <span className="text-2xl font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums tracking-tight">
               {loading && !revenue
                 ? '—'
                 : metricMode === 'revenue'
                   ? formatUsdFromCents(windowTotals.netCents)
                   : `${windowTotals.signups} workspaces`}
             </span>
-            <span className="text-xs text-slate-500 font-mono tabular-nums">
+            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
               {metricMode === 'revenue'
                 ? `${windowTotals.paidCount} paid orders`
                 : `${windowTotals.paidCount} paid checkouts`}
@@ -241,11 +241,11 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
           {activePoint && (
             <div
               data-testid="hero-chart-active-summary"
-              className="text-xs font-mono tabular-nums text-slate-700"
+              className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300"
             >
-              <span className="font-semibold text-slate-900">{activePoint.label}</span>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">{activePoint.label}</span>
               {' · '}
-              <span className="font-semibold text-blue-600">
+              <span className="font-semibold text-blue-600 dark:text-blue-400">
                 {metricMode === 'revenue'
                   ? formatUsdFromCents(activePoint.netCents)
                   : `${activePoint.signups} signups`}
@@ -362,52 +362,53 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
       </div>
 
       {/* Right Column: 2x2 KPI Grid */}
+      {/* Right Column: 2x2 KPI Grid */}
       <div className="xl:col-span-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
         {/* KPI 1: Total Net Revenue (USD) */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-3">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-slate-600">Total Net Revenue (USD)</p>
-            <span className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">Total Net Revenue (USD)</p>
+            <span className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
               <DollarSign className="w-4 h-4" />
             </span>
           </div>
           <div>
             <p
               data-testid="revenue-net-all"
-              className="text-2xl font-bold text-slate-900 font-mono tabular-nums tracking-tight"
+              className="text-2xl font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums tracking-tight"
             >
               {loading && !revenue ? '—' : formatUsdFromCents(revenue?.allTime.netCents ?? 0)}
             </p>
             <div className="mt-1.5 flex items-center gap-1.5 text-xs font-mono tabular-nums">
               {growth30d.tone === 'positive' && (
-                <TrendingUp className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <TrendingUp className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
               )}
               {growth30d.tone === 'negative' && (
-                <TrendingDown className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                <TrendingDown className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
               )}
               <span
                 className={
                   growth30d.tone === 'positive'
-                    ? 'text-emerald-700 font-semibold'
+                    ? 'text-emerald-700 dark:text-emerald-300 font-semibold'
                     : growth30d.tone === 'negative'
-                      ? 'text-rose-700 font-semibold'
-                      : 'text-slate-500'
+                      ? 'text-rose-700 dark:text-rose-300 font-semibold'
+                      : 'text-slate-500 dark:text-slate-400'
                 }
               >
                 {growth30d.text}
               </span>
             </div>
           </div>
-          <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500">
+          <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             <span>
               7d:{' '}
-              <strong data-testid="revenue-net-7d" className="text-slate-800">
+              <strong data-testid="revenue-net-7d" className="text-slate-800 dark:text-slate-200">
                 {loading && !revenue ? '—' : formatUsdFromCents(revenue?.last7d.netCents ?? 0)}
               </strong>
             </span>
             <span>
               30d:{' '}
-              <strong data-testid="revenue-net-30d" className="text-slate-800">
+              <strong data-testid="revenue-net-30d" className="text-slate-800 dark:text-slate-200">
                 {loading && !revenue ? '—' : formatUsdFromCents(revenue?.last30d.netCents ?? 0)}
               </strong>
             </span>
@@ -415,25 +416,25 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
         </div>
 
         {/* KPI 2: Active Paid Passes */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-3">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-slate-600">Active Paid Passes</p>
-            <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">Active Paid Passes</p>
+            <span className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
               <CreditCard className="w-4 h-4" />
             </span>
           </div>
           <div>
             <p
               data-testid="kpi-active-paid-passes"
-              className="text-2xl font-bold text-slate-900 font-mono tabular-nums tracking-tight"
+              className="text-2xl font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums tracking-tight"
             >
               {loading && !revenue && activePaidWorkspaces === 0 ? '—' : activePaidWorkspaces}
             </p>
-            <p className="mt-1.5 text-xs font-mono tabular-nums text-emerald-700 font-semibold">
+            <p className="mt-1.5 text-xs font-mono tabular-nums text-emerald-700 dark:text-emerald-300 font-semibold">
               {totalSeatsAllocated} active seats allocated
             </p>
           </div>
-          <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500">
+          <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             <span>{revenue?.allTime.paidCount ?? 0} settled checkouts</span>
             <span>{totalUsers} users</span>
           </div>
@@ -442,28 +443,28 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
         {/* KPI 3: Refunded Passes */}
         <div
           data-testid="revenue-refunded-card"
-          className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-3"
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3"
         >
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-slate-600">Refunded Passes</p>
-            <span className="w-8 h-8 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">Refunded Passes</p>
+            <span className="w-8 h-8 rounded-lg bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
               <RotateCcw className="w-4 h-4" />
             </span>
           </div>
           <div>
             <p
               data-testid="revenue-refunded-passes"
-              className="text-2xl font-bold text-rose-700 font-mono tabular-nums tracking-tight"
+              className="text-2xl font-bold text-rose-700 dark:text-rose-400 font-mono tabular-nums tracking-tight"
             >
               {loading && !revenue ? '—' : revenue?.allTime.refundCount ?? 0}
             </p>
-            <p className="mt-1.5 text-xs font-mono tabular-nums text-rose-700 font-semibold">
+            <p className="mt-1.5 text-xs font-mono tabular-nums text-rose-700 dark:text-rose-300 font-semibold">
               {loading && !revenue
                 ? '—'
                 : `${formatUsdFromCents(revenue?.allTime.refundedCents ?? 0)} refunded total`}
             </p>
           </div>
-          <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500">
+          <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             <span>
               7d: {revenue?.last7d.refundCount ?? 0} (
               {formatUsdFromCents(revenue?.last7d.refundedCents ?? 0)})
@@ -476,25 +477,25 @@ export const MasterRevenueSection: React.FC<MasterRevenueSectionProps> = ({
         </div>
 
         {/* KPI 4: Verified Accounts */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-3">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col justify-between gap-3">
           <div className="flex items-center justify-between gap-2">
-            <p className="text-xs font-semibold text-slate-600">Verified Accounts</p>
-            <span className="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">Verified Accounts</p>
+            <span className="w-8 h-8 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
               <CheckCircle2 className="w-4 h-4" />
             </span>
           </div>
           <div>
             <p
               data-testid="kpi-verified-accounts"
-              className="text-2xl font-bold text-slate-900 font-mono tabular-nums tracking-tight"
+              className="text-2xl font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums tracking-tight"
             >
               {loading && verifiedTotal === 0 ? '—' : verifiedTotal}
             </p>
-            <p className="mt-1.5 text-xs font-mono tabular-nums text-slate-600 font-medium">
-              <strong className="text-blue-600">{byosConnectedTotal}</strong> BYOS connected
+            <p className="mt-1.5 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 font-medium">
+              <strong className="text-blue-600 dark:text-blue-400">{byosConnectedTotal}</strong> BYOS connected
             </p>
           </div>
-          <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500">
+          <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             <span>{verified7d} verified 7d</span>
             <span>{growthSignups30d.text}</span>
           </div>

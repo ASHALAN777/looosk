@@ -30,7 +30,7 @@ import { ExtraSeatStepper } from './ExtraSeatStepper';
 import { requestDodoCheckoutSession } from '../lib/clientCheckout';
 import { auth } from '../lib/firebase';
 
-export type SettingsTabId = 'general' | 'byos' | 'byok' | 'team' | 'security' | 'trash';
+export type SettingsTabId = 'general' | 'byos' | 'byok' | 'security' | 'trash';
 
 interface PricingBillingViewProps {
   workspace: Workspace | null;
@@ -43,6 +43,7 @@ interface PricingBillingViewProps {
   isCompanyAdmin: boolean;
   onOpenAuth?: (mode?: 'login' | 'signup') => void;
   onOpenSettingsTab: (tab: SettingsTabId) => void;
+  onOpenTeamHubMembers?: () => void;
   onStartCheckout?: (params: {
     tier?: BillingTierId;
     addonType?: 'plan' | 'extra_seats';
@@ -141,7 +142,8 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   isDemoMode = false,
   isCompanyAdmin,
   onOpenAuth,
-  onOpenSettingsTab,
+  onOpenSettingsTab: _onOpenSettingsTab,
+  onOpenTeamHubMembers,
   onStartCheckout,
   onRequestRefund,
   onOverridePass,
@@ -548,14 +550,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             No auto-renew subscriptions. Activate a 30-day or multi-year pass, manage staff invite slots, and review receipts.
           </p>
         </div>
-        {(isDemoMode || billingSummary.isPlanActive) && (
+        {(isDemoMode || billingSummary.isPlanActive) && onOpenTeamHubMembers && (
           <button
             type="button"
-            onClick={() => onOpenSettingsTab('team')}
-            className="studio-press h-10 px-4 bg-white border border-[rgba(15,23,42,0.1)] hover:bg-[#F4F7FA] text-[#0F172A] text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => onOpenTeamHubMembers()}
+            className="studio-press h-10 px-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Users className="w-4 h-4 text-[#475569] shrink-0" />
-            <span>Team &amp; Roles</span>
+            <Users className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
+            <span>Team Hub</span>
           </button>
         )}
       </div>
@@ -655,13 +657,15 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => onOpenSettingsTab('team')}
-            className="h-9 px-3.5 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Manage Team &amp; Roles
-          </button>
+          {onOpenTeamHubMembers && (
+            <button
+              type="button"
+              onClick={() => onOpenTeamHubMembers()}
+              className="h-9 px-3.5 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 text-amber-950 dark:text-amber-100 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Manage Team Hub
+            </button>
+          )}
         </div>
       )}
 
@@ -866,13 +870,15 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               Base: {billingSummary.baseSeats} · Extra Add-On:{' '}
               {billingSummary.effectiveExtraSeats}
             </span>
-            <button
-              type="button"
-              onClick={() => onOpenSettingsTab('team')}
-              className="text-blue-700 hover:text-blue-800 font-semibold whitespace-nowrap shrink-0 cursor-pointer text-left sm:text-right"
-            >
-              Manage Staff &amp; Invites &rarr;
-            </button>
+            {onOpenTeamHubMembers && (
+              <button
+                type="button"
+                onClick={() => onOpenTeamHubMembers()}
+                className="text-blue-700 dark:text-blue-400 hover:text-blue-800 font-semibold whitespace-nowrap shrink-0 cursor-pointer text-left sm:text-right"
+              >
+                Manage Staff &amp; Invites &rarr;
+              </button>
+            )}
           </div>
         </div>
       </div>

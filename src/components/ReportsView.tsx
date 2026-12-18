@@ -776,10 +776,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </tr>
             ) : (
               repLeaderboard.map((rep, idx) => (
-                <tr key={`${rep.repName}-${idx}`} className="h-12 hover:bg-[#F4F7FA] group transition-colors">
-                  <td className="py-2.5 px-4 sticky left-0 bg-white group-hover:bg-[#F4F7FA] z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.05)] transition-colors">
+                <tr key={`${rep.repName}-${idx}`} className="h-12 hover:bg-[#F4F7FA] dark:hover:bg-slate-800/50 group transition-colors">
+                  <td className="py-2.5 px-4 sticky left-0 bg-white dark:bg-slate-900 group-hover:bg-[#F4F7FA] dark:group-hover:bg-slate-800 z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.05)] transition-colors">
                     <div className="flex items-center gap-2.5 min-w-[160px]">
-                      <span className="w-5 h-5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-mono tabular-nums font-semibold inline-flex items-center justify-center shrink-0">
+                      <span className="w-5 h-5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-mono tabular-nums font-semibold inline-flex items-center justify-center shrink-0">
                         {idx + 1}
                       </span>
                       <div className="min-w-0">
@@ -848,8 +848,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               onClick={() => setReport(r.id)}
               className={`px-3 py-1.5 text-xs font-medium rounded-[6px] transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 report === r.id
-                  ? 'bg-white text-[#0F172A] shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                  : 'text-[#64748B] hover:text-[#0F172A]'
+                  ? 'bg-white dark:bg-slate-800 text-[#0F172A] dark:text-slate-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
+                  : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
               }`}
             >
               {r.label}
@@ -862,7 +862,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             type="button"
             data-testid="reports-export-csv"
             onClick={handleDownloadReport}
-            className="studio-press h-9 px-3.5 text-xs font-medium text-[#475569] bg-white border border-[rgba(15,23,42,0.1)] hover:bg-[#F4F7FA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-9 px-3.5 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export Report CSV</span>
@@ -871,7 +871,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             type="button"
             data-testid="reports-print-pdf"
             onClick={handlePrintPdf}
-            className="studio-press h-9 px-3.5 text-xs font-semibold text-white bg-[#0B1120] hover:bg-[#1E293B] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-9 px-3.5 text-xs font-semibold text-white bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Printer className="w-3.5 h-3.5" />
             <span>Print / Save Executive PDF Summary</span>

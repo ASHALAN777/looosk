@@ -195,7 +195,7 @@
     },
     "CompanyCustomRole": {
       "title": "CompanyCustomRole",
-      "description": "Company-scoped custom role definition strictly bounded below Company Owner and platform operator privileges.",
+      "description": "Company-scoped custom role definition configuring workspace and company permissions safely within tenant boundaries.",
       "type": "object",
       "properties": {
         "companyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },

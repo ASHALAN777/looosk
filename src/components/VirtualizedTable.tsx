@@ -68,11 +68,11 @@ export function VirtualizedTable<T>({
       className={`w-full max-w-full overflow-auto ${maxHeightClassName}`}
     >
       <table className={`${minWidthClassName} text-left border-collapse`}>
-        <thead className="sticky top-0 z-10 bg-[#F4F7FA] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)]">
+        <thead className="sticky top-0 z-10 bg-[#F4F7FA] dark:bg-[#0F1623] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] dark:shadow-[inset_0_-1px_0_0_#1E293B]">
           {header}
         </thead>
         <tbody
-          className="divide-y divide-[rgba(15,23,42,0.06)] text-sm"
+          className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B] text-sm"
           data-virtual-total={items.length}
           data-virtual-rendered={virtualItems.length}
         >

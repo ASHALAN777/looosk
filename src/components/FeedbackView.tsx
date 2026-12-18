@@ -450,17 +450,17 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
           <div>
             <label
               htmlFor="feedback-screenshot"
-              className="block text-xs font-medium text-slate-700 mb-1.5"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
             >
               Screenshot (Optional · PNG, JPEG, or WebP · Max 3 MB)
             </label>
-            <div className="border border-dashed border-slate-300 rounded-xl p-3.5 bg-slate-50/70 space-y-2.5">
+            <div className="border border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-3.5 bg-slate-50/70 dark:bg-slate-900/40 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
                   htmlFor="feedback-screenshot"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer"
                 >
-                  <ImageIcon className="w-3.5 h-3.5 text-slate-500" />
+                  <ImageIcon className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                   <span>{screenshotDataUrl ? 'Change Screenshot' : 'Attach Screenshot'}</span>
                 </label>
                 <input
@@ -475,7 +475,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
                   <button
                     type="button"
                     onClick={clearScreenshot}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:underline cursor-pointer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-red-700 dark:text-red-400 hover:underline cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                     <span>Remove ({screenshotName})</span>
@@ -484,7 +484,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
               </div>
 
               {screenshotError && (
-                <p className="text-[11px] font-medium text-red-700">{screenshotError}</p>
+                <p className="text-[11px] font-medium text-red-700 dark:text-red-400">{screenshotError}</p>
               )}
 
               {screenshotDataUrl && (
@@ -492,7 +492,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
                   <img
                     src={screenshotDataUrl}
                     alt="Bug report screenshot preview"
-                    className="max-h-40 rounded-lg border border-slate-200 object-contain bg-white"
+                    className="max-h-40 rounded-lg border border-slate-200 dark:border-slate-700 object-contain bg-white dark:bg-slate-950"
                   />
                 </div>
               )}
@@ -614,19 +614,19 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-[#0B1120]/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setPreviewUrl(null)}
         >
           <div
-            className="studio-modal studio-animate-in max-w-3xl w-full p-3.5 space-y-2.5"
+            className="studio-modal studio-animate-in w-full max-w-3xl mx-4 max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold text-[#0F172A]">Attached Screenshot</span>
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Attached Screenshot</span>
               <button
                 type="button"
                 onClick={() => setPreviewUrl(null)}
-                className="p-1 text-[#64748B] hover:text-[#0F172A] cursor-pointer"
+                className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -634,7 +634,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
             <img
               src={previewUrl}
               alt="Submitted bug report screenshot"
-              className="w-full max-h-[75vh] object-contain rounded-lg bg-[#F4F7FA]"
+              className="w-full max-h-[75vh] object-contain rounded-lg bg-slate-100 dark:bg-slate-800"
             />
           </div>
         </div>

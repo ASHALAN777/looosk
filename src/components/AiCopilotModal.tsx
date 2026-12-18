@@ -759,24 +759,24 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden"
       onPaste={handlePasteImage}
     >
-      <div className="fixed inset-0 bg-[#0B1120]/45" onClick={onClose} aria-hidden="true" />
+      <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
       <div
         role="dialog"
-        aria-label="Veylo AI Copilot"
-        className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]"
+        aria-label="AI Copilot"
+        className="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] bg-white flex items-center justify-between gap-4">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623] flex items-center justify-between gap-4">
           <div className="flex items-center gap-2 min-w-0">
-            <Sparkles className="w-4 h-4 text-[#2563EB] shrink-0" />
-            <h2 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em] truncate">
-              Veylo AI Copilot &amp; CRM Capture
+            <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6] shrink-0" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-[#F8FAFC] font-display tracking-[-0.02em] truncate">
+              AI Copilot &amp; CRM Capture
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close AI copilot"
-            className="p-1.5 text-[#94A3B8] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
+            className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#161F30] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
           >
             <X className="w-4 h-4" />
           </button>
@@ -785,7 +785,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
         {!extracted ? (
           <>
             {/* Sticky 4-Tab Copilot Mode Switcher */}
-            <div className="shrink-0 px-5 sm:px-6 pt-3 pb-3 border-b border-[rgba(15,23,42,0.06)] bg-white">
+            <div className="shrink-0 px-5 sm:px-6 pt-3 pb-3 border-b border-slate-200/80 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]">
               <div className="studio-segmented flex flex-wrap items-center gap-1 w-fit">
                 {(
                   [
@@ -808,8 +808,8 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       }}
                       className={`px-3 py-1.5 text-xs font-medium rounded-[6px] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors studio-press ${
                         active
-                          ? 'bg-white text-[#0F172A]'
-                          : 'text-[#64748B] hover:text-[#0F172A]'
+                          ? 'bg-white dark:bg-[#161F30] text-slate-900 dark:text-[#F8FAFC] shadow-xs'
+                          : 'text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
                       }`}
                     >
                       <Icon className="w-3.5 h-3.5" />
@@ -820,16 +820,16 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4 bg-white dark:bg-[#0F1623]">
 
               {captureMode === 'chat' && (
                 <div className="space-y-3" data-testid="ai-chat-panel">
                   {/* Model Selector + Custom Model Trigger */}
-                  <div className="p-3.5 studio-card-subtle space-y-2.5">
+                  <div className="p-3.5 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <label
                         htmlFor="ai-chat-model-select"
-                        className="text-xs font-medium text-[#334155]"
+                        className="text-xs font-medium text-slate-700 dark:text-[#F8FAFC]"
                       >
                         Active Chat Model
                       </label>
@@ -839,7 +839,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                             type="button"
                             data-testid="ai-delete-custom-model"
                             onClick={() => handleDeleteCustomModel(activeModel.id)}
-                            className="px-2 py-1 text-xs font-medium text-[#DC2626] bg-red-50 hover:bg-red-100 rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                            className="px-2 py-1 text-xs font-medium text-[#DC2626] dark:text-[#FB7185] bg-red-50 dark:bg-[#4C0519]/60 border border-red-200 dark:border-[#FB7185]/40 hover:bg-red-100 dark:hover:bg-[#4C0519] rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
                             title="Remove saved custom model"
                           >
                             <Trash2 className="w-3 h-3" />
@@ -857,7 +857,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                             setModelFormError(null);
                             setShowAddModelForm((prev) => !prev);
                           }}
-                          className="px-2.5 py-1 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                          className="px-2.5 py-1 text-xs font-medium text-[#1D4ED8] dark:text-[#93C5FD] bg-blue-50 dark:bg-[#0F1623] border border-blue-200/80 dark:border-[#1E293B] hover:bg-blue-100 dark:hover:bg-[#161F30] rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           <span>{showAddModelForm ? 'Cancel' : 'Add Custom Model'}</span>
@@ -870,7 +870,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       data-testid="ai-chat-model-select"
                       value={activeModel.id}
                       onChange={(e) => handleSelectModel(e.target.value)}
-                      className="w-full h-9 px-3 text-xs font-medium bg-white border border-[rgba(15,23,42,0.08)] rounded-lg focus:outline-none focus:border-[#2563EB]"
+                      className="w-full h-9 px-3 text-xs font-medium bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6]"
                     >
                       <optgroup label="Built-in Gemini Models">
                         {BUILT_IN_AI_MODELS.map((m) => (
@@ -891,21 +891,21 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       )}
                     </select>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-[#94A3B8]">
                       <span>
                         Provider:{' '}
-                        <strong className="text-[#334155]">
+                        <strong className="text-slate-800 dark:text-[#F8FAFC]">
                           {activeModel.provider === 'custom-api'
                             ? activeModel.endpointUrl || 'Server CUSTOM_AI_API_URL'
                             : 'Gemini (@google/genai)'}
                         </strong>
                       </span>
-                      <label className="inline-flex items-center gap-1.5 cursor-pointer text-[#334155]">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer text-slate-700 dark:text-[#F8FAFC]">
                         <input
                           type="checkbox"
                           checked={includeCrmContext}
                           onChange={(e) => setIncludeCrmContext(e.target.checked)}
-                          className="rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB]"
+                          className="rounded border-slate-300 dark:border-[#1E293B] dark:bg-[#0F1623] text-[#2563EB] focus:ring-[#2563EB]"
                         />
                         <span>Include CRM summary context</span>
                       </label>
@@ -915,11 +915,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       <form
                         onSubmit={handleAddCustomModel}
                         data-testid="ai-custom-model-form"
-                        className="pt-3 mt-1 border-t border-[rgba(15,23,42,0.08)] space-y-2.5"
+                        className="pt-3 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-2.5"
                       >
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                           <div>
-                            <label className="block text-[11px] font-medium text-[#334155] mb-1">
+                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
                               Display Name
                             </label>
                             <input
@@ -929,11 +929,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               value={newModelLabel}
                               onChange={(e) => setNewModelLabel(e.target.value)}
                               placeholder="e.g. Llama 3.3 70B"
-                              className="w-full h-8 px-2.5 text-xs bg-white border border-[rgba(15,23,42,0.08)] rounded-md focus:outline-none focus:border-[#2563EB]"
+                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
                             />
                           </div>
                           <div>
-                            <label className="block text-[11px] font-medium text-[#334155] mb-1">
+                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
                               Model ID
                             </label>
                             <input
@@ -943,14 +943,14 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               value={newModelId}
                               onChange={(e) => setNewModelId(e.target.value)}
                               placeholder="e.g. llama-3.3-70b-versatile or gpt-4o-mini"
-                              className="w-full h-8 px-2.5 text-xs font-mono bg-white border border-[rgba(15,23,42,0.08)] rounded-md focus:outline-none focus:border-[#2563EB]"
+                              className="w-full h-8 px-2.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
                             />
                           </div>
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                           <div>
-                            <label className="block text-[11px] font-medium text-[#334155] mb-1">
+                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
                               Provider Type
                             </label>
                             <select
@@ -959,7 +959,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               onChange={(e) =>
                                 setNewModelProvider(e.target.value as AiModelProvider)
                               }
-                              className="w-full h-8 px-2.5 text-xs bg-white border border-[rgba(15,23,42,0.08)] rounded-md focus:outline-none focus:border-[#2563EB]"
+                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
                             >
                               <option value="custom-api">Custom OpenAI-Compatible API</option>
                               <option value="gemini">Gemini (@google/genai)</option>
@@ -967,7 +967,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                           </div>
 
                           <div>
-                            <label className="block text-[11px] font-medium text-[#334155] mb-1">
+                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
                               Model Capability
                             </label>
                             <select
@@ -976,7 +976,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               onChange={(e) =>
                                 setNewModelCapability(e.target.value as AiModelCapability)
                               }
-                              className="w-full h-8 px-2.5 text-xs bg-white border border-[rgba(15,23,42,0.08)] rounded-md focus:outline-none focus:border-[#2563EB]"
+                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
                             >
                               <option value="general">Chat, Paste, Photo &amp; Drafts</option>
                               <option value="speech">Speech-to-Text (Voice Memos)</option>
@@ -986,7 +986,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
 
                         {newModelProvider === 'custom-api' && (
                           <div>
-                            <label className="block text-[11px] font-medium text-[#334155] mb-1">
+                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
                               HTTPS Base URL (optional if set on server)
                             </label>
                             <input
@@ -995,14 +995,14 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               value={newModelEndpointUrl}
                               onChange={(e) => setNewModelEndpointUrl(e.target.value)}
                               placeholder="https://api.openai.com/v1"
-                              className="w-full h-8 px-2.5 text-xs font-mono bg-white border border-[rgba(15,23,42,0.08)] rounded-md focus:outline-none focus:border-[#2563EB]"
+                              className="w-full h-8 px-2.5 text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
                             />
                           </div>
                         )}
 
                         {newModelCapability === 'general' && (
                           <div>
-                            <label className="block text-[11px] font-medium text-[#334155] mb-1">
+                            <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
                               Custom System Prompt (optional)
                             </label>
                             <input
@@ -1011,19 +1011,19 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               value={newModelSystemPrompt}
                               onChange={(e) => setNewModelSystemPrompt(e.target.value)}
                               placeholder="e.g. Respond with concise sales bullet points"
-                              className="w-full h-8 px-2.5 text-xs bg-white border border-[rgba(15,23,42,0.08)] rounded-md focus:outline-none focus:border-[#2563EB]"
+                              className="w-full h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
                             />
                           </div>
                         )}
 
-                        <p className="text-[11px] text-[#64748B]">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
                           {newModelProvider === 'custom-api'
                             ? 'Uses your browser-RAM BYOK key (or optional server CUSTOM_AI_API_KEY).'
                             : 'Uses your Gemini BYOK API key entered in this session (stored in browser RAM only).'}
                         </p>
 
                         {modelFormError && (
-                          <div className="p-2 bg-red-50 border border-red-200 rounded-md text-xs text-red-700">
+                          <div className="p-2 bg-red-50 dark:bg-rose-950/60 border border-red-200 dark:border-rose-800 rounded-md text-xs text-red-700 dark:text-rose-200">
                             {modelFormError}
                           </div>
                         )}
@@ -1032,7 +1032,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                           <button
                             type="submit"
                             data-testid="save-custom-model-button"
-                            className="px-3 py-1.5 text-xs font-medium text-white bg-[#0B1120] hover:bg-slate-800 rounded-md cursor-pointer studio-press"
+                            className="px-3 py-1.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-md cursor-pointer studio-press"
                           >
                             Save &amp; Select Model
                           </button>
@@ -1044,15 +1044,15 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   {isDemoMode ? (
                     <div
                       data-testid="ai-copilot-demo-notice"
-                      className="p-3 bg-blue-50/70 border border-blue-200 rounded-lg text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2"
+                      className="p-3 bg-blue-50/80 dark:bg-[#172554] border border-blue-200 dark:border-[#1E293B] rounded-lg text-xs text-blue-900 dark:text-[#93C5FD] flex flex-wrap items-center justify-between gap-2"
                     >
                       <span>
-                        <strong>Sample AI Demo Mode:</strong> Try starter prompts or paste sample notes to preview AI outputs in memory.
+                        <strong className="text-blue-950 dark:text-[#F8FAFC]">Sample AI Demo Mode:</strong> Try starter prompts or paste sample notes to preview AI outputs in memory.
                       </span>
                       <button
                         type="button"
                         onClick={() => onRequireAuth?.('BYOK AI Copilot API Keys')}
-                        className="font-semibold underline text-[#1D4ED8] hover:text-blue-900 cursor-pointer shrink-0"
+                        className="font-semibold underline text-[#1D4ED8] dark:text-[#93C5FD] hover:text-blue-900 dark:hover:text-[#F8FAFC] cursor-pointer shrink-0"
                       >
                         Sign up to use your own API key
                       </button>
@@ -1060,10 +1060,10 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   ) : aiDisabledByOptIn ? (
                     <div
                       data-testid="ai-copilot-disabled-notice"
-                      className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+                      className="p-3 bg-amber-50 dark:bg-[#451A03]/60 border border-amber-200 dark:border-[#FCD34D]/30 rounded-lg text-xs text-amber-950 dark:text-[#FCD34D] flex flex-wrap items-center justify-between gap-2"
                     >
                       <span>
-                        <strong>AI Features Disabled:</strong> Opt in to BYOK AI &amp; CRM data sharing in Settings before sending prompts or CRM context to an AI provider.
+                        <strong className="text-amber-950 dark:text-[#FCD34D]">AI Features Disabled:</strong> Opt in to BYOK AI &amp; CRM data sharing in Settings before sending prompts or CRM context to an AI provider.
                       </span>
                       {onOpenAiSettings && (
                         <button
@@ -1072,7 +1072,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                             onClose();
                             onOpenAiSettings();
                           }}
-                          className="font-semibold underline text-amber-900 hover:text-amber-950 cursor-pointer shrink-0"
+                          className="font-semibold underline text-amber-900 dark:text-[#FCD34D] hover:text-amber-950 dark:hover:text-white cursor-pointer shrink-0"
                         >
                           Enable in Settings
                         </button>
@@ -1092,11 +1092,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   )}
 
                   {/* Chat Thread */}
-                  <div className="border border-[rgba(15,23,42,0.08)] rounded-xl bg-white min-h-[200px] p-3.5 space-y-3">
+                  <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl bg-slate-50/50 dark:bg-[#090D16] min-h-[200px] p-3.5 space-y-3">
                     {chatMessages.length === 0 ? (
                       <div className="min-h-[172px] flex flex-col justify-center items-center text-center px-4 space-y-3">
-                        <p className="text-xs text-[#64748B]">
-                          Ask <strong className="text-[#0F172A]">{activeModel.label}</strong> about
+                        <p className="text-xs text-slate-600 dark:text-[#94A3B8]">
+                          Ask <strong className="text-slate-900 dark:text-[#F8FAFC]">{activeModel.label}</strong> about
                           your pipeline, outreach drafts, or objection handling.
                         </p>
                         <div className="flex flex-wrap justify-center gap-1.5">
@@ -1106,7 +1106,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               type="button"
                               disabled={effectiveAiLocked}
                               onClick={() => void handleSendChat(prompt)}
-                              className="px-2.5 py-1 text-[11px] font-medium text-[#334155] bg-[#F1F5F9] hover:bg-[#E2E8F0] disabled:opacity-50 rounded-md cursor-pointer studio-press"
+                              className="px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-[#F8FAFC] bg-slate-100 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-200 dark:hover:bg-[#1E293B] disabled:opacity-50 rounded-md cursor-pointer studio-press"
                             >
                               {prompt}
                             </button>
@@ -1122,12 +1122,12 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                           <div
                             className={`max-w-[85%] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
                               msg.role === 'user'
-                                ? 'bg-[#0B1120] text-white'
-                                : 'bg-[#F4F7FA] border border-[rgba(15,23,42,0.08)] text-[#0F172A]'
+                                ? 'bg-[#2563EB] dark:bg-[#3B82F6] text-white'
+                                : 'bg-slate-100 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] text-slate-900 dark:text-[#F8FAFC]'
                             }`}
                           >
                             {msg.modelLabel && (
-                              <span className="block text-[10px] font-mono text-[#94A3B8] mb-1">
+                              <span className="block text-[10px] font-mono text-slate-400 dark:text-[#94A3B8] mb-1">
                                 {msg.modelLabel}
                               </span>
                             )}
@@ -1138,7 +1138,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                     )}
                     {chatLoading && (
                       <div className="flex justify-start">
-                        <div className="px-3.5 py-2 bg-[#F4F7FA] border border-[rgba(15,23,42,0.08)] rounded-xl text-xs text-[#64748B]">
+                        <div className="px-3.5 py-2 bg-slate-100 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl text-xs text-slate-600 dark:text-[#94A3B8]">
                           Generating reply with {activeModel.modelId}...
                         </div>
                       </div>
@@ -1151,7 +1151,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
               {captureMode === 'text' && (
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-medium text-[#334155]">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-200">
                       Paste raw call notes, an email thread, or LinkedIn bio
                     </label>
                     <div className="flex items-center gap-2">
@@ -1160,7 +1160,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                           key={sample.label}
                           type="button"
                           onClick={() => setRawText(sample.text)}
-                          className="px-2.5 py-1 text-xs font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded-md whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                          className="px-2.5 py-1 text-xs font-medium text-[#1D4ED8] dark:text-blue-300 bg-blue-50 dark:bg-slate-800 border border-blue-200/80 dark:border-blue-700/70 hover:bg-blue-100 dark:hover:bg-slate-700 rounded-md whitespace-nowrap shrink-0 cursor-pointer studio-press"
                         >
                           Load: {sample.label}
                         </button>
@@ -1182,20 +1182,20 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   <div className="p-4 studio-card-subtle space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
-                        <p className="text-sm font-medium text-[#0F172A]">
+                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                           Record a quick recap after a call
                         </p>
-                        <p className="text-xs text-[#64748B] mt-0.5">
+                        <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                           Speak contact details, deal value, and next step naturally — {activeSpeechModel.label} transcribes &amp; structures everything.
                         </p>
                       </div>
-                      <span className="font-mono tabular-nums text-sm font-semibold text-[#0F172A]">
+                      <span className="font-mono tabular-nums text-sm font-semibold text-slate-900 dark:text-slate-100">
                         {formatTimer(recordSeconds)}
                       </span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      <label htmlFor="voice-stt-select" className="text-[11px] font-medium text-[#64748B]">
+                      <label htmlFor="voice-stt-select" className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
                         Speech-to-Text Model:
                       </label>
                       <select
@@ -1203,7 +1203,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                         data-testid="ai-speech-model-select"
                         value={activeSpeechModel.id}
                         onChange={(e) => handleSelectSpeechModel(e.target.value)}
-                        className="h-7 px-2 text-xs bg-white border border-[rgba(15,23,42,0.08)] rounded-md focus:outline-none focus:border-[#2563EB]"
+                        className="h-7 px-2 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#2563EB] dark:focus:border-blue-500"
                       >
                         {allSpeechModels.map((m) => (
                           <option key={m.id} value={m.id}>
@@ -1234,7 +1234,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                         </button>
                       )}
 
-                      <label className="h-9 px-3 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press">
+                      <label className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer studio-press">
                         <Upload className="w-3.5 h-3.5" />
                         <span>Upload Audio</span>
                         <input
@@ -1247,8 +1247,8 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                     </div>
 
                     {audioUrl && (
-                      <div className="pt-2 border-t border-[rgba(15,23,42,0.08)] space-y-1.5">
-                        <div className="flex items-center justify-between text-xs text-[#64748B]">
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
                           <span>Ready: {audioLabel}</span>
                           <button
                             type="button"
@@ -1258,7 +1258,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               setAudioUrl(null);
                               setAudioLabel('');
                             }}
-                            className="text-[#DC2626] hover:underline cursor-pointer"
+                            className="text-[#DC2626] dark:text-rose-400 hover:underline cursor-pointer"
                           >
                             Remove
                           </button>
@@ -1269,7 +1269,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-[#334155] mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
                       Optional extra context (e.g. spelling of a name or email)
                     </label>
                     <input
@@ -1298,8 +1298,8 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                     }}
                     className={`p-5 border border-dashed rounded-xl text-center space-y-2 transition-colors ${
                       dragOver
-                        ? 'border-[#2563EB] bg-blue-50/50'
-                        : 'border-[rgba(15,23,42,0.16)] bg-[#F4F7FA]'
+                        ? 'border-[#2563EB] bg-blue-50/50 dark:bg-blue-950/40'
+                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60'
                     }`}
                   >
                     {imageUrl && imageFile ? (
@@ -1307,9 +1307,9 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                         <img
                           src={imageUrl}
                           alt="Uploaded card or screenshot preview"
-                          className="max-h-48 mx-auto rounded-lg border border-[rgba(15,23,42,0.08)] object-contain bg-white"
+                          className="max-h-48 mx-auto rounded-lg border border-slate-200 dark:border-slate-700 object-contain bg-white dark:bg-slate-900"
                         />
-                        <div className="flex items-center justify-center gap-3 text-xs text-[#64748B]">
+                        <div className="flex items-center justify-center gap-3 text-xs text-slate-600 dark:text-slate-400">
                           <span className="truncate max-w-xs">{imageFile.name}</span>
                           <button
                             type="button"
@@ -1318,7 +1318,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                               setImageFile(null);
                               setImageUrl(null);
                             }}
-                            className="text-[#DC2626] hover:underline cursor-pointer"
+                            className="text-[#DC2626] dark:text-rose-400 hover:underline cursor-pointer"
                           >
                             Remove
                           </button>
@@ -1326,15 +1326,15 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       </div>
                     ) : (
                       <>
-                        <Camera className="w-6 h-6 text-[#94A3B8] mx-auto" />
-                        <p className="text-sm font-medium text-[#0F172A]">
+                        <Camera className="w-6 h-6 text-slate-400 dark:text-slate-400 mx-auto" />
+                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                           Drop a business card photo, handwritten note, or chat screenshot
                         </p>
-                        <p className="text-xs text-[#64748B]">
+                        <p className="text-xs text-slate-600 dark:text-slate-400">
                           You can also paste any screenshot directly here with Ctrl+V / Cmd+V.
                         </p>
                         <div className="pt-1">
-                          <label className="h-9 px-3.5 text-xs font-medium text-white bg-[#0B1120] hover:bg-slate-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press">
+                          <label className="h-9 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press">
                             <Upload className="w-3.5 h-3.5" />
                             <span>Choose Image</span>
                             <input
@@ -1350,7 +1350,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-[#334155] mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
                       Optional note about this photo
                     </label>
                     <input
@@ -1367,14 +1367,14 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
               {captureMode !== 'chat' && (
                 <>
                   {isDemoMode ? (
-                    <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-lg text-xs text-blue-900 flex flex-wrap items-center justify-between gap-2">
+                    <div className="p-3 bg-blue-50/80 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/80 rounded-lg text-xs text-blue-900 dark:text-blue-200 flex flex-wrap items-center justify-between gap-2">
                       <span>
                         <strong>Sample AI Demo Mode:</strong> Load a sample note above and preview AI CRM extraction in memory.
                       </span>
                       <button
                         type="button"
                         onClick={() => onRequireAuth?.('BYOK AI Copilot API Keys')}
-                        className="font-semibold underline text-[#1D4ED8] hover:text-blue-900 cursor-pointer shrink-0"
+                        className="font-semibold underline text-[#1D4ED8] dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-100 cursor-pointer shrink-0"
                       >
                         Sign up to use your own API key
                       </button>
@@ -1391,7 +1391,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                   )}
 
                   {error && (
-                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                    <div className="p-3 bg-red-50 dark:bg-rose-950/60 border border-red-200 dark:border-rose-800 rounded-lg text-xs text-red-700 dark:text-rose-200">
                       {error}
                     </div>
                   )}
@@ -1401,11 +1401,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
 
             {/* Sticky Copilot Footer */}
             {captureMode === 'chat' ? (
-              <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] space-y-2.5">
+              <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0F1623] space-y-2.5">
                 {error && (
                   <div
                     data-testid="ai-chat-error"
-                    className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700"
+                    className="p-2.5 bg-red-50 dark:bg-[#4C0519]/60 border border-red-200 dark:border-[#FB7185]/40 rounded-lg text-xs text-red-700 dark:text-[#FB7185]"
                   >
                     {error}
                   </div>
@@ -1423,7 +1423,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                       }
                     }}
                     placeholder={`Message ${activeModel.label}...`}
-                    className="flex-1 p-2.5 text-xs bg-white border border-[rgba(15,23,42,0.08)] rounded-lg focus:outline-none focus:border-[#2563EB] resize-none"
+                    className="flex-1 p-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-[#F8FAFC] placeholder:text-slate-400 dark:placeholder:text-[#94A3B8] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-[#2563EB] dark:focus:border-[#3B82F6] resize-none"
                   />
                   <button
                     type="button"
@@ -1438,15 +1438,15 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex flex-wrap items-center justify-between gap-3">
-                <span className="text-[11px] text-[#64748B] truncate">
-                  Extraction model: <strong className="text-[#0F172A]">{activeModel.label}</strong> ({activeModel.modelId})
+              <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0F1623] flex flex-wrap items-center justify-between gap-3">
+                <span className="text-[11px] text-slate-600 dark:text-[#94A3B8] truncate">
+                  Extraction model: <strong className="text-slate-900 dark:text-[#F8FAFC]">{activeModel.label}</strong> ({activeModel.modelId})
                 </span>
                 <div className="flex justify-end gap-2.5 ml-auto">
                   <button
                     type="button"
                     onClick={onClose}
-                    className="h-9 px-4 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                    className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
                   >
                     Cancel
                   </button>
@@ -1472,20 +1472,20 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
         ) : (
           <form onSubmit={handleCreateRecords} className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
-              <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-lg text-xs text-blue-900">
+              <div className="p-3 bg-blue-50/80 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800/80 rounded-lg text-xs text-blue-900 dark:text-blue-200">
                 <span className="font-semibold block mb-0.5">AI Summary</span>
                 {extracted.summary}
               </div>
 
               {error && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                <div className="p-3 bg-red-50 dark:bg-rose-950/60 border border-red-200 dark:border-rose-800 rounded-lg text-xs text-red-700 dark:text-rose-200">
                   {error}
                 </div>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="p-3 studio-card space-y-2">
-                  <span className="text-xs font-semibold text-[#334155] block">Contact</span>
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">Contact</span>
                   <div className="grid grid-cols-2 gap-2">
                     <input
                       type="text"
@@ -1556,7 +1556,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                 </div>
 
                 <div className="p-3 studio-card space-y-2">
-                  <span className="text-xs font-semibold text-[#334155] block">Company</span>
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">Company</span>
                   <input
                     type="text"
                     value={extracted.company.name}
@@ -1611,7 +1611,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
               </div>
 
               <div className="p-3 studio-card space-y-2">
-                <span className="text-xs font-semibold text-[#334155] block">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 block">
                   Deal &amp; Follow-Up Task
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
@@ -1685,11 +1685,11 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
               </div>
             </div>
 
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-[rgba(15,23,42,0.08)] bg-[#F4F7FA] flex items-center justify-between gap-3">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#0F1623] flex items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => setExtracted(null)}
-                className="h-9 px-3.5 text-xs font-medium text-[#334155] bg-white border border-[rgba(15,23,42,0.08)] hover:bg-[#F1F5F9] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                className="h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
               >
                 Back to Capture
               </button>

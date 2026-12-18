@@ -748,11 +748,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   };
 
   const statusTextClass = (s: QuoteStatus) => {
-    if (s === 'Paid') return 'text-emerald-700 font-semibold';
-    if (s === 'Overdue') return 'text-red-700 font-semibold';
-    if (s === 'Accepted') return 'text-blue-700 font-medium';
-    if (s === 'Sent') return 'text-amber-700 font-medium';
-    return 'text-slate-600';
+    if (s === 'Paid') return 'text-emerald-700 dark:text-emerald-400 font-semibold';
+    if (s === 'Overdue') return 'text-red-700 dark:text-rose-400 font-semibold';
+    if (s === 'Accepted') return 'text-blue-700 dark:text-blue-400 font-medium';
+    if (s === 'Sent') return 'text-amber-700 dark:text-amber-400 font-medium';
+    return 'text-slate-600 dark:text-slate-300';
   };
 
   const nudgeContact = nudgeQuote
@@ -857,11 +857,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
       </div>
 
       {/* Quotes & Invoices Table */}
-      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md overflow-hidden">
+      <div className="bg-light-surface-container-lowest dark:bg-[#0F1623] border border-light-outline-variant dark:border-[#1E293B] rounded-lg overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[760px] text-left border-collapse">
             <thead>
-              <tr className="bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant text-xs font-label text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <tr className="bg-light-surface-container-low dark:bg-[#0F1623] border-b border-light-outline-variant dark:border-[#1E293B] text-xs font-label text-light-on-surface-variant dark:text-[#94A3B8]">
                 <th className="py-2.5 px-4 font-medium">Number</th>
                 <th className="py-2.5 px-4 font-medium">Title &amp; Linked Deal</th>
                 <th className="py-2.5 px-4 font-medium">Client</th>
@@ -872,10 +872,10 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 <th className="py-2.5 px-4 font-medium text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-sm">
+            <tbody className="divide-y divide-slate-100 dark:divide-[#1E293B] text-sm">
               {filteredQuotes.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500">
+                  <td colSpan={8} className="py-12 text-center text-slate-500 dark:text-[#94A3B8]">
                     No quotes or invoices match your current filter.
                   </td>
                 </tr>
@@ -889,23 +889,23 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     currency
                   );
                   return (
-                  <tr key={q.id} className="h-12 hover:bg-slate-50">
-                    <td className="py-2.5 px-4 font-mono tabular-nums text-xs font-semibold text-slate-900 whitespace-nowrap">
+                  <tr key={q.id} className="h-10 hover:bg-slate-50/80 dark:hover:bg-[#161F30]/70 transition-colors">
+                    <td className="py-2 px-4 font-mono tabular-nums text-xs font-semibold text-slate-900 dark:text-[#F8FAFC] whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
                         <span>{q.number}</span>
                         {q.status === 'Paid' && (
-                          <Lock className="w-3 h-3 text-slate-400" aria-label="Paid and locked" />
+                          <Lock className="w-3 h-3 text-slate-400 dark:text-slate-500" aria-label="Paid and locked" />
                         )}
                       </div>
                     </td>
-                    <td className="py-2.5 px-4">
+                    <td className="py-2 px-4">
                       <button
                         type="button"
                         onClick={() => {
                           setPreviewMode('internal');
                           setPreviewQuote(q);
                         }}
-                        className="font-medium text-slate-900 hover:text-blue-700 text-left cursor-pointer"
+                        className="font-medium text-slate-900 dark:text-[#F8FAFC] hover:text-blue-700 dark:hover:text-[#3B82F6] text-left cursor-pointer"
                       >
                         {q.title}
                       </button>
@@ -913,34 +913,34 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                         <button
                           type="button"
                           onClick={() => onSelectRecord({ kind: 'deal', id: q.dealId })}
-                          className="block text-xs text-blue-600 hover:underline cursor-pointer"
+                          className="block text-xs text-blue-600 dark:text-[#93C5FD] hover:underline cursor-pointer"
                         >
                           Deal: {q.dealTitle}
                         </button>
                       )}
                     </td>
-                    <td className="py-2.5 px-4 text-xs text-slate-600">
+                    <td className="py-2 px-4 text-xs text-slate-600 dark:text-[#94A3B8]">
                       {[q.companyName, q.contactName].filter(Boolean).join(' · ') || '—'}
                     </td>
-                    <td className="py-2.5 px-4 text-xs font-medium text-slate-700">{q.kind}</td>
-                    <td className="py-2.5 px-4 text-xs">
+                    <td className="py-2 px-4 text-xs font-medium text-slate-700 dark:text-[#F8FAFC]">{q.kind}</td>
+                    <td className="py-2 px-4 text-xs">
                       <span className={statusTextClass(q.status)}>{q.status}</span>
                     </td>
-                    <td className="py-2.5 px-4 text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                    <td className="py-2 px-4 text-xs font-mono tabular-nums text-slate-600 dark:text-[#94A3B8] whitespace-nowrap">
                       {formatShortDate(q.dueDate)}
                     </td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums whitespace-nowrap">
-                      <span className="font-semibold text-slate-900 block">
+                    <td className="py-2 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                      <span className="font-semibold text-slate-900 dark:text-[#F8FAFC] block">
                         {formatCurrency(q.total, rowCurr)}
                       </span>
                       {(conv.convertedFromForeign || conv.isLegacyBase) && (
-                        <span className="block text-[11px] text-slate-500 font-normal">
+                        <span className="block text-[11px] text-slate-500 dark:text-[#94A3B8] font-normal">
                           ≈ {formatCurrency(conv.baseAmount, conv.snapshotBaseCurrency || currency)}
                           {conv.isLegacyBase ? ` · Legacy (${conv.snapshotBaseCurrency})` : ''}
                         </span>
                       )}
                     </td>
-                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                    <td className="py-2 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
@@ -948,7 +948,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                             setPreviewMode('internal');
                             setPreviewQuote(q);
                           }}
-                          className="px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-100 rounded-md cursor-pointer"
+                          className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-md cursor-pointer transition-colors studio-press"
                         >
                           Preview
                         </button>
@@ -956,10 +956,10 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           <button
                             type="button"
                             onClick={() => openNudgeModal(q)}
-                            className={`px-2.5 py-1 text-xs font-medium rounded-md inline-flex items-center gap-1 cursor-pointer ${
+                            className={`px-2.5 py-1 text-xs font-medium rounded-md inline-flex items-center gap-1 cursor-pointer transition-colors bg-white dark:bg-[#161F30] studio-press ${
                               q.status === 'Overdue'
-                                ? 'text-red-700 border border-red-200 hover:bg-red-50'
-                                : 'text-amber-700 border border-amber-200 hover:bg-amber-50'
+                                ? 'text-red-700 dark:text-[#FB7185] border border-red-200 dark:border-[#FB7185]/40 hover:bg-red-50 dark:hover:bg-[#4C0519]/50'
+                                : 'text-amber-700 dark:text-[#FCD34D] border border-amber-200 dark:border-[#FCD34D]/40 hover:bg-amber-50 dark:hover:bg-[#451A03]/50'
                             }`}
                           >
                             <Bell className="w-3 h-3" />
@@ -970,7 +970,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           <button
                             type="button"
                             onClick={() => actions.convertQuoteToInvoice(q.id)}
-                            className="px-2.5 py-1 text-xs font-medium text-blue-700 border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer"
+                            className="px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-[#93C5FD] bg-white dark:bg-[#161F30] border border-blue-200 dark:border-[#1E293B] hover:bg-blue-50 dark:hover:bg-[#172554] rounded-md cursor-pointer transition-colors studio-press"
                           >
                             Convert Invoice
                           </button>
@@ -979,7 +979,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           <button
                             type="button"
                             onClick={() => actions.updateQuoteStatus(q.id, 'Paid')}
-                            className="px-2.5 py-1 text-xs font-medium text-emerald-700 border border-emerald-200 hover:bg-emerald-50 rounded-md cursor-pointer"
+                            className="px-2.5 py-1 text-xs font-medium text-emerald-700 dark:text-[#6EE7B7] bg-white dark:bg-[#161F30] border border-emerald-200 dark:border-[#064E3B]/80 hover:bg-emerald-50 dark:hover:bg-[#064E3B]/50 rounded-md cursor-pointer transition-colors studio-press"
                           >
                             Mark Paid
                           </button>
@@ -994,14 +994,14 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
           </table>
         </div>
         {filteredQuotes.length > visibleCount && (
-          <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs text-slate-600">
+          <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
             <span className="font-mono tabular-nums">
               Showing {visibleQuotes.length} of {filteredQuotes.length} documents
             </span>
             <button
               type="button"
               onClick={() => setVisibleCount((prev) => prev + 50)}
-              className="px-3 py-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-md font-medium text-slate-700 cursor-pointer"
+              className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
             >
               Show 50 more
             </button>
@@ -1013,20 +1013,20 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
       {editorOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setEditorOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-3xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-4">
-              <h2 className="text-base font-semibold text-slate-900 font-display truncate">
+          <div className="relative z-10 w-full max-w-3xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
                 {editingQuote ? `Edit ${editingQuote.number}` : 'Create Quote or Invoice'}
               </h2>
               <button
                 type="button"
                 onClick={() => setEditorOpen(false)}
                 aria-label="Close quote editor"
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1035,23 +1035,23 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
             <form onSubmit={handleSave} className="flex-1 min-h-0 flex flex-col overflow-hidden">
               <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
               {/* 1-Line AI Quote Generator */}
-              <div className="p-3.5 bg-blue-50/70 border border-blue-200 rounded-xl space-y-2">
-                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-blue-900">
+              <div className="p-3.5 bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 rounded-xl space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-blue-900 dark:text-blue-200">
                   <span className="inline-flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-blue-600" />
+                    <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                     <span>1-Line AI Quote Builder</span>
                   </span>
                   {isDemoMode ? (
                     <button
                       type="button"
                       onClick={() => onRequireAuth?.('BYOK AI Quote Builder')}
-                      className="text-[11px] font-semibold underline text-blue-700 hover:text-blue-900 cursor-pointer"
+                      className="text-[11px] font-semibold underline text-blue-700 dark:text-blue-300 hover:text-blue-900 dark:hover:text-blue-100 cursor-pointer"
                     >
                       Sample AI Demo · Sign up for BYOK
                     </button>
                   ) : (
                     effectiveQuoteAiLocked && (
-                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 bg-amber-100 px-2 py-0.5 rounded">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 bg-amber-100 dark:bg-amber-950/80 border border-amber-200 dark:border-amber-800 px-2 py-0.5 rounded">
                         <Lock className="w-3 h-3" />
                         <span>BYOK Required</span>
                       </span>
@@ -1059,13 +1059,13 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   )}
                 </div>
                 {aiDisabledByOptIn ? (
-                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                  <div className="p-2.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
                     <span>AI quote generation is off until you enable BYOK AI in Settings.</span>
                     {onOpenAiSettings && (
                       <button
                         type="button"
                         onClick={onOpenAiSettings}
-                        className="font-semibold underline text-amber-900 cursor-pointer"
+                        className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
                       >
                         Enable in Settings
                       </button>
@@ -1081,7 +1081,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                         value={aiPrompt}
                         onChange={(e) => setAiPrompt(e.target.value)}
                         placeholder="e.g. 5-page website redesign + SEO migration + 2-month retainer for $4,500"
-                        className="flex-1 h-9 px-3 text-xs bg-white border border-blue-200 rounded-lg focus:outline-none focus:border-blue-600"
+                        className="flex-1 h-9 px-3 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-blue-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                       />
                       <button
                         type="button"
@@ -1099,39 +1099,39 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                         </span>
                       </button>
                     </div>
-                    {aiError && <p className="text-xs text-red-700">{aiError}</p>}
+                    {aiError && <p className="text-xs text-red-700 dark:text-rose-300">{aiError}</p>}
                   </>
                 )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Type</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Type</label>
                   <select
                     value={kind}
                     onChange={(e) => setKind(e.target.value as QuoteKind)}
-                    className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white"
+                    className="w-full h-9 px-3 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                   >
                     <option value="Quote">Quote / Proposal</option>
                     <option value="Invoice">Invoice</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Document #</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Document #</label>
                   <input
                     type="text"
                     required
                     value={number}
                     onChange={(e) => setNumber(e.target.value)}
-                    className="w-full h-9 px-3 text-sm font-mono border border-slate-200 rounded-lg"
+                    className="w-full h-9 px-3 text-sm font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Status</label>
                   <select
                     value={status}
                     onChange={(e) => setStatus(e.target.value as QuoteStatus)}
-                    className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white"
+                    className="w-full h-9 px-3 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                   >
                     {QUOTE_STATUSES.map((s) => (
                       <option key={s} value={s}>
@@ -1141,20 +1141,20 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Due Date</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Due Date</label>
                   <input
                     type="date"
                     required
                     value={dueDate}
                     onChange={(e) => setDueDate(e.target.value)}
-                    className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg"
+                    className="w-full h-9 px-3 text-sm font-mono tabular-nums bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
                     Document Title *
                   </label>
                   <input
@@ -1164,11 +1164,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder="e.g. Brand Refresh & Web Launch Retainer"
-                    className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg"
+                    className="w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
                     Document Currency
                   </label>
                   <CurrencySelector
@@ -1197,11 +1197,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Linked Deal</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Linked Deal</label>
                   <select
                     value={dealId}
                     onChange={(e) => handleDealChange(e.target.value)}
-                    className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white"
+                    className="w-full h-9 px-3 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                   >
                     <option value="">None</option>
                     {deals.map((d) => (
@@ -1212,11 +1212,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Company</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Company</label>
                   <select
                     value={companyId}
                     onChange={(e) => setCompanyId(e.target.value)}
-                    className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white"
+                    className="w-full h-9 px-3 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                   >
                     <option value="">None</option>
                     {companies.map((c) => (
@@ -1227,11 +1227,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Contact</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Contact</label>
                   <select
                     value={contactId}
                     onChange={(e) => setContactId(e.target.value)}
-                    className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg bg-white"
+                    className="w-full h-9 px-3 text-sm border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                   >
                     <option value="">None</option>
                     {contacts.map((c) => (
@@ -1245,7 +1245,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
 
               {/* Saved Service Catalog Strip */}
               <div className="space-y-1.5">
-                <span className="text-xs font-medium text-slate-600 block">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-300 block">
                   Saved Service Catalog ({workspaceBase} base prices — click to insert
                   {quoteCurrency !== workspaceBase ? ` in ${quoteCurrency}` : ''})
                 </span>
@@ -1253,7 +1253,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   {catalog.map((cat) => (
                     <div
                       key={cat.id}
-                      className="inline-flex items-center border border-slate-200 bg-white rounded-md overflow-hidden"
+                      className="inline-flex items-center border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 rounded-md overflow-hidden"
                     >
                       <button
                         type="button"
@@ -1275,7 +1275,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                             },
                           ]);
                         }}
-                        className="px-2.5 py-1 text-xs text-slate-700 hover:bg-blue-50 hover:text-blue-700 cursor-pointer"
+                        className="px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-slate-700 hover:text-blue-700 dark:hover:text-blue-300 cursor-pointer"
                       >
                         + {cat.description} ·{' '}
                         <span className="font-mono tabular-nums">
@@ -1291,7 +1291,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                             setCatalog(next);
                             void actions.updateServiceCatalog(next);
                           }}
-                          className="px-1.5 py-1 text-slate-400 hover:text-red-600 border-l border-slate-200 cursor-pointer"
+                          className="px-1.5 py-1 text-slate-400 hover:text-red-600 dark:hover:text-rose-400 border-l border-slate-200 dark:border-slate-700 cursor-pointer"
                         >
                           <X className="w-3 h-3" />
                         </button>
@@ -1302,9 +1302,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               </div>
 
               {/* Line Items Editor */}
-              <div className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/70">
+              <div className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 bg-slate-50/70 dark:bg-slate-800/40">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-700">Line Items</span>
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">Line Items</span>
                   <button
                     type="button"
                     onClick={() =>
@@ -1318,7 +1318,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                         },
                       ])
                     }
-                    className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-white border border-slate-200 hover:bg-blue-50 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add Item</span>
@@ -1340,7 +1340,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                             )
                           )
                         }
-                        className="col-span-5 h-8 px-2.5 text-xs bg-white border border-slate-200 rounded-md"
+                        className="col-span-5 h-8 px-2.5 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md"
                       />
                       <input
                         type="number"
@@ -1355,7 +1355,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                             )
                           )
                         }
-                        className="col-span-2 h-8 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                        className="col-span-2 h-8 px-2 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md"
                       />
                       <input
                         type="number"
@@ -1372,13 +1372,13 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                             )
                           )
                         }
-                        className="col-span-3 h-8 px-2 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                        className="col-span-3 h-8 px-2 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md"
                       />
                       <button
                         type="button"
                         title="Save line item to reusable catalog"
                         onClick={() => handleSaveItemToCatalog(item)}
-                        className="col-span-1 p-1 text-slate-400 hover:text-blue-600 cursor-pointer flex justify-center"
+                        className="col-span-1 p-1 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer flex justify-center"
                       >
                         <BookmarkPlus className="w-3.5 h-3.5" />
                       </button>
@@ -1386,7 +1386,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                         type="button"
                         disabled={items.length <= 1}
                         onClick={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
-                        className="col-span-1 p-1 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer flex justify-center"
+                        className="col-span-1 p-1 text-slate-400 hover:text-red-600 dark:hover:text-rose-400 disabled:opacity-30 cursor-pointer flex justify-center"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -1394,9 +1394,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   ))}
                 </div>
 
-                <div className="pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                <div className="pt-3 border-t border-slate-200 dark:border-slate-700 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                   <div>
-                    <label className="block text-xs text-slate-600 mb-1">Tax Rate (%)</label>
+                    <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1">Tax Rate (%)</label>
                     <input
                       type="number"
                       min={0}
@@ -1404,11 +1404,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                       step="0.1"
                       value={taxRate}
                       onChange={(e) => setTaxRate(e.target.value)}
-                      className="w-full h-8 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                      className="w-full h-8 px-2.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-slate-600 mb-1">
+                    <label className="block text-xs text-slate-600 dark:text-slate-300 mb-1">
                       Discount ({quoteCurrency})
                     </label>
                     <input
@@ -1418,14 +1418,14 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                       placeholder={getCurrencyPlaceholder(quoteCurrency)}
                       value={discount}
                       onChange={(e) => setDiscount(e.target.value)}
-                      className="w-full h-8 px-2.5 text-xs font-mono tabular-nums bg-white border border-slate-200 rounded-md"
+                      className="w-full h-8 px-2.5 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-md"
                     />
                   </div>
                   <div className="text-right">
-                    <span className="block text-xs text-slate-500">
+                    <span className="block text-xs text-slate-500 dark:text-slate-400">
                       Subtotal {formatCurrency(liveSubtotal, quoteCurrency)}
                     </span>
-                    <span className="text-lg font-bold text-slate-900 font-mono tabular-nums">
+                    <span className="text-lg font-bold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
                       Total {formatCurrency(liveTotal, quoteCurrency)}
                     </span>
                   </div>
@@ -1433,25 +1433,25 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Terms &amp; Notes</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Terms &amp; Notes</label>
                 <textarea
                   rows={2}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
-                  className="w-full p-2.5 text-xs border border-slate-200 rounded-lg"
+                  className="w-full p-2.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
                 />
               </div>
               </div>
 
-              <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
-                <span className="text-xs font-mono tabular-nums font-semibold text-slate-700">
+              <div className="shrink-0 px-5 sm:px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-between gap-3">
+                <span className="text-xs font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-200">
                   Total: {formatCurrency(liveTotal, quoteCurrency)}
                 </span>
                 <div className="flex items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => setEditorOpen(false)}
-                    className="h-9 px-4 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg cursor-pointer"
+                    className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -1473,22 +1473,22 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
       {previewQuote && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setPreviewQuote(null)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] printable-quote-content">
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 print:hidden">
+          <div className="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] printable-quote-content">
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 print:hidden">
               <div className="flex items-center gap-2">
-                <FileText className="w-4 h-4 text-slate-600" />
-                <div className="flex items-center gap-1 p-0.5 bg-slate-200/80 rounded-md">
+                <FileText className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+                <div className="flex items-center gap-1 p-0.5 bg-slate-200/80 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md">
                   <button
                     type="button"
                     onClick={() => setPreviewMode('internal')}
                     className={`px-2 py-0.5 text-xs font-medium rounded cursor-pointer ${
                       previewMode === 'internal'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Internal View
@@ -1498,8 +1498,8 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     onClick={() => setPreviewMode('client')}
                     className={`px-2 py-0.5 text-xs font-medium rounded cursor-pointer ${
                       previewMode === 'client'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Client Sign-Off
@@ -1518,7 +1518,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           setPreviewQuote(null);
                           openEditModal(q);
                         }}
-                        className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md cursor-pointer"
+                        className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md cursor-pointer"
                       >
                         Edit
                       </button>
@@ -1527,7 +1527,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                       <button
                         type="button"
                         onClick={() => openNudgeModal(previewQuote)}
-                        className="px-2.5 py-1 text-xs font-medium text-amber-800 bg-white border border-amber-200 hover:bg-amber-50 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                        className="px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 bg-white dark:bg-slate-800 border border-amber-200 dark:border-amber-700/70 hover:bg-amber-50 dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Bell className="w-3.5 h-3.5" />
                         <span>Nudge Payment</span>
@@ -1540,7 +1540,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           await actions.convertQuoteToInvoice(previewQuote.id);
                           setPreviewQuote(null);
                         }}
-                        className="px-2.5 py-1 text-xs font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-md cursor-pointer"
+                        className="px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-blue-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-md cursor-pointer"
                       >
                         Convert to Invoice
                       </button>
@@ -1563,7 +1563,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                  className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print</span>
@@ -1571,7 +1571,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setPreviewQuote(null)}
-                  className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -1579,22 +1579,22 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-8 space-y-6">
-              <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-5">
+              <div className="flex items-start justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
                 <div>
-                  <p className="text-xs font-semibold text-blue-700 uppercase tracking-wider">
+                  <p className="text-xs font-semibold text-blue-700 dark:text-blue-400 uppercase tracking-wider">
                     {previewQuote.kind}
                   </p>
-                  <h3 className="mt-1 text-xl font-bold text-slate-900 font-display">
+                  <h3 className="mt-1 text-xl font-bold text-slate-900 dark:text-slate-100 font-display">
                     {workspaceName}
                   </h3>
-                  <p className="text-xs text-slate-500 mt-1">{previewQuote.title}</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{previewQuote.title}</p>
                 </div>
                 <div className="text-right text-xs space-y-1">
-                  <p className="font-mono font-bold text-sm text-slate-900">{previewQuote.number}</p>
-                  <p className="text-slate-500 font-mono tabular-nums">
+                  <p className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">{previewQuote.number}</p>
+                  <p className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                     Issued: {formatShortDate(previewQuote.issueDate)}
                   </p>
-                  <p className="text-slate-500 font-mono tabular-nums">
+                  <p className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                     Due: {formatShortDate(previewQuote.dueDate)}
                   </p>
                   <p className={statusTextClass(previewQuote.status)}>{previewQuote.status}</p>
@@ -1603,51 +1603,53 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
 
               <div className="grid grid-cols-2 gap-4 text-xs">
                 <div>
-                  <span className="text-slate-500 block">Prepared For</span>
-                  <span className="font-semibold text-slate-900 text-sm">
+                  <span className="text-slate-500 dark:text-slate-400 block">Prepared For</span>
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
                     {previewQuote.companyName || previewQuote.contactName || 'Client Account'}
                   </span>
                   {previewQuote.contactName && previewQuote.companyName && (
-                    <span className="block text-slate-600 mt-0.5">{previewQuote.contactName}</span>
+                    <span className="block text-slate-600 dark:text-slate-300 mt-0.5">{previewQuote.contactName}</span>
                   )}
                 </div>
                 {previewQuote.dealTitle && previewMode === 'internal' && (
                   <div className="text-right">
-                    <span className="text-slate-500 block">Linked Opportunity</span>
-                    <span className="font-medium text-slate-800">{previewQuote.dealTitle}</span>
+                    <span className="text-slate-500 dark:text-slate-400 block">Linked Opportunity</span>
+                    <span className="font-medium text-slate-800 dark:text-slate-200">{previewQuote.dealTitle}</span>
                   </div>
                 )}
               </div>
 
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-y border-slate-200 bg-slate-50 text-slate-500">
-                    <th className="py-2 px-3">Description</th>
-                    <th className="py-2 px-3 text-right">Qty</th>
-                    <th className="py-2 px-3 text-right">Unit Price</th>
-                    <th className="py-2 px-3 text-right">Amount</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {previewQuote.items.map((item) => {
-                    const pCurr = previewQuote.currencyCode || currency;
-                    return (
-                      <tr key={item.id}>
-                        <td className="py-2.5 px-3 font-medium text-slate-900">{item.description}</td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
-                          {item.quantity}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
-                          {formatCurrency(item.unitPrice, pCurr)}
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
-                          {formatCurrency(item.quantity * item.unitPrice, pCurr)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[480px] text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-y border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 text-slate-500 dark:text-slate-300">
+                      <th className="py-2 px-3">Description</th>
+                      <th className="py-2 px-3 text-right">Qty</th>
+                      <th className="py-2 px-3 text-right">Unit Price</th>
+                      <th className="py-2 px-3 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {previewQuote.items.map((item) => {
+                      const pCurr = previewQuote.currencyCode || currency;
+                      return (
+                        <tr key={item.id}>
+                          <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100">{item.description}</td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {item.quantity}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {formatCurrency(item.unitPrice, pCurr)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                            {formatCurrency(item.quantity * item.unitPrice, pCurr)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
 
               {(() => {
                 const pCurr = previewQuote.currencyCode || currency;
@@ -1661,27 +1663,27 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   <div className="flex justify-end">
                     <div className="w-72 space-y-1.5 text-xs">
                       {previewQuote.discount > 0 && (
-                        <div className="flex justify-between text-slate-600">
+                        <div className="flex justify-between text-slate-600 dark:text-slate-300">
                           <span>Discount</span>
                           <span className="font-mono tabular-nums">
                             -{formatCurrency(previewQuote.discount, pCurr)}
                           </span>
                         </div>
                       )}
-                      <div className="flex justify-between text-slate-600">
+                      <div className="flex justify-between text-slate-600 dark:text-slate-300">
                         <span>Tax ({previewQuote.taxRate}%)</span>
                         <span className="font-mono tabular-nums">Included in total</span>
                       </div>
-                      <div className="pt-2 border-t border-slate-200 flex justify-between items-baseline">
-                        <span className="font-semibold text-slate-900 text-sm">
+                      <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex justify-between items-baseline">
+                        <span className="font-semibold text-slate-900 dark:text-slate-100 text-sm">
                           Total Due ({pCurr})
                         </span>
-                        <span className="font-bold text-lg text-slate-900 font-mono tabular-nums">
+                        <span className="font-bold text-lg text-slate-900 dark:text-slate-100 font-mono tabular-nums">
                           {formatCurrency(previewQuote.total, pCurr)}
                         </span>
                       </div>
                       {(pConv.convertedFromForeign || pConv.isLegacyBase) && (
-                        <div className="text-right text-[11px] text-slate-500 font-mono tabular-nums">
+                        <div className="text-right text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                           Frozen FX: ≈ {formatCurrency(pConv.baseAmount, pConv.snapshotBaseCurrency || currency)}{' '}
                           (1 {pCurr} = {pConv.rateUsed} {pConv.snapshotBaseCurrency || currency})
                           {pConv.isLegacyBase ? ' · Legacy Base' : ''}
@@ -1693,19 +1695,19 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               })()}
 
               {previewQuote.notes && (
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600">
-                  <span className="font-semibold text-slate-800 block mb-0.5">Terms &amp; Notes</span>
+                <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-600 dark:text-slate-300">
+                  <span className="font-semibold text-slate-800 dark:text-slate-100 block mb-0.5">Terms &amp; Notes</span>
                   {previewQuote.notes}
                 </div>
               )}
 
               {/* Client Sign-Off Acceptance Box */}
               {previewMode === 'client' && (
-                <div className="p-4 border border-slate-200 rounded-xl bg-slate-50 space-y-3 print:hidden">
+                <div className="p-4 border border-slate-200 dark:border-slate-700 rounded-xl bg-slate-50 dark:bg-slate-800/60 space-y-3 print:hidden">
                   {previewQuote.status === 'Accepted' || previewQuote.status === 'Paid' ? (
                     <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2 text-xs text-emerald-800 font-semibold">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      <div className="flex items-center gap-2 text-xs text-emerald-800 dark:text-emerald-300 font-semibold">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                         <span>
                           {previewQuote.status === 'Paid'
                             ? 'Proposal settled & paid.'
@@ -1728,10 +1730,10 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   ) : (
                     <>
                       <div>
-                        <p className="text-xs font-semibold text-slate-900">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                           Client Proposal Sign-Off
                         </p>
-                        <p className="text-xs text-slate-500 mt-0.5">
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                           Hand the screen over or simulate client acceptance to lock scope and log approval on the deal timeline.
                         </p>
                       </div>
@@ -1741,7 +1743,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           value={clientSignedName}
                           onChange={(e) => setClientSignedName(e.target.value)}
                           placeholder={previewQuote.contactName || 'Type full name to sign...'}
-                          className="flex-1 h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg"
+                          className="flex-1 h-9 px-3 text-xs bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-lg"
                         />
                         <button
                           type="button"
@@ -1770,7 +1772,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           await actions.updateQuoteStatus(previewQuote.id, 'Sent');
                           setPreviewQuote({ ...previewQuote, status: 'Sent' });
                         }}
-                        className="px-3 py-1.5 text-xs font-medium text-blue-700 border border-blue-200 hover:bg-blue-50 rounded-lg cursor-pointer"
+                        className="px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-blue-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
                       >
                         Mark Sent
                       </button>
@@ -1784,7 +1786,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                             await actions.updateQuoteStatus(previewQuote.id, 'Accepted');
                             setPreviewQuote({ ...previewQuote, status: 'Accepted' });
                           }}
-                          className="px-3 py-1.5 text-xs font-medium text-emerald-700 border border-emerald-200 hover:bg-emerald-50 rounded-lg cursor-pointer"
+                          className="px-3 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700/70 hover:bg-emerald-50 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
                         >
                           Mark Accepted
                         </button>
@@ -1796,7 +1798,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                       await actions.deleteQuote(previewQuote.id);
                       setPreviewQuote(null);
                     }}
-                    className="px-3 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                    className="px-3 py-1.5 text-xs font-medium text-red-600 dark:text-rose-400 hover:bg-red-50 dark:hover:bg-rose-950/60 rounded-lg cursor-pointer"
                   >
                     Move to Trash
                   </button>
@@ -1804,15 +1806,15 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               )}
             </div>
 
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-3 print:hidden">
-              <span className="text-xs text-slate-500 font-mono tabular-nums">
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-between gap-3 print:hidden">
+              <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                 {previewQuote.number} ·{' '}
                 {formatCurrency(previewQuote.total, previewQuote.currencyCode || currency)}
               </span>
               <button
                 type="button"
                 onClick={() => setPreviewQuote(null)}
-                className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
+                className="h-9 px-4 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 rounded-lg cursor-pointer"
               >
                 Close Preview
               </button>
@@ -1825,15 +1827,15 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
       {nudgeQuote && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
           <div
-            className="fixed inset-0 bg-slate-900/45"
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
             onClick={() => setNudgeQuote(null)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-lg bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 bg-white flex items-center justify-between gap-4">
+          <div className="relative z-10 w-full max-w-lg mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 min-w-0">
-                <Bell className="w-4 h-4 text-amber-600 shrink-0" />
-                <h3 className="text-base font-semibold text-slate-900 font-display truncate">
+                <Bell className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
                   Payment Nudge · {nudgeQuote.number}
                 </h3>
               </div>
@@ -1841,23 +1843,23 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 type="button"
                 onClick={() => setNudgeQuote(null)}
                 aria-label="Close payment nudge"
-                className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
-              <div className="flex items-center justify-between text-xs text-slate-600">
+              <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
                 <span>
-                  Client: <strong className="text-slate-900">{nudgeQuote.companyName || nudgeQuote.contactName || 'Client'}</strong>
+                  Client: <strong className="text-slate-900 dark:text-slate-100">{nudgeQuote.companyName || nudgeQuote.contactName || 'Client'}</strong>
                 </span>
-                <span className="font-mono tabular-nums font-semibold text-slate-900">
+                <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
                   {formatCurrency(nudgeQuote.total, nudgeQuote.currencyCode || currency)}
                 </span>
               </div>
 
-              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+              <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg w-fit">
                 {(['Email', 'WhatsApp', 'SMS'] as NudgeChannel[]).map((ch) => (
                   <button
                     key={ch}
@@ -1868,8 +1870,8 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     }}
                     className={`px-3 py-1.5 text-xs font-medium rounded-md cursor-pointer ${
                       nudgeChannel === ch
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
                     {ch}
@@ -1879,29 +1881,29 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
 
               {nudgeChannel === 'Email' && (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Subject</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Subject</label>
                   <input
                     type="text"
                     value={nudgeSubject}
                     onChange={(e) => setNudgeSubject(e.target.value)}
-                    className="w-full h-9 px-3 text-xs border border-slate-200 rounded-lg"
+                    className="w-full h-9 px-3 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Message</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Message</label>
                 <textarea
                   rows={5}
                   value={nudgeBody}
                   onChange={(e) => setNudgeBody(e.target.value)}
-                  className="w-full p-3 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="w-full p-3 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                 />
               </div>
 
               {nudgeConfirmEmailSend && nudgeContact?.email && (
-                <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg space-y-2 text-xs">
-                  <p className="font-medium text-blue-950">
+                <div className="p-3 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-lg space-y-2 text-xs">
+                  <p className="font-medium text-blue-950 dark:text-blue-200">
                     Confirm sending payment reminder to{' '}
                     <span className="font-mono">{nudgeContact.email}</span>?
                   </p>
@@ -1917,7 +1919,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setNudgeConfirmEmailSend(false)}
-                      className="px-3 py-1.5 text-slate-700 hover:bg-blue-100 rounded-md cursor-pointer"
+                      className="px-3 py-1.5 text-slate-700 dark:text-slate-200 hover:bg-blue-100 dark:hover:bg-slate-800 rounded-md cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -1926,13 +1928,13 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               )}
 
               {nudgeEmailFeedback && (
-                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700">
+                <div className="p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
                   {nudgeEmailFeedback}
                 </div>
               )}
             </div>
 
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -1941,10 +1943,10 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     setNudgeCopied(true);
                     setTimeout(() => setNudgeCopied(false), 1500);
                   }}
-                  className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   {nudgeCopied ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   ) : (
                     <Copy className="w-3.5 h-3.5" />
                   )}
@@ -1965,7 +1967,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           onRequireAuth?.('Live Email & WhatsApp Outreach');
                         }
                       }}
-                      className="h-9 px-3 text-xs font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg inline-flex items-center gap-1.5"
+                      className="h-9 px-3 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-blue-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
                     >
                       <Mail className="w-3.5 h-3.5" />
                       <span>Mail App</span>
@@ -1979,7 +1981,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                         }
                         setNudgeConfirmEmailSend(true);
                       }}
-                      className="h-9 px-3 text-xs font-medium text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-9 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>Send via {activeEmailProvider.toUpperCase()}</span>
@@ -1999,7 +2001,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           onRequireAuth?.('Live Email & WhatsApp Outreach');
                         }
                       }}
-                      className="h-9 px-3 text-xs font-medium text-emerald-700 bg-white border border-emerald-200 hover:bg-emerald-50 rounded-lg inline-flex items-center gap-1.5"
+                      className="h-9 px-3 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700/70 hover:bg-emerald-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
                     >
                       <MessageSquare className="w-3.5 h-3.5" />
                       <span>Send via WhatsApp</span>
@@ -2023,7 +2025,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                         onRequireAuth?.('Live Email & WhatsApp Outreach');
                       }
                     }}
-                    className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg inline-flex items-center gap-1.5"
+                    className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
                   >
                     <MessageSquare className="w-3.5 h-3.5" />
                     <span>Open SMS</span>

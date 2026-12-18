@@ -20,8 +20,15 @@ export type CustomRolePermissionKey =
   | 'assign_leads'
   | 'transfer_records'
   | 'view_team_performance'
-  | 'view_team_activity'
-  | 'export_reports';
+  | 'export_reports'
+  | 'manage_team_members'
+  | 'manage_custom_roles'
+  | 'manage_billing'
+  | 'manage_storage_connectors'
+  | 'manage_workspace_settings'
+  | 'view_audit_logs'
+  | 'transfer_workspace_ownership'
+  | 'delete_workspace';
 
 export const ALLOWED_CUSTOM_ROLE_PERMISSIONS = new Set<CustomRolePermissionKey>([
   'view_team_overview',
@@ -31,21 +38,23 @@ export const ALLOWED_CUSTOM_ROLE_PERMISSIONS = new Set<CustomRolePermissionKey>(
   'assign_leads',
   'transfer_records',
   'view_team_performance',
-  'view_team_activity',
   'export_reports',
+  'manage_team_members',
+  'manage_custom_roles',
+  'manage_billing',
+  'manage_storage_connectors',
+  'manage_workspace_settings',
+  'view_audit_logs',
+  'transfer_workspace_ownership',
+  'delete_workspace',
 ]);
 
-// Hard ceiling: custom roles may NEVER grant owner-level or platform-level capabilities
-export const FORBIDDEN_CUSTOM_ROLE_PERMISSIONS = new Set<string>([
+// Tenant isolation guard: custom roles may configure any company/workspace permission freely,
+// but can never grant platform operator or cross-tenant capabilities.
+export const CROSS_TENANT_FORBIDDEN_PERMISSIONS = new Set<string>([
   'master_admin',
   'admin_staff',
-  'company_admin',
-  'delete_workspace',
-  'manage_billing',
-  'transfer_workspace_ownership',
-  'manage_system_roles',
   'cross_company_access',
-  'view_private_rep_workspaces',
 ]);
 
 export interface CompanyCustomRole {
@@ -595,10 +604,10 @@ export class TeamHubService {
     }
 
     for (const perm of input.permissions) {
-      if (FORBIDDEN_CUSTOM_ROLE_PERMISSIONS.has(perm)) {
+      if (CROSS_TENANT_FORBIDDEN_PERMISSIONS.has(perm)) {
         throw new BillingHttpError(
           403,
-          `Permission "${perm}" cannot be delegated via company custom roles.`
+          `Permission "${perm}" is restricted to platform operations and cannot cross company boundaries.`
         );
       }
       if (!ALLOWED_CUSTOM_ROLE_PERMISSIONS.has(perm as CustomRolePermissionKey)) {
@@ -879,7 +888,7 @@ export class TeamHubService {
       if (!state.roundRobinEnabled) {
         throw new BillingHttpError(
           403,
-          'Round-Robin assignment is disabled. Company Owner must enable it in Team Settings.'
+          'Round-Robin assignment is disabled. Company Owner must enable it in Lead & Deal Collaboration.'
         );
       }
       const idx = state.roundRobinCursor % activePool.length;

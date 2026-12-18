@@ -26,7 +26,7 @@ interface UpgradeModalProps {
   isCompanyAdmin: boolean;
   activeStaffCount?: number;
   pendingInvitesCount?: number;
-  onOpenSettingsTab?: (tab: 'team') => void;
+  onOpenTeamHubMembers?: () => void;
   onOpenAuth?: (mode?: 'login' | 'signup') => void;
   onStartCheckout?: (params: {
     tier?: BillingTierId;
@@ -50,7 +50,7 @@ export function UpgradeModal({
   isCompanyAdmin,
   activeStaffCount,
   pendingInvitesCount,
-  onOpenSettingsTab,
+  onOpenTeamHubMembers,
   onOpenAuth,
   onStartCheckout,
 }: UpgradeModalProps) {
@@ -123,7 +123,7 @@ export function UpgradeModal({
       });
       if (seatCheck.blocked) {
         setCheckoutMessage(
-          `${seatCheck.warningMessage} Uncheck "Activate immediately (Override)" to queue this pass cleanly, or remove ${seatCheck.shortfall} ${seatCheck.shortfall === 1 ? 'member' : 'members'} in Team & Roles first.`
+          `${seatCheck.warningMessage} Uncheck "Activate immediately (Override)" to queue this pass cleanly, or remove ${seatCheck.shortfall} ${seatCheck.shortfall === 1 ? 'member' : 'members'} in Team Hub first.`
         );
         return;
       }
@@ -230,7 +230,7 @@ export function UpgradeModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0B1120]/45 flex items-center justify-center p-4 overflow-hidden"
+      className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4 overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-labelledby="upgrade-modal-title"
@@ -241,17 +241,17 @@ export function UpgradeModal({
         onClick={onClose}
         aria-hidden="true"
       />
-      <div className="relative z-10 studio-modal studio-animate-in w-[calc(100vw-1.5rem)] sm:w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
-        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-center justify-between gap-4 bg-white">
+      <div className="relative z-10 studio-modal studio-animate-in w-full max-w-5xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-[#1E293B] flex items-center justify-between gap-4 bg-white dark:bg-[#0F1623]">
           <div className="min-w-0">
-            <h2 id="upgrade-modal-title" className="text-lg font-semibold text-[#0F172A] font-display tracking-[-0.02em] truncate">
+            <h2 id="upgrade-modal-title" className="text-lg font-semibold text-slate-900 dark:text-[#F8FAFC] font-display tracking-[-0.02em] truncate">
               {canPurchaseExtraSeats
                 ? 'Workspace Passes & Extra Staff Seats'
                 : isDemoPreview
                   ? 'Workspace Passes — Pricing Preview'
                   : 'Workspace Passes'}
             </h2>
-            <p className="text-xs text-[#64748B] mt-0.5 truncate">
+            <p className="text-xs text-slate-500 dark:text-[#94A3B8] mt-0.5 truncate">
               {workspaceName} · Owner account is always excluded from staff invite limits
             </p>
           </div>
@@ -259,7 +259,7 @@ export function UpgradeModal({
             type="button"
             onClick={onClose}
             aria-label="Close upgrade modal"
-            className="p-2 text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
+            className="p-2 text-slate-500 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#161F30] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
           >
             <X className="w-4 h-4" />
           </button>
@@ -273,16 +273,16 @@ export function UpgradeModal({
             >
               <div className="space-y-2 min-w-0">
                 <p>{checkoutMessage}</p>
-                {onOpenSettingsTab && checkoutMessage.includes('Team & Roles') && (
+                {onOpenTeamHubMembers && checkoutMessage.includes('Team Hub') && (
                   <button
                     type="button"
                     onClick={() => {
                       onClose();
-                      onOpenSettingsTab('team');
+                      onOpenTeamHubMembers();
                     }}
-                    className="h-8 px-3 bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 font-semibold rounded-md cursor-pointer studio-press"
+                    className="h-8 px-3 bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 text-amber-950 dark:text-amber-100 font-semibold rounded-md cursor-pointer studio-press"
                   >
-                    Manage Team &amp; Roles
+                    Open Team Hub
                   </button>
                 )}
               </div>
