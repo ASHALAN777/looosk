@@ -76,6 +76,8 @@ import {
 import {
   Activity,
   AuditLogEntry,
+  ByosConnectionState,
+  ByosMigrationState,
   Company,
   ConflictCopyRecord,
   Contact,
@@ -137,7 +139,10 @@ interface SettingsViewProps {
   retryingByosSync?: boolean;
   conflictCopies?: ConflictCopyRecord[];
   pendingSyncCount?: number;
+  hasUnsyncedChanges?: boolean;
   storageQuotaWarning?: StorageQuotaStatus | null;
+  byosConnectionState?: ByosConnectionState;
+  migrationState?: ByosMigrationState | null;
   onRetryByosSync?: () => Promise<void>;
   activeStorageProvider?: StorageProviderId;
   activeEmailProvider?: EmailProviderId;
@@ -214,7 +219,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   retryingByosSync = false,
   conflictCopies = [],
   pendingSyncCount = 0,
+  hasUnsyncedChanges = false,
   storageQuotaWarning = null,
+  byosConnectionState,
+  migrationState = null,
   onRetryByosSync,
   activeStorageProvider = 'none',
   activeEmailProvider = 'gmail',
@@ -936,13 +944,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   return (
-    <div className="w-full max-w-5xl space-y-6">
-      {/* Horizontal Scrollable Tab Bar */}
+    <div className="w-full max-w-none space-y-4">
+      {/* Flush Zero-Gap Sticky Equal-Width In-Page Tab Bar */}
       <div
         role="tablist"
         aria-label="Settings sections"
         data-testid="settings-tab-bar"
-        className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-2 sm:px-4 rounded-t-xl border-x border-t"
+        className="sticky top-14 sm:top-16 z-20 -mt-4 sm:-mt-5 lg:-mt-6 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
       >
         {visibleTabs.map((tab) => {
           const Icon = tab.icon;
@@ -957,10 +965,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               aria-selected={active}
               data-testid={`settings-tab-${tab.id}`}
               onClick={() => selectTab(tab.id)}
-              className={`min-h-[44px] px-3.5 py-2.5 text-xs font-medium inline-flex items-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              className={`min-h-[44px] flex-none md:flex-1 px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 active
-                  ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400'
-                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
+                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -977,14 +985,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {workspaceLocked && (
         <div
           data-testid="settings-pass-locked-banner"
-          className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
         >
           <div className="min-w-0 space-y-1">
-            <p className="text-xs font-semibold text-amber-950 flex items-center gap-1.5">
+            <p className="text-xs font-semibold text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
               <Lock className="w-3.5 h-3.5 shrink-0" />
               <span>Workspace Pass Required for CRM Features, Storage Sync &amp; Team Management</span>
             </p>
-            <p className="text-xs text-amber-900 leading-relaxed">
+            <p className="text-xs text-amber-900 dark:text-amber-200/85 leading-relaxed">
               General settings, read-only BYOS storage status, and Security &amp; Account Deletion remain accessible while locked. If you connected Google Drive, OneDrive, Dropbox, or a Local Folder before expiry, your files remain accessible directly inside your own Drive or Folder.
             </p>
           </div>
@@ -993,7 +1001,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="button"
               data-testid="settings-unlock-billing-btn"
               onClick={() => goBilling()}
-              className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+              className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
             >
               Open Pricing &amp; Billing
             </button>
@@ -1007,20 +1015,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {/* Business Profile */}
           <form
             onSubmit={handleSaveWorkspace}
-            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+            className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-4"
           >
             <div>
-              <h2 className="text-base font-semibold text-slate-900 font-display">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Business Workspace Profile
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Configure reporting currency and monthly closed-won revenue target
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Workspace Name
                 </label>
                 <input
@@ -1029,22 +1037,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   maxLength={FIELD_LIMITS.workspaceName}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Industry</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Industry</label>
                 <input
                   type="text"
                   required
                   maxLength={FIELD_LIMITS.industry}
                   value={industry}
                   onChange={(e) => setIndustry(e.target.value)}
-                  className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Company Base Currency
                 </label>
                 <CurrencySelector
@@ -1056,7 +1064,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Monthly Revenue Goal ({currency})
                 </label>
                 <input
@@ -1066,13 +1074,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   placeholder={getCurrencyPlaceholder(currency)}
                   value={monthlyGoal}
                   onChange={(e) => setMonthlyGoal(e.target.value)}
-                  className="w-full h-9 px-3 text-sm font-mono tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm font-mono tabular-nums bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                 />
               </div>
             </div>
 
             <div className="flex items-center justify-between pt-2">
-              <span className="text-xs text-emerald-700 font-medium">
+              <span className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
                 {savedNotice ? 'Workspace settings updated.' : ''}
               </span>
               <button
@@ -1088,21 +1096,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {!workspaceLocked && (
             <>
               {/* 1-Click Industry Blueprints */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-blue-600" />
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                   <span>1-Click Industry Blueprints</span>
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Configure multi-pipeline stages, custom fields, and channel templates for your business model
                 </p>
               </div>
             </div>
 
             {blueprintNotice && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
                 {blueprintNotice}
               </div>
             )}
@@ -1113,17 +1121,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 return (
                   <div
                     key={bp.id}
-                    className="p-4 border border-slate-200 rounded-xl bg-slate-50/70 flex flex-col justify-between gap-3"
+                    className="p-4 border border-slate-200 dark:border-[#1E293B] rounded-xl bg-slate-50/70 dark:bg-[#161F30] flex flex-col justify-between gap-3"
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
-                        <h3 className="text-sm font-semibold text-slate-900">{bp.name}</h3>
-                        <span className="text-xs font-mono tabular-nums text-slate-500">
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{bp.name}</h3>
+                        <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                           {bp.pipelines.length} pipelines
                         </span>
                       </div>
-                      <p className="mt-1 text-xs text-slate-600 leading-relaxed">{bp.tagline}</p>
-                      <p className="mt-2 text-xs text-slate-500">
+                      <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{bp.tagline}</p>
+                      <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
                         Includes: {bp.customFields.map((f) => f.label).join(', ')} ·{' '}
                         {bp.starterCampaigns[0]?.kind}
                       </p>
@@ -1133,7 +1141,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="button"
                         disabled={isApplying || workspaceLocked}
                         onClick={() => handleApplyBlueprint(bp)}
-                        className="h-9 px-3 text-xs font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        className="h-9 px-3 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-[#0F1623] border border-blue-200 dark:border-blue-800/70 hover:bg-blue-50 dark:hover:bg-blue-950/50 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         {isApplying ? 'Applying...' : 'Apply Blueprint'}
                       </button>
@@ -1167,18 +1175,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {/* Drag-and-Drop Custom Fields Builder */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
                   Custom Fields Builder (Drag &amp; Drop)
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Add bespoke fields to Contacts, Companies, or Deals — rendered in forms and record drawers
                 </p>
               </div>
 
-              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+              <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#161F30] rounded-lg self-start">
                 {(['deal', 'contact', 'company'] as CustomFieldEntity[]).map((entity) => (
                   <button
                     key={entity}
@@ -1186,8 +1194,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onClick={() => setFieldEntityTab(entity)}
                     className={`px-3 py-1 text-xs font-medium rounded-md capitalize whitespace-nowrap shrink-0 cursor-pointer ${
                       fieldEntityTab === entity
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
                     {entity}s
@@ -1198,7 +1206,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <form
               onSubmit={handleAddCustomField}
-              className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-slate-50 border border-slate-200 rounded-lg p-3"
+              className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg p-3"
             >
               <input
                 type="text"
@@ -1208,13 +1216,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 value={newFieldLabel}
                 onChange={(e) => setNewFieldLabel(e.target.value)}
                 maxLength={80}
-                className="sm:col-span-4 h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg"
+                className="sm:col-span-4 h-9 px-3 text-sm bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
               />
               <select
                 value={newFieldType}
                 disabled={workspaceLocked}
                 onChange={(e) => setNewFieldType(e.target.value as CustomFieldType)}
-                className="sm:col-span-3 h-9 px-2.5 text-sm bg-white border border-slate-200 rounded-lg"
+                className="sm:col-span-3 h-9 px-2.5 text-sm bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg"
               >
                 <option value="text">Text</option>
                 <option value="number">Number</option>
@@ -1231,17 +1239,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   placeholder="Comma options: Gold, Silver"
                   value={newFieldOptions}
                   onChange={(e) => setNewFieldOptions(e.target.value)}
-                  className="sm:col-span-3 h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg"
+                  className="sm:col-span-3 h-9 px-3 text-xs bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
                 />
               ) : (
-                <div className="sm:col-span-3 flex items-center text-xs text-slate-400 px-2">
+                <div className="sm:col-span-3 flex items-center text-xs text-slate-400 dark:text-slate-500 px-2">
                   Standard {newFieldType} input
                 </div>
               )}
               <button
                 type="submit"
                 disabled={workspaceLocked}
-                className="sm:col-span-2 h-9 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-medium rounded-lg inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                className="sm:col-span-2 h-9 px-3 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add Field</span>
@@ -1249,7 +1257,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </form>
 
             {filteredFields.length === 0 ? (
-              <p className="py-6 text-center text-xs text-slate-500">
+              <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
                 No custom fields configured for {fieldEntityTab}s yet.
               </p>
             ) : (
@@ -1261,13 +1269,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     onDragStart={() => setDragFieldId(field.id)}
                     onDragOver={(e) => e.preventDefault()}
                     onDrop={() => handleFieldDrop(field.id)}
-                    className="flex items-center justify-between gap-3 p-3 bg-white border border-slate-200 rounded-lg"
+                    className="flex items-center justify-between gap-3 p-3 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <GripVertical className="w-4 h-4 text-slate-400 cursor-grab shrink-0" />
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-slate-900 truncate">{field.label}</p>
-                        <p className="text-xs text-slate-500 truncate">
+                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{field.label}</p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                           Type: {field.type}
                           {field.type === 'select' && field.options.length > 0
                             ? ` · Options: ${field.options.join(', ')}`
@@ -1280,7 +1288,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       disabled={workspaceLocked}
                       onClick={() => handleDeleteField(field.id)}
                       aria-label={`Delete ${field.label}`}
-                      className="p-1.5 text-slate-400 hover:text-red-600 disabled:opacity-40 cursor-pointer shrink-0"
+                      className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-40 cursor-pointer shrink-0"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -1291,14 +1299,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {/* Data Portability Snapshot (Hidden export when unpaid/expired per spec) */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+          <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
                   <span>Workspace JSON Snapshot</span>
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
                   {workspaceLocked
                     ? 'Active workspace pass required to export or restore CRM snapshots.'
                     : `Download or restore a single portable JSON snapshot (${deals.length} deals currently loaded).`}
@@ -1309,13 +1317,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button
                     type="button"
                     onClick={handleExportFullBackup}
-                    className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-[#161F30] dark:hover:bg-[#1E293B] dark:border dark:border-[#1E293B] text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Export Full Backup (.json)</span>
                   </button>
 
-                  <label className="h-9 px-3.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
+                  <label className="h-9 px-3.5 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] text-slate-700 dark:text-slate-100 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer">
                     <Upload className="w-3.5 h-3.5" />
                     <span>Restore Snapshot</span>
                     <input
@@ -1330,37 +1338,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             {workspaceLocked && (
-              <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">
+              <p className="text-xs text-slate-600 dark:text-slate-300 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg p-3 leading-relaxed">
                 If you connected Google Drive, Microsoft OneDrive, Dropbox, or a Local Folder before expiry, your files remain directly accessible inside your own Drive or Folder. Purchase a pass in Pricing &amp; Billing to unlock workspace sync and exports.
               </p>
             )}
 
             {backupError && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-xs text-red-700 dark:text-red-300">
                 {backupError}
               </div>
             )}
 
             {backupNotice && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
                 {backupNotice}
               </div>
             )}
 
             {pendingRestore && !workspaceLocked && (
-              <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3">
-                <div className="text-xs text-amber-950">
+              <div className="p-4 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl space-y-3">
+                <div className="text-xs text-amber-950 dark:text-amber-100">
                   <p className="font-semibold">
                     Ready to restore &ldquo;{pendingRestore.workspace.name}&rdquo;
                   </p>
-                  <p className="mt-1 font-mono tabular-nums text-amber-900">
+                  <p className="mt-1 font-mono tabular-nums text-amber-900 dark:text-amber-200/90">
                     {(pendingRestore.companies || []).length} companies ·{' '}
                     {(pendingRestore.contacts || []).length} contacts ·{' '}
                     {(pendingRestore.deals || []).length} deals ·{' '}
                     {(pendingRestore.activities || []).length} activities ·{' '}
                     {(pendingRestore.quotes || []).length} quotes
                   </p>
-                  <p className="mt-1 text-amber-800">
+                  <p className="mt-1 text-amber-800 dark:text-amber-200/80">
                     Restoring replaces current workspace records with this snapshot.
                   </p>
                 </div>
@@ -1377,7 +1385,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     disabled={restoring}
                     onClick={() => setPendingRestore(null)}
-                    className="h-9 px-3 text-xs font-medium text-slate-700 hover:bg-amber-100 rounded-lg cursor-pointer"
+                    className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 rounded-lg cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -1392,26 +1400,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {!workspaceLocked && allowWorkspaceDeletion && onDeleteWorkspace && (
             <div
               data-testid="settings-danger-zone"
-              className="bg-white border border-red-200 rounded-xl p-5 sm:p-6 space-y-4"
+              className="bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-900/70 rounded-xl p-5 sm:p-6 space-y-4"
             >
               <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
                 <div>
-                  <h2 className="text-base font-semibold text-red-900 font-display">
+                  <h2 className="text-base font-semibold text-red-900 dark:text-red-300 font-display">
                     Danger Zone · Delete Workspace
                   </h2>
-                  <p className="text-xs text-red-700 mt-0.5">
+                  <p className="text-xs text-red-700 dark:text-red-300/85 mt-0.5">
                     Permanently deletes this workspace cache and removes workspace records. Type{' '}
                     <span className="font-mono font-semibold">DELETE</span> to confirm.
                   </p>
                 </div>
               </div>
-              <label className="flex items-start gap-2 text-xs text-red-900 cursor-pointer">
+              <label className="flex items-start gap-2 text-xs text-red-900 dark:text-red-200 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={deleteFullAccount}
                   onChange={(e) => setDeleteFullAccount(e.target.checked)}
-                  className="mt-0.5 rounded border-red-300 text-red-600 focus:ring-red-500"
+                  className="mt-0.5 rounded border-red-300 dark:border-red-700 text-red-600 focus:ring-red-500"
                 />
                 <span>
                   Also permanently delete my Firebase login account and user profile (erases Auth login, memberships, and cached workspace data).
@@ -1423,7 +1431,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   value={deleteConfirmText}
                   onChange={(e) => setDeleteConfirmText(e.target.value)}
                   placeholder="Type DELETE to confirm"
-                  className="h-9 px-3 text-xs bg-white border border-red-200 rounded-lg w-full sm:w-48 focus:outline-none focus:border-red-500"
+                  className="h-9 px-3 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-red-200 dark:border-red-800/70 rounded-lg w-full sm:w-48 focus:outline-none focus:border-red-500"
                 />
                 <button
                   type="button"
@@ -1455,22 +1463,72 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="space-y-6" role="tabpanel" aria-label="BYOS Storage">
           <div
             data-testid="settings-integrations-card"
-            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5"
+            className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-5"
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display flex items-center gap-2">
-                  <Cloud className="w-4 h-4 text-blue-600" />
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                  <Cloud className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                   <span>Bring Your Own Storage (BYOS)</span>
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Strict customer-owned partitioned JSON storage (500 records / 512 KB partitions, journaled writes &amp; IndexedDB offline cache)
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Customer-owned storage in your Google Drive, OneDrive, Dropbox, or Local Folder with automatic local recovery on this device.
                 </p>
               </div>
-              <span className="text-xs font-mono text-slate-600">
+              <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
                 Sync status: {isDemoMode ? 'Sample Demo Vault' : workspaceLocked ? 'Locked' : syncStatus}
               </span>
             </div>
+
+            {!isDemoMode &&
+              (!workspace?.storageConnected || activeStorageProvider === 'none') && (
+                <div
+                  role="status"
+                  data-testid="settings-local-only-notice"
+                  className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl text-xs text-amber-950 dark:text-amber-200 space-y-1"
+                >
+                  <p className="font-semibold">Your data is stored locally</p>
+                  <p className="text-amber-900 dark:text-amber-200/85 leading-relaxed">
+                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, OneDrive, Dropbox or Local Folder below to permanently save and synchronize your CRM data.
+                    {hasUnsyncedChanges ? ' You have local changes ready to upload once connected.' : ''}
+                  </p>
+                </div>
+              )}
+
+            {!isDemoMode &&
+              migrationState &&
+              migrationState.status !== 'completed' && (
+                <div
+                  role="status"
+                  data-testid="settings-migration-status"
+                  className="p-4 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 rounded-xl text-xs text-blue-950 dark:text-blue-200 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="font-semibold">
+                      {migrationState.status === 'uploading' || migrationState.status === 'validating'
+                        ? 'Synchronizing CRM data to your storage provider...'
+                        : migrationState.status === 'conflict'
+                          ? 'Storage sync found an existing remote copy'
+                          : 'Storage synchronization needs attention'}
+                    </p>
+                    <p className="text-blue-900 dark:text-blue-200/85">
+                      Confirmed {migrationState.completedRecords ?? 0} of {migrationState.totalRecords ?? 0} records (batch{' '}
+                      {Math.max(0, (migrationState.lastConfirmedBatchIndex ?? -1) + 1)} of {Math.max(1, migrationState.totalBatches)}).
+                      {migrationState.lastError ? ` ${migrationState.lastError}` : ''}
+                    </p>
+                  </div>
+                  {migrationState.status !== 'uploading' && migrationState.status !== 'validating' && (
+                    <button
+                      type="button"
+                      disabled={retryingByosSync || workspaceLocked}
+                      onClick={() => void (onRetryByosSync ? onRetryByosSync() : actions.retryByosSync())}
+                      className="h-8 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-lg cursor-pointer shrink-0"
+                    >
+                      {retryingByosSync ? 'Resuming...' : 'Resume Sync'}
+                    </button>
+                  )}
+                </div>
+              )}
 
             {!isDemoMode &&
               (syncStatus === 'conflict' ||
@@ -1479,20 +1537,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div
                   role="alert"
                   data-testid="settings-byos-error-banner"
-                  className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2"
+                  className="p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 rounded-xl text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
                 >
                   <span>
                     {syncStatus === 'conflict'
-                      ? 'A remote BYOS revision conflict occurred (ETag / rev / checksum mismatch). Review conflict copies below or retry sync.'
+                      ? 'Another device or session updated your remote storage file first. Review the saved copies below or retry sync.'
                       : syncStatus === 'read-only'
-                        ? 'Your selected folder or OAuth token has read-only permissions. Reconnect with write access.'
-                        : 'Storage quota exceeded. Export JSON or clear old attachments.'}
+                        ? 'Your selected folder or storage permission is read-only. Reconnect with write access.'
+                        : 'Your browser storage is running low. Connect your storage provider and synchronize your data before continuing to create more records.'}
                   </span>
                   <button
                     type="button"
                     disabled={retryingByosSync}
                     onClick={() => void (onRetryByosSync ? onRetryByosSync() : actions.retryByosSync())}
-                    className="h-8 px-3 bg-amber-900 text-white font-semibold rounded-lg cursor-pointer"
+                    className="h-8 px-3 bg-amber-900 hover:bg-amber-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-semibold rounded-lg cursor-pointer"
                   >
                     {retryingByosSync ? 'Retrying...' : 'Retry Sync'}
                   </button>
@@ -1500,13 +1558,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
 
             {integrationError && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-xs text-red-700 dark:text-red-300">
                 {integrationError}
               </div>
             )}
 
             {integrationNotice && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
                 {integrationNotice}
               </div>
             )}
@@ -1515,26 +1573,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div
                 role="alert"
                 data-testid="settings-quota-warning"
-                className="p-4 bg-red-50 border border-red-200 rounded-xl text-xs text-red-900 flex flex-wrap items-center justify-between gap-3"
+                className="p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-xl text-xs text-red-900 dark:text-red-200 flex flex-wrap items-center justify-between gap-3"
               >
                 <div className="space-y-0.5 min-w-0">
-                  <p className="font-semibold">Browser Offline Storage Quota Exceeded</p>
-                  <p className="text-red-800">
-                    {storageQuotaWarning.message || 'IndexedDB storage is full. Export a JSON backup or remove old local attachments.'}
+                  <p className="font-semibold">Browser Storage Running Low</p>
+                  <p className="text-red-800 dark:text-red-300">
+                    {storageQuotaWarning.message ||
+                      'Your browser storage is running low. Connect your storage provider and synchronize your data before continuing to create more records.'}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={handleExportFullBackup}
-                    className="h-8 px-3 bg-white border border-red-200 hover:bg-red-100 text-red-900 font-medium rounded-lg cursor-pointer"
+                    className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-100 dark:hover:bg-red-900/40 text-red-900 dark:text-red-200 font-medium rounded-lg cursor-pointer"
                   >
-                    Export JSON
+                    Export Backup
                   </button>
                   <button
                     type="button"
                     onClick={() => void actions.dismissStorageQuotaWarning()}
-                    className="h-8 px-2.5 text-red-700 hover:text-red-950 font-medium cursor-pointer"
+                    className="h-8 px-2.5 text-red-700 dark:text-red-300 hover:text-red-950 dark:hover:text-red-100 font-medium cursor-pointer"
                   >
                     Dismiss
                   </button>
@@ -1545,13 +1604,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {!isDemoMode && pendingSyncCount > 0 && (
               <div
                 data-testid="settings-pending-sync-banner"
-                className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-950 flex flex-wrap items-center justify-between gap-2"
+                className="p-3 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 rounded-lg text-xs text-blue-950 dark:text-blue-200 flex flex-wrap items-center justify-between gap-2"
               >
                 <span>
-                  <strong className="font-mono">{pendingSyncCount}</strong> offline CRM edit{pendingSyncCount === 1 ? '' : 's'} queued in IndexedDB — automatically syncing when online.
+                  <strong className="font-mono">{pendingSyncCount}</strong> local CRM edit{pendingSyncCount === 1 ? '' : 's'} waiting on this device — will upload automatically once storage is connected and online.
                 </span>
-                <span className="text-[11px] text-blue-700">
-                  Offline-ready: Deals, Contacts, Companies, Quotes, Tasks &amp; Bookings · Online-only: AI, Billing, Lead Forms &amp; Email Dispatch
+                <span className="text-[11px] text-blue-700 dark:text-blue-300">
+                  Works offline: Deals, Contacts, Companies, Quotes, Tasks &amp; Bookings · Online-only: AI, Billing, Lead Forms &amp; Email Dispatch
                 </span>
               </div>
             )}
@@ -1559,17 +1618,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {!isDemoMode && conflictCopies.length > 0 && (
               <div
                 data-testid="settings-conflict-copies"
-                className="p-4 bg-amber-50/70 border border-amber-200 rounded-xl space-y-3"
+                className="p-4 bg-amber-50/70 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl space-y-3"
               >
                 <div>
-                  <h3 className="text-xs font-semibold text-amber-950">
+                  <h3 className="text-xs font-semibold text-amber-950 dark:text-amber-200">
                     Sync Conflict Copies ({conflictCopies.length})
                   </h3>
-                  <p className="text-xs text-amber-900 mt-0.5">
+                  <p className="text-xs text-amber-900 dark:text-amber-200/85 mt-0.5">
                     Diverging edits were detected during BYOS cloud sync. The latest revision was kept active and the displaced version is preserved below.
                   </p>
                 </div>
-                <div className="divide-y divide-amber-200/70 bg-white border border-amber-200 rounded-lg px-3">
+                <div className="divide-y divide-amber-200/70 dark:divide-amber-800/40 bg-white dark:bg-[#0F1623] border border-amber-200 dark:border-amber-800/70 rounded-lg px-3">
                   {conflictCopies.map((copy) => {
                     const busy = conflictBusyId === copy.id;
                     return (
@@ -1578,10 +1637,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                       >
                         <div className="min-w-0">
-                          <p className="font-medium text-slate-900 truncate">
+                          <p className="font-medium text-slate-900 dark:text-slate-100 truncate">
                             {copy.reason} ({copy.source === 'local' ? 'Displaced Local Copy' : 'Displaced Remote Copy'})
                           </p>
-                          <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                             {new Date(copy.savedAt).toLocaleString()} · {copy.snapshot.contacts.length} contacts · {copy.snapshot.deals.length} deals
                           </p>
                         </div>
@@ -1590,7 +1649,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => downloadWorkspaceBackup(copy.snapshot)}
-                            className="h-8 px-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium rounded-md cursor-pointer"
+                            className="h-8 px-2.5 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] text-slate-700 dark:text-slate-100 font-medium rounded-md cursor-pointer"
                           >
                             Download JSON
                           </button>
@@ -1606,7 +1665,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 setConflictBusyId(null);
                               }
                             }}
-                            className="h-8 px-2.5 bg-amber-900 hover:bg-amber-950 text-white font-medium rounded-md cursor-pointer disabled:opacity-50"
+                            className="h-8 px-2.5 bg-amber-900 hover:bg-amber-950 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-medium rounded-md cursor-pointer disabled:opacity-50"
                           >
                             {busy ? 'Restoring...' : 'Restore Copy'}
                           </button>
@@ -1614,7 +1673,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => void actions.dismissConflictCopy(copy.id)}
-                            className="h-8 px-2 text-slate-500 hover:text-red-700 font-medium cursor-pointer"
+                            className="h-8 px-2 text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 font-medium cursor-pointer"
                           >
                             Dismiss
                           </button>
@@ -1630,17 +1689,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div
                 role="status"
                 data-testid="settings-byos-sync-paused"
-                className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+                className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3"
               >
                 <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+                  <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
                   <div className="min-w-0">
-                    <p className="font-semibold text-amber-950">
+                    <p className="font-semibold text-amber-950 dark:text-amber-100">
                       Cloud sync paused — click Retry Sync to load your existing{' '}
                       <span className="font-mono">{DRIVE_FOLDER_NAME}</span>
                     </p>
                     {byosSyncPausedReason && (
-                      <p className="text-amber-900 mt-0.5 leading-relaxed">
+                      <p className="text-amber-900 dark:text-amber-200/85 mt-0.5 leading-relaxed">
                         {byosSyncPausedReason} · Existing cloud data stays protected until verified.
                       </p>
                     )}
@@ -1651,7 +1710,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   disabled={retryingByosSync || workspaceLocked}
                   data-testid="settings-retry-byos-sync-btn"
                   onClick={() => void (onRetryByosSync ? onRetryByosSync() : actions.retryByosSync())}
-                  className="h-9 px-3.5 bg-amber-900 hover:bg-amber-950 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  className="h-9 px-3.5 bg-amber-900 hover:bg-amber-950 dark:bg-amber-700 dark:hover:bg-amber-600 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${retryingByosSync ? 'animate-spin' : ''}`} />
                   <span>{retryingByosSync ? 'Retrying Sync...' : 'Retry Sync'}</span>
@@ -1660,7 +1719,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             {oauthSetupGuide && (
-              <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2 text-xs text-amber-950">
+              <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl space-y-2 text-xs text-amber-950 dark:text-amber-200">
                 <p className="font-semibold">
                   One-Time{' '}
                   {oauthSetupGuide.provider === 'microsoft'
@@ -1670,7 +1729,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       : 'Dropbox App'}{' '}
                   OAuth Setup Required
                 </p>
-                <p className="text-amber-900">
+                <p className="text-amber-900 dark:text-amber-200/85">
                   Add{' '}
                   <span className="font-mono font-semibold">
                     {oauthSetupGuide.requiredSecrets.join(' + ')}
@@ -1678,13 +1737,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   in environment secrets and register this exact Redirect URI:
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
-                  <code className="px-2.5 py-1 bg-white border border-amber-200 rounded-md font-mono text-xs break-all">
+                  <code className="px-2.5 py-1 bg-white dark:bg-[#0F1623] border border-amber-200 dark:border-amber-800/70 text-slate-900 dark:text-slate-100 rounded-md font-mono text-xs break-all">
                     {oauthSetupGuide.redirectUri}
                   </code>
                   <button
                     type="button"
                     onClick={() => void handleCopyCallbackUri(oauthSetupGuide.redirectUri)}
-                    className="h-8 px-2.5 bg-amber-900 text-white rounded-md font-medium inline-flex items-center gap-1 cursor-pointer"
+                    className="h-8 px-2.5 bg-amber-900 hover:bg-amber-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white rounded-md font-medium inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Copy className="w-3 h-3" />
                     <span>{copiedCallbackUri ? 'Copied' : 'Copy URL'}</span>
@@ -1698,10 +1757,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 data-testid="byos-locked-readonly-status"
                 className="space-y-4"
               >
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+                <div className="p-4 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
                   <div>
-                    <p className="text-slate-500 font-medium">Selected Storage Provider</p>
-                    <p className="mt-1 font-semibold text-slate-900 capitalize">
+                    <p className="text-slate-500 dark:text-slate-400 font-medium">Selected Storage Provider</p>
+                    <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100 capitalize">
                       {activeStorageProvider === 'google-drive'
                         ? 'Google Drive'
                         : activeStorageProvider === 'onedrive'
@@ -1714,26 +1773,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </p>
                   </div>
                   <div>
-                    <p className="text-slate-500 font-medium">Connection Status</p>
-                    <p className="mt-1 font-mono font-semibold text-amber-800">
+                    <p className="text-slate-500 dark:text-slate-400 font-medium">Connection Status</p>
+                    <p className="mt-1 font-mono font-semibold text-amber-800 dark:text-amber-300">
                       Read-Only · Sync Locked
                     </p>
                   </div>
                   <div>
-                    <p className="text-slate-500 font-medium">BYOS Folder Access</p>
-                    <p className="mt-1 text-slate-700">
+                    <p className="text-slate-500 dark:text-slate-400 font-medium">BYOS Folder Access</p>
+                    <p className="mt-1 text-slate-700 dark:text-slate-300">
                       Accessible directly inside your own storage provider
                     </p>
                   </div>
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                   Modifying BYOS connections or triggering workspace snapshots requires an active workspace pass. Any files synced to your own Google Drive, Microsoft OneDrive, Dropbox, or Local Folder remain directly accessible in your storage account.
                 </p>
               </div>
             ) : (
               <>
             {!allowStorageManagement && !isDemoMode && (
-              <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-center gap-2">
+              <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
                 <Lock className="w-3.5 h-3.5 shrink-0" />
                 <span>Only your workspace Company Admin can change BYOS storage connections.</span>
               </div>
@@ -1811,12 +1870,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     }}
                     className={`px-3.5 py-2.5 text-left border rounded-lg transition-colors cursor-pointer disabled:opacity-60 ${
                       isSelected
-                        ? 'border-blue-600 bg-blue-50 text-blue-950'
-                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                        ? 'border-blue-600 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100'
+                        : 'border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-[#1E293B]/70 text-slate-700 dark:text-slate-200'
                     }`}
                   >
                     <p className="text-xs font-semibold truncate">{item.label}</p>
-                    <p className="text-xs text-slate-500 mt-0.5 truncate">
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                       {isSelected ? 'Selected' : 'Choose'} ·{' '}
                       {item.connected ? 'Connected' : 'Not connected'}
                     </p>
@@ -1830,29 +1889,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div
                 className={`p-4 border rounded-xl space-y-3 ${
                   activeStorageProvider === 'google-drive'
-                    ? 'border-blue-400 bg-blue-50/30'
-                    : 'border-slate-200 bg-slate-50/50'
+                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
+                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900">Google Drive (BYOS)</span>
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Google Drive (BYOS)</span>
                   {workspace?.storageConnected &&
                   activeStorageProvider === 'google-drive' &&
                   googleInfo.connected ? (
-                    <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
+                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{googleInfo.email || 'Connected'}</span>
                     </span>
                   ) : (
-                    <span className="text-xs text-slate-500">Not connected · drive.file</span>
+                    <span className="text-xs text-slate-500 dark:text-slate-400">Not connected · drive.file</span>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   Saves strictly to{' '}
-                  <span className="font-mono">
+                  <span className="font-mono text-slate-800 dark:text-slate-200">
                     {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
                   </span>{' '}
-                  using least-privilege <span className="font-mono">drive.file</span> scope.
+                  using least-privilege <span className="font-mono text-slate-800 dark:text-slate-200">drive.file</span> scope.
                 </p>
                 {allowStorageManagement && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -1877,7 +1936,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleStorageAction('google-drive', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Disconnect
                         </button>
@@ -1890,30 +1949,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div
                 className={`p-4 border rounded-xl space-y-3 ${
                   activeStorageProvider === 'onedrive'
-                    ? 'border-blue-400 bg-blue-50/30'
-                    : 'border-slate-200 bg-slate-50/50'
+                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
+                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900">Microsoft OneDrive</span>
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Microsoft OneDrive</span>
                   {workspace?.storageConnected &&
                   activeStorageProvider === 'onedrive' &&
                   externalTokenStore.getOneDriveToken() ? (
-                    <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
+                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{externalTokenStore.getOneDriveAccountEmail() || 'Connected'}</span>
                     </span>
                   ) : (
-                    <span className="text-xs text-slate-500">
+                    <span className="text-xs text-slate-500 dark:text-slate-400">
                       {oauthAvailability?.microsoftConfigured
                         ? 'Not connected · AppFolder'
                         : 'AppFolder · OAuth'}
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   Saves inside your sandboxed Microsoft OneDrive App Folder at{' '}
-                  <code className="font-mono text-slate-800">
+                  <code className="font-mono text-slate-800 dark:text-slate-200">
                     {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
                   </code>
                   .
@@ -1925,7 +1984,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       disabled={workspaceLocked || connectingStorage === 'onedrive'}
                       data-testid="connect-onedrive-btn"
                       onClick={() => void handleStorageAction('onedrive', 'connect')}
-                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-[#0F1623] dark:hover:bg-[#1E293B] dark:border dark:border-[#334155] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {connectingStorage === 'onedrive'
                         ? 'Connecting...'
@@ -1941,7 +2000,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleStorageAction('onedrive', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Disconnect
                         </button>
@@ -1954,26 +2013,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div
                 className={`p-4 border rounded-xl space-y-3 ${
                   activeStorageProvider === 'dropbox'
-                    ? 'border-blue-400 bg-blue-50/30'
-                    : 'border-slate-200 bg-slate-50/50'
+                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
+                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900">Dropbox (App Folder)</span>
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Dropbox (App Folder)</span>
                   {workspace?.storageConnected &&
                   activeStorageProvider === 'dropbox' &&
                   externalTokenStore.getDropboxToken() ? (
-                    <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
+                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>{externalTokenStore.getDropboxAccountEmail() || 'Connected'}</span>
                     </span>
                   ) : (
-                    <span className="text-xs text-slate-500">Not connected · AppFolder</span>
+                    <span className="text-xs text-slate-500 dark:text-slate-400">Not connected · AppFolder</span>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   Syncs strictly inside your isolated Dropbox App Folder at{' '}
-                  <code className="font-mono text-slate-800">
+                  <code className="font-mono text-slate-800 dark:text-slate-200">
                     {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
                   </code>
                   .
@@ -1985,7 +2044,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       disabled={workspaceLocked || connectingStorage === 'dropbox'}
                       data-testid="connect-dropbox-btn"
                       onClick={() => void handleStorageAction('dropbox', 'connect')}
-                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-[#0F1623] dark:hover:bg-[#1E293B] dark:border dark:border-[#334155] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {connectingStorage === 'dropbox'
                         ? 'Connecting...'
@@ -2001,7 +2060,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleStorageAction('dropbox', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Disconnect
                         </button>
@@ -2012,35 +2071,65 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               {/* Local Folder */}
               <div
+                data-testid="storage-card-local-folder"
                 className={`p-4 border rounded-xl space-y-3 ${
                   activeStorageProvider === 'local-folder'
-                    ? 'border-blue-400 bg-blue-50/30'
-                    : 'border-slate-200 bg-slate-50/50'
+                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
+                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900">
-                    Local / Desktop Synced Folder
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Local Folder (This Device)
                   </span>
                   {workspace?.storageConnected &&
                   activeStorageProvider === 'local-folder' &&
                   isByosProviderConnected('local-folder') ? (
-                    <span className="text-xs font-medium text-emerald-700 inline-flex items-center gap-1">
+                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Connected</span>
+                      <span>Connected (Single Device)</span>
                     </span>
                   ) : (
-                    <span className="text-xs text-slate-500">Not connected · iCloud/Proton</span>
+                    <span className="text-xs text-slate-500 dark:text-slate-400">Single-device folder backup</span>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Pick any local folder synced by iCloud Drive, Proton Drive, or Zoho WorkDrive.
-                  Veylo automatically saves into{' '}
-                  <code className="font-mono text-slate-800">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Saves directly to a folder on this computer at{' '}
+                  <code className="font-mono text-slate-800 dark:text-slate-200">
                     {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
                   </code>
-                  .
+                  . Single-device backup only — it does not share a workspace across team members or sync across other devices automatically.
                 </p>
+                {!isDemoMode &&
+                  (byosConnectionState?.mode === 'local-reauth-needed' ||
+                    (activeStorageProvider === 'local-folder' &&
+                      (syncStatus === 'needs-reconnect' || syncStatus === 'read-only'))) && (
+                    <div
+                      role="alert"
+                      data-testid="local-folder-permission-revoked-alert"
+                      className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        Folder access on this browser expired or was revoked. Reconnect your local folder to resume saving.
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="reconnect-local-folder-btn"
+                        disabled={workspaceLocked || connectingStorage === 'local-folder'}
+                        onClick={async () => {
+                          try {
+                            await actions.reconnectLocalFolder();
+                            setIntegrationNotice('Reconnected local folder.');
+                          } catch {
+                            await handleStorageAction('local-folder', 'connect');
+                          }
+                        }}
+                        className="h-8 px-3 bg-amber-900 hover:bg-amber-950 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-semibold rounded-md cursor-pointer"
+                      >
+                        Reconnect Local Folder
+                      </button>
+                    </div>
+                  )}
                 {allowStorageManagement && (
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -2048,9 +2137,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       disabled={workspaceLocked || connectingStorage === 'local-folder'}
                       data-testid="connect-local-folder-btn"
                       onClick={() => void handleStorageAction('local-folder', 'connect')}
-                      className="h-9 px-3.5 text-xs font-medium text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      className="h-9 px-3.5 text-xs font-medium text-slate-900 dark:text-slate-100 bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-[#334155] hover:bg-slate-100 dark:hover:bg-[#1E293B] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Choose Local Synced Folder
+                      Choose Local Folder
                     </button>
                     {workspace?.storageConnected &&
                       activeStorageProvider === 'local-folder' &&
@@ -2058,7 +2147,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleStorageAction('local-folder', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Disconnect
                         </button>
@@ -2067,9 +2156,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         onClick={handleExportFullBackup}
-                        className="h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        Download JSON
+                        Download Backup
                       </button>
                     )}
                   </div>
@@ -2101,7 +2190,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </p>
               </div>
               {aiSavedNotice && (
-                <span className="text-xs font-medium text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-[6px] border border-emerald-200">
+                <span className="text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 rounded-[6px] border border-emerald-200 dark:border-emerald-800/60">
                   {aiSavedNotice}
                 </span>
               )}
@@ -2218,26 +2307,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {/* Email Provider Adapters + WhatsApp */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
+          <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-5">
             {integrationError && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+              <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-xs text-red-700 dark:text-red-300">
                 {integrationError}
               </div>
             )}
 
             {integrationNotice && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
                 {integrationNotice}
               </div>
             )}
 
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-                  <Mail className="w-4 h-4 text-blue-600" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                   <span>Email Sending &amp; Sync Provider</span>
                 </h3>
-                <span className="text-xs text-slate-500">Choose one provider</span>
+                <span className="text-xs text-slate-500 dark:text-slate-400">Choose one provider</span>
               </div>
 
               <div
@@ -2286,12 +2375,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }}
                       className={`px-3 py-2.5 text-left border rounded-lg transition-colors cursor-pointer disabled:opacity-60 ${
                         selected
-                          ? 'border-blue-600 bg-blue-50 text-blue-950'
-                          : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-700'
+                          ? 'border-blue-600 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100'
+                          : 'border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-[#1E293B]/70 text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       <p className="text-xs font-semibold truncate">{opt.label}</p>
-                      <p className="text-xs text-slate-500 mt-0.5 truncate">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         {selected ? 'Active' : 'Select'} · {opt.status}
                       </p>
                     </button>
@@ -2300,7 +2389,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               {activeEmailProvider === 'gmail' && (
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
                   <span>
                     {googleInfo.connected
                       ? `Connected Gmail account: ${googleInfo.email || 'Google Workspace'}.`
@@ -2321,7 +2410,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => void handleGmailEmailAction('disconnect')}
-                          className="h-8 px-3 bg-white border border-red-200 text-red-700 hover:bg-red-50 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                          className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Disconnect
                         </button>
@@ -2332,7 +2421,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
 
               {activeEmailProvider === 'outlook' && (
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
                   <span>
                     {outlookConnected
                       ? `Connected Outlook account: ${outlookEmailLabel || 'Microsoft 365'}.`
@@ -2344,7 +2433,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       disabled={workspaceLocked || connectingOutlook}
                       data-testid="connect-outlook-btn"
                       onClick={() => void handleOutlookConnect()}
-                      className="h-8 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                      className="h-8 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {connectingOutlook
                         ? 'Connecting...'
@@ -2356,7 +2445,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <button
                         type="button"
                         onClick={handleOutlookDisconnect}
-                        className="h-8 px-3 bg-white border border-red-200 text-red-700 hover:bg-red-50 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                        className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         Disconnect
                       </button>
@@ -2368,10 +2457,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {activeEmailProvider === 'smtp' && (
                 <form
                   onSubmit={handleSaveSmtpInMemory}
-                  className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3 text-xs"
+                  className="p-4 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl space-y-3 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-800">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
                       Stateless SMTP Relay (App Password stays in memory only — never persisted)
                     </span>
                     <div className="flex items-center gap-1.5">
@@ -2389,7 +2478,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className={`px-2 py-1 rounded border cursor-pointer ${
                             smtpPreset === presetKey
                               ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-white text-slate-700 border-slate-200'
+                              : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B]'
                           }`}
                         >
                           {SMTP_PRESETS[presetKey].label}
@@ -2406,13 +2495,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       value={smtpHost}
                       onChange={(e) => setSmtpHost(e.target.value)}
                       placeholder="SMTP Host (e.g. smtp.zoho.in)"
-                      className="h-9 px-2.5 bg-white border border-slate-200 rounded-md"
+                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
                     />
                     <select
                       value={smtpPort}
                       disabled={workspaceLocked}
                       onChange={(e) => setSmtpPort(Number(e.target.value) as 465 | 587 | 2525)}
-                      className="h-9 px-2.5 bg-white border border-slate-200 rounded-md"
+                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
                     >
                       <option value={465}>Port 465 (TLS)</option>
                       <option value={587}>Port 587 (STARTTLS)</option>
@@ -2425,7 +2514,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       value={smtpUsername}
                       onChange={(e) => setSmtpUsername(e.target.value)}
                       placeholder="SMTP Username / Email"
-                      className="h-9 px-2.5 bg-white border border-slate-200 rounded-md"
+                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
                     />
                     <input
                       type="email"
@@ -2433,7 +2522,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       value={smtpFromEmail}
                       onChange={(e) => setSmtpFromEmail(e.target.value)}
                       placeholder="From Email (optional)"
-                      className="h-9 px-2.5 bg-white border border-slate-200 rounded-md"
+                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
                     />
                     <input
                       type="text"
@@ -2441,7 +2530,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       value={smtpFromName}
                       onChange={(e) => setSmtpFromName(e.target.value)}
                       placeholder="From Display Name"
-                      className="h-9 px-2.5 bg-white border border-slate-200 rounded-md"
+                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
                     />
                     <input
                       type="password"
@@ -2450,7 +2539,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       value={smtpAppPassword}
                       onChange={(e) => setSmtpAppPassword(e.target.value)}
                       placeholder="App Password (memory-only)"
-                      className="h-9 px-2.5 bg-white border border-slate-200 rounded-md"
+                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
                     />
                   </div>
 
@@ -2458,7 +2547,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="submit"
                       disabled={workspaceLocked}
-                      className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Apply Session SMTP Config
                     </button>
@@ -2468,13 +2557,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             {/* WhatsApp Country Code */}
-            <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="pt-4 border-t border-slate-200 dark:border-[#1E293B] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h3 className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
-                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                   <span>Zero-Fee WhatsApp Default Country Code</span>
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Prepended automatically to contact numbers missing an international prefix when launching <span className="font-mono">wa.me</span>.
                 </p>
               </div>
@@ -2486,7 +2575,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   value={defaultCountryCode}
                   onChange={(e) => setDefaultCountryCode(e.target.value)}
                   placeholder="+1"
-                  className="w-24 h-9 px-2.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg"
+                  className="w-24 h-9 px-2.5 text-xs font-mono bg-[#F4F7FA] dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
                 />
                 <button
                   type="button"
@@ -2679,38 +2768,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {/* Privacy Notice, Data Flow & UK Data Rights */}
           <div
             data-testid="settings-privacy-notice-card"
-            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-3"
+            className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-3"
           >
             <div>
-              <h2 className="text-base font-semibold text-slate-900 font-display">
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Privacy, Data Flow &amp; Data Rights Notice
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 Transparent summary of where CRM, file, and AI data live across your browser, Firebase, and connected BYOS storage.
               </p>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-slate-700">
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <p className="font-semibold text-slate-900">Strict Identity &amp; License Metadata</p>
-                <p className="text-slate-600 leading-relaxed">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-slate-700 dark:text-slate-300">
+              <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900 dark:text-slate-100">Strict Identity &amp; License Metadata</p>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                   Authentication runs via Firebase Auth. Firebase Firestore stores strictly lightweight account identity, workspace membership, and billing entitlements—never CRM leads, contacts, deals, quotes, or private backups. Offline edits queue locally in IndexedDB (<code className="font-mono">kestrel_crm_byos_v1</code>).
                 </p>
               </div>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <p className="font-semibold text-slate-900">Customer-Controlled Partitioned BYOS</p>
-                <p className="text-slate-600 leading-relaxed">
+              <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900 dark:text-slate-100">Customer-Controlled Partitioned BYOS</p>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                   All CRM records and attachments persist exclusively inside your chosen Google Drive (<code className="font-mono">drive.file</code>), OneDrive App Folder, Dropbox App Folder, or Local Folder as partitioned JSON chunks (<code className="font-mono">500 records / 512 KB</code>) with journaled recovery.
                 </p>
               </div>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <p className="font-semibold text-slate-900">{VEYLO_AI_BRAND_NAME} &amp; Temporary Processing</p>
-                <p className="text-slate-600 leading-relaxed">
+              <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900 dark:text-slate-100">{VEYLO_AI_BRAND_NAME} &amp; Temporary Processing</p>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                   Veylo AI requests run strictly server-side with temporary encrypted payload handling and are cleared once completed or expired. CRM records remain exclusively in your connected BYOS storage.
                 </p>
               </div>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
-                <p className="font-semibold text-slate-900">Retention, Export &amp; Erasure</p>
-                <p className="text-slate-600 leading-relaxed">
+              <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
+                <p className="font-semibold text-slate-900 dark:text-slate-100">Retention, Export &amp; Erasure</p>
+                <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
                   Trashed CRM records purge automatically after {TRASH_RETENTION_DAYS} days. You may export a full JSON archive anytime or permanently erase workspace records and your login account below. Formal UK GDPR compliance also requires your organization privacy policy and ICO registration where applicable.
                 </p>
               </div>
@@ -2721,27 +2810,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {allowWorkspaceDeletion && onDeleteWorkspace && (
             <div
               data-testid="settings-danger-zone"
-              className="bg-white border border-red-200 rounded-xl p-5 sm:p-6 space-y-4"
+              className="bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-900/70 rounded-xl p-5 sm:p-6 space-y-4"
             >
               <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
                 <div>
-                  <h2 className="text-base font-semibold text-red-900 font-display">
+                  <h2 className="text-base font-semibold text-red-900 dark:text-red-300 font-display">
                     Danger Zone · Delete Workspace &amp; Account Data
                   </h2>
-                  <p className="text-xs text-red-700 mt-0.5">
+                  <p className="text-xs text-red-700 dark:text-red-300/85 mt-0.5">
                     Permanently deletes workspace collections, BYOS tokens, local IndexedDB cache, and session credentials. Type{' '}
                     <span className="font-mono font-semibold">DELETE</span> to confirm.
                   </p>
                 </div>
               </div>
-              <label className="flex items-start gap-2 text-xs text-red-900 cursor-pointer">
+              <label className="flex items-start gap-2 text-xs text-red-900 dark:text-red-200 cursor-pointer">
                 <input
                   type="checkbox"
                   data-testid="settings-delete-full-account-checkbox"
                   checked={deleteFullAccount}
                   onChange={(e) => setDeleteFullAccount(e.target.checked)}
-                  className="mt-0.5 rounded border-red-300 text-red-600 focus:ring-red-500"
+                  className="mt-0.5 rounded border-red-300 dark:border-red-700 text-red-600 focus:ring-red-500"
                 />
                 <span>
                   Also permanently delete my Firebase login account and user profile (right to erasure).
@@ -2753,7 +2842,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   value={deleteConfirmText}
                   onChange={(e) => setDeleteConfirmText(e.target.value)}
                   placeholder="Type DELETE to confirm"
-                  className="h-9 px-3 text-xs bg-white border border-red-200 rounded-lg w-full sm:w-48 focus:outline-none focus:border-red-500"
+                  className="h-9 px-3 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-red-200 dark:border-red-800/70 rounded-lg w-full sm:w-48 focus:outline-none focus:border-red-500"
                 />
                 <button
                   type="button"
@@ -2783,15 +2872,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {!allowWorkspaceDeletion && onDeleteWorkspace && accessContext.uid && (
             <div
               data-testid="settings-staff-delete-account-zone"
-              className="bg-white border border-red-200 rounded-xl p-5 sm:p-6 space-y-4"
+              className="bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-900/70 rounded-xl p-5 sm:p-6 space-y-4"
             >
               <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-red-600 mt-0.5 shrink-0" />
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
                 <div>
-                  <h2 className="text-base font-semibold text-red-900 font-display">
+                  <h2 className="text-base font-semibold text-red-900 dark:text-red-300 font-display">
                     Personal Account Deletion (Right to Erasure)
                   </h2>
-                  <p className="text-xs text-red-700 mt-0.5">
+                  <p className="text-xs text-red-700 dark:text-red-300/85 mt-0.5">
                     Permanently leaves this workspace, revokes staff access, and deletes your personal user profile and login account. Type{' '}
                     <span className="font-mono font-semibold">DELETE</span> to confirm.
                   </p>
@@ -2803,7 +2892,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   value={deleteConfirmText}
                   onChange={(e) => setDeleteConfirmText(e.target.value)}
                   placeholder="Type DELETE to confirm"
-                  className="h-9 px-3 text-xs bg-white border border-red-200 rounded-lg w-full sm:w-48 focus:outline-none focus:border-red-500"
+                  className="h-9 px-3 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-red-200 dark:border-red-800/70 rounded-lg w-full sm:w-48 focus:outline-none focus:border-red-500"
                 />
                 <button
                   type="button"
@@ -2829,19 +2918,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {!workspaceLocked && (
           <div
             data-testid="settings-audit-log-card"
-            className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+            className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-4"
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-slate-900 font-display flex items-center gap-2">
-                  <FileClock className="w-4 h-4 text-indigo-600" />
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                  <FileClock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                   <span>Tamper-Proof Security &amp; Audit Log</span>
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Append-only organization audit log covering team changes, CRM mutations, pass activations, and storage updates.
                 </p>
               </div>
-              <span className="text-xs font-mono tabular-nums font-medium text-slate-600">
+              <span className="text-xs font-mono tabular-nums font-medium text-slate-600 dark:text-slate-400">
                 {filteredAuditLogs.length} matching events
               </span>
             </div>
@@ -2849,11 +2938,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {!allowAuditLogViewing ? (
               <div
                 data-testid="audit-log-restricted"
-                className="p-6 bg-slate-50 border border-slate-200 rounded-xl text-center space-y-1.5"
+                className="p-6 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl text-center space-y-1.5"
               >
                 <Lock className="w-5 h-5 text-slate-400 mx-auto" />
-                <p className="text-xs font-semibold text-slate-800">Company Admin Access Required</p>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">Company Admin Access Required</p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
                   Organization security audit logs are restricted to Company Admins.
                 </p>
               </div>
@@ -2871,7 +2960,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }}
                       placeholder="Filter by actor, target, action, or metadata..."
                       data-testid="audit-log-search-input"
-                      className="w-full h-9 pl-9 pr-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 pl-9 pr-3 text-xs bg-[#F4F7FA] dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600 dark:focus:border-blue-500"
                     />
                   </div>
                   <select
@@ -2882,7 +2971,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     }}
                     aria-label="Filter audit events by action"
                     data-testid="audit-log-action-filter"
-                    className="h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg sm:w-56"
+                    className="h-9 px-3 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg sm:w-56"
                   >
                     <option value="all">All Actions</option>
                     {auditActionOptions.map((action) => (
@@ -2894,43 +2983,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 {pagedAuditLogs.length === 0 ? (
-                  <div className="p-8 border border-dashed border-slate-200 rounded-xl text-center space-y-1">
+                  <div className="p-8 border border-dashed border-slate-200 dark:border-[#1E293B] rounded-xl text-center space-y-1">
                     <History className="w-6 h-6 text-slate-400 mx-auto" />
-                    <p className="text-xs font-medium text-slate-700">
+                    <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
                       No matching audit events found
                     </p>
-                    <p className="text-xs text-slate-400">
+                    <p className="text-xs text-slate-400 dark:text-slate-500">
                       Team changes, CRM mutations, pass activations, and integration updates appear here permanently.
                     </p>
                   </div>
                 ) : (
-                  <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100">
+                  <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden divide-y divide-slate-100 dark:divide-[#1E293B]">
                     {pagedAuditLogs.map((log) => (
                       <div
                         key={log.id}
-                        className="p-3.5 hover:bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                        className="p-3.5 hover:bg-slate-50/60 dark:hover:bg-[#161F30]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                       >
                         <div className="min-w-0 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                            <span className="font-mono font-semibold text-slate-900">
+                            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                               {log.action.replace(/_/g, ' ')}
                             </span>
-                            <span className="text-slate-300" aria-hidden="true">
+                            <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
                               ·
                             </span>
-                            <span className="font-medium text-slate-800 truncate">
+                            <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
                               {log.entityName}
                             </span>
                           </div>
-                          <p className="text-xs text-slate-500 truncate">
-                            By <span className="font-medium text-slate-700">{log.actorName}</span>{' '}
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            By <span className="font-medium text-slate-700 dark:text-slate-200">{log.actorName}</span>{' '}
                             ({log.actorEmail})
                           </p>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 shrink-0 text-xs text-slate-500 font-mono tabular-nums">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 shrink-0 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                           {log.metadata && Object.keys(log.metadata).length > 0 && (
-                            <span className="text-slate-600 hidden md:inline">
+                            <span className="text-slate-600 dark:text-slate-400 hidden md:inline">
                               {Object.entries(log.metadata)
                                 .filter(([_, v]) => v !== undefined && v !== '')
                                 .map(([k, v]) => `${k}: ${String(v)}`)
@@ -2947,12 +3036,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <div className="flex items-center gap-2 text-xs text-slate-600 font-mono tabular-nums">
+                  <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                     <button
                       type="button"
                       disabled={safeAuditPage <= 1}
                       onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
-                      className="h-8 px-3 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-md cursor-pointer"
+                      className="h-8 px-3 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] disabled:opacity-40 rounded-md cursor-pointer"
                     >
                       Prev
                     </button>
@@ -2963,7 +3052,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       type="button"
                       disabled={safeAuditPage >= totalAuditPages}
                       onClick={() => setAuditPage((p) => Math.min(totalAuditPages, p + 1))}
-                      className="h-8 px-3 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-40 rounded-md cursor-pointer"
+                      className="h-8 px-3 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] disabled:opacity-40 rounded-md cursor-pointer"
                     >
                       Next
                     </button>
@@ -2973,7 +3062,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={onLoadMoreAuditLogs}
-                      className="h-8 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                      className="h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Load Older Events
                     </button>
@@ -2992,15 +3081,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           data-testid="settings-recycle-bin"
           role="tabpanel"
           aria-label="Recycle Bin"
-          className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+          className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-4"
         >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900 font-display flex items-center gap-2">
-                <Trash2 className="w-4 h-4 text-slate-600" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                <Trash2 className="w-4 h-4 text-slate-600 dark:text-slate-400" />
                 <span>Recycle Bin ({TRASH_RETENTION_DAYS}-Day Soft Delete)</span>
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
                 Deleted Contacts, Companies, Deals, Tasks, and Quotes remain recoverable for{' '}
                 {TRASH_RETENTION_DAYS} days before permanent auto-purge.
               </p>
@@ -3009,14 +3098,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="button"
               disabled={workspaceLocked || trashedItems.length === 0 || emptyingTrash}
               onClick={() => setConfirmEmptyTrashOpen(true)}
-              className="h-9 px-3 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 disabled:opacity-40 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
+              className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/40 border border-red-200 dark:border-red-800/70 disabled:opacity-40 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-auto"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Empty Recycle Bin</span>
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-[#161F30] rounded-lg w-fit">
             {(
               [
                 { id: 'all', label: `All (${trashedItems.length})` },
@@ -3033,8 +3122,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onClick={() => setTrashFilter(tab.id)}
                 className={`px-2.5 py-1 text-xs font-medium rounded-md tabular-nums whitespace-nowrap shrink-0 cursor-pointer ${
                   trashFilter === tab.id
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 {tab.label}
@@ -3043,15 +3132,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {visibleTrash.length === 0 ? (
-            <div className="p-8 border border-dashed border-slate-200 rounded-xl text-center space-y-1">
+            <div className="p-8 border border-dashed border-slate-200 dark:border-[#1E293B] rounded-xl text-center space-y-1">
               <Trash2 className="w-6 h-6 text-slate-400 mx-auto" />
-              <p className="text-xs font-medium text-slate-700">Recycle Bin is empty</p>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs font-medium text-slate-700 dark:text-slate-200">Recycle Bin is empty</p>
+              <p className="text-xs text-slate-400 dark:text-slate-500">
                 Records moved to Trash appear here with a 30-day countdown before automatic removal.
               </p>
             </div>
           ) : (
-            <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100">
+            <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden divide-y divide-slate-100 dark:divide-[#1E293B]">
               {visibleTrash.map((item) => {
                 const rowKey = `${item.kind}:${item.id}`;
                 const busy = trashBusyKey === rowKey;
@@ -3059,25 +3148,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 return (
                   <div
                     key={rowKey}
-                    className="p-3.5 hover:bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                    className="p-3.5 hover:bg-slate-50/70 dark:hover:bg-[#161F30]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-slate-600 font-medium">
+                        <span className="font-mono text-slate-600 dark:text-slate-400 font-medium">
                           {item.kindLabel}
                         </span>
-                        <span className="text-slate-300" aria-hidden="true">
+                        <span className="text-slate-300 dark:text-slate-600" aria-hidden="true">
                           ·
                         </span>
-                        <p className="font-medium text-slate-900 truncate">{item.label}</p>
+                        <p className="font-medium text-slate-900 dark:text-slate-100 truncate">{item.label}</p>
                       </div>
-                      <p className="text-xs text-slate-500 truncate">{item.subtitle}</p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">{item.subtitle}</p>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <span className="text-xs font-mono tabular-nums text-slate-500">
+                      <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                         Deleted {new Date(item.deletedAt).toLocaleDateString()} ·{' '}
-                        <span className={daysLeft <= 5 ? 'text-red-600 font-semibold' : 'text-slate-700'}>
+                        <span className={daysLeft <= 5 ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-slate-700 dark:text-slate-300'}>
                           {daysLeft}d left
                         </span>
                       </span>
@@ -3092,7 +3181,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             setTrashBusyKey(null);
                           }
                         }}
-                        className="h-8 px-2.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+                        className="h-8 px-2.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/40 border border-blue-200 dark:border-blue-800/70 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>Restore</span>
@@ -3107,7 +3196,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             label: item.label,
                           })
                         }
-                        className="h-8 px-2.5 text-xs font-medium text-red-700 hover:bg-red-50 border border-slate-200 hover:border-red-200 rounded-md cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+                        className="h-8 px-2.5 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 border border-slate-200 dark:border-[#1E293B] hover:border-red-200 dark:hover:border-red-800/70 rounded-md cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
                       >
                         Delete Forever
                       </button>

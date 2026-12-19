@@ -497,19 +497,19 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
       <div className="studio-card p-5 sm:p-6">
         {creating ? (
           <form onSubmit={handleCreateLeadForm} className="space-y-4 max-w-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-[#1E293B]">
               <div>
-                <h3 className="text-base font-semibold text-slate-900 font-display">
+                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
                   New Lead Capture Form
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Create a custom quote or inquiry form synced straight to Contacts &amp; Open Inbound Deals.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setCreating(false)}
-                className="text-xs font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+                className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 cursor-pointer"
               >
                 Cancel
               </button>
@@ -604,10 +604,10 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
           </form>
         ) : !activeForm ? (
           <div className="py-12 text-center space-y-3">
-            <p className="text-sm font-semibold text-slate-900">
+            <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               No lead capture forms yet
             </p>
-            <p className="text-xs text-slate-500 max-w-md mx-auto">
+            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
               Launch a hosted Request-a-Quote form with an auto-resize website embed synced directly to Contacts and Open Inbound Deals.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
@@ -622,7 +622,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setCreating(true)}
-                className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                className="px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B] rounded-lg cursor-pointer"
               >
                 Custom Form
               </button>
@@ -634,11 +634,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
             <div className="studio-card-subtle p-4 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <h4 className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
-                    <Link2 className="w-3.5 h-3.5 text-[#2563EB] shrink-0" />
+                  <h4 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5">
+                    <Link2 className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400 shrink-0" />
                     <span>Hosted Public Form Link &amp; Website Embed</span>
                   </h4>
-                  <p className="text-[11px] text-[#64748B] mt-0.5">
+                  <p className="text-[11px] text-[#64748B] dark:text-slate-400 mt-0.5">
                     Visitors can submit without signing in — synced directly to Contacts and Open Inbound Deals.
                   </p>
                 </div>
@@ -719,7 +719,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               {/* Left: Builder Controls */}
               <div className="xl:col-span-6 space-y-4">
                 <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-sm font-semibold text-[#0F172A] font-display">
+                  <h4 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                     Drag-and-Drop Form Builder
                   </h4>
                   <button
@@ -730,7 +730,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     className={`studio-press px-3 py-1.5 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                       hasUnsavedFormChanges
                         ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
-                        : 'bg-[#0B1120] hover:bg-[#1E293B] text-white'
+                        : 'bg-[#0B1120] dark:bg-[#161F30] dark:border dark:border-[#334155] hover:bg-[#1E293B] text-white'
                     } disabled:opacity-60`}
                   >
                     <Save className="w-3.5 h-3.5" />
@@ -745,14 +745,14 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 </div>
 
                 {formSaveNotice && (
-                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+                  <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-300">
                     {formSaveNotice}
                   </div>
                 )}
 
                 {/* Field Palette */}
                 <div className="studio-card-subtle p-3.5 space-y-2">
-                  <span className="text-[11px] font-medium text-[#64748B] block">
+                  <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400 block">
                     Field Palette (Drag or Click to Add)
                   </span>
                   <div className="flex flex-wrap gap-1.5">
@@ -767,9 +767,9 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         }}
                         onDragEnd={() => setDraggedPaletteType(null)}
                         onClick={() => appendPaletteField(item.type)}
-                        className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:border-blue-400 hover:text-blue-700 rounded-md inline-flex items-center gap-1 cursor-grab active:cursor-grabbing"
+                        className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:border-blue-400 dark:hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-300 rounded-md inline-flex items-center gap-1 cursor-grab active:cursor-grabbing"
                       >
-                        <Plus className="w-3 h-3 text-blue-600" />
+                        <Plus className="w-3 h-3 text-blue-600 dark:text-blue-400" />
                         <span>{item.paletteLabel}</span>
                       </button>
                     ))}
@@ -811,10 +811,10 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         }
                       }}
                       onDragEnd={() => setDraggedFieldId(null)}
-                      className={`p-3 bg-white border rounded-xl space-y-2.5 transition-colors ${
+                      className={`p-3 bg-white dark:bg-[#161F30] border rounded-xl space-y-2.5 transition-colors ${
                         draggedFieldId === field.id
-                          ? 'border-blue-500 bg-blue-50/30'
-                          : 'border-slate-200'
+                          ? 'border-blue-500 bg-blue-50/30 dark:bg-blue-950/30'
+                          : 'border-slate-200 dark:border-[#1E293B]'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -823,20 +823,20 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             className="w-4 h-4 text-slate-400 shrink-0 cursor-grab"
                             aria-hidden="true"
                           />
-                          <span className="text-[11px] font-semibold text-[#64748B] truncate">
+                          <span className="text-[11px] font-semibold text-[#64748B] dark:text-slate-400 truncate">
                             {FORM_FIELD_PALETTE.find((p) => p.type === field.type)
                               ?.paletteLabel || field.type}
                           </span>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
-                          <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 mr-1.5 cursor-pointer">
+                          <label className="inline-flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300 mr-1.5 cursor-pointer">
                             <input
                               type="checkbox"
                               checked={field.required}
                               onChange={(e) =>
                                 updateField(field.id, { required: e.target.checked })
                               }
-                              className="rounded border-slate-300"
+                              className="rounded border-slate-300 dark:border-slate-600"
                             />
                             <span>Required</span>
                           </label>
@@ -845,7 +845,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             disabled={index === 0}
                             onClick={() => moveFieldByStep(index, -1)}
                             aria-label={`Move ${field.label} up`}
-                            className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
+                            className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
                           >
                             <ArrowUp className="w-3.5 h-3.5" />
                           </button>
@@ -854,7 +854,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             disabled={index === draftFormConfig.fields.length - 1}
                             onClick={() => moveFieldByStep(index, 1)}
                             aria-label={`Move ${field.label} down`}
-                            className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
+                            className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
                           >
                             <ArrowDown className="w-3.5 h-3.5" />
                           </button>
@@ -863,7 +863,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             disabled={draftFormConfig.fields.length <= 1}
                             onClick={() => removeField(field.id)}
                             aria-label={`Remove ${field.label}`}
-                            className="p-1 text-slate-400 hover:text-red-600 disabled:opacity-30 cursor-pointer"
+                            className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 disabled:opacity-30 cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -877,7 +877,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                           onChange={(e) => updateField(field.id, { label: e.target.value })}
                           placeholder="Field label"
                           aria-label="Field label"
-                          className="h-8 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-blue-600"
+                          className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md focus:bg-white dark:focus:bg-[#0F1623] focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                         />
                         {field.type !== 'checkbox' && (
                           <input
@@ -888,14 +888,14 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             }
                             placeholder="Placeholder hint"
                             aria-label="Field placeholder"
-                            className="h-8 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-blue-600"
+                            className="h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md focus:bg-white dark:focus:bg-[#0F1623] focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                           />
                         )}
                       </div>
 
                       {field.type === 'dropdown' && (
                         <div>
-                          <label className="block text-[11px] text-slate-500 mb-1">
+                          <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">
                             Dropdown Options (comma-separated)
                           </label>
                           <input
@@ -910,7 +910,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                               })
                             }
                             placeholder="Option A, Option B, Option C"
-                            className="w-full h-8 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:bg-white focus:outline-none focus:border-blue-600"
+                            className="w-full h-8 px-2.5 text-xs bg-slate-50 dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md focus:bg-white dark:focus:bg-[#0F1623] focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                           />
                         </div>
                       )}
@@ -919,18 +919,18 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 </div>
 
                 {/* Client Branding Panel */}
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-4">
-                  <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2.5">
-                    <h5 className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                      <Palette className="w-3.5 h-3.5 text-blue-600" />
+                <div className="p-4 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl space-y-4">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-[#1E293B] pb-2.5">
+                    <h5 className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <Palette className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                       <span>Client Branding &amp; Copy</span>
                     </h5>
-                    <span className="text-[11px] text-slate-400 font-mono">Custom Theme</span>
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500 font-mono">Custom Theme</span>
                   </div>
 
                   {/* Brand Accent Color & Quick Presets */}
                   <div className="space-y-1.5">
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                       Brand Accent Color
                     </label>
                     <div className="flex flex-wrap items-center gap-2">
@@ -957,7 +957,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         }
                         placeholder="#2563EB"
                         aria-label="Hex color code"
-                        className="w-24 h-9 px-2.5 text-xs font-mono font-medium text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 uppercase"
+                        className="w-24 h-9 px-2.5 text-xs font-mono font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 uppercase"
                       />
                       <div className="flex items-center gap-1.5 pl-1">
                         {[
@@ -974,8 +974,8 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             onClick={() => updateDraftBranding({ brandColor: preset.hex })}
                             className={`w-6 h-6 rounded-md border transition-transform hover:scale-110 cursor-pointer ${
                               previewBrandColor === preset.hex
-                                ? 'ring-2 ring-blue-500 ring-offset-1 border-white'
-                                : 'border-slate-300/80'
+                                ? 'ring-2 ring-blue-500 ring-offset-1 dark:ring-offset-[#161F30] border-white'
+                                : 'border-slate-300/80 dark:border-slate-600'
                             }`}
                             style={{ backgroundColor: preset.hex }}
                           />
@@ -987,11 +987,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   {/* Company Logo URL (HTTPS) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="block text-[11px] font-semibold text-slate-700">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                         Company Logo URL (HTTPS)
                       </label>
                       {previewLogoUrl && (
-                        <span className="text-[10px] font-medium text-emerald-700 inline-flex items-center gap-1">
+                        <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
                           <Check className="w-2.5 h-2.5" />
                           <span>HTTPS Logo</span>
                         </span>
@@ -999,7 +999,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     </div>
                     <div className="flex items-center gap-2">
                       {previewLogoUrl && (
-                        <div className="w-9 h-9 p-1 bg-white border border-slate-200 rounded-lg flex items-center justify-center shrink-0 overflow-hidden">
+                        <div className="w-9 h-9 p-1 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-lg flex items-center justify-center shrink-0 overflow-hidden">
                           <img
                             src={previewLogoUrl}
                             alt="Logo preview"
@@ -1013,11 +1013,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         value={draftFormConfig.branding.logoUrl || ''}
                         onChange={(e) => updateDraftBranding({ logoUrl: e.target.value })}
                         placeholder="https://company.com/logo.png"
-                        className="flex-1 h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 font-mono"
+                        className="flex-1 h-9 px-3 text-xs bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 font-mono"
                       />
                     </div>
                     {logoUrlInputInvalid && (
-                      <p className="text-[11px] font-medium text-amber-700">
+                      <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
                         Logo URL must start with https://
                       </p>
                     )}
@@ -1026,7 +1026,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   {/* Form Headline & Submit Button Text */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <label className="block text-[11px] font-semibold text-slate-700">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                         Form Headline
                       </label>
                       <input
@@ -1034,11 +1034,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         value={draftFormConfig.branding.title}
                         onChange={(e) => updateDraftBranding({ title: e.target.value })}
                         placeholder="Request a Tailored Quote"
-                        className="w-full h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                        className="w-full h-9 px-3 text-xs bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                       />
                     </div>
                     <div className="space-y-1">
-                      <label className="block text-[11px] font-semibold text-slate-700">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                         Submit Button Text
                       </label>
                       <input
@@ -1048,14 +1048,14 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                           updateDraftBranding({ buttonText: e.target.value })
                         }
                         placeholder="Submit Inquiry"
-                        className="w-full h-9 px-3 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
+                        className="w-full h-9 px-3 text-xs bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500"
                       />
                     </div>
                   </div>
 
                   {/* Form Subtitle */}
                   <div className="space-y-1">
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                       Form Subtitle
                     </label>
                     <textarea
@@ -1063,13 +1063,13 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       value={draftFormConfig.branding.subtitle}
                       onChange={(e) => updateDraftBranding({ subtitle: e.target.value })}
                       placeholder="Tell us about your team and goals—we reply within one business day."
-                      className="w-full p-2.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 leading-relaxed"
+                      className="w-full p-2.5 text-xs bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 leading-relaxed"
                     />
                   </div>
 
                   {/* Thank-You Confirmation Message */}
                   <div className="space-y-1">
-                    <label className="block text-[11px] font-semibold text-slate-700">
+                    <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                       Thank-You Confirmation Message
                     </label>
                     <textarea
@@ -1079,7 +1079,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         updateDraftBranding({ thankYouMessage: e.target.value })
                       }
                       placeholder="Thanks for reaching out! Our team has received your inquiry and will follow up shortly."
-                      className="w-full p-2.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600 leading-relaxed"
+                      className="w-full p-2.5 text-xs bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 leading-relaxed"
                     />
                   </div>
                 </div>
@@ -1088,20 +1088,20 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               {/* Right: Live Split-Screen Preview */}
               <div className="xl:col-span-6 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
-                    <Eye className="w-3.5 h-3.5 text-blue-600" />
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
+                    <Eye className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                     <span>Live Visitor Preview</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => setPreviewThankYou((v) => !v)}
-                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer"
+                    className="px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#161F30] rounded-md cursor-pointer"
                   >
                     {previewThankYou ? 'Show Form View' : 'Preview Thank-You'}
                   </button>
                 </div>
 
-                <div className="p-4 sm:p-5 bg-[#F8FAFC] border border-[rgba(15,23,42,0.08)] rounded-xl">
+                <div className="p-4 sm:p-5 bg-[#F8FAFC] dark:bg-[#090D16] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-xl">
                   <div className="studio-card overflow-hidden">
                     <div className="h-1.5 w-full" style={{ backgroundColor: previewBrandColor }} />
                     {previewThankYou ? (
@@ -1114,13 +1114,13 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             className="h-8 max-w-[140px] object-contain mx-auto"
                           />
                         )}
-                        <div className="w-9 h-9 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center mx-auto">
-                          <Check className="w-4 h-4 text-[#059669]" />
+                        <div className="w-9 h-9 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 flex items-center justify-center mx-auto">
+                          <Check className="w-4 h-4 text-[#059669] dark:text-emerald-400" />
                         </div>
-                        <h4 className="text-base font-bold text-[#0F172A] font-display">
+                        <h4 className="text-base font-bold text-[#0F172A] dark:text-slate-100 font-display">
                           {draftFormConfig.branding.title}
                         </h4>
-                        <p className="text-xs text-slate-600 leading-relaxed">
+                        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                           {draftFormConfig.branding.thankYouMessage}
                         </p>
                       </div>
@@ -1135,11 +1135,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                               className="h-8 max-w-[150px] object-contain mb-2.5"
                             />
                           )}
-                          <h4 className="text-base font-bold text-slate-900 font-display">
+                          <h4 className="text-base font-bold text-slate-900 dark:text-slate-100 font-display">
                             {draftFormConfig.branding.title || 'Contact Us'}
                           </h4>
                           {draftFormConfig.branding.subtitle && (
-                            <p className="text-xs text-slate-600 mt-1">
+                            <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
                               {draftFormConfig.branding.subtitle}
                             </p>
                           )}
@@ -1150,31 +1150,31 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                             f.type === 'checkbox' ? (
                               <div
                                 key={f.id}
-                                className="flex items-start gap-2 text-xs text-slate-700"
+                                className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300"
                               >
                                 <input type="checkbox" disabled className="mt-0.5" />
                                 <span>
                                   {f.label}
-                                  {f.required && <span className="text-red-600 ml-0.5">*</span>}
+                                  {f.required && <span className="text-red-600 dark:text-red-400 ml-0.5">*</span>}
                                 </span>
                               </div>
                             ) : (
                               <div key={f.id}>
-                                <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                                <span className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                                   {f.label}
-                                  {f.required && <span className="text-red-600 ml-0.5">*</span>}
+                                  {f.required && <span className="text-red-600 dark:text-red-400 ml-0.5">*</span>}
                                 </span>
                                 {f.type === 'textarea' ? (
-                                  <div className="h-16 px-2.5 py-2 text-xs text-slate-400 bg-slate-50 border border-slate-200 rounded-lg">
+                                  <div className="h-16 px-2.5 py-2 text-xs text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
                                     {f.placeholder}
                                   </div>
                                 ) : f.type === 'dropdown' ? (
-                                  <div className="h-8 px-2.5 flex items-center justify-between text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg">
+                                  <div className="h-8 px-2.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
                                     <span>{f.options?.[0] || f.placeholder || 'Select...'}</span>
                                     <span aria-hidden="true">▾</span>
                                   </div>
                                 ) : (
-                                  <div className="h-8 px-2.5 flex items-center text-xs text-slate-400 bg-slate-50 border border-slate-200 rounded-lg">
+                                  <div className="h-8 px-2.5 flex items-center text-xs text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
                                     {f.placeholder}
                                   </div>
                                 )}
@@ -1193,7 +1193,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       </div>
                     )}
                   </div>
-                  <p className="mt-2.5 text-center text-[10px] text-slate-400">
+                  <p className="mt-2.5 text-center text-[10px] text-slate-400 dark:text-slate-500">
                     Powered by Veylo
                   </p>
                 </div>
@@ -1335,7 +1335,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 </button>
 
                 {formCreatedResult && (
-                  <div className="flex items-center gap-3 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+                  <div className="flex items-center gap-3 text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-lg px-3 py-1.5">
                     <span>Contact, Inbound Deal &amp; Task created.</span>
                     <button
                       type="button"

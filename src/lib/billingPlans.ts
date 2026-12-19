@@ -1497,3 +1497,48 @@ export function evaluateDowngradeSeatRequirement(params: {
       : null,
   };
 }
+
+export interface ClientAiCreditPack {
+  id: 'ai_5' | 'ai_10' | 'ai_15';
+  name: string;
+  requests: number;
+  bonusRequests: number;
+  priceUsd: string;
+}
+
+function readAiPackPriceEnv(key: 'VITE_PRICE_AI_5' | 'VITE_PRICE_AI_10' | 'VITE_PRICE_AI_15', fallback: string, envOverride?: EnvRecord): string {
+  const raw = readPricingEnvRaw([key], envOverride);
+  const parsed = Number(raw);
+  return raw && Number.isFinite(parsed) && parsed > 0 ? raw : fallback;
+}
+
+/**
+ * Client-safe AI request pack catalog driven strictly by VITE_PRICE_AI_5/10/15.
+ * Uses base request counts only (100, 250, 400) and never alters pass or seat pricing.
+ */
+export function getClientAiCreditPacks(envOverride?: EnvRecord): ClientAiCreditPack[] {
+  return [
+    {
+      id: 'ai_5',
+      name: 'AI Starter Pack',
+      requests: 100,
+      bonusRequests: 0,
+      priceUsd: readAiPackPriceEnv('VITE_PRICE_AI_5', '5', envOverride),
+    },
+    {
+      id: 'ai_10',
+      name: 'AI Growth Pack',
+      requests: 250,
+      bonusRequests: 0,
+      priceUsd: readAiPackPriceEnv('VITE_PRICE_AI_10', '10', envOverride),
+    },
+    {
+      id: 'ai_15',
+      name: 'AI Pro Pack',
+      requests: 400,
+      bonusRequests: 0,
+      priceUsd: readAiPackPriceEnv('VITE_PRICE_AI_15', '15', envOverride),
+    },
+  ];
+}
+

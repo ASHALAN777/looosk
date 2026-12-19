@@ -1,6 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Download, Plus, Search, Trash2, Upload } from 'lucide-react';
-import type { BulkCompaniesJobPayload } from '../hooks/useBackgroundJobs';
 import { CrmActions } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import {
@@ -35,7 +34,6 @@ interface CompaniesViewProps {
   pageLimit?: number;
   currency: CurrencyCode;
   actions?: CrmActions;
-  onEnqueueCsvImport?: (payload: BulkCompaniesJobPayload, label: string) => Promise<void>;
   onSelectRecord: (record: SelectedRecord) => void;
   onNewCompany: () => void;
 }
@@ -50,7 +48,6 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
   pageLimit = 200,
   currency,
   actions,
-  onEnqueueCsvImport,
   onSelectRecord,
   onNewCompany,
 }) => {
@@ -643,7 +640,6 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
             customFields={customFields}
             currency={currency}
             actions={actions}
-            onEnqueueBackgroundImport={onEnqueueCsvImport}
             onClose={() => setImportOpen(false)}
           />
         )}

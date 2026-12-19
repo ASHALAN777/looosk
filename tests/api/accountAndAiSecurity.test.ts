@@ -82,43 +82,31 @@ describe('Account Deletion & BYOK AI Security Hardening API', () => {
     });
   });
 
-  it('ignores process.env.GEMINI_API_KEY in POST /api/ai/models and redacts secrets in upstream errors', async () => {
+  it('removes legacy /api/ai/models, enforces auth before validation on /api/ai/chat, and ignores process.env.GEMINI_API_KEY fallback', async () => {
     const prevGeminiEnv = process.env.GEMINI_API_KEY;
     process.env.GEMINI_API_KEY = 'AIzaSyPlatformSecretShouldBeIgnored';
 
     try {
-      const mockFetch = vi.fn(async () =>
-        new Response(
-          JSON.stringify({
-            error: {
-              message: 'API key not valid: AIzaSyLeakedUpstreamSecret1234567890',
-            },
-          }),
-          { status: 400, headers: { 'Content-Type': 'application/json' } }
-        )
-      );
+      const mockFetch = vi.fn(async () => new Response('{}', { status: 200 }));
 
       const app = await createApp({
         enableVite: false,
         fetchImpl: mockFetch as unknown as typeof fetch,
       });
 
-      // Without X-BYOK-API-Key, must NOT silently fall back to process.env.GEMINI_API_KEY
-      const missingKeyRes = await request(app)
+      const removedRes = await request(app)
         .post('/api/ai/models')
-        .send({ provider: 'gemini' })
-        .expect(400);
-      expect(missingKeyRes.body.ok).toBe(false);
+        .send({ provider: 'gemini' });
+      expect([404, 405]).toContain(removedRes.status);
       expect(mockFetch).not.toHaveBeenCalled();
 
-      // With caller key + upstream error containing secret-shaped token -> redacted
-      const upstreamErrRes = await request(app)
-        .post('/api/ai/models')
+      // Unauthenticated requests to /api/ai/chat (even with empty/legacy payload) must reject with 401 before body validation
+      await request(app)
+        .post('/api/ai/chat')
         .set('X-BYOK-API-Key', 'AIzaSyUserTestKey9999999999999999999')
         .send({ provider: 'gemini' })
-        .expect(400);
-      expect(upstreamErrRes.body.ok).toBe(false);
-      expect(upstreamErrRes.body.error).not.toContain('AIzaSyLeakedUpstreamSecret1234567890');
+        .expect(401);
+      expect(mockFetch).not.toHaveBeenCalled();
     } finally {
       if (prevGeminiEnv === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = prevGeminiEnv;

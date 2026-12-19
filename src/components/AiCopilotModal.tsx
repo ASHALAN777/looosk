@@ -687,8 +687,12 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
         {!extracted ? (
           <>
             {/* Mode Switcher */}
-            <div className="shrink-0 px-5 py-2.5 border-b border-[#E2E8F0] dark:border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
-              <div className="studio-segmented flex flex-wrap items-center gap-1">
+            <div className="shrink-0 border-b border-[#E2E8F0] dark:border-[#1E293B]">
+              <div
+                role="tablist"
+                aria-label="Veylo AI tools"
+                className="w-full flex items-stretch overflow-x-auto no-scrollbar"
+              >
                 {(
                   [
                     { id: 'chat', label: 'Assistant', icon: MessageSquare },
@@ -703,19 +707,21 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                     <button
                       key={tab.id}
                       type="button"
+                      role="tab"
+                      aria-selected={active}
                       data-testid={`ai-tab-${tab.id}`}
                       onClick={() => {
                         setError(null);
                         setNeedsTopUp(false);
                         setCaptureMode(tab.id);
                       }}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-[6px] inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      className={`min-h-[42px] flex-none sm:flex-1 px-3 py-2 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                         active
-                          ? 'bg-white dark:bg-[#161F30] text-slate-900 dark:text-[#F8FAFC]'
-                          : 'text-[#475569] dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+                          ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
+                          : 'border-transparent text-[#475569] dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
                       }`}
                     >
-                      <Icon className="w-3.5 h-3.5" />
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
                       <span>{tab.label}</span>
                     </button>
                   );
@@ -723,15 +729,17 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
               </div>
 
               {captureMode === 'chat' && (
-                <label className="inline-flex items-center gap-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={includeCrmContext}
-                    onChange={(e) => setIncludeCrmContext(e.target.checked)}
-                    className="rounded border-slate-300 dark:border-[#1E293B]"
-                  />
-                  <span>Use workspace summary</span>
-                </label>
+                <div className="px-5 py-1.5 border-t border-[#E2E8F0] dark:border-[#1E293B] bg-slate-50/60 dark:bg-[#090D16]/40 flex justify-end">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeCrmContext}
+                      onChange={(e) => setIncludeCrmContext(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-[#1E293B]"
+                    />
+                    <span>Use workspace summary</span>
+                  </label>
+                </div>
               )}
             </div>
 

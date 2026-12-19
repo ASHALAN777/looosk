@@ -24,6 +24,7 @@ import {
   billingCategoryToSeatCycle,
   calculateExtraSeatsBreakdown,
   evaluateDowngradeSeatRequirement,
+  getClientAiCreditPacks,
   getClientPlanCatalog,
   resolvePlanSeatBillingCycle,
 } from '../lib/billingPlans';
@@ -544,12 +545,12 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   };
 
   return (
-    <div className="max-w-6xl mx-auto space-y-6 pb-8" data-testid="pricing-billing-view">
+    <div className="w-full max-w-none space-y-4" data-testid="pricing-billing-view">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <div>
-          <h2 className="text-xl font-bold text-[#0F172A] font-display tracking-[-0.02em]">Pricing &amp; Billing</h2>
-          <p className="text-sm text-[#475569] mt-1">
+          <h2 className="text-lg font-bold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">Pricing &amp; Billing</h2>
+          <p className="text-xs text-[#475569] dark:text-slate-400 mt-0.5">
             No auto-renew subscriptions. Activate a 30-day or multi-year pass, manage staff invite slots, and review receipts.
           </p>
         </div>
@@ -557,7 +558,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
           <button
             type="button"
             onClick={() => onOpenTeamHubMembers()}
-            className="studio-press h-10 px-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-10 px-4 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#161F30] text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Users className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
             <span>Team Hub</span>
@@ -570,10 +571,10 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
           data-testid="billing-notice-banner"
           className={`p-4 rounded-xl border text-xs flex items-start justify-between gap-3 ${
             billingNotice.type === 'error'
-              ? 'bg-red-50 border-red-200 text-red-900'
+              ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
               : billingNotice.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-blue-50 border-blue-200 text-blue-900'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                : 'bg-blue-50 dark:bg-blue-950/40 border-blue-200 dark:border-blue-800 text-blue-900 dark:text-blue-200'
           }`}
         >
           <span>{billingNotice.text}</span>
@@ -591,12 +592,12 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
       {isUnpaidOrExpired && (
         <div
           data-testid="expired-pass-banner"
-          className="p-5 bg-white border border-amber-300 rounded-xl space-y-3"
+          className="p-5 bg-white dark:bg-[#0F1623] border border-amber-300 dark:border-amber-800/70 rounded-xl space-y-3"
         >
           <div className="flex items-start gap-3">
-            <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-1.5 min-w-0">
-              <h3 className="text-sm font-semibold text-slate-900 font-display">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
                 {billingSummary.effectiveStatus === 'expired'
                   ? 'Your workspace pass has expired'
                   : billingSummary.effectiveStatus === 'refunded'
@@ -605,17 +606,17 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                       ? 'Your workspace access is suspended'
                       : 'Activate a workspace pass to unlock CRM actions'}
               </h3>
-              <p className="text-xs text-slate-700 leading-relaxed">
+              <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                 CRM record creation, edits, BYOS cloud sync, File Manager, and BYOK AI are paused while you can still open <strong>Pricing &amp; Billing</strong> and <strong>Settings</strong>.
               </p>
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-700 flex items-start gap-2.5">
-                <HardDrive className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+              <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-700 dark:text-slate-200 flex items-start gap-2.5">
+                <HardDrive className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0 mt-0.5" />
                 <div className="space-y-1">
                   <p>
                     <strong>Your files stay yours:</strong> If you connected{' '}
                     <strong>Google Drive, OneDrive, Dropbox, or a Local Folder</strong> before expiry (currently configured: {storageLabel}), your files are already accessible directly inside your own Drive or Folder.
                   </p>
-                  <p className="text-slate-600">
+                  <p className="text-slate-600 dark:text-slate-400">
                     If you never connected BYOS storage before expiry, purchase a new pass below to unlock your workspace. Expired accounts are never deleted—returning later and purchasing a pass restores access, reconnects your BYOS storage, and restores previously invited active staff up to your new pass limit.
                   </p>
                 </div>
@@ -626,14 +627,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
       )}
 
       {isDemoPreview && (
-        <div className="p-4 studio-card text-xs text-[#475569] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="px-4 py-2.5 studio-card text-xs text-[#475569] dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <span>
-            You are viewing transparent pass pricing in the <strong>Live Demo Sandbox</strong>. Sign up with a real account to purchase a pass and connect cloud BYOS storage.
+            You are viewing transparent pass pricing in the <strong className="dark:text-slate-100">Live Demo Sandbox</strong>. Sign up with a real account to purchase a pass and connect cloud BYOS storage.
           </span>
           <button
             type="button"
             onClick={() => onOpenAuth?.('signup')}
-            className="studio-press h-9 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-8 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
             Create Account
           </button>
@@ -644,17 +645,17 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
       {!isDemoPreview && isAuthenticated && billingSummary.excessSeatsCount > 0 && (
         <div
           data-testid="billing-excess-seats-banner"
-          className="p-4 bg-amber-50 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          className="px-4 py-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
         >
           <div className="flex items-start gap-2.5 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-            <div className="text-xs text-amber-950 space-y-0.5">
+            <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-950 dark:text-amber-200 space-y-0.5">
               <p className="font-semibold font-mono tabular-nums">
                 Seat Capacity Exceeded: {activeStaffCount} active staff on a{' '}
                 {billingSummary.totalAllowedStaff}-seat pass ({billingSummary.excessSeatsCount}{' '}
                 over limit)
               </p>
-              <p className="text-amber-900">
+              <p className="text-amber-900 dark:text-amber-200/85">
                 All existing team members, roles, and CRM history stay intact. New staff invites are paused until you add Extra Seats or remove {billingSummary.excessSeatsCount}{' '}
                 {billingSummary.excessSeatsCount === 1 ? 'member' : 'members'}.
               </p>
@@ -673,26 +674,26 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
       )}
 
       {/* Summary Row: Active Pass + Seat Allocation */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         {/* Card 1: Current Pass & Instant Refund */}
-        <div className="p-5 studio-card flex flex-col justify-between gap-4">
-          <div className="space-y-3">
+        <div className="p-4 studio-card flex flex-col justify-between gap-3">
+          <div className="space-y-2.5">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-[#64748B]">Current Workspace Pass</p>
-                <h3 className="text-lg font-bold text-[#0F172A] font-display tracking-[-0.02em] mt-0.5">
+                <p className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">Current Workspace Pass</p>
+                <h3 className="text-base font-bold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em] mt-0.5">
                   {isDemoPreview ? 'Live Demo Sandbox' : billingSummary.planName}
                 </h3>
               </div>
               <span
                 className={`text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 ${
                   isDemoPreview
-                    ? 'text-slate-600'
+                    ? 'text-slate-600 dark:text-slate-300'
                     : billingSummary.inGracePeriod
-                      ? 'text-amber-700'
+                      ? 'text-amber-700 dark:text-amber-400'
                       : billingSummary.isPlanActive
-                        ? 'text-emerald-700'
-                        : 'text-amber-700'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-400'
                 }`}
               >
                 {isDemoPreview
@@ -714,7 +715,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             {!isDemoPreview && billingSummary.inGracePeriod && (
               <div
                 data-testid="billing-grace-period-banner"
-                className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950"
+                className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-lg text-xs text-amber-950 dark:text-amber-200"
               >
                 <strong className="font-semibold">5-Day Grace Period Active:</strong> Your pass reached its nominal end date on{' '}
                 <span className="font-mono tabular-nums">
@@ -728,24 +729,24 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-[#1E293B] text-xs">
               <div>
-                <p className="text-slate-500">Activated</p>
-                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                <p className="text-slate-500 dark:text-slate-400">Activated</p>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 font-mono tabular-nums mt-0.5">
                   {formatDateDisplay(billingSummary.activatedAt)}
                 </p>
               </div>
               <div>
-                <p className="text-slate-500">Valid Until</p>
-                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                <p className="text-slate-500 dark:text-slate-400">Valid Until</p>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 font-mono tabular-nums mt-0.5">
                   {formatDateDisplay(billingSummary.expiresAt)}
                 </p>
               </div>
               <div>
-                <p className="text-slate-500">
+                <p className="text-slate-500 dark:text-slate-400">
                   {billingSummary.inGracePeriod ? 'Grace Left' : 'Days Left'}
                 </p>
-                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                <p className="font-semibold text-slate-900 dark:text-slate-100 font-mono tabular-nums mt-0.5">
                   {billingSummary.inGracePeriod
                     ? `${billingSummary.graceDaysRemaining ?? 1}d`
                     : billingSummary.daysRemaining !== null
@@ -760,11 +761,11 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
           {!isDemoPreview &&
             isCompanyAdmin &&
             (billingSummary.refundEligible || billingSummary.activePass?.refundBlockedReason) && (
-              <div className="pt-3 border-t border-slate-100 space-y-2.5">
+              <div className="pt-3 border-t border-slate-100 dark:border-[#1E293B] space-y-2.5">
                 {billingSummary.refundEligible ? (
                   refundConfirmTarget?.source !== 'summary' ? (
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <p className="text-xs text-slate-600 font-mono tabular-nums">
+                      <p className="text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                         {SELF_SERVE_REFUND_WINDOW_DAYS}-Day Instant Refund eligible ·{' '}
                         {billingSummary.refundDaysRemaining ?? 0}d window remaining
                       </p>
@@ -783,15 +784,15 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             source: 'summary',
                           })
                         }
-                        className="h-9 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        className="h-9 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:border-red-300 hover:text-red-700 text-slate-700 dark:text-slate-100 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                         <span>Instant Refund</span>
                       </button>
                     </div>
                   ) : (
-                    <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2.5">
-                      <p className="text-xs text-red-900">
+                    <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-lg space-y-2.5">
+                      <p className="text-xs text-red-900 dark:text-red-200">
                         Confirm instant full refund for <strong>{refundConfirmTarget.planName}</strong>? Only this pass is refunded—any other queued passes are recalculated automatically and separate Multi-Year extra seats stay preserved.
                       </p>
                       <div className="flex flex-wrap items-center gap-2">
@@ -808,7 +809,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                           type="button"
                           disabled={refundProcessing}
                           onClick={() => setRefundConfirmTarget(null)}
-                          className="h-9 px-3 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          className="h-9 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] text-slate-700 dark:text-slate-100 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           Cancel
                         </button>
@@ -818,7 +819,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 ) : (
                   <p
                     data-testid="active-pass-refund-blocked"
-                    className="text-xs text-slate-500 font-mono tabular-nums"
+                    className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums"
                   >
                     {billingSummary.activePass?.refundBlockedReason}
                   </p>
@@ -828,38 +829,38 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         </div>
 
         {/* Card 2: Seat & Invite Allocation */}
-        <div className="p-5 studio-card flex flex-col justify-between gap-4">
-          <div className="space-y-3">
+        <div className="p-4 studio-card flex flex-col justify-between gap-3">
+          <div className="space-y-2.5">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-[#64748B]">Seat &amp; Invite Allocation</p>
-                <h3 className="text-lg font-bold text-[#0F172A] font-display font-mono tabular-nums mt-0.5">
+                <p className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">Seat &amp; Invite Allocation</p>
+                <h3 className="text-base font-bold text-[#0F172A] dark:text-slate-100 font-display font-mono tabular-nums mt-0.5">
                   {invitedTotalCount} / {billingSummary.totalAllowedStaff} Staff Seats Used
                 </h3>
               </div>
-              <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
                 Owner excluded
               </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
+            <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-slate-100 dark:border-[#1E293B] text-xs">
               <div>
-                <p className="text-slate-500">Active Staff</p>
-                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                <p className="text-slate-500 dark:text-slate-400">Active Staff</p>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 font-mono tabular-nums mt-0.5">
                   {activeStaffCount}
                 </p>
               </div>
               <div>
-                <p className="text-slate-500">Pending Invites</p>
-                <p className="font-semibold text-slate-900 font-mono tabular-nums mt-0.5">
+                <p className="text-slate-500 dark:text-slate-400">Pending Invites</p>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 font-mono tabular-nums mt-0.5">
                   {pendingInvitesCount}
                 </p>
               </div>
               <div>
-                <p className="text-slate-500">Open Slots</p>
+                <p className="text-slate-500 dark:text-slate-400">Open Slots</p>
                 <p
                   className={`font-semibold font-mono tabular-nums mt-0.5 ${
-                    billingSummary.excessSeatsCount > 0 ? 'text-amber-700' : 'text-emerald-700'
+                    billingSummary.excessSeatsCount > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'
                   }`}
                 >
                   {billingSummary.remainingInviteSlots}
@@ -868,7 +869,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             </div>
           </div>
 
-          <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600">
+          <div className="pt-3 border-t border-slate-100 dark:border-[#1E293B] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
             <span className="font-mono tabular-nums">
               Base: {billingSummary.baseSeats} · Extra Add-On:{' '}
               {billingSummary.effectiveExtraSeats}
@@ -877,7 +878,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenTeamHubMembers()}
-                className="text-blue-700 dark:text-blue-400 hover:text-blue-800 font-semibold whitespace-nowrap shrink-0 cursor-pointer text-left sm:text-right"
+                className="text-blue-700 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 font-semibold whitespace-nowrap shrink-0 cursor-pointer text-left sm:text-right"
               >
                 Manage Staff &amp; Invites &rarr;
               </button>
@@ -889,9 +890,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
 
       {/* Company Staff Read-Only Notice */}
       {isAuthenticated && !isDemoPreview && !isCompanyAdmin && (
-        <div className="p-4 bg-slate-100 border border-slate-200 rounded-xl text-xs text-slate-700">
+        <div className="p-4 bg-slate-100 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl text-xs text-slate-700 dark:text-slate-300">
           Billing purchases, pass switches, and payment receipts are restricted to the{' '}
-          <strong>Company Admin</strong>. Contact your workspace admin to upgrade or renew your pass.
+          <strong className="dark:text-slate-100">Company Admin</strong>. Contact your workspace admin to upgrade or renew your pass.
         </div>
       )}
 
@@ -900,10 +901,10 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         <section className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
-              <h3 className="text-base font-semibold text-slate-900 font-display">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Select a Workspace Pass
               </h3>
-              <p className="text-xs text-slate-600 mt-0.5">
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                 Each pass purchases strictly the base pass &amp; duration. Add extra staff seats separately below whenever needed.
               </p>
             </div>
@@ -911,19 +912,19 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
 
           {!isDemoPreview && isCompanyAdmin && billingSummary.isPlanActive && (
             <div className="p-3.5 studio-card">
-              <label className="flex items-start gap-2.5 text-xs text-[#0F172A] cursor-pointer">
+              <label className="flex items-start gap-2.5 text-xs text-[#0F172A] dark:text-slate-100 cursor-pointer">
                 <input
                   type="checkbox"
                   data-testid="billing-override-current-pass-checkbox"
                   checked={overrideCurrentPassOnCheckout}
                   onChange={(e) => setOverrideCurrentPassOnCheckout(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-blue-600 focus:ring-blue-500"
                 />
                 <span>
-                  <strong className="font-semibold text-[#0F172A]">
+                  <strong className="font-semibold text-[#0F172A] dark:text-slate-100">
                     Activate next pass immediately (Override current {billingSummary.planName})
                   </strong>
-                  <span className="block text-[#475569] mt-0.5">
+                  <span className="block text-[#475569] dark:text-slate-400 mt-0.5">
                     {overrideCurrentPassOnCheckout
                       ? 'Clicking Get Pass on any card will mark your current active pass Overridden and activate the new pass immediately upon checkout.'
                       : 'Default: Clicking Get Pass queues the new pass cleanly after your current pass (and any scheduled passes) without changing active seats early.'}
@@ -944,36 +945,36 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 <div className="flex flex-col sm:flex-row sm:items-center gap-4 min-w-0">
                   <div className="shrink-0 sm:min-w-[160px]">
                     <div className="flex items-center gap-2">
-                      <h4 className="text-sm font-semibold text-[#0F172A] font-display">
+                      <h4 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                         {customPassPlan.name}
                       </h4>
                       {isCurrent && (
-                        <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap">
+                        <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
                           · Current
                         </span>
                       )}
                     </div>
                     <div className="flex items-baseline gap-1.5 mt-1">
-                      <span className="text-2xl font-bold font-mono tabular-nums text-[#0F172A]">
+                      <span className="text-2xl font-bold font-mono tabular-nums text-[#0F172A] dark:text-slate-100">
                         ${customPassPlan.price}
                       </span>
-                      <span className="text-xs text-[#64748B]">
+                      <span className="text-xs text-[#64748B] dark:text-slate-400">
                         {customPassPlan.billingLabel}
                       </span>
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 min-w-0 sm:border-l sm:border-[rgba(15,23,42,0.08)] sm:pl-4">
-                    <p className="text-xs font-semibold text-[#0F172A] font-mono tabular-nums">
+                  <div className="space-y-1.5 min-w-0 sm:border-l sm:border-[rgba(15,23,42,0.08)] dark:sm:border-[#1E293B] sm:pl-4">
+                    <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
                       You + {customPassPlan.seats} Staff Invites · {customPassPlan.description}
                     </p>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#475569]">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#475569] dark:text-slate-400">
                       <span className="inline-flex items-center gap-1.5">
-                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         Owner excluded from seat cap
                       </span>
                       <span className="inline-flex items-center gap-1.5">
-                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         Full BYOS cloud sync &amp; BYOK AI
                       </span>
                     </div>
@@ -987,8 +988,8 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   onClick={() => void handleDirectPlanCheckout(customPassPlan)}
                   className={`studio-press h-10 px-4 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
                     isCurrent
-                      ? 'bg-[#F1F5F9] hover:bg-slate-200 text-[#0F172A]'
-                      : 'bg-[#0B1120] hover:bg-[#1E293B] text-white'
+                      ? 'bg-[#F1F5F9] dark:bg-[#161F30] hover:bg-slate-200 dark:hover:bg-slate-700 text-[#0F172A] dark:text-slate-100'
+                      : 'bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 text-white'
                   }`}
                 >
                   {loadingTarget === customPassPlan.id
@@ -1009,21 +1010,23 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 <div
                   key={plan.id}
                   data-testid={`billing-plan-card-${plan.id}`}
-                  className={`rounded-xl p-5 flex flex-col justify-between gap-4 border bg-white ${
-                    plan.popular ? 'border-[#2563EB]' : 'border-[rgba(15,23,42,0.08)]'
+                  className={`rounded-xl p-5 flex flex-col justify-between gap-4 border bg-white dark:bg-[#0F1623] ${
+                    plan.popular
+                      ? 'border-[#2563EB] dark:border-blue-500'
+                      : 'border-[rgba(15,23,42,0.08)] dark:border-[#1E293B]'
                   }`}
                 >
                   <div className="space-y-3">
                     <div className="flex items-center justify-between gap-2">
-                      <h4 className="text-sm font-semibold text-slate-900 font-display truncate">
+                      <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
                         {plan.name}
                       </h4>
                       {plan.popular ? (
-                        <span className="text-xs font-semibold text-blue-700 whitespace-nowrap shrink-0">
+                        <span className="text-xs font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap shrink-0">
                           Recommended
                         </span>
                       ) : isCurrent ? (
-                        <span className="text-xs font-semibold text-emerald-700 whitespace-nowrap shrink-0">
+                        <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap shrink-0">
                           Current
                         </span>
                       ) : null}
@@ -1031,40 +1034,40 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
 
                     <div>
                       <div className="flex items-baseline gap-1.5">
-                        <span className="text-2xl font-bold font-mono tabular-nums text-slate-900">
+                        <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
                           ${plan.price}
                         </span>
                         {plan.monthlyEquiv && (
-                          <span className="text-xs font-mono tabular-nums text-slate-500">
+                          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                             ({plan.monthlyEquiv})
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-slate-500 mt-0.5">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                         {(plan.id === 'growth' || plan.id === 'enterprise' || plan.billingLabel === '3 Years' || plan.billingLabel === '4 Years'
                           ? '2 Years'
                           : plan.billingLabel)} · One-time pass
                       </p>
-                      <p className="text-xs font-semibold text-slate-800 mt-2 font-mono tabular-nums">
+                      <p className="text-xs font-semibold text-slate-800 dark:text-slate-200 mt-2 font-mono tabular-nums">
                         You + {plan.seats} Staff Invites
                       </p>
                     </div>
 
-                    <p className="text-xs text-slate-600 leading-relaxed">
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                       {plan.description}
                     </p>
 
-                    <ul className="space-y-1.5 text-xs text-slate-700 pt-1">
+                    <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300 pt-1">
                       <li className="flex items-center gap-2">
-                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <span>{plan.durationDays} days · No auto-renew</span>
                       </li>
                       <li className="flex items-center gap-2">
-                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <span>14-day instant self-serve refund</span>
                       </li>
                       <li className="flex items-center gap-2">
-                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <span>Owner excluded from seats</span>
                       </li>
                     </ul>
@@ -1079,8 +1082,8 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                       plan.popular
                         ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
                         : isCurrent
-                          ? 'bg-[#F1F5F9] hover:bg-slate-200 text-[#0F172A]'
-                          : 'bg-[#0B1120] hover:bg-[#1E293B] text-white'
+                          ? 'bg-[#F1F5F9] dark:bg-[#161F30] hover:bg-slate-200 dark:hover:bg-slate-700 text-[#0F172A] dark:text-slate-100'
+                          : 'bg-[#0B1120] dark:bg-[#161F30] dark:border dark:border-[#1E293B] hover:bg-[#1E293B] dark:hover:bg-slate-700 text-white'
                     }`}
                   >
                     {loadingTarget === plan.id
@@ -1099,13 +1102,13 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             <div className="p-5 studio-card space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1">
-                  <h4 className="text-sm font-semibold text-[#0F172A] font-display">
+                  <h4 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                     Extra Seat Add-On Packs (
                     {activeWorkspaceCycle === '30d' ? '30-Day Rate' : 'Multi-Year Rate'})
                   </h4>
-                  <p className="text-xs text-[#475569]">
+                  <p className="text-xs text-[#475569] dark:text-slate-400">
                     Separate add-on checkout. Seats bind strictly to your{' '}
-                    <strong>
+                    <strong className="dark:text-slate-200">
                       {effectiveSeatCategory === 'monthly'
                         ? '30-Day Monthly'
                         : '1–2 Year Multi-Year'}
@@ -1118,7 +1121,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   data-testid="billing-standalone-seats-checkout"
                   disabled={loadingTarget !== null}
                   onClick={() => void handleCheckoutExtraSeats()}
-                  className="studio-press h-10 px-4 bg-[#0B1120] hover:bg-[#1E293B] disabled:opacity-50 text-white text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                  className="studio-press h-10 px-4 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {loadingTarget === 'extra_seats'
                     ? 'Redirecting...'
@@ -1128,7 +1131,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
 
               {availableCategories.length > 1 && (
                 <div className="p-3 studio-card-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-[#475569]">
+                  <span className="font-medium text-[#475569] dark:text-slate-300">
                     Apply extra seats to pass category:
                   </span>
                   <div className="studio-segmented shrink-0">
@@ -1138,8 +1141,8 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                       onClick={() => setSelectedSeatCategory('monthly')}
                       className={`h-7 px-3 rounded-[6px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                         effectiveSeatCategory === 'monthly'
-                          ? 'bg-[#0B1120] text-white'
-                          : 'text-[#475569] hover:text-[#0F172A]'
+                          ? 'bg-[#0B1120] dark:bg-blue-600 text-white'
+                          : 'text-[#475569] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                       }`}
                     >
                       30-Day Pass ($1/$3.50/$6)
@@ -1150,8 +1153,8 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                       onClick={() => setSelectedSeatCategory('multi_year')}
                       className={`h-7 px-3 rounded-[6px] font-semibold cursor-pointer whitespace-nowrap transition-colors ${
                         effectiveSeatCategory === 'multi_year'
-                          ? 'bg-[#0B1120] text-white'
-                          : 'text-[#475569] hover:text-[#0F172A]'
+                          ? 'bg-[#0B1120] dark:bg-blue-600 text-white'
+                          : 'text-[#475569] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                       }`}
                     >
                       Multi-Year Pass ($3.99/$14.99/$26.99)
@@ -1196,17 +1199,17 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
           data-testid="current-and-queued-passes-panel"
           className="studio-card overflow-hidden"
         >
-          <div className="px-5 py-3.5 border-b border-[rgba(15,23,42,0.08)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="px-5 py-3.5 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-[#0F172A] font-display">
+              <h3 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                 Current &amp; Queued Passes
               </h3>
-              <p className="text-xs text-[#64748B] mt-0.5">
+              <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
                 Active pass sits at the top. Queued passes start sequentially in order; only the top pass in your queue can be refunded while newer passes sit ahead of it.
               </p>
             </div>
             <div className="flex items-center gap-2.5 shrink-0">
-              <span className="text-xs font-mono tabular-nums text-[#64748B]">
+              <span className="text-xs font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                 {billingSummary.activePass ? '1 active' : '0 active'} ·{' '}
                 {billingSummary.scheduledQueue.length} queued
               </span>
@@ -1216,7 +1219,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   data-testid="refresh-passes-btn"
                   disabled={refreshingPasses}
                   onClick={() => void handleRefreshPasses()}
-                  className="studio-press h-7 px-2.5 bg-white border border-[rgba(15,23,42,0.1)] hover:bg-[#F4F7FA] disabled:opacity-50 text-[#475569] text-[11px] font-medium rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  className="studio-press h-7 px-2.5 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-slate-800 disabled:opacity-50 text-[#475569] dark:text-slate-200 text-[11px] font-medium rounded-lg inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                 >
                   <RefreshCw className={`w-3 h-3 ${refreshingPasses ? 'animate-spin' : ''}`} />
                   <span>Refresh</span>
@@ -1226,11 +1229,11 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
           </div>
 
           {!billingSummary.activePass && billingSummary.scheduledQueue.length === 0 ? (
-            <div className="p-5 text-xs text-[#64748B]">
+            <div className="p-5 text-xs text-[#64748B] dark:text-slate-400">
               No active or queued passes on this workspace. Select any 30-Day or Multi-Year pass above to activate CRM editing, BYOS sync, and team seats.
             </div>
           ) : (
-            <div data-testid="scheduled-pass-queue-card" className="divide-y divide-[rgba(15,23,42,0.06)]">
+            <div data-testid="scheduled-pass-queue-card" className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B]">
               {billingSummary.activePass && (() => {
                 const active = billingSummary.activePass;
                 const isGiveaway = active.kind === 'admin_grant';
@@ -1242,32 +1245,32 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                   <div
                     key={active.entitlementId}
                     data-testid={`active-pass-row-${active.entitlementId}`}
-                    className="p-4 sm:px-5 space-y-2.5 bg-emerald-50/20"
+                    className="p-4 sm:px-5 space-y-2.5 bg-emerald-50/20 dark:bg-emerald-950/20"
                   >
                     <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`text-xs font-semibold ${
-                              active.inGracePeriod ? 'text-amber-700' : 'text-emerald-700'
+                              active.inGracePeriod ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'
                             }`}
                           >
                             {active.inGracePeriod ? 'Grace Window' : 'Active'}
                           </span>
-                          <span className="text-sm font-semibold text-[#0F172A] font-display">
+                          <span className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                             {active.planName}
                           </span>
                           {isGiveaway && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
                               <Gift className="w-3 h-3 shrink-0" />
                               Free Giveaway
                             </span>
                           )}
-                          <span className="text-xs font-mono tabular-nums text-slate-500">
+                          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
                             · {active.billingCategory === 'monthly' ? '30-Day Monthly' : 'Multi-Year'}
                           </span>
                         </div>
-                        <p className="text-xs text-slate-600 font-mono tabular-nums">
+                        <p className="text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                           Valid Until {formatDateDisplay(active.expiresAt)} · {active.baseSeats} base
                           {active.extraSeats > 0 ? ` + ${active.extraSeats} extra` : ''} seats (
                           {active.totalSeats} total)
@@ -1292,14 +1295,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                   source: 'panel',
                                 });
                               }}
-                              className="h-8 px-3 bg-white border border-slate-200 hover:border-red-300 hover:text-red-700 text-slate-700 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                              className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:border-red-300 hover:text-red-700 text-slate-700 dark:text-slate-100 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
                             >
                               14-Day Refund ({active.refundDaysRemaining ?? 0}d left)
                             </button>
                           ) : active.refundBlockedReason ? (
                             <span
                               data-testid="panel-active-refund-blocked"
-                              className="text-[11px] font-mono tabular-nums text-slate-500"
+                              className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400"
                             >
                               {active.refundBlockedReason}
                             </span>
@@ -1309,8 +1312,8 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     </div>
 
                     {isPanelRefundConfirming && refundConfirmTarget && (
-                      <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2">
-                        <p className="text-xs text-red-900">
+                      <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-lg space-y-2">
+                        <p className="text-xs text-red-900 dark:text-red-200">
                           Confirm instant full refund for <strong>{active.planName}</strong>?
                         </p>
                         <div className="flex flex-wrap items-center gap-2">
@@ -1327,7 +1330,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             type="button"
                             disabled={refundProcessing}
                             onClick={() => setRefundConfirmTarget(null)}
-                            className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                            className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] text-slate-700 dark:text-slate-100 text-xs font-medium rounded-md cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -1354,23 +1357,23 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-semibold text-[#1D4ED8]">
+                          <span className="text-xs font-semibold text-[#1D4ED8] dark:text-blue-400">
                             Queued
                           </span>
-                          <span className="text-sm font-semibold text-[#0F172A] font-display">
+                          <span className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                             {item.planName}
                           </span>
                           {isGiveaway && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
                               <Gift className="w-3 h-3 shrink-0" />
                               Free Giveaway
                             </span>
                           )}
-                          <span className="text-xs font-mono tabular-nums text-[#64748B]">
+                          <span className="text-xs font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                             · {item.billingCategory === 'monthly' ? '30-Day Monthly' : 'Multi-Year'}
                           </span>
                         </div>
-                        <p className="text-xs text-[#475569] font-mono tabular-nums">
+                        <p className="text-xs text-[#475569] dark:text-slate-400 font-mono tabular-nums">
                           Starts {formatDateDisplay(item.startsAt)} &rarr; Ends{' '}
                           {formatDateDisplay(item.expiresAt)} · {item.baseSeats} base
                           {item.extraSeats > 0 ? ` + ${item.extraSeats} extra` : ''} seats (Locked until start)
@@ -1394,14 +1397,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                     source: 'queue',
                                   });
                                 }}
-                                className="studio-press h-8 px-3 bg-white border border-[rgba(15,23,42,0.1)] hover:border-red-300 hover:text-red-700 text-[#475569] text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                                className="studio-press h-8 px-3 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:border-red-300 hover:text-red-700 text-[#475569] dark:text-slate-200 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
                               >
                                 14-Day Refund ({item.refundDaysRemaining ?? 0}d left)
                               </button>
                             ) : item.refundBlockedReason ? (
                               <span
                                 data-testid={`queued-refund-blocked-${item.entitlementId}`}
-                                className="text-[11px] font-mono tabular-nums text-[#64748B] whitespace-nowrap"
+                                className="text-[11px] font-mono tabular-nums text-[#64748B] dark:text-slate-400 whitespace-nowrap"
                               >
                                 {item.refundBlockedReason}
                               </span>
@@ -1417,7 +1420,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                   setRefundConfirmTarget(null);
                                   setOverrideConfirmId(item.entitlementId);
                                 }}
-                                className="studio-press h-8 px-3 bg-[#0B1120] hover:bg-[#1E293B] disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+                                className="studio-press h-8 px-3 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
                               >
                                 Activate Now (Override)
                               </button>
@@ -1430,9 +1433,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     {isOverrideConfirming && (
                       <div
                         data-testid={`override-confirm-${item.entitlementId}`}
-                        className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2"
+                        className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-2"
                       >
-                        <p className="text-xs text-slate-800">
+                        <p className="text-xs text-slate-800 dark:text-slate-200">
                           Activating this pass now will immediately close{' '}
                           <strong className="font-mono tabular-nums">{closedAheadCount}</strong>{' '}
                           active/queued pass(es) ahead of it. Category extra seats remain pooled for matching passes, and{' '}
@@ -1463,7 +1466,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             type="button"
                             disabled={overrideProcessingId !== null}
                             onClick={() => setOverrideConfirmId(null)}
-                            className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                            className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] text-slate-700 dark:text-slate-100 text-xs font-medium rounded-md cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -1472,8 +1475,8 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                     )}
 
                     {isRefundConfirming && refundConfirmTarget && (
-                      <div className="p-3 bg-red-50 border border-red-200 rounded-lg space-y-2">
-                        <p className="text-xs text-red-900">
+                      <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 rounded-lg space-y-2">
+                        <p className="text-xs text-red-900 dark:text-red-200">
                           Confirm instant full refund for queued <strong>{item.planName}</strong>? Your current active pass and separately purchased Multi-Year seats remain untouched.
                         </p>
                         <div className="flex flex-wrap items-center gap-2">
@@ -1490,7 +1493,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             type="button"
                             disabled={refundProcessing}
                             onClick={() => setRefundConfirmTarget(null)}
-                            className="h-8 px-3 bg-white border border-slate-200 text-slate-700 text-xs font-medium rounded-md cursor-pointer"
+                            className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] text-slate-700 dark:text-slate-100 text-xs font-medium rounded-md cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -1513,32 +1516,32 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             data-testid="payment-history-card"
             className="studio-card overflow-hidden"
           >
-            <div className="px-5 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-center justify-between gap-3">
+            <div className="px-5 py-4 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <Receipt className="w-4 h-4 text-[#64748B] shrink-0" />
-                <h3 className="text-sm font-semibold text-[#0F172A] font-display">
+                <Receipt className="w-4 h-4 text-[#64748B] dark:text-slate-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                   Payment History
                 </h3>
               </div>
-              <span className="text-xs text-[#64748B] font-mono tabular-nums">
+              <span className="text-xs text-[#64748B] dark:text-slate-400 font-mono tabular-nums">
                 {paymentHistoryItems.length}{' '}
                 {paymentHistoryItems.length === 1 ? 'record' : 'records'}
               </span>
             </div>
 
             {!isCompanyAdmin ? (
-              <div className="p-5 text-xs text-[#475569]">
+              <div className="p-5 text-xs text-[#475569] dark:text-slate-400">
                 Payment receipts, gifted passes, and billing ledger entries are visible only to the workspace Company Admin.
               </div>
             ) : paymentHistoryItems.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[#64748B]">
+              <div className="p-6 text-center text-xs text-[#64748B] dark:text-slate-400">
                 No completed pass purchases, extra seat add-ons, gifted passes, or refunds recorded yet.
               </div>
             ) : (
               <>
                 {refundConfirmTarget?.source === 'ledger' && (
-                  <div className="px-5 py-3 bg-red-50 border-b border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                    <p className="text-xs text-red-900">
+                  <div className="px-5 py-3 bg-red-50 dark:bg-red-950/40 border-b border-red-200 dark:border-red-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <p className="text-xs text-red-900 dark:text-red-200">
                       Confirm instant full refund for <strong>{refundConfirmTarget.planName}</strong>? Only this pass is refunded and any prior eligible passes remain intact.
                     </p>
                     <div className="flex items-center gap-2 shrink-0">
@@ -1555,7 +1558,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                         type="button"
                         disabled={refundProcessing}
                         onClick={() => setRefundConfirmTarget(null)}
-                        className="studio-press h-8 px-3 bg-white border border-[rgba(15,23,42,0.1)] text-[#475569] text-xs font-medium rounded-lg cursor-pointer"
+                        className="studio-press h-8 px-3 bg-white dark:bg-[#0F1623] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] text-[#475569] dark:text-slate-200 text-xs font-medium rounded-lg cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -1565,7 +1568,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead>
-                      <tr className="bg-[#F4F7FA] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
+                      <tr className="bg-[#F4F7FA] dark:bg-[#161F30] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] dark:shadow-[inset_0_-1px_0_0_#1E293B] text-[11px] font-medium text-[#64748B] dark:text-slate-400">
                         <th className="py-2.5 px-4 whitespace-nowrap">Date</th>
                         <th className="py-2.5 px-4">Description</th>
                         <th className="py-2.5 px-4 whitespace-nowrap">Status</th>
@@ -1573,7 +1576,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                         <th className="py-2.5 px-4 whitespace-nowrap text-right">Action</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[rgba(15,23,42,0.06)]">
+                    <tbody className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B]">
                       {paymentHistoryItems.map((pay) => {
                         const isGranted = pay.kind === 'admin_grant' || pay.status === 'granted';
                         const matchedPass =
@@ -1591,25 +1594,25 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                             matchedPass?.refundEligible
                         );
                         return (
-                          <tr key={pay.id} className="hover:bg-[#F4F7FA] transition-colors">
-                            <td className="py-3 px-4 font-mono tabular-nums text-[#475569] whitespace-nowrap align-top">
+                          <tr key={pay.id} className="hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] transition-colors">
+                            <td className="py-3 px-4 font-mono tabular-nums text-[#475569] dark:text-slate-400 whitespace-nowrap align-top">
                               {formatDateDisplay(pay.createdAt)}
                             </td>
-                            <td className="py-3 px-4 text-[#0F172A] font-medium align-top">
+                            <td className="py-3 px-4 text-[#0F172A] dark:text-slate-100 font-medium align-top">
                               <div className="flex items-center gap-2 flex-wrap">
                                 {isGranted && (
-                                  <Gift className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                                  <Gift className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
                                 )}
                                 <span>
                                   {pay.planName || pay.tier}
                                   {pay.extraSeatsGranted ? ` (+${pay.extraSeatsGranted} seats)` : ''}
                                 </span>
                               </div>
-                              <p className="text-[11px] text-[#94A3B8] font-mono mt-0.5 truncate max-w-[220px]">
+                              <p className="text-[11px] text-[#94A3B8] dark:text-slate-400 font-mono mt-0.5 truncate max-w-[220px]">
                                 {pay.paymentId || pay.id}
                               </p>
                               {pay.reason && (
-                                <p className="text-[11px] text-[#64748B] mt-0.5 font-normal">
+                                <p className="text-[11px] text-[#64748B] dark:text-slate-400 mt-0.5 font-normal">
                                   {pay.reason}
                                 </p>
                               )}
@@ -1618,7 +1621,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                               {isGranted ? (
                                 <span
                                   data-testid="payment-status-granted"
-                                  className="inline-flex items-center gap-1 text-emerald-700 font-semibold"
+                                  className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-semibold"
                                 >
                                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                                   <span>Granted</span>
@@ -1627,10 +1630,10 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                 <span
                                   className={`font-semibold ${
                                     pay.status === 'refunded'
-                                      ? 'text-red-700'
+                                      ? 'text-red-700 dark:text-red-400'
                                       : pay.status === 'failed'
-                                        ? 'text-amber-700'
-                                        : 'text-emerald-700'
+                                        ? 'text-amber-700 dark:text-amber-400'
+                                        : 'text-emerald-700 dark:text-emerald-400'
                                   }`}
                                 >
                                   {pay.status === 'refunded'
@@ -1643,7 +1646,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                 </span>
                               )}
                             </td>
-                            <td className="py-3 px-4 font-mono tabular-nums font-semibold text-[#0F172A] text-right whitespace-nowrap align-top">
+                            <td className="py-3 px-4 font-mono tabular-nums font-semibold text-[#0F172A] dark:text-slate-100 text-right whitespace-nowrap align-top">
                               {isGranted
                                 ? '$0.00 (Gifted)'
                                 : formatPaymentAmount(pay.amountCents, pay.currency)}
@@ -1663,7 +1666,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                       source: 'ledger',
                                     });
                                   }}
-                                  className="studio-press h-7 px-2.5 bg-white border border-[rgba(15,23,42,0.1)] hover:border-red-300 hover:text-red-700 text-[#475569] text-[11px] font-semibold rounded-lg cursor-pointer"
+                                  className="studio-press h-7 px-2.5 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:border-red-300 hover:text-red-700 text-[#475569] dark:text-slate-200 text-[11px] font-semibold rounded-lg cursor-pointer"
                                 >
                                   Refund
                                 </button>
@@ -1673,14 +1676,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                                 matchedPass?.refundBlockedReason ? (
                                 <span
                                   title={matchedPass.refundBlockedReason}
-                                  className="text-[11px] font-mono text-[#94A3B8]"
+                                  className="text-[11px] font-mono text-[#94A3B8] dark:text-slate-400"
                                 >
                                   {matchedPass.refundSuperseded
                                     ? 'Blocked · superseded'
                                     : 'Blocked · newer queued'}
                                 </span>
                               ) : (
-                                <span className="text-[#94A3B8]">—</span>
+                                <span className="text-[#94A3B8] dark:text-slate-500">—</span>
                               )}
                             </td>
                           </tr>
@@ -1698,56 +1701,56 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
             data-testid="pack-override-history-card"
             className="studio-card overflow-hidden"
           >
-            <div className="px-5 py-4 border-b border-[rgba(15,23,42,0.08)] flex items-center justify-between gap-3">
+            <div className="px-5 py-4 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <History className="w-4 h-4 text-[#64748B] shrink-0" />
-                <h3 className="text-sm font-semibold text-[#0F172A] font-display">
+                <History className="w-4 h-4 text-[#64748B] dark:text-slate-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display">
                   Pack Override History
                 </h3>
               </div>
-              <span className="text-xs text-[#64748B] font-mono tabular-nums">
+              <span className="text-xs text-[#64748B] dark:text-slate-400 font-mono tabular-nums">
                 {overrideHistoryItems.length}{' '}
                 {overrideHistoryItems.length === 1 ? 'override' : 'overrides'}
               </span>
             </div>
 
             {!isCompanyAdmin ? (
-              <div className="p-5 text-xs text-[#475569]">
+              <div className="p-5 text-xs text-[#475569] dark:text-slate-400">
                 Pass override history is visible only to the workspace Company Admin.
               </div>
             ) : overrideHistoryItems.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[#64748B]">
+              <div className="p-6 text-center text-xs text-[#64748B] dark:text-slate-400">
                 No passes have been overridden early. Queued passes start sequentially unless activated immediately.
               </div>
             ) : (
-              <div className="divide-y divide-[rgba(15,23,42,0.06)]">
+              <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B]">
                 {overrideHistoryItems.map((ov) => (
                   <div
                     key={ov.id}
                     data-testid={`override-history-row-${ov.id}`}
-                    className="p-4 sm:px-5 space-y-2 hover:bg-[#F4F7FA] transition-colors"
+                    className="p-4 sm:px-5 space-y-2 hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] transition-colors"
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <p className="text-xs font-semibold text-[#0F172A] font-display truncate">
+                        <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 font-display truncate">
                           {ov.closedPassName}
                         </p>
-                        <p className="text-xs text-[#475569] mt-0.5">
+                        <p className="text-xs text-[#475569] dark:text-slate-400 mt-0.5">
                           Superseded by{' '}
-                          <strong className="font-semibold text-[#0F172A]">
+                          <strong className="font-semibold text-[#0F172A] dark:text-slate-200">
                             {ov.supersedingPassName}
                           </strong>
                         </p>
                       </div>
                       <span
                         data-testid="payment-status-overridden"
-                        className="text-[11px] font-semibold text-[#64748B] shrink-0"
+                        className="text-[11px] font-semibold text-[#64748B] dark:text-slate-400 shrink-0"
                       >
                         Overridden
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono tabular-nums pt-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums pt-0.5">
                       <span>
                         {ov.seatsClosed} {ov.seatsClosed === 1 ? 'seat' : 'seats'} closed
                       </span>
@@ -1773,7 +1776,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 Veylo AI Request Packs (One-Time Top-Ups)
               </h3>
               <p className="text-xs text-[#475569] dark:text-[#94A3B8] leading-relaxed">
-                Purchase non-expiring AI request packs ($5 / 100 · $10 / 250 +50 bonus · $15 / 400 +100 bonus) and assign them directly to your account or individual staff wallets.
+                Purchase non-expiring AI request packs ({getClientAiCreditPacks().map((p) => `$${p.priceUsd} / ${p.requests}`).join(' · ')}) and assign them directly to your account or individual staff wallets.
               </p>
             </div>
           </div>

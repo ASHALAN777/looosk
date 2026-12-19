@@ -1707,31 +1707,31 @@ export const AdminConsole: React.FC = () => {
   if (!isAuthorizedOwner) {
     if (!authReady) {
       return (
-        <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center p-6">
-          <div className="w-full max-w-md h-64 bg-white border border-slate-200 rounded-xl p-6" />
+        <div className="min-h-screen w-full bg-slate-50 dark:bg-[#090D16] flex items-center justify-center p-6">
+          <div className="w-full max-w-md h-64 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-6" />
         </div>
       );
     }
 
     if (!authUser) {
       return (
-        <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center p-6">
+        <div className="min-h-screen w-full bg-slate-50 dark:bg-[#090D16] flex items-center justify-center p-6">
           <div
             data-testid="master-login-card"
-            className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-5 shadow-xs"
+            className="w-full max-w-md bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-6 space-y-5 shadow-xs"
           >
             <div className="space-y-2">
               <BrandLogo theme="light" size="md" wordmarkText="Veylo" />
-              <h1 className="text-lg font-semibold text-slate-900 font-display pt-1">
+              <h1 className="text-lg font-semibold text-slate-900 dark:text-[#F8FAFC] font-display pt-1">
                 Master Admin Sign In
               </h1>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
                 Sign in with your verified Master Admin account to proceed to Authenticator 2FA verification.
               </p>
             </div>
 
             {authError && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+              <div className="p-3 bg-red-50 dark:bg-[#4C0519]/50 border border-red-200 dark:border-[#9F1239] rounded-lg text-xs text-red-800 dark:text-[#FDA4AF]">
                 {authError}
               </div>
             )}
@@ -1741,15 +1741,15 @@ export const AdminConsole: React.FC = () => {
               data-testid="master-google-signin-btn"
               disabled={authBusy}
               onClick={handleGoogleSignIn}
-              className="w-full h-10 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-lg cursor-pointer"
+              className="w-full h-10 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-[#3B82F6] dark:text-[#090D16] dark:hover:bg-[#60A5FA] disabled:opacity-60 rounded-lg cursor-pointer"
             >
               {authBusy ? 'Signing in...' : 'Sign In with Google'}
             </button>
 
-            <div className="border-t border-slate-200 pt-4">
+            <div className="border-t border-slate-200 dark:border-[#1E293B] pt-4">
               <form onSubmit={handleEmailSignIn} className="space-y-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-[#CBD5E1] mb-1">
                     Email
                   </label>
                   <input
@@ -1757,11 +1757,11 @@ export const AdminConsole: React.FC = () => {
                     required
                     value={emailDraft}
                     onChange={(e) => setEmailDraft(e.target.value)}
-                    className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    className="w-full h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-slate-900 dark:text-[#F8FAFC] focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-[#CBD5E1] mb-1">
                     Password
                   </label>
                   <input
@@ -1769,13 +1769,13 @@ export const AdminConsole: React.FC = () => {
                     required
                     value={passwordDraft}
                     onChange={(e) => setPasswordDraft(e.target.value)}
-                    className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    className="w-full h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-slate-900 dark:text-[#F8FAFC] focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                   />
                 </div>
                 <button
                   type="submit"
                   disabled={authBusy}
-                  className="w-full h-9 px-4 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                  className="w-full h-9 px-4 text-xs font-medium text-slate-800 dark:text-[#F8FAFC] bg-slate-100 dark:bg-[#161F30] hover:bg-slate-200 dark:hover:bg-[#1E293B] rounded-lg cursor-pointer"
                 >
                   Sign In with Email
                 </button>
@@ -1788,28 +1788,28 @@ export const AdminConsole: React.FC = () => {
 
     // Signed in with verified admin === true -> Mandatory Authenticator App TOTP 2FA Gate
     return (
-      <div className="min-h-screen w-full bg-slate-50 flex items-center justify-center p-6">
+      <div className="min-h-screen w-full bg-slate-50 dark:bg-[#090D16] flex items-center justify-center p-6">
         <div
           data-testid="master-2fa-gate"
-          className="w-full max-w-lg bg-white border border-slate-200 rounded-xl p-6 space-y-5 shadow-xs"
+          className="w-full max-w-lg bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-6 space-y-5 shadow-xs"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
-              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-[#6EE7B7]">
                 <ShieldCheck className="w-4 h-4" />
                 <span>Master Admin Verified · {authUser.email}</span>
               </div>
-              <h1 className="text-lg font-semibold text-slate-900 font-display">
+              <h1 className="text-lg font-semibold text-slate-900 dark:text-[#F8FAFC] font-display">
                 Authenticator 2FA Verification
               </h1>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
                 Enter the 6-digit code from Google Authenticator or Authy before issuing your Master Admin session cookie.
               </p>
             </div>
             <button
               type="button"
               onClick={handleSignOut}
-              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 rounded-lg shrink-0 cursor-pointer"
+              className="px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-[#CBD5E1] hover:text-slate-900 dark:hover:text-white bg-slate-100 dark:bg-[#161F30] rounded-lg shrink-0 cursor-pointer"
             >
               Sign Out
             </button>
@@ -1822,7 +1822,7 @@ export const AdminConsole: React.FC = () => {
           )}
 
           {loadingTwoFactorSetup ? (
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-500">
+            <div className="p-4 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-[#64748B] dark:text-[#94A3B8]">
               Checking 2FA configuration...
             </div>
           ) : (
@@ -1889,7 +1889,7 @@ export const AdminConsole: React.FC = () => {
                 value={totpCodeInput}
                 onChange={(e) => setTotpCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 placeholder="123456"
-                className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
               />
             </div>
 
@@ -1905,7 +1905,7 @@ export const AdminConsole: React.FC = () => {
                       value={fallbackSecretInput}
                       onChange={(e) => setFallbackSecretInput(e.target.value)}
                       placeholder="Enter MASTER_SESSION_SECRET"
-                      className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                     />
                   </div>
                 ) : (
@@ -2050,20 +2050,20 @@ export const AdminConsole: React.FC = () => {
                   }}
                   className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
                     isActive
-                      ? 'bg-blue-50 text-blue-600 font-semibold'
-                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                      ? 'bg-blue-50 dark:bg-[#172554] text-blue-600 dark:text-[#93C5FD] font-semibold'
+                      : 'text-slate-600 dark:text-[#94A3B8] hover:bg-slate-50 dark:hover:bg-[#161F30] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
                     <Icon
                       className={`w-4 h-4 shrink-0 ${
-                        isActive ? 'text-blue-600' : 'text-slate-400'
+                        isActive ? 'text-blue-600 dark:text-[#93C5FD]' : 'text-slate-400 dark:text-[#64748B]'
                       }`}
                     />
                     <span className="truncate">{item.label}</span>
                   </span>
                   {item.badge !== undefined && (
-                    <span className="px-1.5 py-0.5 rounded-md text-[11px] font-mono tabular-nums font-semibold bg-amber-100 text-amber-800 shrink-0">
+                    <span className="px-1.5 py-0.5 rounded-md text-[11px] font-mono tabular-nums font-semibold bg-amber-100 dark:bg-[#451A03] text-amber-800 dark:text-[#FCD34D] shrink-0">
                       {item.badge}
                     </span>
                   )}
@@ -2073,8 +2073,8 @@ export const AdminConsole: React.FC = () => {
           </div>
         </div>
 
-        <div className="pt-4 border-t border-slate-200">
-          <p className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+        <div className="pt-4 border-t border-slate-200 dark:border-[#1E293B]">
+          <p className="px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-[#64748B]">
             Admin Tools
           </p>
           <div className="space-y-0.5">
@@ -2092,13 +2092,13 @@ export const AdminConsole: React.FC = () => {
                   }}
                   className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     isActive
-                      ? 'bg-blue-50 text-blue-600 font-semibold'
-                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                      ? 'bg-blue-50 dark:bg-[#172554] text-blue-600 dark:text-[#93C5FD] font-semibold'
+                      : 'text-slate-600 dark:text-[#94A3B8] hover:bg-slate-50 dark:hover:bg-[#161F30] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
                   }`}
                 >
                   <Icon
                     className={`w-3.5 h-3.5 shrink-0 ${
-                      isActive ? 'text-blue-600' : 'text-slate-400'
+                      isActive ? 'text-blue-600 dark:text-[#93C5FD]' : 'text-slate-400 dark:text-[#64748B]'
                     }`}
                   />
                   <span className="truncate">{item.label}</span>
@@ -2110,16 +2110,16 @@ export const AdminConsole: React.FC = () => {
       </nav>
 
       {/* Master Admin Profile Footer */}
-      <div className="p-3 border-t border-slate-200 bg-slate-50/70 shrink-0 space-y-2">
+      <div className="p-3 border-t border-slate-200 dark:border-[#1E293B] bg-slate-50/70 dark:bg-[#0B101B] shrink-0 space-y-2">
         <div className="flex items-center gap-2.5 px-1">
           <div className="w-8 h-8 rounded-lg bg-blue-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
             {(authUser?.displayName || authUser?.email || 'MA').slice(0, 2).toUpperCase()}
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-xs font-semibold text-slate-900 truncate">
+            <p className="text-xs font-semibold text-slate-900 dark:text-[#F8FAFC] truncate">
               {authUser?.displayName || 'Master Admin'}
             </p>
-            <p className="text-[11px] text-slate-500 truncate font-mono">
+            <p className="text-[11px] text-slate-500 dark:text-[#94A3B8] truncate font-mono">
               {authUser?.email || 'Verified 2FA'}
             </p>
           </div>
@@ -2127,9 +2127,9 @@ export const AdminConsole: React.FC = () => {
         <button
           type="button"
           onClick={handleSignOut}
-          className="w-full h-8 px-3 text-xs font-medium text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          className="w-full h-8 px-3 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#0F1623] hover:bg-slate-100 dark:hover:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
         >
-          <LogOut className="w-3.5 h-3.5 text-slate-500" />
+          <LogOut className="w-3.5 h-3.5 text-slate-500 dark:text-[#94A3B8]" />
           <span>Sign Out</span>
         </button>
       </div>
@@ -2138,10 +2138,10 @@ export const AdminConsole: React.FC = () => {
 
   const renderWorkspacesTableSection = () => (
     <div className="space-y-4">
-      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div
           data-testid="workspaces-category-filters"
-          className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg"
+          className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-[#161F30] rounded-lg"
         >
           {(
             [
@@ -2160,7 +2160,7 @@ export const AdminConsole: React.FC = () => {
               className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 workspaceCategoryFilter === cat.id
                   ? 'bg-blue-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
+                  : 'text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
               }`}
             >
               {cat.label}
@@ -2168,20 +2168,20 @@ export const AdminConsole: React.FC = () => {
           ))}
         </div>
         <div className="flex items-center gap-3">
-          <span className="text-xs font-mono tabular-nums text-slate-500">
+          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-[#94A3B8]">
             Showing {filteredWorkspaces.length} of {workspaces.length} workspaces
           </span>
           <button
             type="button"
             onClick={() => setActiveTab('users')}
-            className="text-xs font-semibold text-blue-600 hover:text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            className="text-xs font-semibold text-blue-600 dark:text-[#93C5FD] hover:text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
           >
             All User Accounts &rarr;
           </button>
         </div>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden">
         <VirtualizedTable
           items={filteredWorkspaces}
           getRowKey={(w) => w.id}
@@ -2190,7 +2190,7 @@ export const AdminConsole: React.FC = () => {
           resetScrollKey={`${workspaceCategoryFilter}:${debouncedQuery}`}
           dataTestId="admin-workspaces-table"
           header={
-            <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wide font-semibold text-slate-500">
+            <tr className="bg-slate-50 dark:bg-[#161F30] border-b border-slate-200 dark:border-[#1E293B] text-[11px] uppercase tracking-wide font-semibold text-slate-500 dark:text-[#94A3B8]">
               <th className="py-3 px-4">Owner</th>
               <th className="py-3 px-4">Workspace &amp; Category</th>
               <th className="py-3 px-4">BYOS Storage</th>
@@ -2201,10 +2201,10 @@ export const AdminConsole: React.FC = () => {
           }
           emptyState={
             <>
-              <p className="text-sm font-medium text-slate-900">
+              <p className="text-sm font-medium text-slate-900 dark:text-[#F8FAFC]">
                 {loadingWorkspaces ? 'Loading customer workspaces...' : 'No workspaces found'}
               </p>
-              <p className="text-xs text-slate-500 mt-1">
+              <p className="text-xs text-slate-500 dark:text-[#94A3B8] mt-1">
                 {debouncedQuery || workspaceCategoryFilter !== 'all'
                   ? 'Try clearing your search or category filter.'
                   : 'Verified customer workspaces will appear here as users sign up.'}
@@ -2303,8 +2303,8 @@ export const AdminConsole: React.FC = () => {
   );
 
   return (
-    <div className="min-h-screen w-full overflow-x-clip bg-[#F8FAFC] flex text-slate-900">
-      {/* Crisp Light Desktop Left Navigation Rail */}
+    <div className="min-h-screen w-full overflow-x-clip bg-[#F8FAFC] dark:bg-[#090D16] flex text-slate-900 dark:text-[#F8FAFC]">
+      {/* Desktop Left Navigation Rail */}
       <aside className="hidden lg:block shrink-0 h-screen sticky top-0 self-start">
         {renderSidebarRail(false)}
       </aside>
@@ -2318,36 +2318,36 @@ export const AdminConsole: React.FC = () => {
           className="fixed inset-0 z-50 lg:hidden flex"
         >
           <div
-            className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs"
+            className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs"
             onClick={() => setMobileNavOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 h-full shadow-2xl">{renderSidebarRail(true)}</div>
+          <div className="relative z-10 h-full">{renderSidebarRail(true)}</div>
         </div>
       )}
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-slate-200 px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0F1623]/95 backdrop-blur-xs border-b border-slate-200 dark:border-[#1E293B] px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation"
-              className="lg:hidden p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
+              className="lg:hidden p-2 text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#161F30] rounded-lg cursor-pointer"
             >
               <Menu className="w-4 h-4" />
             </button>
             <div className="min-w-0">
-              <div className="flex items-center gap-2 text-[11px] font-medium text-slate-500">
-                <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+              <div className="flex items-center gap-2 text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-semibold">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span>2FA Session</span>
                 </span>
                 <span>/</span>
                 <span className="truncate">{tabHeaderMeta[activeTab].title}</span>
               </div>
-              <h1 className="text-lg font-bold text-slate-900 font-display tracking-tight truncate">
+              <h1 className="text-lg font-bold text-slate-900 dark:text-[#F8FAFC] font-display tracking-tight truncate">
                 {tabHeaderMeta[activeTab].title}
               </h1>
             </div>
@@ -2369,7 +2369,7 @@ export const AdminConsole: React.FC = () => {
                         ? 'Search actor, action, target...'
                         : 'Search workspace, owner, email...'
                 }
-                className="w-full h-9 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                className="w-full h-9 pl-8 pr-3 text-xs text-slate-900 dark:text-[#F8FAFC] placeholder:text-slate-400 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
               />
             </div>
             <button
@@ -2377,10 +2377,10 @@ export const AdminConsole: React.FC = () => {
               onClick={() => void refreshAllConsoleData()}
               disabled={loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback}
               title="Refresh directory, workspaces, and alerts"
-              className="h-9 px-3 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-9 px-3 text-xs font-semibold text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#0F1623] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 text-blue-600 ${
+                className={`w-3.5 h-3.5 text-blue-600 dark:text-[#3B82F6] ${
                   loadingUsers || loadingWorkspaces || loadingEvents || loadingFeedback
                     ? 'animate-spin'
                     : ''
@@ -2391,7 +2391,7 @@ export const AdminConsole: React.FC = () => {
           </div>
         </header>
 
-        <main className="flex-1 min-w-0 w-full max-w-[1440px] mx-auto p-4 sm:p-6 space-y-5">
+        <main className="flex-1 min-w-0 w-full max-w-none p-4 sm:p-6 space-y-5">
           {actionFeedback && (
             <div
               data-testid="master-action-feedback"
@@ -2421,7 +2421,7 @@ export const AdminConsole: React.FC = () => {
 
           {/* Contextual Secondary Filter Strip for Users or Audit Logs */}
           {(activeTab === 'users' || activeTab === 'activity') && (
-            <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
               {activeTab === 'users' && (
                 <>
                   <div className="flex flex-wrap items-center gap-2.5">
@@ -2430,7 +2430,7 @@ export const AdminConsole: React.FC = () => {
                       aria-label="Filter users by plan"
                       value={userPlanFilter}
                       onChange={(e) => setUserPlanFilter(e.target.value)}
-                      className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="h-8.5 px-2.5 text-xs bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                     >
                       <option value="all">All Plans</option>
                       <option value="starter">Starter Pass</option>
@@ -2444,7 +2444,7 @@ export const AdminConsole: React.FC = () => {
                       aria-label="Filter users by status or expiry"
                       value={userStatusFilter}
                       onChange={(e) => setUserStatusFilter(e.target.value as UserStatusFilter)}
-                      className="h-8.5 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="h-8.5 px-2.5 text-xs bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                     >
                       <option value="all">All Statuses</option>
                       <option value="active">Active Pass</option>
@@ -2514,7 +2514,7 @@ export const AdminConsole: React.FC = () => {
               {/* Subscribers by Pack Strip */}
               <section
                 data-testid="subscribers-by-pack-card"
-                className="bg-white border border-slate-200 rounded-xl p-4 space-y-3"
+                className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-4 space-y-3"
               >
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
@@ -2529,7 +2529,7 @@ export const AdminConsole: React.FC = () => {
                     <div
                       key={card.id}
                       data-testid={`pack-count-${card.id}`}
-                      className="px-3.5 py-2.5 bg-slate-50 border border-slate-200/80 rounded-lg"
+                      className="px-3.5 py-2.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B]/80 rounded-lg"
                     >
                       <p className="text-[11px] font-medium text-slate-500 truncate">{card.label}</p>
                       <p className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${card.tone}`}>
@@ -2558,7 +2558,7 @@ export const AdminConsole: React.FC = () => {
               </div>
             )}
 
-            <div className="bg-white border border-slate-200/90 rounded-xl overflow-hidden shadow-xs">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B]/90 rounded-xl overflow-hidden shadow-xs">
               <VirtualizedTable
                 items={filteredDirectoryUsers}
                 getRowKey={(u) => u.uid}
@@ -2717,7 +2717,7 @@ export const AdminConsole: React.FC = () => {
           </div>
         ) : activeTab === 'accounts' ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-white border border-slate-200 rounded-xl p-4">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-4">
               <div className="sm:border-r border-slate-100 sm:pr-3">
                 <p className="text-[11px] font-medium text-slate-500">Not Connected</p>
                 <p className="text-lg font-mono tabular-nums font-bold text-slate-700 mt-0.5">
@@ -2755,7 +2755,7 @@ export const AdminConsole: React.FC = () => {
           <div className="space-y-4">
             <form
               onSubmit={handleCreateLicense}
-              className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-5 gap-3 items-end"
+              className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 grid grid-cols-1 md:grid-cols-5 gap-3 items-end"
             >
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -2767,7 +2767,7 @@ export const AdminConsole: React.FC = () => {
                   value={newLicenseCompany}
                   onChange={(e) => setNewLicenseCompany(e.target.value)}
                   placeholder="Acme Logistics"
-                  className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
               </div>
               <div>
@@ -2780,7 +2780,7 @@ export const AdminConsole: React.FC = () => {
                   value={newLicenseEmail}
                   onChange={(e) => setNewLicenseEmail(e.target.value)}
                   placeholder="owner@acme.com"
-                  className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
               </div>
               <div>
@@ -2812,7 +2812,7 @@ export const AdminConsole: React.FC = () => {
                       setNewLicenseSeats(defaultSeatsMap[nextPlan]);
                     }
                   }}
-                  className="w-full h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 >
                   <option value="starter">Starter (3 seats)</option>
                   <option value="team">Small Team (10 seats)</option>
@@ -2831,7 +2831,7 @@ export const AdminConsole: React.FC = () => {
                   max={10000}
                   value={newLicenseSeats}
                   onChange={(e) => setNewLicenseSeats(Number(e.target.value) || 1)}
-                  className="w-full h-9 px-3 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="w-full h-9 px-3 text-sm font-mono tabular-nums bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
               </div>
               <button
@@ -2842,7 +2842,7 @@ export const AdminConsole: React.FC = () => {
               </button>
             </form>
 
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden">
               {licenses.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
                   No company licenses issued yet.
@@ -2905,7 +2905,7 @@ export const AdminConsole: React.FC = () => {
           <div className="space-y-4">
             <form
               onSubmit={handleCreateAnnouncement}
-              className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+              className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-3"
             >
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 <input
@@ -2914,14 +2914,14 @@ export const AdminConsole: React.FC = () => {
                   value={newAnnouncementTitle}
                   onChange={(e) => setNewAnnouncementTitle(e.target.value)}
                   placeholder="Announcement title"
-                  className="h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 md:col-span-2"
+                  className="h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600 md:col-span-2"
                 />
                 <select
                   value={newAnnouncementSeverity}
                   onChange={(e) =>
                     setNewAnnouncementSeverity(e.target.value as 'info' | 'warning')
                   }
-                  className="h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 >
                   <option value="info">Operational Info</option>
                   <option value="warning">Maintenance Warning</option>
@@ -2934,7 +2934,7 @@ export const AdminConsole: React.FC = () => {
                   value={newAnnouncementMessage}
                   onChange={(e) => setNewAnnouncementMessage(e.target.value)}
                   placeholder="Broadcast message stored in system_announcements..."
-                  className="flex-1 h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="flex-1 h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
                 <button
                   type="submit"
@@ -2945,7 +2945,7 @@ export const AdminConsole: React.FC = () => {
               </div>
             </form>
 
-            <div className="bg-white border border-slate-200/90 rounded-xl divide-y divide-slate-100 shadow-xs">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B]/90 rounded-xl divide-y divide-slate-100 shadow-xs">
               {announcements.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
                   <Megaphone className="w-5 h-5 text-slate-400 mx-auto mb-2" />
@@ -3007,7 +3007,7 @@ export const AdminConsole: React.FC = () => {
             </div>
           </div>
         ) : activeTab === 'activity' ? (
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden">
             <VirtualizedTable
               items={filteredEvents}
               getRowKey={(ev) => `${ev.ownerId}_${ev.id}`}
@@ -3086,7 +3086,7 @@ export const AdminConsole: React.FC = () => {
               <>
                 <form
                   onSubmit={handleCreateAdminInvite}
-                  className="bg-white border border-slate-200 rounded-xl p-5 space-y-3"
+                  className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-3"
                 >
                   <div>
                     <h2 className="text-sm font-semibold text-slate-900">
@@ -3115,7 +3115,7 @@ export const AdminConsole: React.FC = () => {
                       value={newAdminInviteEmail}
                       onChange={(e) => setNewAdminInviteEmail(e.target.value)}
                       placeholder="teammate@company.com"
-                      className="flex-1 h-9 px-3 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="flex-1 h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                     />
                     <button
                       type="submit"
@@ -3128,7 +3128,7 @@ export const AdminConsole: React.FC = () => {
                   </div>
                 </form>
 
-                <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
                     <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
                       Admin Staff Invitations ({platformAdminInvites.length})
@@ -3221,7 +3221,7 @@ export const AdminConsole: React.FC = () => {
               </>
             )}
 
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
                 <h3 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
                   Active &amp; Suspended Admin Staff ({platformAdmins.length})
@@ -3322,7 +3322,7 @@ export const AdminConsole: React.FC = () => {
         ) : (
           <div className="space-y-4" data-testid="admin-performance-panel">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5">
                 <p className="text-xs font-medium text-slate-500">JS Heap Used</p>
                 <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
                   {perfMemory.usedHeapMB !== null ? `${perfMemory.usedHeapMB} MB` : 'n/a'}
@@ -3333,7 +3333,7 @@ export const AdminConsole: React.FC = () => {
                     : 'Chromium memory API only'}
                 </p>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5">
                 <p className="text-xs font-medium text-slate-500">Code-Split JS Chunks</p>
                 <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
                   {perfChunks.loadedJsChunks}
@@ -3342,7 +3342,7 @@ export const AdminConsole: React.FC = () => {
                   {perfChunks.loadedJsKB} KB loaded lazily
                 </p>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-5">
+              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5">
                 <p className="text-xs font-medium text-slate-500">Peak Virtual DOM Savings</p>
                 <p className="mt-2 text-2xl font-bold text-emerald-700 font-mono tabular-nums">
                   {(() => {
@@ -3354,7 +3354,7 @@ export const AdminConsole: React.FC = () => {
                 </p>
                 <p className="mt-1 text-xs text-slate-500">Rows skipped from DOM tree</p>
               </div>
-              <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
+              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 flex flex-col justify-between">
                 <div>
                   <p className="text-xs font-medium text-slate-500">Session Snapshots</p>
                   <p className="mt-2 text-2xl font-bold text-slate-900 font-mono tabular-nums">
@@ -3380,7 +3380,7 @@ export const AdminConsole: React.FC = () => {
               </div>
             </div>
 
-            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
                 <h2 className="text-xs font-semibold text-slate-900 uppercase tracking-wide">
                   Component Mount &amp; Virtualization Footprint
@@ -3486,7 +3486,7 @@ export const AdminConsole: React.FC = () => {
             <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-6">
               {/* Current Snapshot */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
                   <span className="text-[11px] text-slate-500 block">Plan &amp; Status</span>
                   <span className="text-xs font-semibold text-slate-900 block mt-0.5">
                     {managingUser.planName}
@@ -3495,7 +3495,7 @@ export const AdminConsole: React.FC = () => {
                     {managingUser.effectiveStatus}
                   </span>
                 </div>
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
                   <span className="text-[11px] text-slate-500 block">Expiry / Remaining</span>
                   <span className="text-xs font-mono font-semibold text-slate-900 block mt-0.5">
                     {managingUser.licenseExpiresAt
@@ -3508,7 +3508,7 @@ export const AdminConsole: React.FC = () => {
                     {managingUser.daysRemaining !== null ? `${managingUser.daysRemaining}d left` : ''}
                   </span>
                 </div>
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
                   <span className="text-[11px] text-slate-500 block">BYOS Cloud Storage</span>
                   <span className="text-xs font-semibold text-slate-900 block mt-0.5">
                     {getByosBadgeMeta(managingUser.storageProvider, managingUser.storageConnected).label}
@@ -3529,7 +3529,7 @@ export const AdminConsole: React.FC = () => {
                   value={planActionReason}
                   onChange={(e) => setPlanActionReason(e.target.value)}
                   placeholder="e.g. Manual bank wire renewal, VIP 30-day courtesy pass..."
-                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="w-full h-9 px-3 text-xs bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
               </div>
 
@@ -3692,7 +3692,7 @@ export const AdminConsole: React.FC = () => {
                     max={3650}
                     value={customAddDays}
                     onChange={(e) => setCustomAddDays(Math.max(1, Number(e.target.value) || 1))}
-                    className="w-28 h-9 px-3 text-xs font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg"
+                    className="w-28 h-9 px-3 text-xs font-mono tabular-nums bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg"
                   />
                   <button
                     type="button"
@@ -3832,7 +3832,7 @@ export const AdminConsole: React.FC = () => {
             aria-modal="true"
             aria-label="Confirm Master Plan Action"
             data-testid="plan-action-2fa-modal"
-            className="relative z-10 w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
+            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
           >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
@@ -3884,7 +3884,7 @@ export const AdminConsole: React.FC = () => {
                   value={modalTotpCode}
                   onChange={(e) => setModalTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="123456"
-                  className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                  className="w-full h-11 px-3 text-base tracking-[0.35em] text-center font-mono tabular-nums bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
               </div>
 
@@ -3900,7 +3900,7 @@ export const AdminConsole: React.FC = () => {
                         value={modalFallbackSecret}
                         onChange={(e) => setModalFallbackSecret(e.target.value)}
                         placeholder="Enter MASTER_SESSION_SECRET"
-                        className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                        className="w-full h-9 px-3 text-xs bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg"
                       />
                     </div>
                   ) : (
@@ -3986,7 +3986,7 @@ export const AdminConsole: React.FC = () => {
                 return (
                   <div
                     data-testid="inspector-customer-identity"
-                    className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
+                    className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
                   >
                     <div className="min-w-0">
                       <span className="text-[11px] font-medium text-slate-500 block">Full Name</span>
@@ -4020,7 +4020,7 @@ export const AdminConsole: React.FC = () => {
                 );
               })()}
 
-              <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-lg">
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
                 <div className="text-xs">
                   <span className="font-medium text-slate-900">Account Status: </span>
                   <span className={selectedWorkspace.suspended ? 'text-red-700 font-semibold' : 'text-emerald-700 font-semibold'}>

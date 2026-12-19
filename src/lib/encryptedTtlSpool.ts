@@ -74,7 +74,7 @@ export type SpoolEntryStatus = 'pending' | 'leased' | 'dlq';
 
 export interface SpoolEntryMeta {
   id: string;
-  kind: 'inbound_lead' | 'transfer_stage' | 'ai_job_input' | 'ai_job_result';
+  kind: 'inbound_lead' | 'transfer_stage' | 'ai_job_input' | 'ai_job_result' | 'form_definition';
   workspaceId: string;
   ownerUid?: string;
   status: SpoolEntryStatus;
@@ -106,6 +106,7 @@ export interface EncryptedTtlSpoolOptions {
   transferTtlMs?: number;
   aiInputTtlMs?: number;
   aiResultTtlMs?: number;
+  formTtlMs?: number;
   maxLeadPayloadBytes?: number;
   maxTransferPayloadBytes?: number;
   maxAiPayloadBytes?: number;
@@ -129,6 +130,7 @@ export const DEFAULT_LEAD_TTL_MS = 72 * 60 * 60 * 1000; // 72 hours
 export const DEFAULT_TRANSFER_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const DEFAULT_AI_INPUT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 export const DEFAULT_AI_RESULT_TTL_MS = 60 * 60 * 1000; // 60 minutes (safety TTL if unacknowledged)
+export const DEFAULT_FORM_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 export const DEFAULT_MAX_LEAD_BYTES = 64 * 1024; // 64 KB
 export const DEFAULT_MAX_TRANSFER_BYTES = 512 * 1024; // 512 KB
 export const DEFAULT_MAX_AI_BYTES = 10 * 1024 * 1024; // 10 MB (validated media/audio/prompts)
@@ -187,6 +189,7 @@ export class EncryptedTtlSpool {
   private readonly transferTtlMs: number;
   private readonly aiInputTtlMs: number;
   private readonly aiResultTtlMs: number;
+  private readonly formTtlMs: number;
   private readonly maxLeadPayloadBytes: number;
   private readonly maxTransferPayloadBytes: number;
   private readonly maxAiPayloadBytes: number;
@@ -196,7 +199,7 @@ export class EncryptedTtlSpool {
 
   private readonly envelopes = new Map<string, EncryptedEnvelope>();
   private readonly idempotencyIndex = new Map<string, { id: string; expiresAtMs: number }>();
-  private readonly formsIndex = new Map<string, StrippedPublicFormDefinition>();
+  private readonly formsIndex = new Map<string, EncryptedEnvelope>();
   private dirReady = false;
   private loadedFromDisk = false;
 
@@ -211,6 +214,7 @@ export class EncryptedTtlSpool {
     this.transferTtlMs = options.transferTtlMs ?? DEFAULT_TRANSFER_TTL_MS;
     this.aiInputTtlMs = options.aiInputTtlMs ?? DEFAULT_AI_INPUT_TTL_MS;
     this.aiResultTtlMs = options.aiResultTtlMs ?? DEFAULT_AI_RESULT_TTL_MS;
+    this.formTtlMs = options.formTtlMs ?? DEFAULT_FORM_TTL_MS;
     this.maxLeadPayloadBytes = options.maxLeadPayloadBytes ?? DEFAULT_MAX_LEAD_BYTES;
     this.maxTransferPayloadBytes = options.maxTransferPayloadBytes ?? DEFAULT_MAX_TRANSFER_BYTES;
     this.maxAiPayloadBytes = options.maxAiPayloadBytes ?? DEFAULT_MAX_AI_BYTES;
@@ -267,17 +271,29 @@ export class EncryptedTtlSpool {
     try {
       const formFiles = await fs.readdir(path.join(this.spoolDir, 'forms'));
       for (const file of formFiles) {
-        if (!file.endsWith('.json')) continue;
         const fullPath = path.join(this.spoolDir, 'forms', file);
+        if (!file.endsWith('.enc.json')) {
+          if (file.endsWith('.json')) {
+            await fs.unlink(fullPath).catch(() => undefined);
+          }
+          continue;
+        }
         const raw = await fs.readFile(fullPath, 'utf8').catch(() => null);
         if (!raw) continue;
         try {
-          const parsed = JSON.parse(raw) as StrippedPublicFormDefinition;
-          if (parsed?.workspaceId && parsed?.formId) {
-            this.formsIndex.set(`${parsed.workspaceId}_${parsed.formId}`, parsed);
+          const env = JSON.parse(raw) as EncryptedEnvelope;
+          if (
+            !env?.meta?.id ||
+            env.meta.kind !== 'form_definition' ||
+            env.meta.expiresAtMs <= nowMs
+          ) {
+            await fs.unlink(fullPath).catch(() => undefined);
+            continue;
           }
+          const formId = env.meta.id.replace(/^form_/, '');
+          this.formsIndex.set(`${env.meta.workspaceId}_${formId}`, env);
         } catch {
-          // Ignore corrupt form file
+          // Ignore corrupt form envelope
         }
       }
     } catch {
@@ -294,6 +310,14 @@ export class EncryptedTtlSpool {
   }
 
   private formFilePath(workspaceId: string, formId: string): string {
+    return path.join(
+      this.spoolDir,
+      'forms',
+      `${sanitizePathSegment(workspaceId)}_${sanitizePathSegment(formId)}.enc.json`
+    );
+  }
+
+  private legacyFormFilePath(workspaceId: string, formId: string): string {
     return path.join(
       this.spoolDir,
       'forms',
@@ -407,6 +431,17 @@ export class EncryptedTtlSpool {
         purgedCount += 1;
       }
     }
+    for (const [docKey, env] of this.formsIndex.entries()) {
+      if (env.meta.expiresAtMs <= nowMs) {
+        this.formsIndex.delete(docKey);
+        const formId = env.meta.id.replace(/^form_/, '');
+        if (this.persistToDisk) {
+          await fs.unlink(this.formFilePath(env.meta.workspaceId, formId)).catch(() => undefined);
+          await fs.unlink(this.legacyFormFilePath(env.meta.workspaceId, formId)).catch(() => undefined);
+        }
+        purgedCount += 1;
+      }
+    }
     for (const [idemKey, entry] of this.idempotencyIndex.entries()) {
       if (entry.expiresAtMs <= nowMs) {
         this.idempotencyIndex.delete(idemKey);
@@ -430,15 +465,18 @@ export class EncryptedTtlSpool {
   }
 
   // ---------------------------------------------------------------------------
-  // 1. Stripped Non-PII Public Form Definitions
+  // 1. Encrypted Bounded-TTL Stripped Non-PII Public Form Definitions
   // ---------------------------------------------------------------------------
 
   public async upsertFormDefinition(
     workspaceId: string,
     formId: string,
-    def: Omit<StrippedPublicFormDefinition, 'workspaceId' | 'formId' | 'updatedAt'>
+    def: Omit<StrippedPublicFormDefinition, 'workspaceId' | 'formId' | 'updatedAt'>,
+    options: { nowMs?: number; ttlMs?: number } = {}
   ): Promise<StrippedPublicFormDefinition> {
     await this.ensureDirs();
+    const nowMs = options.nowMs ?? Date.now();
+    await this.purgeExpired(nowMs);
     const cleanWorkspaceId = sanitizePathSegment(workspaceId);
     const cleanFormId = sanitizePathSegment(formId);
     const cleanDef: StrippedPublicFormDefinition = {
@@ -456,29 +494,74 @@ export class EncryptedTtlSpool {
         'Thanks for reaching out! We have received your inquiry.',
       fields: Array.isArray(def.fields) ? def.fields.slice(0, 30) : [],
       active: Boolean(def.active),
-      updatedAt: new Date().toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
     };
 
+    const serialized = JSON.stringify(cleanDef);
+    const byteSize = Buffer.byteLength(serialized, 'utf8');
+    const expiresAtMs = nowMs + (options.ttlMs ?? this.formTtlMs);
+    const meta: SpoolEntryMeta = {
+      id: `form_${cleanFormId}`,
+      kind: 'form_definition',
+      workspaceId: cleanWorkspaceId,
+      status: 'pending',
+      retryCount: 0,
+      maxRetries: 0,
+      payloadSha256: computeSha256Hex(serialized),
+      byteSize,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs,
+    };
+
+    const envelope = this.encryptPayload(cleanDef, meta);
     const docKey = `${cleanWorkspaceId}_${cleanFormId}`;
-    this.formsIndex.set(docKey, cleanDef);
+    this.formsIndex.set(docKey, envelope);
     if (this.persistToDisk) {
       const targetPath = this.formFilePath(cleanWorkspaceId, cleanFormId);
       const tmpPath = `${targetPath}.tmp`;
-      await fs.writeFile(tmpPath, JSON.stringify(cleanDef), 'utf8');
+      await fs.writeFile(tmpPath, JSON.stringify(envelope), 'utf8');
       await fs.rename(tmpPath, targetPath);
+      await fs.unlink(this.legacyFormFilePath(cleanWorkspaceId, cleanFormId)).catch(() => undefined);
     }
     return cleanDef;
   }
 
   public async getFormDefinition(
     workspaceId: string,
-    formId: string
+    formId: string,
+    nowMs = Date.now()
   ): Promise<StrippedPublicFormDefinition | null> {
     await this.ensureDirs();
     const cleanWorkspaceId = sanitizePathSegment(workspaceId);
     const cleanFormId = sanitizePathSegment(formId);
     const docKey = `${cleanWorkspaceId}_${cleanFormId}`;
-    return this.formsIndex.get(docKey) ?? null;
+    let envelope = this.formsIndex.get(docKey) ?? null;
+    if (!envelope && this.persistToDisk) {
+      try {
+        const raw = await fs.readFile(this.formFilePath(cleanWorkspaceId, cleanFormId), 'utf8');
+        const parsed = JSON.parse(raw) as EncryptedEnvelope;
+        if (parsed?.meta?.kind === 'form_definition') {
+          envelope = parsed;
+          this.formsIndex.set(docKey, parsed);
+        }
+      } catch {
+        envelope = null;
+      }
+    }
+    if (!envelope) return null;
+    if (envelope.meta.expiresAtMs <= nowMs) {
+      this.formsIndex.delete(docKey);
+      if (this.persistToDisk) {
+        await fs.unlink(this.formFilePath(cleanWorkspaceId, cleanFormId)).catch(() => undefined);
+      }
+      return null;
+    }
+    try {
+      return this.decryptPayload<StrippedPublicFormDefinition>(envelope);
+    } catch {
+      return null;
+    }
   }
 
   public async deleteFormDefinition(workspaceId: string, formId: string): Promise<boolean> {
@@ -489,6 +572,7 @@ export class EncryptedTtlSpool {
     const existed = this.formsIndex.delete(docKey);
     if (this.persistToDisk) {
       await fs.unlink(this.formFilePath(cleanWorkspaceId, cleanFormId)).catch(() => undefined);
+      await fs.unlink(this.legacyFormFilePath(cleanWorkspaceId, cleanFormId)).catch(() => undefined);
     }
     return existed;
   }
@@ -702,11 +786,13 @@ export class EncryptedTtlSpool {
       }
     }
 
-    for (const [docKey, form] of this.formsIndex.entries()) {
-      if (form.workspaceId === cleanWsId) {
+    for (const [docKey, formEnv] of this.formsIndex.entries()) {
+      if (formEnv.meta.workspaceId === cleanWsId) {
         this.formsIndex.delete(docKey);
+        const formId = formEnv.meta.id.replace(/^form_/, '');
         if (this.persistToDisk) {
-          await fs.unlink(this.formFilePath(cleanWsId, form.formId)).catch(() => undefined);
+          await fs.unlink(this.formFilePath(cleanWsId, formId)).catch(() => undefined);
+          await fs.unlink(this.legacyFormFilePath(cleanWsId, formId)).catch(() => undefined);
         }
         deletedCount += 1;
       }

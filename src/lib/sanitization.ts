@@ -28,14 +28,22 @@ export function sanitizeExternalText(raw: unknown, maxLen = 5000): string {
     .slice(0, maxLen);
 }
 
+const SAFE_NUMERIC_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+
 /**
- * Prevents CSV/Excel formula injection (=, +, -, @, tab, CR) and quotes safely.
+ * Prevents CSV/Excel formula injection (=, +, -, @, tab, CR) with RFC-4180 quoting.
+ * Preserves legitimate finite numeric values (including negative numbers like -1250.5)
+ * while still neutralizing formula-like strings such as "-2+3" or "=1+1".
  */
 export function sanitizeCsvCell(value: unknown): string {
-  const clean =
-    value === null || value === undefined
-      ? ''
-      : String(value).replace(CONTROL_CHARS_RE, '').replace(/\0/g, '');
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  const clean = String(value).replace(CONTROL_CHARS_RE, '').replace(/\0/g, '');
+  if (SAFE_NUMERIC_LITERAL_RE.test(clean)) {
+    return clean;
+  }
   const trimmedStart = clean.trimStart();
   const safe =
     CSV_FORMULA_PREFIX_RE.test(clean) || CSV_FORMULA_PREFIX_RE.test(trimmedStart)

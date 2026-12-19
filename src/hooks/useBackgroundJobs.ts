@@ -151,32 +151,83 @@ export interface BackgroundJobRecord {
   result: BackgroundJobResult | null;
 }
 
-const GUEST_STORAGE_KEY = 'kestrel_guest_session_id';
+const GUEST_SESSION_TOKEN_KEY = 'veylo_guest_job_session_token';
 
-let inMemoryGuestSessionId: string | null = null;
+let inMemoryGuestSessionToken: string | null = null;
 
-function getOrCreateGuestSessionId(inMemoryOnly = false): string {
+function readStoredGuestSessionToken(inMemoryOnly = false): string | undefined {
   if (inMemoryOnly) {
-    if (!inMemoryGuestSessionId) {
-      inMemoryGuestSessionId = `guest_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    }
-    return inMemoryGuestSessionId;
+    return inMemoryGuestSessionToken || undefined;
   }
-  if (typeof window === 'undefined') return 'guest_ssr_session';
+  if (typeof window === 'undefined') return undefined;
   try {
-    const existing = window.sessionStorage.getItem(GUEST_STORAGE_KEY);
-    if (existing && /^guest_[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
-      return existing;
-    }
-    const created = `guest_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    window.sessionStorage.setItem(GUEST_STORAGE_KEY, created);
-    return created;
+    return window.sessionStorage.getItem(GUEST_SESSION_TOKEN_KEY) || inMemoryGuestSessionToken || undefined;
   } catch {
-    return `guest_${Date.now().toString(36)}_fallback`;
+    return inMemoryGuestSessionToken || undefined;
   }
 }
 
-async function buildJobAuthHeaders(inMemoryOnly = false): Promise<Record<string, string>> {
+function writeStoredGuestSessionToken(token: string, inMemoryOnly = false): void {
+  inMemoryGuestSessionToken = token;
+  if (inMemoryOnly || typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(GUEST_SESSION_TOKEN_KEY, token);
+  } catch {
+    // Fallback cleanly to memory
+  }
+}
+
+function clearStoredGuestSessionToken(): void {
+  inMemoryGuestSessionToken = null;
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(GUEST_SESSION_TOKEN_KEY);
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+async function fetchSignedGuestToken(
+  scope: 'jobs:enqueue' | 'jobs:read' | 'jobs:cancel',
+  inMemoryOnly = false
+): Promise<string | null> {
+  const existingSession = readStoredGuestSessionToken(inMemoryOnly);
+  const res = await fetch('/api/jobs/guest-token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      scope,
+      ...(existingSession ? { sessionToken: existingSession } : {}),
+    }),
+  });
+  if (res.status === 401 && existingSession) {
+    clearStoredGuestSessionToken();
+    const retryRes = await fetch('/api/jobs/guest-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope }),
+    });
+    if (!retryRes.ok) return null;
+    const retryData = (await retryRes.json().catch(() => ({}))) as {
+      token?: string;
+      sessionToken?: string;
+    };
+    if (retryData.sessionToken) writeStoredGuestSessionToken(retryData.sessionToken, inMemoryOnly);
+    return retryData.token || null;
+  }
+  if (!res.ok) return null;
+  const data = (await res.json().catch(() => ({}))) as {
+    token?: string;
+    sessionToken?: string;
+  };
+  if (data.sessionToken) writeStoredGuestSessionToken(data.sessionToken, inMemoryOnly);
+  return data.token || null;
+}
+
+async function buildJobAuthHeaders(
+  scope: 'jobs:enqueue' | 'jobs:read' | 'jobs:cancel',
+  inMemoryOnly = false
+): Promise<Record<string, string>> {
   const currentUser = isFirebaseConfigured && auth ? auth.currentUser : null;
   if (currentUser && currentUser.emailVerified) {
     try {
@@ -190,12 +241,13 @@ async function buildJobAuthHeaders(inMemoryOnly = false): Promise<Record<string,
         };
       }
     } catch {
-      // Fall through to guest session header if token fetch fails
+      // Fall through to signed guest token if ID token fetch fails
     }
   }
+  const signedGuestToken = await fetchSignedGuestToken(scope, inMemoryOnly);
   return {
     'Content-Type': 'application/json',
-    'X-Guest-Session': getOrCreateGuestSessionId(inMemoryOnly),
+    ...(signedGuestToken ? { 'X-Guest-Token': signedGuestToken } : {}),
   };
 }
 
@@ -266,7 +318,7 @@ export function useBackgroundJobs({
             city: '',
             country: '',
             accountType: 'Prospect',
-            notes: 'Auto-created from background CSV contact import.',
+            notes: 'Auto-created from CSV contact import.',
             customValues: {},
           });
           companyIdByName.set(norm, createdId);
@@ -353,7 +405,7 @@ export function useBackgroundJobs({
 
   const fetchActiveJobs = useCallback(async (): Promise<'ok' | 'auth_stop' | 'retry_backoff'> => {
     try {
-      const headers = await buildJobAuthHeaders(isDemoMode);
+      const headers = await buildJobAuthHeaders('jobs:read', isDemoMode);
       const res = await fetch('/api/jobs?limit=15', { headers });
       if (res.status === 401 || res.status === 403) {
         return 'auth_stop';
@@ -434,13 +486,10 @@ export function useBackgroundJobs({
   const enqueueJob = useCallback(
     async (
       type: BackgroundJobType,
-      payload:
-        | BulkContactsJobPayload
-        | BulkCompaniesJobPayload
-        | OutreachBatchJobPayload,
+      payload: OutreachBatchJobPayload,
       label?: string
     ): Promise<BackgroundJobRecord> => {
-      const headers = await buildJobAuthHeaders(isDemoMode);
+      const headers = await buildJobAuthHeaders('jobs:enqueue', isDemoMode);
       const res = await fetch('/api/jobs/enqueue', {
         method: 'POST',
         headers,
@@ -461,18 +510,6 @@ export function useBackgroundJobs({
     [isDemoMode]
   );
 
-  const enqueueContactsCsvJob = useCallback(
-    (payload: BulkContactsJobPayload, label?: string) =>
-      enqueueJob('bulk_csv_contacts_import', payload, label),
-    [enqueueJob]
-  );
-
-  const enqueueCompaniesCsvJob = useCallback(
-    (payload: BulkCompaniesJobPayload, label?: string) =>
-      enqueueJob('bulk_csv_companies_import', payload, label),
-    [enqueueJob]
-  );
-
   const enqueueOutreachBatchJob = useCallback(
     (payload: OutreachBatchJobPayload, label?: string) =>
       enqueueJob('outreach_campaign_batch', payload, label),
@@ -481,7 +518,7 @@ export function useBackgroundJobs({
 
   const cancelJob = useCallback(async (jobId: string) => {
     try {
-      const headers = await buildJobAuthHeaders(isDemoMode);
+      const headers = await buildJobAuthHeaders('jobs:cancel', isDemoMode);
       const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
         method: 'POST',
         headers,
@@ -524,8 +561,6 @@ export function useBackgroundJobs({
         : j
     ),
     hasActiveJobs,
-    enqueueContactsCsvJob,
-    enqueueCompaniesCsvJob,
     enqueueOutreachBatchJob,
     cancelJob,
     dismissJob,

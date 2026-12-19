@@ -1023,9 +1023,13 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
     },
 
     async processDodoWebhook({ webhookId, eventType, payload, now = new Date() }) {
+      const cleanWebhookId = String(webhookId || '').trim();
+      if (!cleanWebhookId || cleanWebhookId.length > 256 || cleanWebhookId.includes('/')) {
+        throw new BillingHttpError(400, 'Invalid webhook-id header format.');
+      }
       try {
         const db = getAdminFirestore();
-        const webhookRef = db.collection('processed_webhooks').doc(webhookId);
+        const webhookRef = db.collection('processed_webhooks').doc(cleanWebhookId);
         const metadata = payload.data?.metadata || {};
         const workspaceId = String(metadata.workspaceId || '').trim();
 

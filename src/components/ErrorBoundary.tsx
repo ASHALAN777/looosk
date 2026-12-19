@@ -38,12 +38,12 @@ export class ErrorBoundary extends React.Component<
       }
 
       return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-          <div className="max-w-lg w-full bg-white border border-slate-200 rounded-xl p-8">
-            <h1 className="text-xl font-semibold text-slate-900">
+        <div className="min-h-screen bg-slate-50 dark:bg-[#090D16] flex items-center justify-center p-6">
+          <div className="max-w-lg w-full bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-8">
+            <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100">
               Unable to complete workspace action
             </h1>
-            <p className="mt-2 text-sm text-slate-600 leading-relaxed">
+            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
               {friendly}
             </p>
             <div className="mt-6 flex items-center gap-3">

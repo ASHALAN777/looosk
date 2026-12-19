@@ -793,6 +793,12 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       return;
     }
     if (!(await ensureWorkspaceActive(workspaceId, auth.caller, res))) return;
+    if (auth.caller.role === 'company_staff') {
+      res.status(403).json({
+        error: 'Forbidden: company_staff cannot modify primary workspace metadata or storage.',
+      });
+      return;
+    }
     const validation = validateEntityPayload('workspaces', req.body, auth.caller.uid, 'update');
     if (!validation.valid) {
       res.status(validation.status).json({ error: validation.error });
@@ -801,12 +807,6 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
     const bodyObj = req.body as Record<string, unknown>;
     if ('suspended' in bodyObj && !isCallerMasterAdmin(auth.caller)) {
       res.status(403).json({ error: 'Forbidden: only master_admin may change workspace suspension.' });
-      return;
-    }
-    if (auth.caller.role === 'company_staff') {
-      res.status(403).json({
-        error: 'Forbidden: company_staff cannot modify primary workspace metadata or storage.',
-      });
       return;
     }
     if (options.isWorkspacePassActive && !isCallerMasterAdmin(auth.caller)) {

@@ -2,9 +2,15 @@ import { GoogleGenAI } from '@google/genai';
 import type { ChatTurnMessage, VeyloAiTaskType } from './aiModels.ts';
 import { sanitizeAiPayload, sanitizeExternalText } from './sanitization.ts';
 
-// Strictly server-only internal model routing (never exposed to clients or API payloads).
-const INTERNAL_TEXT_MODEL = 'gemini-4-hydrogen';
-const INTERNAL_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+// Strictly server-only model routing (never exposed to clients or API payloads).
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+
+export function resolveGeminiModel(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const configured = (env.GEMINI_MODEL || '').trim();
+  return configured || DEFAULT_GEMINI_MODEL;
+}
 
 const DEFAULT_TIMEOUT_MS = 35_000;
 
@@ -262,7 +268,7 @@ export async function transcribeAudioMedia(
   try {
     const interaction = await callWithTimeout(
       audioAi.interactions.create({
-        model: INTERNAL_TRANSCRIBE_MODEL,
+        model: resolveGeminiModel(),
         input: [
           {
             type: 'audio',
@@ -325,7 +331,7 @@ export async function runAiStructuredJson<T>(
   try {
     const interaction = await callWithTimeout(
       ai.interactions.create({
-        model: INTERNAL_TEXT_MODEL,
+        model: resolveGeminiModel(),
         input: inputPayload,
         ...(task.systemInstruction ? { system_instruction: task.systemInstruction } : {}),
         response_format: {
@@ -382,7 +388,7 @@ export async function runAiChatCompletion(
   try {
     const interaction = await callWithTimeout(
       ai.interactions.create({
-        model: INTERNAL_TEXT_MODEL,
+        model: resolveGeminiModel(),
         input: transcript.length === 1 ? messages[0].content : transcript,
         system_instruction: systemInstruction,
         store: false,

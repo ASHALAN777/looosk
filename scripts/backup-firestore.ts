@@ -1,13 +1,15 @@
 /**
- * Automated Firestore Backup Script for Kestrel CRM (Oracle Cloud / Coolify)
+ * Automated Firestore Backup Script for Veylo CRM (Oracle Cloud / Coolify)
  *
- * Exports core tenant-isolated collections (`workspaces`, `subscriptions`, `payments`,
- * `contacts`, `deals`, `tasks`, `auditLogs`, plus supporting subcollections) into
- * timestamped, `companyId`-preserving JSON snapshots with SHA-256 checksums.
+ * Strictly exports approved SaaS control-plane, RBAC, and billing collections
+ * (`workspaces`, `subscriptions`, `payments`, `members`, `invites`, `licenses`,
+ * `platformAdmins`, `userMemberships`, `masterAuditLogs`, `billingWebhookEvents`,
+ * `aiWallets`) into timestamped, `companyId`-preserving JSON snapshots with
+ * SHA-256 checksums. Customer CRM business records stay strictly in BYOS storage.
  *
  * Usage:
  *   npx tsx scripts/backup-firestore.ts
- *   npx tsx scripts/backup-firestore.ts --out=/var/backups/kestrel --retention-days=30
+ *   npx tsx scripts/backup-firestore.ts --out=/var/backups/veylo --retention-days=30
  *   npx tsx scripts/backup-firestore.ts --dry-run
  */
 import 'dotenv/config';
@@ -20,6 +22,24 @@ import { getFirebaseServerConfig } from '../src/lib/firebaseServerConfig.ts';
 
 const SENSITIVE_KEY_PATTERN =
   /^(password|apppassword|smtppassword|imappassword|apikey|geminiapikey|customaiapikey|token|accesstoken|refreshtoken|oauthtoken|idtoken|secret|clientsecret|webhooksecret|privatekey|serviceaccount|authorization|cookie|credential)$/i;
+
+const LEGACY_CRM_WORKSPACE_FIELDS = new Set([
+  'customStages',
+  'pipelines',
+  'customFields',
+  'serviceCatalog',
+  'savedViews',
+  'fileLinks',
+  'dashboardLayout',
+  'industry',
+  'currency',
+  'baseCurrency',
+  'monthlyGoal',
+  'interfaceMode',
+  'staffVisibilityMode',
+  'aiEnabled',
+  'defaultCountryCode',
+]);
 
 export interface BackupCliOptions {
   dryRun: boolean;
@@ -36,7 +56,7 @@ export interface BackupSnapshotRecord {
 }
 
 export interface BackupSnapshotPayload {
-  schemaVersion: '1.0';
+  schemaVersion: '2.0-byos-control-plane';
   generatedAt: string;
   projectId: string;
   databaseId: string;
@@ -44,18 +64,15 @@ export interface BackupSnapshotPayload {
     workspaces: BackupSnapshotRecord[];
     subscriptions: BackupSnapshotRecord[];
     payments: BackupSnapshotRecord[];
-    contacts: BackupSnapshotRecord[];
-    deals: BackupSnapshotRecord[];
-    tasks: BackupSnapshotRecord[];
-    auditLogs: BackupSnapshotRecord[];
     supporting: {
-      companies: BackupSnapshotRecord[];
-      quotes: BackupSnapshotRecord[];
-      campaigns: BackupSnapshotRecord[];
       members: BackupSnapshotRecord[];
       invites: BackupSnapshotRecord[];
       licenses: BackupSnapshotRecord[];
       platformAdmins: BackupSnapshotRecord[];
+      userMemberships: BackupSnapshotRecord[];
+      masterAuditLogs: BackupSnapshotRecord[];
+      billingWebhookEvents: BackupSnapshotRecord[];
+      aiWallets: BackupSnapshotRecord[];
     };
   };
   counts: Record<string, number>;
@@ -142,9 +159,15 @@ function toRecord(
   id: string,
   sourcePath: string,
   companyId: string,
-  rawData: Record<string, unknown>
+  rawData: Record<string, unknown>,
+  options?: { stripLegacyCrmWorkspaceFields?: boolean }
 ): BackupSnapshotRecord {
   const sanitized = sanitizeBackupValue(rawData) as Record<string, unknown>;
+  if (options?.stripLegacyCrmWorkspaceFields) {
+    for (const field of LEGACY_CRM_WORKSPACE_FIELDS) {
+      delete sanitized[field];
+    }
+  }
   const resolvedCompanyId =
     typeof sanitized.companyId === 'string' && sanitized.companyId.trim()
       ? sanitized.companyId.trim()
@@ -181,44 +204,32 @@ export async function exportFirestoreSnapshot(
   const workspaces: BackupSnapshotRecord[] = [];
   const subscriptions: BackupSnapshotRecord[] = [];
   const payments: BackupSnapshotRecord[] = [];
-  const contacts: BackupSnapshotRecord[] = [];
-  const deals: BackupSnapshotRecord[] = [];
-  const tasks: BackupSnapshotRecord[] = [];
-  const auditLogs: BackupSnapshotRecord[] = [];
 
-  const companies: BackupSnapshotRecord[] = [];
-  const quotes: BackupSnapshotRecord[] = [];
-  const campaigns: BackupSnapshotRecord[] = [];
   const members: BackupSnapshotRecord[] = [];
   const invites: BackupSnapshotRecord[] = [];
 
-  // Optional top-level collections (preserved alongside workspace subcollections)
   const [
     topSubscriptions,
     topPayments,
-    topContacts,
-    topDeals,
-    topTasks,
-    topAuditLogs,
     licenses,
     platformAdmins,
+    userMemberships,
+    masterAuditLogs,
+    billingWebhookEvents,
+    aiWallets,
   ] = await Promise.all([
     readSafeCollection(db, 'subscriptions', 'platform'),
     readSafeCollection(db, 'payments', 'platform'),
-    readSafeCollection(db, 'contacts', 'platform'),
-    readSafeCollection(db, 'deals', 'platform'),
-    readSafeCollection(db, 'tasks', 'platform'),
-    readSafeCollection(db, 'auditLogs', 'platform'),
     readSafeCollection(db, 'licenses', 'platform'),
     readSafeCollection(db, 'platformAdmins', 'platform'),
+    readSafeCollection(db, 'user_memberships', 'platform'),
+    readSafeCollection(db, 'master_audit_logs', 'platform'),
+    readSafeCollection(db, 'billing_webhook_events', 'platform'),
+    readSafeCollection(db, 'ai_wallets', 'platform'),
   ]);
 
   subscriptions.push(...topSubscriptions);
   payments.push(...topPayments);
-  contacts.push(...topContacts);
-  deals.push(...topDeals);
-  tasks.push(...topTasks);
-  auditLogs.push(...topAuditLogs);
 
   for (const wsDoc of workspacesSnap.docs) {
     const wsId = wsDoc.id;
@@ -228,9 +239,12 @@ export async function exportFirestoreSnapshot(
         ? rawWs.companyId.trim()
         : wsId;
 
-    workspaces.push(toRecord(wsId, `workspaces/${wsId}`, companyId, rawWs));
+    workspaces.push(
+      toRecord(wsId, `workspaces/${wsId}`, companyId, rawWs, {
+        stripLegacyCrmWorkspaceFields: true,
+      })
+    );
 
-    // Synthesize subscription record from canonical workspace pass fields when top-level subscriptions doc is absent
     const hasTopSub = topSubscriptions.some((sub) => sub.companyId === companyId || sub.id === wsId);
     if (!hasTopSub) {
       subscriptions.push(
@@ -238,12 +252,12 @@ export async function exportFirestoreSnapshot(
           companyId,
           workspaceId: wsId,
           ownerUid: rawWs.ownerUid ?? null,
-          planId: rawWs.planId ?? 'free',
+          planId: rawWs.planId ?? rawWs.plan ?? 'free',
           billingCycle: rawWs.billingCycle ?? '30d',
-          planStatus: rawWs.planStatus ?? 'unpaid',
-          passActivatedAt: rawWs.passActivatedAt ?? null,
-          planExpiresAt: rawWs.planExpiresAt ?? null,
-          staffSeatLimit: rawWs.staffSeatLimit ?? 0,
+          planStatus: rawWs.planStatus ?? rawWs.licenseStatus ?? 'unpaid',
+          passActivatedAt: rawWs.passActivatedAt ?? rawWs.activatedAt ?? null,
+          planExpiresAt: rawWs.planExpiresAt ?? rawWs.licenseExpiresAt ?? null,
+          staffSeatLimit: rawWs.staffSeatLimit ?? rawWs.baseSeats ?? 0,
           extraSeats: rawWs.extraSeats ?? 0,
           dodoPaymentId: rawWs.dodoPaymentId ?? null,
           dodoCustomerId: rawWs.dodoCustomerId ?? null,
@@ -251,72 +265,34 @@ export async function exportFirestoreSnapshot(
       );
     }
 
-    const [
-      wsPayments,
-      wsContacts,
-      wsDeals,
-      wsActivities,
-      wsTasks,
-      wsAuditLogs,
-      wsCompanies,
-      wsQuotes,
-      wsCampaigns,
-      wsMembers,
-      wsInvites,
-    ] = await Promise.all([
+    const [wsPayments, wsMembers, wsInvites, wsInviteCodes] = await Promise.all([
       readSafeCollection(db, `workspaces/${wsId}/payments`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/contacts`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/deals`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/activities`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/tasks`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/auditLogs`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/companies`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/quotes`, companyId),
-      readSafeCollection(db, `workspaces/${wsId}/campaigns`, companyId),
       readSafeCollection(db, `workspaces/${wsId}/members`, companyId),
       readSafeCollection(db, `workspaces/${wsId}/invites`, companyId),
+      readSafeCollection(db, `workspaces/${wsId}/inviteCodes`, companyId),
     ]);
 
     payments.push(...wsPayments);
-    contacts.push(...wsContacts);
-    deals.push(...wsDeals);
-    tasks.push(
-      ...wsActivities.map((item) => ({
-        ...item,
-        data: { ...item.data, sourceSubcollection: 'activities' },
-      })),
-      ...wsTasks.map((item) => ({
-        ...item,
-        data: { ...item.data, sourceSubcollection: 'tasks' },
-      }))
-    );
-    auditLogs.push(...wsAuditLogs);
-    companies.push(...wsCompanies);
-    quotes.push(...wsQuotes);
-    campaigns.push(...wsCampaigns);
     members.push(...wsMembers);
-    invites.push(...wsInvites);
+    invites.push(...wsInvites, ...wsInviteCodes);
   }
 
   const counts = {
     workspaces: workspaces.length,
     subscriptions: subscriptions.length,
     payments: payments.length,
-    contacts: contacts.length,
-    deals: deals.length,
-    tasks: tasks.length,
-    auditLogs: auditLogs.length,
-    companies: companies.length,
-    quotes: quotes.length,
-    campaigns: campaigns.length,
     members: members.length,
     invites: invites.length,
     licenses: licenses.length,
     platformAdmins: platformAdmins.length,
+    userMemberships: userMemberships.length,
+    masterAuditLogs: masterAuditLogs.length,
+    billingWebhookEvents: billingWebhookEvents.length,
+    aiWallets: aiWallets.length,
   };
 
   return {
-    schemaVersion: '1.0',
+    schemaVersion: '2.0-byos-control-plane',
     generatedAt: new Date().toISOString(),
     projectId,
     databaseId,
@@ -324,18 +300,15 @@ export async function exportFirestoreSnapshot(
       workspaces,
       subscriptions,
       payments,
-      contacts,
-      deals,
-      tasks,
-      auditLogs,
       supporting: {
-        companies,
-        quotes,
-        campaigns,
         members,
         invites,
         licenses,
         platformAdmins,
+        userMemberships,
+        masterAuditLogs,
+        billingWebhookEvents,
+        aiWallets,
       },
     },
     counts,
@@ -390,7 +363,19 @@ export async function runBackupCli(argv = process.argv.slice(2)): Promise<void> 
         databaseId,
         outputDir: options.outputDir,
         retentionDays: options.retentionDays,
-        collections: ['workspaces', 'subscriptions', 'payments', 'contacts', 'deals', 'tasks', 'auditLogs'],
+        collections: [
+          'workspaces',
+          'subscriptions',
+          'payments',
+          'members',
+          'invites',
+          'licenses',
+          'platformAdmins',
+          'user_memberships',
+          'master_audit_logs',
+          'billing_webhook_events',
+          'ai_wallets',
+        ],
       })
     );
     return;

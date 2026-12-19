@@ -243,17 +243,14 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
     expect(/'auditLogs',\s*'entitlements',\s*'payments'/.test(hookSrc)).toBe(false);
   });
 
-  it('Offline Persistence Audit (VERIFIED RESOLUTION): useCrmData.ts writes and reads kestrel_crm_local_v1 on startup', () => {
+  it('Offline Persistence Audit (VERIFIED RESOLUTION): useCrmData.ts uses partitioned IndexedDB cache & strict BYOS sync without Firestore fallback', () => {
     const root = process.cwd();
     const hookSrc = fs.readFileSync(path.join(root, 'src/hooks/useCrmData.ts'), 'utf8');
 
-    const localStorageWrites = (hookSrc.match(/window\.localStorage\.setItem\(LOCAL_STORAGE_KEY/g) || []).length;
-    const localStorageReads = (hookSrc.match(/window\.localStorage\.getItem\(LOCAL_STORAGE_KEY/g) || []).length;
-
-    expect(localStorageWrites).toBeGreaterThanOrEqual(1);
-    expect(localStorageReads).toBeGreaterThanOrEqual(1);
-    // Firestore pending write flush clears sync_queue after waitForPendingWrites
-    expect(hookSrc.includes('clearWorkspaceSyncOperations(workspaceKey)')).toBe(true);
+    expect(hookSrc.includes('commitWorkspaceMutationAtomic')).toBe(true);
+    expect(hookSrc.includes('attachUnsavedChangesGuard')).toBe(true);
+    // Strict BYOS: no legacy flushFirestorePendingWrites fallback in useCrmData.ts
+    expect(hookSrc.includes('flushFirestorePendingWrites')).toBe(false);
   });
 
   it('Read Cost Telemetry Verification: confirms split per-collection listener design prevents 27k-read cascade when loadMoreCollection runs', () => {

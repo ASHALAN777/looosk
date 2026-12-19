@@ -298,53 +298,52 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
 
   return (
     <div data-testid="outreach-unified-hub" className="space-y-4">
-      {/* Unified Outreach & Forms Top Hub Tabs */}
-      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-headline">
-            Outreach &amp; Forms Hub
-          </h2>
-          <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5 font-body">
-            Tweak outreach templates, queue bulk outreach, and configure website lead capture forms from one workspace.
-          </p>
-        </div>
+      {/* Unified Outreach & Forms Header */}
+      <div className="bg-light-surface-container-lowest dark:bg-[#0F1623] border border-light-outline-variant dark:border-[#1E293B] rounded-xl px-4 py-3.5">
+        <h2 className="text-base font-semibold text-light-on-surface dark:text-slate-100 font-headline">
+          Outreach &amp; Forms Hub
+        </h2>
+        <p className="text-xs text-light-on-surface-variant dark:text-slate-400 mt-0.5 font-body">
+          Tweak outreach templates, queue bulk outreach, and configure website lead capture forms from one workspace.
+        </p>
+      </div>
 
-        <div
-          role="tablist"
-          aria-label="Outreach and Forms sections"
-          className="inline-flex items-center gap-1 p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md self-start sm:self-auto shrink-0"
+      {/* Flush Sticky Equal-Width Outreach & Forms Tabs */}
+      <div
+        role="tablist"
+        aria-label="Outreach and Forms sections"
+        className="sticky top-14 sm:top-16 z-20 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar bg-white dark:bg-[#0F1623] border-y border-slate-200 dark:border-[#1E293B]"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={hubTab === 'templates'}
+          data-testid="outreach-tab-templates"
+          onClick={() => setHubTab('templates')}
+          className={`min-h-[44px] flex-1 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors inline-flex items-center justify-center text-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+            hubTab === 'templates'
+              ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
+              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
+          }`}
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={hubTab === 'templates'}
-            data-testid="outreach-tab-templates"
-            onClick={() => setHubTab('templates')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-              hubTab === 'templates'
-                ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-primary dark:text-dark-primary shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
-                : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
-            }`}
-          >
-            <Send className="w-3.5 h-3.5 shrink-0" />
-            <span>Outreach Templates</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={hubTab === 'forms'}
-            data-testid="outreach-tab-forms"
-            onClick={() => setHubTab('forms')}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-sm transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-              hubTab === 'forms'
-                ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-primary dark:text-dark-primary shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
-                : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5 shrink-0" />
-            <span>Lead Forms</span>
-          </button>
-        </div>
+          <Send className="w-3.5 h-3.5 shrink-0" />
+          <span>Outreach Templates</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={hubTab === 'forms'}
+          data-testid="outreach-tab-forms"
+          onClick={() => setHubTab('forms')}
+          className={`min-h-[44px] flex-1 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors inline-flex items-center justify-center text-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+            hubTab === 'forms'
+              ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
+              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5 shrink-0" />
+          <span>Lead Forms</span>
+        </button>
       </div>
 
       {hubTab === 'templates' ? (
@@ -414,8 +413,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
 
               {filteredTemplates.length === 0 ? (
                 <div className="p-8 text-center space-y-2">
-                  <p className="text-sm font-medium text-slate-900">No matching templates</p>
-                  <p className="text-xs text-slate-500">
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">No matching templates</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
                     Try clearing the search query or switching to All Templates.
                   </p>
                   <button
@@ -430,7 +429,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                   </button>
                 </div>
               ) : (
-                <div className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
+                <div className="divide-y divide-slate-100 dark:divide-[#1E293B] max-h-[640px] overflow-y-auto">
                   {filteredTemplates.map((tpl) => {
                     const isSelected = tpl.id === selectedTemplate.id;
                     return (
@@ -440,20 +439,24 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                         data-testid={`outreach-template-item-${tpl.id}`}
                         onClick={() => setSelectedTemplateId(tpl.id)}
                         className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
-                          isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                          isSelected
+                            ? 'bg-blue-50/70 dark:bg-blue-950/40'
+                            : 'bg-transparent hover:bg-slate-50 dark:hover:bg-[#161F30]'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span
                             className={`text-sm font-semibold truncate ${
-                              isSelected ? 'text-blue-700' : 'text-slate-900'
+                              isSelected
+                                ? 'text-blue-700 dark:text-blue-400'
+                                : 'text-slate-900 dark:text-slate-100'
                             }`}
                           >
                             {tpl.title}
                           </span>
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 shrink-0">
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
                             {tpl.channel === 'LinkedIn' ? (
-                              <MessageSquare className="w-3 h-3 text-blue-600" />
+                              <MessageSquare className="w-3 h-3 text-blue-600 dark:text-blue-400" />
                             ) : (
                               <Mail className="w-3 h-3 text-slate-400" />
                             )}
@@ -465,7 +468,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                             ) : null}
                           </span>
                         </div>
-                        <p className="text-xs text-slate-600 line-clamp-2">{tpl.description}</p>
+                        <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">{tpl.description}</p>
                       </button>
                     );
                   })}
@@ -476,11 +479,11 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
             {/* Right: Merge Form + Real-Time Message Preview & Actions */}
             <div className="xl:col-span-7 space-y-4">
               {/* Interactive Personalization Form */}
-              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <UserCheck className="w-4 h-4 text-blue-600" />
-                    <h3 className="text-sm font-semibold text-slate-900">
+                    <UserCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       Personalization &amp; Merge Fields
                     </h3>
                   </div>
@@ -497,7 +500,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                         prospectEmail: '',
                       });
                     }}
-                    className="text-xs font-medium text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 cursor-pointer"
+                    className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" />
                     <span>Reset Fields</span>
@@ -506,7 +509,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
 
                 {/* Optional Pre-fill from Loaded In-Memory CRM Contacts */}
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Optional Pre-fill from Loaded CRM Contacts ({sortedContacts.length} in memory)
                   </label>
                   <select
@@ -514,7 +517,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                     data-testid="outreach-contact-prefill"
                     value={selectedContactId}
                     onChange={(e) => handleSelectContact(e.target.value)}
-                    className="w-full h-9 px-3 text-xs text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                    className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                   >
                     <option value="">Manual entry (select a loaded contact to pre-fill...)</option>
                     {sortedContacts.map((c) => {
@@ -533,7 +536,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Prospect First Name <span className="font-mono text-slate-400">{'{{firstName}}'}</span>
                     </label>
                     <input
@@ -542,12 +545,12 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       value={vars.firstName}
                       onChange={(e) => setVars((prev) => ({ ...prev, firstName: e.target.value }))}
                       placeholder="Alex"
-                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Company Name <span className="font-mono text-slate-400">{'{{company}}'}</span>
                     </label>
                     <input
@@ -556,12 +559,12 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       value={vars.company}
                       onChange={(e) => setVars((prev) => ({ ...prev, company: e.target.value }))}
                       placeholder="Acme Logistics"
-                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Pain Point / Goal <span className="font-mono text-slate-400">{'{{painPoint}}'}</span>
                     </label>
                     <input
@@ -570,12 +573,12 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       value={vars.painPoint}
                       onChange={(e) => setVars((prev) => ({ ...prev, painPoint: e.target.value }))}
                       placeholder="slow quote turnarounds"
-                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Your Name / Role <span className="font-mono text-slate-400">{'{{senderName}}'}</span>
                     </label>
                     <input
@@ -584,12 +587,12 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       value={vars.senderName}
                       onChange={(e) => setVars((prev) => ({ ...prev, senderName: e.target.value }))}
                       placeholder="Jordan, Head of Growth"
-                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Booking Link <span className="font-mono text-slate-400">{'{{bookingLink}}'}</span>
                     </label>
                     <input
@@ -598,12 +601,12 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       value={vars.bookingLink}
                       onChange={(e) => setVars((prev) => ({ ...prev, bookingLink: e.target.value }))}
                       placeholder="https://cal.example.com/15min"
-                      className="w-full h-9 px-3 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                       Prospect Email <span className="text-slate-400">(for Mail / Gmail)</span>
                     </label>
                     <input
@@ -612,18 +615,18 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       value={vars.prospectEmail}
                       onChange={(e) => setVars((prev) => ({ ...prev, prospectEmail: e.target.value }))}
                       placeholder="alex@acme.com"
-                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
                 </div>
               </div>
 
               {/* Editable Template Source + Live Rendered Preview & 1-Click Actions */}
-              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <Send className="w-4 h-4 text-blue-600 shrink-0" />
-                    <h3 className="text-sm font-semibold text-slate-900 truncate">
+                    <Send className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                       {selectedTemplate.title}
                     </h3>
                   </div>
@@ -633,7 +636,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       <button
                         type="button"
                         onClick={handleResetTemplateDraft}
-                        className="text-slate-600 hover:text-slate-900 inline-flex items-center gap-1 font-sans cursor-pointer"
+                        className="text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-1 font-sans cursor-pointer"
                       >
                         <RotateCcw className="w-3 h-3" />
                         <span>Restore Original</span>
@@ -644,23 +647,23 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                         data-testid="outreach-char-counter"
                         className={`font-semibold ${
                           isOverCharLimit
-                            ? 'text-rose-700'
+                            ? 'text-rose-700 dark:text-rose-400'
                             : bodyCharCount >= selectedTemplate.charLimit - 30
-                              ? 'text-amber-700'
-                              : 'text-emerald-700'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
                         }`}
                       >
                         {bodyCharCount} / {selectedTemplate.charLimit} chars
                       </span>
                     ) : (
-                      <span className="text-slate-500">{bodyCharCount} chars</span>
+                      <span className="text-slate-500 dark:text-slate-400">{bodyCharCount} chars</span>
                     )}
                   </div>
                 </div>
 
                 {(selectedTemplate.subject !== undefined || activeTemplateSubjectSource) && (
                   <div className="space-y-1">
-                    <label className="block font-semibold text-slate-500 uppercase tracking-wide text-[10px]">
+                    <label className="block font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px]">
                       Customize Subject Template
                     </label>
                     <input
@@ -672,13 +675,13 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                           [selectedTemplate.id]: e.target.value,
                         }))
                       }
-                      className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600"
+                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
                 )}
 
                 <div className="space-y-1">
-                  <label className="block font-semibold text-slate-500 uppercase tracking-wide text-[10px]">
+                  <label className="block font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px]">
                     Customize Message Template
                   </label>
                   <textarea
@@ -690,35 +693,35 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                         [selectedTemplate.id]: e.target.value,
                       }))
                     }
-                    className="w-full p-3 text-xs text-slate-800 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-blue-600 leading-relaxed"
+                    className="w-full p-3 text-xs text-slate-800 dark:text-slate-100 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600 leading-relaxed"
                   />
                 </div>
 
                 {renderedSubject && (
-                  <div className="px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs">
-                    <span className="font-semibold text-slate-500 uppercase tracking-wide text-[10px] block mb-0.5">
+                  <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs">
+                    <span className="font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px] block mb-0.5">
                       Live Rendered Subject
                     </span>
-                    <p data-testid="outreach-preview-subject" className="font-medium text-slate-900">
+                    <p data-testid="outreach-preview-subject" className="font-medium text-slate-900 dark:text-slate-100">
                       {renderedSubject}
                     </p>
                   </div>
                 )}
 
-                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-                  <span className="font-semibold text-slate-500 uppercase tracking-wide text-[10px] block mb-1.5">
+                <div className="p-4 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
+                  <span className="font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px] block mb-1.5">
                     Live Rendered Preview
                   </span>
                   <pre
                     data-testid="outreach-preview-body"
-                    className="text-xs text-slate-800 whitespace-pre-wrap font-sans leading-relaxed"
+                    className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap font-sans leading-relaxed"
                   >
                     {renderedBody}
                   </pre>
                 </div>
 
                 {isOverCharLimit && (
-                  <p className="text-xs font-medium text-rose-700">
+                  <p className="text-xs font-medium text-rose-700 dark:text-rose-400">
                     LinkedIn connection notes must be {selectedTemplate.charLimit} characters or fewer. Shorten your text or pain point above by {bodyCharCount - selectedTemplate.charLimit!} chars.
                   </p>
                 )}
@@ -748,9 +751,9 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       <a
                         href={mailtoHref}
                         data-testid="outreach-mailto-link"
-                        className="h-9 px-3.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        className="h-9 px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                       >
-                        <Mail className="w-3.5 h-3.5 text-slate-500" />
+                        <Mail className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
                         <span>Open in Mail</span>
                       </a>
                       <a
@@ -758,7 +761,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                         target="_blank"
                         rel="noopener noreferrer"
                         data-testid="outreach-gmail-link"
-                        className="h-9 px-3.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        className="h-9 px-3.5 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
                         <span>Open in Gmail</span>
@@ -770,15 +773,15 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
 
               {/* Async Batch Outreach Queue (in Outreach Templates tab) */}
               {onEnqueueOutreachBatch && (
-                <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
-                      <Layers className="w-4 h-4 text-blue-600 shrink-0" />
+                      <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                       <div>
-                        <h4 className="text-xs font-semibold text-slate-900">
+                        <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                           Async Batch Outreach Queue
                         </h4>
-                        <p className="text-[11px] text-slate-500">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
                           Personalize and log this template across up to 500 contacts asynchronously in the background queue.
                         </p>
                       </div>
@@ -788,7 +791,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       data-testid="campaigns-queue-batch-outreach"
                       disabled={queueingBatch || batchTargetContacts.length === 0}
                       onClick={() => void handleQueueBatchOutreach()}
-                      className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                      className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Layers className="w-3.5 h-3.5" />
                       <span>
@@ -800,7 +803,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                   </div>
 
                   {batchFeedback && (
-                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+                    <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-200">
                       {batchFeedback}
                     </div>
                   )}
@@ -811,8 +814,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       onClick={() => setBatchScope('all')}
                       className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
                         batchScope === 'all'
-                          ? 'bg-slate-50 border-blue-600 text-blue-700'
-                          : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                          ? 'bg-slate-50 dark:bg-blue-950/50 border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-300'
+                          : 'bg-white dark:bg-[#161F30] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
                       }`}
                     >
                       All Contacts ({Math.min(contacts.length, 500)})
@@ -822,8 +825,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       onClick={() => setBatchScope('leads')}
                       className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
                         batchScope === 'leads'
-                          ? 'bg-slate-50 border-blue-600 text-blue-700'
-                          : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                          ? 'bg-slate-50 dark:bg-blue-950/50 border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-300'
+                          : 'bg-white dark:bg-[#161F30] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
                       }`}
                     >
                       Leads &amp; Qualified Only
@@ -833,8 +836,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       onClick={() => setBatchScope('custom')}
                       className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
                         batchScope === 'custom'
-                          ? 'bg-slate-50 border-blue-600 text-blue-700'
-                          : 'bg-white border-slate-200 text-slate-600 hover:text-slate-900'
+                          ? 'bg-slate-50 dark:bg-blue-950/50 border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-300'
+                          : 'bg-white dark:bg-[#161F30] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
                       }`}
                     >
                       Select Contacts ({selectedBatchIds.length})
@@ -842,13 +845,13 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                   </div>
 
                   {batchScope === 'custom' && (
-                    <div className="max-h-36 overflow-y-auto bg-slate-50 border border-slate-200 rounded-lg divide-y divide-slate-100">
+                    <div className="max-h-36 overflow-y-auto bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg divide-y divide-slate-100 dark:divide-[#1E293B]">
                       {contacts.slice(0, 100).map((c) => {
                         const checked = selectedBatchIds.includes(c.id);
                         return (
                           <label
                             key={c.id}
-                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white cursor-pointer"
+                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white dark:hover:bg-[#0F1623] cursor-pointer"
                           >
                             <span className="flex items-center gap-2 min-w-0">
                               <input
@@ -861,13 +864,13 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                                       : [...prev, c.id]
                                   )
                                 }
-                                className="rounded border-slate-300"
+                                className="rounded border-slate-300 dark:border-slate-600"
                               />
-                              <span className="font-medium text-slate-800 truncate">
+                              <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
                                 {getContactDisplayName(c)}
                               </span>
                             </span>
-                            <span className="text-slate-500 truncate">{c.email}</span>
+                            <span className="text-slate-500 dark:text-slate-400 truncate">{c.email}</span>
                           </label>
                         );
                       })}
@@ -883,7 +886,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
           {actions ? (
             <Suspense
               fallback={
-                <div className="h-64 bg-white border border-slate-200 rounded-xl p-5 text-xs text-slate-500">
+                <div className="h-64 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 text-xs text-slate-500 dark:text-slate-400">
                   Loading Lead Forms...
                 </div>
               }
@@ -901,7 +904,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
               />
             </Suspense>
           ) : (
-            <div className="bg-white border border-slate-200 rounded-xl p-6 text-xs text-slate-600">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-6 text-xs text-slate-600 dark:text-slate-400">
               Lead Forms require an active workspace session.
             </div>
           )}

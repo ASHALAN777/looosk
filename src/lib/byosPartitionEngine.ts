@@ -22,6 +22,7 @@ export const PARTITIONED_COLLECTIONS = [
   'teamMembers',
   'auditLogs',
   'teamActivity',
+  'crmHistory',
 ] as const;
 
 export type PartitionedCollectionName = (typeof PARTITIONED_COLLECTIONS)[number];
@@ -855,6 +856,7 @@ export async function loadPartitionedWorkspace(
     outboundWebhooks: [],
     auditLogs: [],
     teamActivity: [],
+    crmHistory: [],
     ...(teamSettings ? { teamSettings } : {}),
     ...(teamNotifications ? { teamNotifications } : {}),
   };

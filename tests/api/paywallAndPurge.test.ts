@@ -137,10 +137,16 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       .set('Authorization', 'Bearer token-unpaid-admin')
       .expect(403);
 
-    // Strict BYOS: fileLinks and customFields are disallowed on Firestore workspace docs
+    // Strict BYOS: staff cannot patch workspace metadata (403); admin cannot write fileLinks or customFields (400)
     await request(app)
       .patch('/api/firestore/workspaces/ws_unpaid')
       .set('Authorization', 'Bearer token-unpaid-staff')
+      .send({ fileLinks: [{ id: 'f1', name: 'x.pdf', provider: 'google-drive', externalId: '1', mimeType: 'application/pdf', sizeBytes: 10, uploadedAt: '2026-12-01' }] })
+      .expect(403);
+
+    await request(app)
+      .patch('/api/firestore/workspaces/ws_unpaid')
+      .set('Authorization', 'Bearer token-unpaid-admin')
       .send({ fileLinks: [{ id: 'f1', name: 'x.pdf', provider: 'google-drive', externalId: '1', mimeType: 'application/pdf', sizeBytes: 10, uploadedAt: '2026-12-01' }] })
       .expect(400);
 

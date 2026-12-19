@@ -773,43 +773,43 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             )}
           </div>
         </div>
+      </div>
 
-        {/* 5 Team Hub Sections (Always available in Simple & Complete Mode) */}
-        <div
-          role="tablist"
-          aria-label="Team Hub Sections"
-          className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
-        >
-          {SECTION_TABS.map((tab) => {
-            const Icon = tab.icon;
-            const selected = displayedSection === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                data-testid={`team-hub-tab-${tab.id}`}
-                onClick={() => {
-                  if (tab.id === 'team-ai' || tab.id === 'team-departure') {
-                    setLocalSubTab(tab.id);
-                  } else {
-                    setLocalSubTab(null);
-                    onSelectSection(tab.id);
-                  }
-                }}
-                className={`h-8 px-3 text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  selected
-                    ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border border-light-primary/30 dark:border-dark-primary/40 font-semibold'
-                    : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface border border-transparent'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span>{isSimple ? tab.shortLabel : tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
+      {/* Flush Sticky Equal-Width Team Hub Tabs (Always available in Simple & Complete Mode) */}
+      <div
+        role="tablist"
+        aria-label="Team Hub Sections"
+        className="sticky top-14 sm:top-16 z-20 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar border-y border-light-outline-variant dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
+      >
+        {SECTION_TABS.map((tab) => {
+          const Icon = tab.icon;
+          const selected = displayedSection === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              data-testid={`team-hub-tab-${tab.id}`}
+              onClick={() => {
+                if (tab.id === 'team-ai' || tab.id === 'team-departure') {
+                  setLocalSubTab(tab.id);
+                } else {
+                  setLocalSubTab(null);
+                  onSelectSection(tab.id);
+                }
+              }}
+              className={`min-h-[44px] flex-none md:flex-1 px-3 py-2 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                selected
+                  ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30] font-semibold'
+                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{isSimple ? tab.shortLabel : tab.label}</span>
+            </button>
+          );
+        })}
       </div>
 
       {isAuthenticated && !isDemoMode && workspace?.storageProvider === 'local-folder' && (

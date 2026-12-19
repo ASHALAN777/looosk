@@ -31,8 +31,10 @@ import {
 } from '../lib/aiJobClient';
 import { getAuthRequestHeaders } from '../lib/authHeaders';
 import { AiProgressPanel } from './AiProgressPanel';
+import { HistoricalDealIntelligencePanel } from './HistoricalDealIntelligencePanel';
 import { ByosConnectionState, getProviderDisplayLabel } from '../lib/byosFiles';
 import { SyncedEmailItem, createEmailProvider } from '../lib/emailProviders';
+import { UserAccessContext } from '../lib/rbac';
 import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
 import {
   Activity,
@@ -113,6 +115,9 @@ interface RecordDetailDrawerProps {
   ownershipTransfers?: OwnershipTransferCoordination[];
   currentUid?: string;
   isCompanyAdmin?: boolean;
+  accessContext?: UserAccessContext;
+  staffVisibilityMode?: 'all' | 'assigned';
+  onOpenVeyloAi?: () => void;
   byosConnectionState?: ByosConnectionState;
   attachmentOrphans?: AttachmentOrphanRecoveryRecord[];
   onNavigateSettings?: () => void;
@@ -152,6 +157,9 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   ownershipTransfers = [],
   currentUid = 'local',
   isCompanyAdmin = true,
+  accessContext,
+  staffVisibilityMode,
+  onOpenVeyloAi,
   byosConnectionState,
   attachmentOrphans = [],
   onNavigateSettings,
@@ -1734,6 +1742,72 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               </div>
             )}
           </section>
+
+          {/* Historical Deal Intelligence (0-credit deterministic stats, Entry Point 2) */}
+          {deal && (
+            <HistoricalDealIntelligencePanel
+              compact
+              target={{
+                id: deal.id,
+                title: deal.title,
+                pipelineId: deal.pipelineId,
+                companyId: deal.companyId,
+                currencyCode: deal.currencyCode,
+                value: deal.value,
+                source: deal.source,
+                ownerId: deal.ownerId,
+              }}
+              deals={deals}
+              companies={companies}
+              defaultCurrency={currency}
+              accessContext={
+                accessContext || {
+                  uid: currentUid,
+                  email: null,
+                  emailVerified: false,
+                  systemRole: isCompanyAdmin ? 'company_admin' : 'company_staff',
+                  companyId: null,
+                  isMasterAdmin: false,
+                  isAdminStaff: false,
+                  isCompanyAdmin,
+                  isCompanyStaff: !isCompanyAdmin,
+                }
+              }
+              staffVisibilityMode={staffVisibilityMode}
+              onConfirmSuggestedAction={
+                readOnly
+                  ? undefined
+                  : (label, detail) => {
+                      void actions.createActivity({
+                        type: 'Task',
+                        subject: label.slice(0, 160),
+                        body: detail,
+                        status: 'Open',
+                        priority: 'Medium',
+                        dueDate: todayISO(),
+                        outcome: '',
+                        contactId: deal.contactId || '',
+                        contactName: deal.contactName || '',
+                        companyId: deal.companyId || '',
+                        companyName: deal.companyName || '',
+                        dealId: deal.id,
+                        dealTitle: deal.title,
+                      });
+                    }
+              }
+            />
+          )}
+          {deal && onOpenVeyloAi && (
+            <div className="flex justify-end -mt-2">
+              <button
+                type="button"
+                onClick={onOpenVeyloAi}
+                className="text-[11px] font-medium text-[#2563EB] dark:text-[#93C5FD] hover:underline cursor-pointer"
+              >
+                Open full analysis in Veylo AI Workspace →
+              </button>
+            </div>
+          )}
 
           {/* AI Deal Coach & Quick Outreach Drafter */}
           {!readOnly && (

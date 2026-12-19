@@ -385,7 +385,8 @@ describe('IndexedDB Cache & Multi-Cloud BYOS Storage Adapters', () => {
     winTarget.dispatchEvent(unloadEvent);
     expect(unloadEvent.defaultPrevented).toBe(true);
     expect(unloadEvent.returnValue).toBe('');
-    expect(onFlush).toHaveBeenCalledTimes(1);
+    // beforeunload must act strictly as a warning without relying on unload network flushes
+    expect(onFlush).not.toHaveBeenCalled();
 
     // Cleanup removes beforeunload listener immediately
     cleanupDirty();
@@ -395,7 +396,7 @@ describe('IndexedDB Cache & Multi-Cloud BYOS Storage Adapters', () => {
     const afterCleanupEvent = new Event('beforeunload', { cancelable: true }) as BeforeUnloadEvent;
     winTarget.dispatchEvent(afterCleanupEvent);
     expect(afterCleanupEvent.defaultPrevented).toBe(false);
-    expect(onFlush).toHaveBeenCalledTimes(1);
+    expect(onFlush).not.toHaveBeenCalled();
   });
 
   it('stores Local Folder workspace JSON and CRM files inside Veylo_CRM_Data subfolder with legacy fallback', async () => {

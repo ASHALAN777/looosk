@@ -269,7 +269,7 @@ export function UpgradeModal({
           {checkoutMessage && (
             <div
               data-testid="upgrade-checkout-notice"
-              className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start justify-between gap-3"
+              className="p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-start justify-between gap-3"
             >
               <div className="space-y-2 min-w-0">
                 <p>{checkoutMessage}</p>
@@ -297,9 +297,9 @@ export function UpgradeModal({
           )}
 
           {isDemoPreview && (
-            <div className="p-4 studio-card-subtle text-xs text-[#334155] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="p-4 studio-card-subtle text-xs text-[#334155] dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <span>
-                You are previewing passes in the <strong>Interactive Live Demo</strong>. Create a free cloud account to activate a pass and invite your team.
+                You are previewing passes in the <strong className="dark:text-slate-100">Interactive Live Demo</strong>. Create a free cloud account to activate a pass and invite your team.
               </span>
               <button
                 type="button"
@@ -317,7 +317,7 @@ export function UpgradeModal({
 
           {!isDemoPreview && isCompanyAdmin && billingSummary.isPlanActive && (
             <div className="p-3.5 studio-card-subtle">
-              <label className="flex items-start gap-2.5 text-xs text-[#334155] cursor-pointer">
+              <label className="flex items-start gap-2.5 text-xs text-[#334155] dark:text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
                   data-testid="upgrade-override-current-pass-checkbox"
@@ -326,13 +326,13 @@ export function UpgradeModal({
                     setOverrideCurrentPass(e.target.checked);
                     setCheckoutMessage(null);
                   }}
-                  className="mt-0.5 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB]"
+                  className="mt-0.5 rounded border-slate-300 dark:border-slate-600 text-[#2563EB] focus:ring-[#2563EB]"
                 />
                 <span>
-                  <strong className="font-semibold text-[#0F172A]">
+                  <strong className="font-semibold text-[#0F172A] dark:text-slate-100">
                     Activate next pass immediately (Override current {billingSummary.planName})
                   </strong>
-                  <span className="block text-[#64748B] mt-0.5">
+                  <span className="block text-[#64748B] dark:text-slate-400 mt-0.5">
                     {overrideCurrentPass
                       ? 'Clicking Get Pass on any card will replace your current active pass right away upon checkout.'
                       : 'Default: Clicking Get Pass queues the new pass cleanly after your current pass finishes.'}
@@ -353,40 +353,40 @@ export function UpgradeModal({
                 <div className="flex flex-col sm:flex-row sm:items-center gap-4 min-w-0">
                   <div className="shrink-0 sm:min-w-[140px]">
                     <div className="flex items-center gap-2">
-                      <h3 className="text-sm font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+                      <h3 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
                         {customPassPlan.name}
                       </h3>
                       {isCurrent && (
-                        <span className="text-[11px] font-semibold text-[#059669] whitespace-nowrap">
+                        <span className="text-[11px] font-semibold text-[#059669] dark:text-emerald-400 whitespace-nowrap">
                           · Current
                         </span>
                       )}
                     </div>
                     <div className="flex items-baseline gap-1.5 mt-1">
-                      <span className="text-2xl font-bold font-mono tabular-nums text-[#0F172A]">
+                      <span className="text-2xl font-bold font-mono tabular-nums text-[#0F172A] dark:text-slate-100">
                         ${customPassPlan.price}
                       </span>
-                      <span className="text-[11px] font-medium text-[#64748B]">
+                      <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">
                         {customPassPlan.billingLabel}
                       </span>
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 min-w-0 sm:border-l sm:border-[rgba(15,23,42,0.08)] sm:pl-4">
-                    <p className="text-xs font-semibold text-[#0F172A] font-mono tabular-nums">
+                  <div className="space-y-1.5 min-w-0 sm:border-l sm:border-[rgba(15,23,42,0.08)] dark:sm:border-[#1E293B] sm:pl-4">
+                    <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 font-mono tabular-nums">
                       You + {customPassPlan.seats} Staff Invite · {customPassPlan.description}
                     </p>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#64748B]">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#64748B] dark:text-slate-400">
                       <span className="inline-flex items-center gap-1.5">
-                        <Check className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400 shrink-0" />
                         Owner excluded from seats
                       </span>
                       <span className="inline-flex items-center gap-1.5">
-                        <Check className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400 shrink-0" />
                         {customPassPlan.durationDays}-day pass (no auto-renew)
                       </span>
                       <span className="inline-flex items-center gap-1.5">
-                        <Check className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400 shrink-0" />
                         Full BYOS cloud sync
                       </span>
                     </div>
@@ -400,8 +400,8 @@ export function UpgradeModal({
                   onClick={() => void handleDirectPlanCheckout(customPassPlan)}
                   className={`h-9 px-4 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 studio-press ${
                     isCurrent
-                      ? 'bg-[#E2E8F0] hover:bg-slate-300 text-[#0F172A]'
-                      : 'bg-[#0B1120] hover:bg-slate-800 text-white'
+                      ? 'bg-[#E2E8F0] dark:bg-[#1E293B] hover:bg-slate-300 dark:hover:bg-slate-700 text-[#0F172A] dark:text-slate-100'
+                      : 'bg-[#0B1120] dark:bg-[#161F30] dark:border dark:border-[#334155] hover:bg-slate-800 dark:hover:bg-[#1E293B] text-white'
                   }`}
                 >
                   {loadingTarget === customPassPlan.id
@@ -424,21 +424,21 @@ export function UpgradeModal({
                   data-testid={`plan-card-${plan.id}`}
                   className={`rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-4 border ${
                     plan.popular
-                      ? 'border-[#2563EB] bg-blue-50/20'
-                      : 'border-[rgba(15,23,42,0.08)] bg-white'
+                      ? 'border-[#2563EB] dark:border-blue-500 bg-blue-50/20 dark:bg-blue-950/25'
+                      : 'border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623]'
                   }`}
                 >
                   <div className="space-y-3">
                     <div className="flex items-center justify-between gap-2 min-h-[22px]">
-                      <h3 className="text-sm font-semibold text-[#0F172A] font-display tracking-[-0.02em] truncate">
+                      <h3 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em] truncate">
                         {plan.name}
                       </h3>
                       {plan.popular ? (
-                        <span className="text-[11px] font-semibold text-[#2563EB] whitespace-nowrap shrink-0">
+                        <span className="text-[11px] font-semibold text-[#2563EB] dark:text-blue-400 whitespace-nowrap shrink-0">
                           Popular
                         </span>
                       ) : isCurrent ? (
-                        <span className="text-[11px] font-semibold text-[#059669] whitespace-nowrap shrink-0">
+                        <span className="text-[11px] font-semibold text-[#059669] dark:text-emerald-400 whitespace-nowrap shrink-0">
                           Current
                         </span>
                       ) : null}
@@ -446,36 +446,36 @@ export function UpgradeModal({
 
                     <div>
                       <div className="flex items-baseline gap-1.5">
-                        <span className="text-2xl font-bold font-mono tabular-nums text-[#0F172A]">
+                        <span className="text-2xl font-bold font-mono tabular-nums text-[#0F172A] dark:text-slate-100">
                           ${plan.price}
                         </span>
                         {plan.monthlyEquiv && (
-                          <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                          <span className="text-[11px] font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                             ({plan.monthlyEquiv})
                           </span>
                         )}
                       </div>
-                      <p className="text-[11px] font-medium text-[#64748B] mt-0.5">
+                      <p className="text-[11px] font-medium text-[#64748B] dark:text-slate-400 mt-0.5">
                         {plan.id === 'growth' || plan.id === 'enterprise' || plan.billingLabel === '3 Years' || plan.billingLabel === '4 Years'
                           ? '2 Years'
                           : plan.billingLabel}
                       </p>
-                      <p className="text-xs font-semibold text-[#0F172A] mt-2 font-mono tabular-nums">
+                      <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 mt-2 font-mono tabular-nums">
                         You + {plan.seats} Staff Invites
                       </p>
                     </div>
 
-                    <p className="text-xs text-[#64748B] leading-relaxed">
+                    <p className="text-xs text-[#64748B] dark:text-slate-400 leading-relaxed">
                       {plan.description}
                     </p>
 
-                    <ul className="space-y-1.5 text-xs text-[#334155] pt-1">
+                    <ul className="space-y-1.5 text-xs text-[#334155] dark:text-slate-300 pt-1">
                       <li className="flex items-center gap-2">
-                        <Check className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400 shrink-0" />
                         <span>Owner excluded from seats</span>
                       </li>
                       <li className="flex items-center gap-2">
-                        <Check className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400 shrink-0" />
                         <span>
                           {plan.id === 'growth' || plan.id === 'enterprise' || plan.billingLabel === '3 Years' || plan.billingLabel === '4 Years'
                             ? '2 Years'
@@ -483,7 +483,7 @@ export function UpgradeModal({
                         </span>
                       </li>
                       <li className="flex items-center gap-2">
-                        <Check className="w-3.5 h-3.5 text-[#059669] shrink-0" />
+                        <Check className="w-3.5 h-3.5 text-[#059669] dark:text-emerald-400 shrink-0" />
                         <span>Full BYOS cloud sync</span>
                       </li>
                     </ul>
@@ -498,8 +498,8 @@ export function UpgradeModal({
                       plan.popular
                         ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
                         : isCurrent
-                          ? 'bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#0F172A]'
-                          : 'bg-[#0B1120] hover:bg-slate-800 text-white'
+                          ? 'bg-[#F1F5F9] dark:bg-[#1E293B] hover:bg-[#E2E8F0] dark:hover:bg-slate-700 text-[#0F172A] dark:text-slate-100'
+                          : 'bg-[#0B1120] dark:bg-[#161F30] dark:border dark:border-[#334155] hover:bg-slate-800 dark:hover:bg-[#1E293B] text-white'
                     }`}
                   >
                     {loadingTarget === plan.id
@@ -518,12 +518,12 @@ export function UpgradeModal({
             <div className="p-5 studio-card-subtle space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-[#0F172A]">
+                  <p className="text-sm font-semibold text-[#0F172A] dark:text-slate-100">
                     Buy Extra Staff Seats ({activeWorkspaceCycle === '30d' ? '30-Day Pass Rate' : 'Multi-Year Rate'})
                   </p>
-                  <p className="text-xs text-[#64748B] mt-0.5">
+                  <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
                     Separate add-on transaction. Seats bind strictly to your{' '}
-                    <strong className="text-[#334155]">
+                    <strong className="text-[#334155] dark:text-slate-200">
                       {effectiveSeatCategory === 'monthly'
                         ? '30-Day Monthly'
                         : '1–2 Year Multi-Year'}
@@ -536,7 +536,7 @@ export function UpgradeModal({
                   data-testid="checkout-extra-seats-btn"
                   disabled={loadingTarget !== null || !isCompanyAdmin}
                   onClick={() => void handleExtraSeatsCheckout()}
-                  className="h-9 px-4 bg-[#0B1120] hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                  className="h-9 px-4 bg-[#0B1120] dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
                 >
                   {loadingTarget === 'extra_seats'
                     ? 'Redirecting...'
@@ -545,16 +545,16 @@ export function UpgradeModal({
               </div>
 
               {availableCategories.length > 1 && (
-                <div className="p-2.5 bg-white border border-[rgba(15,23,42,0.08)] rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-[#334155]">Apply seats to:</span>
+                <div className="p-2.5 bg-white dark:bg-[#0F1623] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-medium text-[#334155] dark:text-slate-300">Apply seats to:</span>
                   <div className="studio-segmented inline-flex">
                     <button
                       type="button"
                       onClick={() => setSelectedSeatCategory('monthly')}
                       className={`h-7 px-2.5 font-semibold rounded-[6px] whitespace-nowrap shrink-0 cursor-pointer studio-press ${
                         effectiveSeatCategory === 'monthly'
-                          ? 'bg-[#0B1120] text-white'
-                          : 'text-[#64748B] hover:text-[#0F172A]'
+                          ? 'bg-[#0B1120] dark:bg-blue-600 text-white'
+                          : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                       }`}
                     >
                       30-Day Pass

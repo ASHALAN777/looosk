@@ -3,12 +3,7 @@ import { Check, CreditCard, ShieldAlert, Sparkles, X } from 'lucide-react';
 import { getAuthRequestHeaders } from '../lib/authHeaders';
 import { AiCreditPackPublic } from '../lib/aiJobClient';
 import { WorkspaceMember } from '../types/crm';
-
-const DEFAULT_PACKS: AiCreditPackPublic[] = [
-  { id: 'ai_5', name: 'AI Starter Pack', requests: 100, bonusRequests: 0, priceUsd: '5' },
-  { id: 'ai_10', name: 'AI Growth Pack', requests: 250, bonusRequests: 50, priceUsd: '10' },
-  { id: 'ai_15', name: 'AI Pro Pack', requests: 400, bonusRequests: 100, priceUsd: '15' },
-];
+import { getClientAiCreditPacks } from '../lib/billingPlans';
 
 interface AiTopUpModalProps {
   isAdmin: boolean;
@@ -27,10 +22,19 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
   defaultRecipientUid,
   onClose,
 }) => {
-  const availablePacks = useMemo(
-    () => (packs && packs.length > 0 ? packs : DEFAULT_PACKS),
-    [packs]
-  );
+  const availablePacks = useMemo(() => {
+    const fallback = getClientAiCreditPacks();
+    if (!packs || packs.length === 0) return fallback;
+    return packs.map((p) => {
+      const envPack = fallback.find((f) => f.id === p.id);
+      return {
+        ...p,
+        requests: p.requests,
+        bonusRequests: 0,
+        priceUsd: envPack ? envPack.priceUsd : p.priceUsd,
+      };
+    });
+  }, [packs]);
   const activeMembers = useMemo(() => {
     const filtered = members.filter((m) => m.status === 'active');
     if (filtered.length > 0) return filtered;
@@ -131,7 +135,7 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 {availablePacks.map((pack) => {
-                  const total = pack.requests + pack.bonusRequests;
+                  const total = pack.requests;
                   const active = pack.id === selectedPackId;
                   return (
                     <button
@@ -158,7 +162,6 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
                       </p>
                       <p className="text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#94A3B8]">
                         {total} requests
-                        {pack.bonusRequests > 0 ? ` (+${pack.bonusRequests} bonus)` : ''}
                       </p>
                     </button>
                   );
@@ -217,7 +220,7 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
                   <span>
                     {submitting
                       ? 'Opening Checkout…'
-                      : `Buy ${selectedPack.requests + selectedPack.bonusRequests} Requests · $${selectedPack.priceUsd}`}
+                      : `Buy ${selectedPack.requests} Requests · $${selectedPack.priceUsd}`}
                   </span>
                 </button>
               </div>

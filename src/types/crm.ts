@@ -2,6 +2,7 @@ import type { ExchangeRateSnapshot } from '../utils/currency';
 
 export type CurrencyCode = string;
 export type { ExchangeRateSnapshot };
+export type { ByosConnectionState } from '../lib/byosFiles';
 export type InterfaceMode = 'simple' | 'complete';
 
 export type CompanySize = '1-10' | '11-50' | '51-200' | '201-500' | '500+';
@@ -311,6 +312,7 @@ export type EmailProviderId = 'gmail' | 'outlook' | 'smtp';
 
 export type SyncStatus =
   | 'idle'
+  | 'local-only'
   | 'syncing'
   | 'saved'
   | 'offline-queued'
@@ -381,6 +383,7 @@ export interface SystemAnnouncement {
 
 export type NavSection =
   | 'dashboard'
+  | 'veylo-ai'
   | 'pipeline'
   | 'contacts'
   | 'companies'
@@ -1078,17 +1081,99 @@ export interface WorkspaceBackupSnapshot {
     staffVisibilityMode?: 'all' | 'assigned';
     aiEnabled?: boolean;
   };
-  companies: Array<Omit<Company, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
-  contacts: Array<Omit<Contact, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
-  deals: Array<Omit<Deal, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
-  activities: Array<Omit<Activity, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
-  campaigns: Array<Omit<Campaign, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
-  quotes: Array<Omit<Quote, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>;
-  automations: Array<Omit<AutomationRule, 'ownerId' | 'createdAt' | 'updatedAt'>>;
-  bookingLinks: Array<Omit<BookingLink, 'ownerId' | 'createdAt' | 'updatedAt'>>;
-  teamMembers: Array<Omit<TeamMember, 'ownerId' | 'createdAt' | 'updatedAt'>>;
-  outboundWebhooks?: Array<Omit<OutboundWebhookConfig, 'ownerId' | 'createdAt' | 'updatedAt'>>;
+  companies: Array<
+    Omit<Company, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      ownerName?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  contacts: Array<
+    Omit<Contact, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      ownerName?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  deals: Array<
+    Omit<Deal, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      ownerName?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  activities: Array<
+    Omit<Activity, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      ownerName?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  campaigns: Array<
+    Omit<Campaign, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      ownerName?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  quotes: Array<
+    Omit<Quote, 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      ownerName?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  automations: Array<
+    Omit<AutomationRule, 'ownerId' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  bookingLinks: Array<
+    Omit<BookingLink, 'ownerId' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  teamMembers: Array<
+    Omit<TeamMember, 'ownerId' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
+  outboundWebhooks?: Array<
+    Omit<OutboundWebhookConfig, 'ownerId' | 'createdAt' | 'updatedAt'> & {
+      ownerId?: string;
+      createdAt?: string | Date;
+      updatedAt?: string | Date;
+    }
+  >;
   auditLogs?: AuditLogEntry[];
+  crmHistory?: Array<{
+    id: string;
+    eventKey: string;
+    entityKind: 'contact' | 'company' | 'deal' | 'activity' | 'quote' | 'team';
+    entityId: string;
+    entityLabel: string;
+    action: string;
+    actorUid?: string;
+    actorName?: string;
+    timestampIso: string | null;
+    details?: string;
+    stage?: string;
+    outcome?: 'Won' | 'Lost' | 'Open';
+    currencyCode?: string;
+    value?: number;
+  }>;
   teamSettings?: TeamSettingsDoc;
   teamNotifications?: TeamNotificationItem[];
   teamActivity?: TeamActivityItem[];
@@ -1117,6 +1202,7 @@ export interface SyncQueueOperation {
   recordId?: string;
   payload?: Record<string, unknown>;
   createdAt: string;
+  sequence?: number;
   retryCount: number;
   status: SyncQueueOpStatus;
   lastError?: string;
@@ -1138,6 +1224,65 @@ export interface StorageQuotaStatus {
   exceeded: boolean;
   message?: string;
   occurredAt?: string;
+  usageBytes?: number;
+  quotaBytes?: number;
+  usageRatio?: number;
+  reason?: 'quota' | 'restricted' | 'corrupted';
+}
+
+export type ByosMigrationPhase =
+  | 'pending'
+  | 'validating'
+  | 'uploading'
+  | 'partially-completed'
+  | 'conflict'
+  | 'failed'
+  | 'completed';
+
+export interface ByosMigrationBatchCheckpoint {
+  batchKey: string;
+  collection:
+    | 'workspace'
+    | 'companies'
+    | 'contacts'
+    | 'deals'
+    | 'activities'
+    | 'campaigns'
+    | 'quotes'
+    | 'automations'
+    | 'bookingLinks'
+    | 'teamMembers';
+  recordCount: number;
+  status: 'pending' | 'confirmed' | 'failed';
+  attempts: number;
+  confirmedAt?: string;
+  lastError?: string;
+}
+
+export interface ByosMigrationState {
+  migrationId?: string;
+  workspaceKey: string;
+  providerId: StorageProviderId;
+  status?: ByosMigrationPhase;
+  phase?: ByosMigrationPhase;
+  totalRecords?: number;
+  completedRecords?: number;
+  lastConfirmedBatchIndex?: number;
+  totalBatches: number;
+  completedBatches?: number;
+  confirmedBatchKeys?: string[];
+  batches?: ByosMigrationBatchCheckpoint[];
+  snapshotHash?: string;
+  conflictCount?: number;
+  verifiedRemoteReadback?: boolean;
+  completedAt?: string;
+  lockOwnerId?: string | null;
+  lockExpiresAt?: string | null;
+  lastError?: string | null;
+  conflictCopyId?: string | null;
+  verifiedAt?: string | null;
+  startedAt: string;
+  updatedAt: string;
 }
 
 export type CustomRolePermissionKey =

@@ -20,6 +20,8 @@ describe('XSS, CSV formula injection, email header, and prompt-injection sanitiz
     expect(sanitizeCsvCell('=1+1')).toBe("'=1+1");
     expect(sanitizeCsvCell('+SUM(A1:A2)')).toBe("'+SUM(A1:A2)");
     expect(sanitizeCsvCell('-2+3')).toBe("'-2+3");
+    expect(sanitizeCsvCell(-1250.5)).toBe('-1250.5');
+    expect(sanitizeCsvCell('-450')).toBe('-450');
     expect(sanitizeCsvCell('@evil()')).toBe("'@evil()");
     expect(sanitizeCsvCell('  =IMPORTXML("http://x")')).toBe(`"'  =IMPORTXML(""http://x"")"`);
     expect(sanitizeCsvCell('Harbor Roasters, LLC')).toBe('"Harbor Roasters, LLC"');
