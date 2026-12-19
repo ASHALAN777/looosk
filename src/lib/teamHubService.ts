@@ -868,6 +868,12 @@ export class TeamHubService {
   ): Promise<ScopedShareCoordination[]> {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
+    if (caller.role === 'company_staff' && state.teamSettings.allowMemberShares === false) {
+      throw new BillingHttpError(
+        403,
+        'Record sharing is disabled for staff members by workspace settings.'
+      );
+    }
 
     const activeMembers = Array.from(state.members.values()).filter(
       (m) => m.status === 'active' && m.uid !== caller.uid
@@ -888,15 +894,29 @@ export class TeamHubService {
       throw new BillingHttpError(400, 'Select at least one active teammate to share with.');
     }
 
-    // Strict private-workspace isolation: strip private workspace notes unless explicitly selected and allowed
+    // Strict private-workspace isolation: strip private notes and sensitive/prototype-pollution keys
+    const forbiddenShareKeys = new Set([
+      '__proto__',
+      'constructor',
+      'prototype',
+      'privateWorkspaceNotes',
+      'internalOwnerOnlyNotes',
+      'privateNotes',
+      'password',
+      'token',
+      'secret',
+      'apiKey',
+      'accessToken',
+      'refreshToken',
+    ]);
     const allowedFields = (input.shareFields && input.shareFields.length > 0
       ? input.shareFields
       : ['id', 'title', 'firstName', 'lastName', 'email', 'phone', 'companyName', 'value', 'stage', 'status']
-    ).filter((f) => f !== 'privateWorkspaceNotes' && f !== 'internalOwnerOnlyNotes');
+    ).filter((f) => !forbiddenShareKeys.has(f));
 
     const filteredRecord: Record<string, unknown> = { id: input.entityId };
     for (const key of allowedFields) {
-      if (key in input.recordPayload) {
+      if (Object.prototype.hasOwnProperty.call(input.recordPayload, key)) {
         filteredRecord[key] = input.recordPayload[key];
       }
     }
@@ -1099,7 +1119,7 @@ export class TeamHubService {
       }
     }
 
-    const id = `asg_${sanitizeExternalText(input.leadId, 64)}`;
+    const id = `asg_${sanitizeExternalText(input.leadId, 64).replace(/[^a-zA-Z0-9_-]/g, '_')}`;
     const record: LeadAssignmentRecord = {
       id,
       workspaceId,
@@ -1156,6 +1176,12 @@ export class TeamHubService {
   ): Promise<OwnershipTransferCoordination> {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
+    if (caller.role === 'company_staff' && state.teamSettings.allowMemberTransfers === false) {
+      throw new BillingHttpError(
+        403,
+        'Ownership transfers are disabled for staff members by workspace settings.'
+      );
+    }
 
     const targetMember = state.members.get(input.newOwnerUid);
     if (!targetMember || targetMember.status !== 'active') {

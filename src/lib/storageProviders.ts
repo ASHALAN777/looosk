@@ -1,4 +1,6 @@
 import type {
+  ByosMigrationBatchCheckpoint,
+  ByosMigrationState,
   ConflictCopyRecord,
   StorageProviderId,
   SyncStatus,
@@ -12,16 +14,22 @@ import {
   refreshGoogleDriveAccessToken,
   setInMemoryGoogleToken,
 } from './googleWorkspaceAuth';
-import { ByosTransportError } from './byosPartitionEngine';
+import { ByosTransportError, sha256Hex } from './byosPartitionEngine';
 import {
   CachedWorkspaceRecord,
+  acquireMigrationLock,
   clearLocalDirectoryHandle,
+  clearWorkspaceSyncOperations,
+  getPendingSyncOperations,
   loadCachedWorkspace,
   loadLocalDirectoryHandle,
+  loadMigrationState,
   markWorkspaceSynced,
   queueLocalWorkspaceEdit,
+  releaseMigrationLock,
   saveConflictCopy,
   saveLocalDirectoryHandle,
+  saveMigrationState,
   shouldOverwriteLocalWithRemote,
 } from './indexedDbStore';
 import { launchOAuthPopup } from './oauthPopup';
@@ -1996,6 +2004,7 @@ export interface AutoSyncController {
 
 export function attachUnsavedChangesGuard(params: {
   hasUnsyncedChanges: boolean;
+  /** @deprecated Do not perform async saves inside beforeunload; retained only for signature compatibility. */
   onBeforeUnloadFlush?: () => void;
   targetWindow?: Pick<Window, 'addEventListener' | 'removeEventListener'>;
   isOnline?: () => boolean;
@@ -2010,15 +2019,8 @@ export function attachUnsavedChangesGuard(params: {
     return () => undefined;
   }
 
-  const checkOnline = (): boolean => {
-    if (params.isOnline) return params.isOnline();
-    return typeof navigator === 'undefined' ? true : navigator.onLine;
-  };
-
   const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-    if (checkOnline()) {
-      params.onBeforeUnloadFlush?.();
-    }
+    // Strictly warn on tab close/refresh — never rely on beforeunload to persist or flush data.
     event.preventDefault();
     event.returnValue = '';
   };
@@ -2043,7 +2045,8 @@ export function createAutoSyncController(params: {
   isOnline?: () => boolean;
 }): AutoSyncController {
   const debounceMs = params.debounceMs ?? 5000;
-  let status: SyncStatus = params.provider.getSyncStatus();
+  let status: SyncStatus =
+    params.provider.id === 'none' ? 'local-only' : params.provider.getSyncStatus();
   let unsyncedChanges = false;
   let paused = Boolean(params.initialPaused);
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -2112,7 +2115,7 @@ export function createAutoSyncController(params: {
     const hasDirtyCached = Boolean(
       cached && (cached.dirty || cached.localRevision > cached.syncedRevision)
     );
-    if (cached && !hasDirtyCached && cached.syncedRevision >= latestQueuedRevision) {
+    if (cached && !hasDirtyCached && cached.syncedRevision >= latestQueuedRevision && params.provider.id !== 'none') {
       pendingSnapshot = null;
       retryCount = 0;
       setUnsynced(false);
@@ -2121,7 +2124,12 @@ export function createAutoSyncController(params: {
     const snapshot = pendingSnapshot ?? (hasDirtyCached ? cached?.snapshot ?? null : null);
     if (!snapshot) {
       retryCount = 0;
-      setUnsynced(false);
+      if (params.provider.id === 'none' && hasDirtyCached) {
+        setUnsynced(true);
+        setStatus(checkOnline() ? 'local-only' : 'offline-queued');
+      } else {
+        setUnsynced(false);
+      }
       return;
     }
 
@@ -2138,17 +2146,11 @@ export function createAutoSyncController(params: {
     }
 
     if (params.provider.id === 'none') {
-      const targetRev = latestQueuedRevision || cached?.localRevision || 1;
-      await markWorkspaceSynced({
-        workspaceKey: params.workspaceKey,
-        syncedRevision: targetRev,
-        activeProviderId: 'none',
-      });
-      if (destroyed) return;
+      // Never mark local-only edits as saved or synced until a real BYOS provider confirms remote persistence.
       pendingSnapshot = null;
       retryCount = 0;
-      setStatus('idle');
-      setUnsynced(false);
+      setUnsynced(true);
+      setStatus('local-only');
       return;
     }
 
@@ -2304,7 +2306,8 @@ export function createAutoSyncController(params: {
         pendingSnapshot = cached.snapshot;
         latestQueuedRevision = cached.localRevision;
         if (params.provider.id === 'none') {
-          void flushNow();
+          setUnsynced(true);
+          setStatus(checkOnline() ? 'local-only' : 'offline-queued');
           return;
         }
         setUnsynced(true);
@@ -2320,7 +2323,7 @@ export function createAutoSyncController(params: {
       }
     })
     .catch(() => {
-      // Ignore IndexedDB warm-up errors
+      // Errors loading cache are handled during workspace hydration
     });
 
   return {
@@ -2338,14 +2341,9 @@ export function createAutoSyncController(params: {
       latestQueuedRevision = cached.localRevision;
 
       if (params.provider.id === 'none') {
-        await markWorkspaceSynced({
-          workspaceKey: params.workspaceKey,
-          syncedRevision: cached.localRevision,
-          activeProviderId: 'none',
-        });
         pendingSnapshot = null;
-        setUnsynced(false);
-        setStatus(checkOnline() ? 'idle' : 'offline-queued');
+        setUnsynced(true);
+        setStatus(checkOnline() ? 'local-only' : 'offline-queued');
         return;
       }
 
@@ -2414,5 +2412,472 @@ export function createAutoSyncController(params: {
       }
     },
   };
+}
+
+export interface ResumableMigrationResult {
+  status: 'completed' | 'conflict' | 'failed' | 'already-running' | 'partially-completed';
+  migrationState: ByosMigrationState | null;
+  remoteResult?: StorageSaveResult;
+  conflictRecord?: ConflictCopyRecord;
+  resolvedAction?: PullConflictResolutionResult['action'];
+  remoteSnapshot?: WorkspaceBackupSnapshot | null;
+  verifiedCounts?: Record<string, number>;
+  error?: string;
+}
+
+const MIGRATION_BATCH_SIZE = 200;
+
+type SnapshotCollectionName =
+  | 'companies'
+  | 'contacts'
+  | 'deals'
+  | 'activities'
+  | 'campaigns'
+  | 'quotes'
+  | 'bookingLinks'
+  | 'teamMembers';
+
+const MIGRATION_COLLECTION_ORDER: SnapshotCollectionName[] = [
+  'companies',
+  'contacts',
+  'deals',
+  'activities',
+  'campaigns',
+  'quotes',
+  'bookingLinks',
+  'teamMembers',
+];
+
+function countSnapshotEntities(snapshot: WorkspaceBackupSnapshot): Record<string, number> {
+  return {
+    companies: Array.isArray(snapshot.companies) ? snapshot.companies.length : 0,
+    contacts: Array.isArray(snapshot.contacts) ? snapshot.contacts.length : 0,
+    deals: Array.isArray(snapshot.deals) ? snapshot.deals.length : 0,
+    activities: Array.isArray(snapshot.activities) ? snapshot.activities.length : 0,
+    campaigns: Array.isArray(snapshot.campaigns) ? snapshot.campaigns.length : 0,
+    quotes: Array.isArray(snapshot.quotes) ? snapshot.quotes.length : 0,
+    bookingLinks: Array.isArray(snapshot.bookingLinks) ? snapshot.bookingLinks.length : 0,
+    teamMembers: Array.isArray(snapshot.teamMembers) ? snapshot.teamMembers.length : 0,
+  };
+}
+
+function buildMigrationBatchSpecs(
+  snapshot: WorkspaceBackupSnapshot,
+  batchSize = MIGRATION_BATCH_SIZE
+): Array<{
+  batchKey: string;
+  collection: ByosMigrationBatchCheckpoint['collection'];
+  sliceEndByCollection: Record<SnapshotCollectionName, number>;
+  recordCount: number;
+}> {
+  const safeBatchSize = Math.max(1, batchSize);
+  const progressCounts: Record<SnapshotCollectionName, number> = {
+    companies: 0,
+    contacts: 0,
+    deals: 0,
+    activities: 0,
+    campaigns: 0,
+    quotes: 0,
+    bookingLinks: 0,
+    teamMembers: 0,
+  };
+  const specs: Array<{
+    batchKey: string;
+    collection: ByosMigrationBatchCheckpoint['collection'];
+    sliceEndByCollection: Record<SnapshotCollectionName, number>;
+    recordCount: number;
+  }> = [
+    {
+      batchKey: 'workspace:0',
+      collection: 'workspace',
+      sliceEndByCollection: { ...progressCounts },
+      recordCount: 1,
+    },
+  ];
+
+  for (const col of MIGRATION_COLLECTION_ORDER) {
+    const list = Array.isArray(snapshot[col]) ? snapshot[col] : [];
+    for (let offset = 0; offset < list.length; offset += safeBatchSize) {
+      const end = Math.min(list.length, offset + safeBatchSize);
+      progressCounts[col] = end;
+      specs.push({
+        batchKey: `${col}:${offset}-${end}`,
+        collection: col,
+        sliceEndByCollection: { ...progressCounts },
+        recordCount: end - offset,
+      });
+    }
+  }
+  return specs;
+}
+
+function buildIncrementalSnapshotUpToBatch(
+  fullSnapshot: WorkspaceBackupSnapshot,
+  sliceEnds: Record<SnapshotCollectionName, number>
+): WorkspaceBackupSnapshot {
+  return {
+    ...fullSnapshot,
+    companies: (fullSnapshot.companies || []).slice(0, sliceEnds.companies),
+    contacts: (fullSnapshot.contacts || []).slice(0, sliceEnds.contacts),
+    deals: (fullSnapshot.deals || []).slice(0, sliceEnds.deals),
+    activities: (fullSnapshot.activities || []).slice(0, sliceEnds.activities),
+    campaigns: (fullSnapshot.campaigns || []).slice(0, sliceEnds.campaigns),
+    quotes: (fullSnapshot.quotes || []).slice(0, sliceEnds.quotes),
+    bookingLinks: (fullSnapshot.bookingLinks || []).slice(0, sliceEnds.bookingLinks),
+    teamMembers: (fullSnapshot.teamMembers || []).slice(0, sliceEnds.teamMembers),
+  };
+}
+
+function isTransientMigrationError(err: unknown): boolean {
+  if (err instanceof StorageAuthExpiredError) return false;
+  if (err instanceof ByosTransportError) {
+    return err.code === 'rate_limited';
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /timeout|timed out|network|econnreset|temporar|429|503|502|504|rate limit/i.test(msg);
+}
+
+/**
+ * Single-flight, checkpointed, idempotent migration from temporary local cache
+ * into the connected BYOS storage provider. Advances checkpoints only after
+ * remote confirmation, preserves conflict copies, and verifies remote readback
+ * before clearing pre-migration sync queue items.
+ */
+export async function runResumableByosMigration(params: {
+  workspaceKey: string;
+  provider: StorageProvider;
+  localSnapshot: WorkspaceBackupSnapshot;
+  batchSize?: number;
+  maxRetriesPerBatch?: number;
+  retryDelayBaseMs?: number;
+  onPhaseChange?: (state: ByosMigrationState) => void;
+  writeBatchSnapshot?: (
+    snapshot: WorkspaceBackupSnapshot,
+    meta: { batchKey: string; idempotencyKey: string }
+  ) => Promise<StorageSaveResult>;
+}): Promise<ResumableMigrationResult> {
+  if (params.provider.id === 'none') {
+    throw new Error('Connect a BYOS storage provider before running migration.');
+  }
+
+  const lockOwnerId = `mig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const acquired = await acquireMigrationLock(params.workspaceKey, lockOwnerId);
+  if (!acquired) {
+    const existingState = await loadMigrationState(params.workspaceKey);
+    return {
+      status: 'already-running',
+      migrationState: existingState,
+      error: 'A storage synchronization migration is already running for this workspace.',
+    };
+  }
+
+  const updateState = async (state: ByosMigrationState): Promise<ByosMigrationState> => {
+    const persisted = await saveMigrationState(state);
+    params.onPhaseChange?.(persisted);
+    return persisted;
+  };
+
+  try {
+    const preMigrationOps = await getPendingSyncOperations(params.workspaceKey).catch(() => []);
+    let preMigrationMaxSeq = 0;
+    for (const op of preMigrationOps) {
+      if (typeof op.sequence === 'number' && op.sequence > preMigrationMaxSeq) {
+        preMigrationMaxSeq = op.sequence;
+      }
+    }
+
+    const expectedCounts = countSnapshotEntities(params.localSnapshot);
+    const snapshotHash = await sha256Hex(
+      JSON.stringify({
+        workspace: params.localSnapshot.workspace,
+        counts: expectedCounts,
+      })
+    );
+
+    const existing = await loadMigrationState(params.workspaceKey);
+    const batchSpecs = buildMigrationBatchSpecs(params.localSnapshot, params.batchSize);
+
+    const isResumingSameSnapshot = Boolean(
+      existing &&
+        existing.providerId === params.provider.id &&
+        existing.snapshotHash === snapshotHash &&
+        (existing.phase === 'partially-completed' || existing.phase === 'failed')
+    );
+
+    const checkpoints: ByosMigrationBatchCheckpoint[] = isResumingSameSnapshot
+      ? batchSpecs.map((spec) => {
+          const prev = existing?.batches?.find((b) => b.batchKey === spec.batchKey);
+          return (
+            prev || {
+              batchKey: spec.batchKey,
+              collection: spec.collection,
+              recordCount: spec.recordCount,
+              status: 'pending',
+              attempts: 0,
+            }
+          );
+        })
+      : batchSpecs.map((spec) => ({
+          batchKey: spec.batchKey,
+          collection: spec.collection,
+          recordCount: spec.recordCount,
+          status: 'pending',
+          attempts: 0,
+        }));
+
+    let state: ByosMigrationState = await updateState({
+      workspaceKey: params.workspaceKey,
+      providerId: params.provider.id,
+      phase: 'validating',
+      startedAt: isResumingSameSnapshot && existing ? existing.startedAt : new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lockOwnerId,
+      lockExpiresAt: new Date(Date.now() + 120_000).toISOString(),
+      snapshotHash,
+      batches: checkpoints,
+      totalBatches: checkpoints.length,
+      completedBatches: checkpoints.filter((b) => b.status === 'confirmed').length,
+      conflictCount: 0,
+      verifiedRemoteReadback: false,
+    });
+
+    // Phase 1: Inspect remote workspace state & protect against silently overwriting newer remote data
+    const cachedLocal = await loadCachedWorkspace(params.workspaceKey).catch(() => null);
+    let remoteLoad: StorageLoadResult = { snapshot: null };
+    try {
+      remoteLoad = await params.provider.loadWorkspace();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to validate remote storage state.';
+      state = await updateState({
+        ...state,
+        phase: 'failed',
+        lastError: msg,
+        updatedAt: new Date().toISOString(),
+      });
+      return {
+        status: 'failed',
+        migrationState: state,
+        error: msg,
+      };
+    }
+
+    let conflictRecord: ConflictCopyRecord | undefined;
+    let resolvedAction: PullConflictResolutionResult['action'] = 'none';
+    if (remoteLoad.snapshot) {
+      const resolution = await resolveRemotePullWithConflictCopy({
+        workspaceKey: params.workspaceKey,
+        localRecord: cachedLocal,
+        remoteResult: remoteLoad,
+      });
+      resolvedAction = resolution.action;
+      conflictRecord = resolution.conflictRecord;
+      if (
+        resolution.action === 'loaded-remote' ||
+        resolution.action === 'conflict-remote-kept'
+      ) {
+        state = await updateState({
+          ...state,
+          phase: resolution.conflictRecord ? 'conflict' : 'completed',
+          conflictCount: resolution.conflictRecord ? 1 : 0,
+          verifiedRemoteReadback: true,
+          completedAt: resolution.conflictRecord ? undefined : new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        await markWorkspaceSynced({
+          workspaceKey: params.workspaceKey,
+          syncedRevision: cachedLocal?.localRevision || 1,
+          activeProviderId: params.provider.id,
+          remoteFileId: remoteLoad.remoteFileId,
+          remoteUpdatedAt: remoteLoad.remoteUpdatedAt,
+        });
+        return {
+          status: resolution.conflictRecord ? 'conflict' : 'completed',
+          migrationState: state,
+          conflictRecord,
+          resolvedAction,
+          remoteSnapshot: resolution.snapshot || remoteLoad.snapshot,
+          verifiedCounts: countSnapshotEntities(resolution.snapshot || remoteLoad.snapshot),
+        };
+      }
+    }
+
+    // Phase 2: Idempotent, checkpointed batch upload (skipping confirmed checkpoints on resume)
+    state = await updateState({
+      ...state,
+      phase: 'uploading',
+      conflictCount: conflictRecord ? 1 : 0,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const maxRetries = Math.max(0, params.maxRetriesPerBatch ?? 2);
+    const retryDelayBaseMs = Math.max(10, params.retryDelayBaseMs ?? 200);
+    let lastSaveResult: StorageSaveResult | undefined;
+
+    for (let i = 0; i < batchSpecs.length; i += 1) {
+      const spec = batchSpecs[i];
+      const checkpoint = state.batches?.[i];
+      if (!checkpoint || checkpoint.status === 'confirmed') {
+        continue;
+      }
+
+      const incrementalSnapshot = buildIncrementalSnapshotUpToBatch(
+        params.localSnapshot,
+        spec.sliceEndByCollection
+      );
+      const idempotencyKey = `${params.workspaceKey}:${snapshotHash}:${spec.batchKey}`;
+      let confirmedBatch = false;
+      let batchError: unknown = null;
+
+      for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+        checkpoint.attempts = (checkpoint.attempts || 0) + 1;
+        try {
+          if (attempt > 0) {
+            // Inspect remote state before retrying after an ambiguous error/timeout
+            const inspected = await params.provider.loadWorkspace().catch(() => null);
+            if (inspected?.snapshot) {
+              const remoteCounts = countSnapshotEntities(inspected.snapshot);
+              const batchCounts = countSnapshotEntities(incrementalSnapshot);
+              const alreadyOnRemote = MIGRATION_COLLECTION_ORDER.every(
+                (col) => remoteCounts[col] >= batchCounts[col]
+              );
+              if (alreadyOnRemote && i === batchSpecs.length - 1) {
+                lastSaveResult = {
+                  remoteFileId: inspected.remoteFileId,
+                  remoteUpdatedAt:
+                    inspected.remoteUpdatedAt || new Date().toISOString(),
+                };
+                confirmedBatch = true;
+                break;
+              }
+            }
+          }
+
+          lastSaveResult = params.writeBatchSnapshot
+            ? await params.writeBatchSnapshot(incrementalSnapshot, {
+                batchKey: spec.batchKey,
+                idempotencyKey,
+              })
+            : await params.provider.saveWorkspace(incrementalSnapshot);
+          confirmedBatch = true;
+          break;
+        } catch (err) {
+          batchError = err;
+          if (!isTransientMigrationError(err) || attempt >= maxRetries) {
+            break;
+          }
+          const backoffMs = Math.min(8000, retryDelayBaseMs * Math.pow(2, attempt));
+          await new Promise((r) => setTimeout(r, backoffMs));
+        }
+      }
+
+      if (!confirmedBatch) {
+        checkpoint.status = 'failed';
+        checkpoint.lastError =
+          batchError instanceof Error ? batchError.message : 'Batch upload interrupted.';
+        const completedCount = (state.batches || []).filter((b) => b.status === 'confirmed').length;
+        state = await updateState({
+          ...state,
+          phase: completedCount > 0 ? 'partially-completed' : 'failed',
+          completedBatches: completedCount,
+          lastError: checkpoint.lastError,
+          updatedAt: new Date().toISOString(),
+        });
+        return {
+          status: completedCount > 0 ? 'partially-completed' : 'failed',
+          migrationState: state,
+          conflictRecord,
+          resolvedAction,
+          error: checkpoint.lastError,
+        };
+      }
+
+      // Advance checkpoint ONLY after remote confirmation succeeded
+      checkpoint.status = 'confirmed';
+      checkpoint.confirmedAt = new Date().toISOString();
+      checkpoint.lastError = undefined;
+      state = await updateState({
+        ...state,
+        phase: 'uploading',
+        completedBatches: (state.batches || []).filter((b) => b.status === 'confirmed').length,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    // Phase 3: Mandatory remote readback verification before clearing pre-migration pending queue
+    const verifyLoad = await params.provider.loadWorkspace();
+    if (!verifyLoad.snapshot) {
+      const msg =
+        'Migration upload completed but remote readback returned no workspace snapshot. Local pending queue preserved.';
+      state = await updateState({
+        ...state,
+        phase: 'partially-completed',
+        verifiedRemoteReadback: false,
+        lastError: msg,
+        updatedAt: new Date().toISOString(),
+      });
+      return {
+        status: 'partially-completed',
+        migrationState: state,
+        conflictRecord,
+        error: msg,
+      };
+    }
+
+    const verifiedCounts = countSnapshotEntities(verifyLoad.snapshot);
+    for (const col of MIGRATION_COLLECTION_ORDER) {
+      if ((verifiedCounts[col] || 0) < (expectedCounts[col] || 0)) {
+        const msg = `Remote verification mismatch for "${col}" (${verifiedCounts[col]} remote vs ${expectedCounts[col]} local). Local queue preserved.`;
+        state = await updateState({
+          ...state,
+          phase: 'partially-completed',
+          verifiedRemoteReadback: false,
+          lastError: msg,
+          updatedAt: new Date().toISOString(),
+        });
+        return {
+          status: 'partially-completed',
+          migrationState: state,
+          conflictRecord,
+          verifiedCounts,
+          error: msg,
+        };
+      }
+    }
+
+    state = await updateState({
+      ...state,
+      phase: 'completed',
+      completedBatches: state.totalBatches,
+      verifiedRemoteReadback: true,
+      completedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      lastError: undefined,
+    });
+
+    await markWorkspaceSynced({
+      workspaceKey: params.workspaceKey,
+      syncedRevision: cachedLocal?.localRevision || 1,
+      activeProviderId: params.provider.id,
+      remoteFileId: lastSaveResult?.remoteFileId,
+      remoteUpdatedAt: lastSaveResult?.remoteUpdatedAt,
+    });
+
+    if (preMigrationMaxSeq > 0) {
+      await clearWorkspaceSyncOperations(params.workspaceKey, {
+        upToSequence: preMigrationMaxSeq,
+      }).catch(() => undefined);
+    }
+
+    return {
+      status: 'completed',
+      migrationState: state,
+      remoteResult: lastSaveResult,
+      conflictRecord,
+      resolvedAction,
+      verifiedCounts,
+    };
+  } finally {
+    await releaseMigrationLock(params.workspaceKey, lockOwnerId).catch(() => undefined);
+  }
 }
 

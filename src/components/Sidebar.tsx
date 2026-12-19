@@ -5,7 +5,6 @@ import {
   CalendarClock,
   CheckSquare,
   CreditCard,
-  Download,
   FileText,
   FolderOpen,
   HelpCircle,
@@ -21,7 +20,6 @@ import {
   Sliders,
   Sparkles,
   Sun,
-  UserPlus,
   Users,
   UsersRound,
   X,
@@ -51,10 +49,11 @@ interface SidebarProps {
   userName: string;
   onOpenAuth: (mode?: 'login' | 'signup' | 'reset') => void;
   onSignOut: () => Promise<void>;
-  onExportBackup: () => void;
+  onExportBackup?: () => void;
   onReplayWalkthrough?: () => void;
   onOpenAiCopilot?: () => void;
   isCompanyAdmin?: boolean;
+  isDarkMode?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   unreadTeamNotifications?: number;
@@ -68,7 +67,11 @@ const COMPLETE_NAV_GROUPS: {
 }[] = [
   {
     label: 'Overview',
-    items: [{ id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard }],
+    items: [
+      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+      { id: 'veylo-ai', label: 'Veylo AI', icon: Sparkles },
+      { id: 'team-overview', label: 'Team Hub', icon: UsersRound },
+    ],
   },
   {
     label: 'Sales CRM',
@@ -79,7 +82,6 @@ const COMPLETE_NAV_GROUPS: {
       { id: 'quotes', label: 'Quotes & Invoices', icon: FileText },
       { id: 'activities', label: 'Activities', icon: CheckSquare },
       { id: 'files', label: 'Files', icon: FolderOpen },
-      { id: 'history', label: 'History', icon: History },
     ],
   },
   {
@@ -88,6 +90,7 @@ const COMPLETE_NAV_GROUPS: {
       { id: 'outreach', label: 'Outreach & Forms', icon: Send },
       { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
       { id: 'reports', label: 'Reports', icon: BarChart2 },
+      { id: 'history', label: 'History', icon: History },
     ],
   },
   {
@@ -108,6 +111,8 @@ const SIMPLE_NAV_GROUPS: {
     label: 'Daily CRM',
     items: [
       { id: 'dashboard', label: 'Today', icon: Sun },
+      { id: 'veylo-ai', label: 'Veylo AI', icon: Sparkles },
+      { id: 'team-overview', label: 'Team Hub', icon: UsersRound },
       { id: 'pipeline', label: 'Deals', icon: Kanban },
       { id: 'contacts', label: 'Contacts & Leads', icon: Users },
       { id: 'companies', label: 'Companies', icon: Building2 },
@@ -141,10 +146,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   userName,
   onOpenAuth,
   onSignOut,
-  onExportBackup,
+  onExportBackup: _onExportBackup,
   onReplayWalkthrough,
   onOpenAiCopilot,
   isCompanyAdmin = true,
+  isDarkMode = true,
   mobileOpen,
   onCloseMobile,
   unreadTeamNotifications = 0,
@@ -157,35 +163,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return false;
     }
   });
-
-  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return true;
-    try {
-      const stored = window.localStorage.getItem('veylo_dark_mode');
-      if (stored !== null) return stored === '1';
-      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    } catch {
-      return true;
-    }
-  });
-
-  React.useEffect(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      window.localStorage.setItem('veylo_dark_mode', isDarkMode ? '1' : '0');
-      if (isDarkMode) {
-        document.documentElement.classList.add('dark');
-        document.documentElement.classList.remove('light');
-        document.documentElement.setAttribute('data-theme', 'dark');
-      } else {
-        document.documentElement.classList.remove('dark');
-        document.documentElement.classList.add('light');
-        document.documentElement.setAttribute('data-theme', 'light');
-      }
-    } catch {
-      // ignore
-    }
-  }, [isDarkMode]);
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -239,7 +216,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div
         data-testid={isMobileDrawer ? 'mobile-sidebar' : 'desktop-sidebar'}
         className={`h-full bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface flex flex-col border-r border-light-outline-variant dark:border-dark-outline-variant transition-[width] duration-100 select-none ${
-          isRail ? 'w-16' : 'w-[220px]'
+          isRail ? 'w-16' : 'w-[240px]'
         }`}
       >
         {/* Top Brand + Collapse Row */}
@@ -300,88 +277,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
             isMobileDrawer ? 'space-y-3' : 'space-y-2'
           }`}
         >
-          {/* Dedicated Veylo AI Entry (Simple & Complete + Rail Tooltip + Mobile) */}
-          {onOpenAiCopilot && canUseTools && (
-            <div className="mb-1">
-              <button
-                type="button"
-                data-testid="sidebar-nav-veylo-ai"
-                title={isRail ? 'Veylo AI' : undefined}
-                onClick={() => {
-                  onOpenAiCopilot();
-                  onCloseMobile();
-                }}
-                className={`w-full flex items-center ${
-                  isRail ? 'justify-center px-0 py-1.5' : 'justify-between gap-2 px-2.5 py-1.5'
-                } rounded-md text-[13px] font-semibold transition-colors cursor-pointer bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border border-light-primary/25 dark:border-dark-primary/30 hover:brightness-95`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <Sparkles className="w-4 h-4 shrink-0 text-light-primary dark:text-dark-primary" />
-                  {!isRail && <span className="whitespace-nowrap truncate">Veylo AI</span>}
-                </span>
-              </button>
-            </div>
-          )}
-
-          {/* Single Flat Team Hub Entry (opens Team Overview + in-page horizontal tabs) */}
-          {(() => {
-            const isTeamHubActive = activeSection.startsWith('team-');
-            return (
-              <div className="mb-1">
-                {!isRail && (
-                  <p className="px-2 mb-1 text-[10px] font-semibold tracking-wider text-light-on-surface-variant/70 dark:text-dark-on-surface-variant/70 uppercase font-headline">
-                    Collaboration
-                  </p>
-                )}
-                <button
-                  type="button"
-                  data-testid="sidebar-nav-team-hub"
-                  title={isRail ? 'Team Hub' : undefined}
-                  onClick={() => {
-                    onSelectSection('team-overview');
-                    onCloseMobile();
-                  }}
-                  className={`w-full flex items-center ${
-                    isRail ? 'justify-center px-0 py-1.5' : 'justify-between gap-2 px-2.5 py-1.5'
-                  } rounded-r-md rounded-l-xs text-[13px] font-medium transition-colors cursor-pointer ${
-                    isTeamHubActive
-                      ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border-l-2 border-light-primary dark:border-dark-primary'
-                      : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface border-l-2 border-transparent'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <UsersRound
-                      className={`w-4 h-4 shrink-0 ${
-                        isTeamHubActive
-                          ? 'text-light-primary dark:text-dark-primary'
-                          : 'text-light-on-surface-variant dark:text-dark-on-surface-variant'
-                      }`}
-                    />
-                    {!isRail && <span className="whitespace-nowrap truncate">Team Hub</span>}
-                  </span>
-                  {!isRail && unreadTeamNotifications > 0 && (
-                    <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-sm bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-semibold shrink-0">
-                      {unreadTeamNotifications}
-                    </span>
-                  )}
-                </button>
-              </div>
-            );
-          })()}
-
           {navGroups.map((group) => (
             <div key={group.label}>
               {!isRail && (
-                <p className="px-2 mb-1 text-[10px] font-semibold tracking-wider text-light-on-surface-variant/70 dark:text-dark-on-surface-variant/70 uppercase font-headline">
+                <p className="px-2.5 mb-1 text-[10px] font-semibold tracking-wider text-light-on-surface-variant/75 dark:text-dark-on-surface-variant/75 uppercase font-headline">
                   {group.label}
                 </p>
               )}
               <div className="space-y-0.5">
                 {group.items.map((item) => {
                   const Icon = item.icon;
+                  const isTeamHubItem = item.id === 'team-overview';
                   const isActive =
                     activeSection === item.id ||
-                    (item.id === 'outreach' && activeSection === 'campaigns');
+                    (item.id === 'outreach' && activeSection === 'campaigns') ||
+                    (isTeamHubItem && activeSection.startsWith('team-'));
                   const count = getCount(item.id);
                   const isReadOnlyItem =
                     isAuthenticated &&
@@ -390,11 +300,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     item.id !== 'billing' &&
                     item.id !== 'feedback' &&
                     item.id !== 'settings';
+                  const testId =
+                    item.id === 'veylo-ai'
+                      ? 'sidebar-nav-veylo-ai'
+                      : isTeamHubItem
+                        ? 'sidebar-nav-team-hub'
+                        : `sidebar-nav-${item.id}`;
 
                   return (
                     <button
                       key={item.id}
                       type="button"
+                      data-testid={testId}
                       title={
                         isRail
                           ? `${item.label}${count !== null ? ` (${count})` : ''}${isReadOnlyItem ? ' · Read-only' : ''}`
@@ -406,10 +323,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       }}
                       className={`w-full flex items-center ${
                         isRail ? 'justify-center px-0 py-1.5' : 'justify-between gap-2 px-2.5 py-1.5'
-                      } rounded-r-md rounded-l-xs text-[13px] font-medium transition-colors cursor-pointer ${
+                      } rounded-[8px] text-[13px] font-medium transition-colors cursor-pointer ${
                         isActive
-                          ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border-l-2 border-light-primary dark:border-dark-primary'
-                          : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface border-l-2 border-transparent'
+                          ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container font-semibold'
+                          : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low hover:text-light-on-surface dark:hover:text-dark-on-surface'
                       }`}
                     >
                       <span className="flex items-center gap-2.5 min-w-0">
@@ -424,18 +341,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
                           <span className="whitespace-nowrap truncate">{item.label}</span>
                         )}
                       </span>
-                      {!isRail &&
-                        count !== null && (
-                          <span
-                            className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-sm shrink-0 ${
-                              isActive
-                                ? 'bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary font-semibold'
-                                : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
-                            }`}
-                          >
-                            {count}
-                          </span>
-                        )}
+                      {!isRail && isTeamHubItem && unreadTeamNotifications > 0 && (
+                        <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded-[6px] bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-semibold shrink-0">
+                          {unreadTeamNotifications}
+                        </span>
+                      )}
+                      {!isRail && !isTeamHubItem && count !== null && (
+                        <span
+                          className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-[6px] shrink-0 ${
+                            isActive
+                              ? 'bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary font-semibold'
+                              : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                          }`}
+                        >
+                          {count}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -475,27 +396,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <HelpCircle className="w-4 h-4" />
                 </button>
               )}
-              {canUseTools && (
-                <button
-                  type="button"
-                  title="Backup Database (.json)"
-                  onClick={() => {
-                    onExportBackup();
-                    onCloseMobile();
-                  }}
-                  className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-emerald hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md transition-colors cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                </button>
-              )}
-              <button
-                type="button"
-                title={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-                onClick={() => setIsDarkMode((prev) => !prev)}
-                className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-amber hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md transition-colors cursor-pointer"
-              >
-                <Sun className="w-4 h-4" />
-              </button>
               {isAuthenticated ? (
                 <button
                   type="button"
@@ -520,7 +420,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </div>
           ) : (
-            <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-md bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
               <div className="flex items-center gap-2 min-w-0 flex-1">
                 <div className="w-7 h-7 rounded-sm bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-center text-[11px] font-mono font-semibold text-light-on-surface dark:text-dark-on-surface shrink-0">
                   {getInitials(userName)}
@@ -541,70 +441,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     type="button"
                     data-testid="sidebar-quick-tour"
                     title="Quick Tour & Setup"
+                    aria-label="Quick Tour and Setup"
                     onClick={() => {
                       onReplayWalkthrough();
                       onCloseMobile();
                     }}
                     className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-primary dark:hover:text-dark-primary hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
                   >
-                    <HelpCircle className="w-3.5 h-3.5" />
+                    <HelpCircle className="w-4 h-4" />
                   </button>
                 )}
-                {canUseTools && (
-                  <button
-                    type="button"
-                    title="Backup Database (.json)"
-                    onClick={() => {
-                      onExportBackup();
-                      onCloseMobile();
-                    }}
-                    className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-emerald hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  title={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-                  onClick={() => setIsDarkMode((prev) => !prev)}
-                  className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-amber hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
-                >
-                  <Sun className="w-3.5 h-3.5" />
-                </button>
                 {isAuthenticated ? (
                   <button
                     type="button"
                     title="Sign out"
+                    aria-label="Sign out"
                     onClick={onSignOut}
                     className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
+                    <LogOut className="w-4 h-4" />
                   </button>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      title="Sign In"
-                      onClick={() => {
-                        onOpenAuth('login');
-                        onCloseMobile();
-                      }}
-                      className="p-1.5 text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-md transition-colors cursor-pointer"
-                    >
-                      <LogIn className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title="Sign Up"
-                      onClick={() => {
-                        onOpenAuth('signup');
-                        onCloseMobile();
-                      }}
-                      className="p-1.5 text-light-primary dark:text-dark-primary hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-primary-container dark:hover:bg-dark-primary-container rounded-md transition-colors cursor-pointer"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" />
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    title="Sign In"
+                    aria-label="Sign In"
+                    onClick={() => {
+                      onOpenAuth('login');
+                      onCloseMobile();
+                    }}
+                    className="p-1.5 text-light-primary dark:text-dark-primary hover:text-light-on-surface dark:hover:text-dark-on-surface hover:bg-light-primary-container dark:hover:bg-dark-primary-container rounded-md transition-colors cursor-pointer"
+                  >
+                    <LogIn className="w-4 h-4" />
+                  </button>
                 )}
               </div>
             </div>

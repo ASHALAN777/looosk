@@ -80,4 +80,46 @@ describe('Veylo AI Server Gateway (Managed Interactions API)', () => {
     ).toBe(12500);
     expect(JSON.stringify(out).toLowerCase()).not.toContain('gemini');
   });
+
+  it('uses process.env.GEMINI_MODEL across chat and audio transcription (defaulting to gemini-2.5-flash)', async () => {
+    const prev = process.env.GEMINI_MODEL;
+    try {
+      delete process.env.GEMINI_MODEL;
+      const createDefault = vi.fn().mockResolvedValue({
+        output_text: 'Ok',
+        outputs: [{ type: 'text', text: 'Ok' }],
+      });
+      await executeVeyloAiTask(
+        'chat',
+        { messages: [{ role: 'user', content: 'Hi' }] },
+        {
+          apiKey: 'test-key',
+          clientFactory: () => ({ interactions: { create: createDefault } }) as unknown as GoogleGenAI,
+        }
+      );
+      expect(createDefault.mock.calls[0][0].model).toBe('gemini-2.5-flash');
+
+      process.env.GEMINI_MODEL = 'gemini-custom-test-model';
+      const createCustom = vi.fn().mockResolvedValue({
+        output_text: '{"summary":"ok","contact":{"firstName":"","lastName":"","email":"","phone":"","jobTitle":"","notes":""},"company":{"name":"","domain":"","industry":"","city":""},"deal":{"title":"","value":0,"stage":"Discovery","priority":"Medium","notes":""},"task":{"subject":"","body":"","daysFromToday":1}}',
+      });
+      const createAudio = vi.fn().mockResolvedValue({
+        output_text: 'Called Maya at Harbor Roasters.',
+      });
+      await executeVeyloAiTask(
+        'extract_crm',
+        { text: '', mediaBase64: 'AAAA', mediaMimeType: 'audio/webm' },
+        {
+          apiKey: 'test-key',
+          audioClientFactory: () => ({ interactions: { create: createAudio } }) as unknown as GoogleGenAI,
+          clientFactory: () => ({ interactions: { create: createCustom } }) as unknown as GoogleGenAI,
+        }
+      );
+      expect(createAudio.mock.calls[0][0].model).toBe('gemini-custom-test-model');
+      expect(createCustom.mock.calls[0][0].model).toBe('gemini-custom-test-model');
+    } finally {
+      if (prev === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = prev;
+    }
+  });
 });

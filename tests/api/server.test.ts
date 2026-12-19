@@ -60,8 +60,20 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     expect(res.body.error).toContain('Unsupported Media Type');
   });
 
-  it('enforces 400 validation errors for malformed JSON and missing required AI fields', async () => {
-    const app = await createApp({ enableVite: false });
+  it('enforces 401 before 400 validation on /api/ai/* routes, and 400 on malformed JSON or invalid authenticated AI fields', async () => {
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: async (token) =>
+        token === 'valid-ai-user'
+          ? {
+              uid: 'ws_ai_val',
+              email: 'ai@example.com',
+              emailVerified: true,
+              companyId: 'ws_ai_val',
+              role: 'company_admin',
+            }
+          : null,
+    });
 
     const malformed = await request(app)
       .post('/api/ai/generate-quote')
@@ -69,23 +81,31 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       .send('{bad-json');
     expect(malformed.status).toBe(400);
 
+    // Unauthenticated callers must get 401 BEFORE Zod body validation
+    const unauthExtract = await request(app).post('/api/ai/extract-crm').send({});
+    expect(unauthExtract.status).toBe(401);
+
     const emptyExtract = await request(app)
       .post('/api/ai/extract-crm')
+      .set('Authorization', 'Bearer valid-ai-user')
       .send({});
     expect(emptyExtract.status).toBe(400);
 
     const badMime = await request(app)
       .post('/api/ai/extract-crm')
+      .set('Authorization', 'Bearer valid-ai-user')
       .send({ mediaBase64: 'AAAA', mediaMimeType: 'application/x-msdownload' });
     expect(badMime.status).toBe(400);
 
     const emptyQuote = await request(app)
       .post('/api/ai/generate-quote')
+      .set('Authorization', 'Bearer valid-ai-user')
       .send({ prompt: '   ' });
     expect(emptyQuote.status).toBe(400);
 
     const emptyWrapup = await request(app)
       .post('/api/ai/batch-wrapup')
+      .set('Authorization', 'Bearer valid-ai-user')
       .send({ note: '' });
     expect(emptyWrapup.status).toBe(400);
   });
@@ -304,10 +324,20 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     expect(allowed.headers['x-frame-options']).toBeUndefined();
   });
 
-  it('rejects unknown extra fields via strict Zod schemas on AI and SMTP routes', async () => {
+  it('rejects unknown extra fields via strict Zod schemas on authenticated AI and SMTP routes', async () => {
     const app = await createApp({
       enableVite: false,
       dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      verifyMasterToken: async (token) =>
+        token === 'valid-ai-user'
+          ? {
+              uid: 'ws_ai_strict',
+              email: 'ai@example.com',
+              emailVerified: true,
+              companyId: 'ws_ai_strict',
+              role: 'company_admin',
+            }
+          : null,
     });
 
     await request(app)
@@ -316,9 +346,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
         messages: [{ role: 'user', content: 'Hello' }],
         __protoOverride: true,
       })
-      .expect((res) => {
-        expect([400, 401, 403, 503]).toContain(res.status);
-      });
+      .expect(401);
 
     await request(app)
       .post('/api/email/smtp-send')
@@ -336,6 +364,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
 
     const legacyByokAi = await request(app)
       .post('/api/ai/chat')
+      .set('Authorization', 'Bearer valid-ai-user')
       .send({
         provider: 'custom-api',
         modelId: 'gpt-4o-mini',

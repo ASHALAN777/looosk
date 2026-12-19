@@ -139,21 +139,23 @@ function encryptScreenshotBuffer(plain: Buffer, reportId: string, secret?: strin
 
 function decryptScreenshotBuffer(raw: Buffer, reportId: string, secret?: string): Buffer {
   if (
-    raw.length > ENCRYPTED_SCREENSHOT_MAGIC.length + 28 &&
-    raw.subarray(0, ENCRYPTED_SCREENSHOT_MAGIC.length).equals(ENCRYPTED_SCREENSHOT_MAGIC)
+    raw.length <= ENCRYPTED_SCREENSHOT_MAGIC.length + 28 ||
+    !raw.subarray(0, ENCRYPTED_SCREENSHOT_MAGIC.length).equals(ENCRYPTED_SCREENSHOT_MAGIC)
   ) {
-    const offset = ENCRYPTED_SCREENSHOT_MAGIC.length;
-    const iv = raw.subarray(offset, offset + 12);
-    const tag = raw.subarray(offset + 12, offset + 28);
-    const ct = raw.subarray(offset + 28);
-    const key = resolveFeedbackAesKey(secret);
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(Buffer.from(reportId, 'utf8'));
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ct), decipher.final()]);
+    throw new BillingHttpError(
+      500,
+      'Screenshot encryption header is missing or corrupted.'
+    );
   }
-  // Legacy unencrypted file fallback for backwards compatibility with older artifacts
-  return raw;
+  const offset = ENCRYPTED_SCREENSHOT_MAGIC.length;
+  const iv = raw.subarray(offset, offset + 12);
+  const tag = raw.subarray(offset + 12, offset + 28);
+  const ct = raw.subarray(offset + 28);
+  const key = resolveFeedbackAesKey(secret);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(Buffer.from(reportId, 'utf8'));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]);
 }
 
 function hasValidImageMagicBytes(
@@ -535,7 +537,10 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
         const rawBuf = await fs.readFile(safePath);
         const buffer = decryptScreenshotBuffer(rawBuf, record.id, options.screenshotEncryptionSecret);
         return { buffer, mimeType: record.screenshotMimeType };
-      } catch {
+      } catch (err) {
+        if (err instanceof BillingHttpError) {
+          throw err;
+        }
         throw new BillingHttpError(404, 'Screenshot file could not be located.');
       }
     },

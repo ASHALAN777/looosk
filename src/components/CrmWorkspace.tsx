@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Kanban, LayoutDashboard, Lock, Megaphone, Menu, RefreshCw, Sparkles, Users, X } from 'lucide-react';
+import { AlertTriangle, HardDrive, Kanban, LayoutDashboard, Lock, Megaphone, Menu, RefreshCw, Sparkles, Users, X } from 'lucide-react';
 import {
   AuthViewMode,
   buildAuthUrl,
@@ -97,6 +97,9 @@ const RecordDetailDrawer = lazyWithRetry(() =>
 const AiCopilotModal = lazyWithRetry(() =>
   import('./AiCopilotModal').then((m) => ({ default: m.AiCopilotModal }))
 );
+const VeyloAiWorkspaceView = lazyWithRetry(() =>
+  import('./VeyloAiWorkspaceView').then((m) => ({ default: m.VeyloAiWorkspaceView }))
+);
 const CommandPaletteModal = lazyWithRetry(() =>
   import('./CommandPaletteModal').then((m) => ({ default: m.CommandPaletteModal }))
 );
@@ -149,6 +152,7 @@ type ActiveModal =
 
 const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'dashboard',
+  'veylo-ai',
   'pipeline',
   'contacts',
   'companies',
@@ -168,6 +172,7 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
 
 const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'dashboard',
+  'veylo-ai',
   'pipeline',
   'contacts',
   'companies',
@@ -266,6 +271,8 @@ export function CrmWorkspace() {
     conflictCopies,
     pendingSyncCount,
     storageQuotaWarning,
+    localCacheError,
+    migrationState,
     teamSettings,
     teamNotifications,
     teamActivity,
@@ -304,6 +311,35 @@ export function CrmWorkspace() {
     () => parseSectionFromLocation() || 'dashboard'
   );
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('general');
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const stored = window.localStorage.getItem('veylo_dark_mode');
+      if (stored !== null) return stored === '1';
+      return Boolean(
+        window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+      );
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('veylo_dark_mode', isDarkMode ? '1' : '0');
+      if (isDarkMode) {
+        document.documentElement.classList.add('dark');
+        document.documentElement.classList.remove('light');
+        document.documentElement.setAttribute('data-theme', 'dark');
+      } else {
+        document.documentElement.classList.remove('dark');
+        document.documentElement.classList.add('light');
+        document.documentElement.setAttribute('data-theme', 'light');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [isDarkMode]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedRecord, setSelectedRecord] = useState<SelectedRecord>(null);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
@@ -314,6 +350,8 @@ export function CrmWorkspace() {
   const [pendingBookingSnippet, setPendingBookingSnippet] = useState<string | null>(null);
   const [backupToast, setBackupToast] = useState<string | null>(null);
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
+  const [signingOutDiscard, setSigningOutDiscard] = useState(false);
   const [driveConfirmOpen, setDriveConfirmOpen] = useState(false);
   const driveConfirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
   const [upgradeModalOpen, setUpgradeModalOpen] = useState(false);
@@ -820,6 +858,14 @@ export function CrmWorkspace() {
     [isPassLocked]
   );
 
+  const handleRequestSignOut = useCallback(async () => {
+    if (!demoEntryActive && user && (hasUnsyncedChanges || pendingSyncCount > 0)) {
+      setSignOutConfirmOpen(true);
+      return;
+    }
+    await actions.signOut();
+  }, [actions, demoEntryActive, hasUnsyncedChanges, pendingSyncCount, user]);
+
   const handleCompleteOnboardingSetup = useCallback(
     async (result: OnboardingSetupResult) => {
       const cleanName = result.workspaceName.trim();
@@ -944,7 +990,7 @@ export function CrmWorkspace() {
           <div className="pt-2 flex items-center justify-end gap-2">
             <button
               type="button"
-              onClick={() => void actions.signOut()}
+              onClick={() => void handleRequestSignOut()}
               className="studio-press px-4 py-2 text-xs font-semibold text-white bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 rounded-lg cursor-pointer"
             >
               Sign Out
@@ -1000,7 +1046,7 @@ export function CrmWorkspace() {
         userEmail={user?.email || ''}
         userName={userName}
         onOpenAuth={(mode = 'login') => openAuthPortal(mode)}
-        onSignOut={actions.signOut}
+        onSignOut={handleRequestSignOut}
         onExportBackup={handleExportBackup}
         onReplayWalkthrough={() => {
           if (!isPassLocked) setWalkthroughOpen(true);
@@ -1013,6 +1059,7 @@ export function CrmWorkspace() {
           setAiCopilotOpen(true);
         }}
         isCompanyAdmin={effectiveIsAdmin}
+        isDarkMode={isDarkMode}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         unreadTeamNotifications={teamNotifications.filter((n) => !n.read).length}
@@ -1093,6 +1140,8 @@ export function CrmWorkspace() {
           onOpenUpgradeModal={() => {
             setActiveSection('billing');
           }}
+          isDarkMode={isDarkMode}
+          onToggleTheme={() => setIsDarkMode((prev) => !prev)}
         />
 
         {billingSuccessBanner && (
@@ -1174,6 +1223,144 @@ export function CrmWorkspace() {
         )}
 
         {!demoEntryActive &&
+          Boolean(user) &&
+          !needsEmailVerification &&
+          (!workspace?.storageConnected || activeStorageProvider === 'none') && (
+            <div
+              role="status"
+              data-testid="local-only-storage-banner"
+              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                <HardDrive className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                <div className="min-w-0">
+                  <p className="font-semibold text-amber-950 dark:text-amber-100">
+                    Your data is stored locally
+                  </p>
+                  <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
+                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, OneDrive, Dropbox or Local Folder to permanently save and synchronize your CRM data.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="local-only-connect-storage-btn"
+                onClick={() => handleOpenSettingsTab('byos')}
+                className="studio-press h-8 px-3.5 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Connect Storage
+              </button>
+            </div>
+          )}
+
+        {!demoEntryActive && storageQuotaWarning?.exceeded && (
+          <div
+            role="alert"
+            data-testid="local-storage-quota-banner"
+            className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-xl text-xs text-red-950 dark:text-red-100 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0 mt-0.5 sm:mt-0" />
+              <div className="min-w-0">
+                <p className="font-semibold">Browser Storage Running Low</p>
+                <p className="text-red-900 dark:text-red-200 mt-0.5 leading-relaxed">
+                  {storageQuotaWarning.message ||
+                    'Your browser storage is running low. Connect your storage provider and synchronize your data before continuing to create more records.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenSettingsTab('byos')}
+                className="studio-press h-8 px-3 bg-red-700 hover:bg-red-800 text-white font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                Connect Storage
+              </button>
+              <button
+                type="button"
+                onClick={handleExportBackup}
+                className="studio-press h-8 px-3 bg-white dark:bg-slate-800 border border-red-200 dark:border-red-700 hover:bg-red-100 dark:hover:bg-slate-700 text-red-900 dark:text-red-200 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                Export Backup
+              </button>
+              <button
+                type="button"
+                onClick={() => void actions.dismissStorageQuotaWarning()}
+                className="font-semibold underline px-1 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!demoEntryActive && localCacheError && (
+          <div
+            role="alert"
+            data-testid="local-cache-error-banner"
+            className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-xl text-xs text-red-950 dark:text-red-100 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0 mt-0.5 sm:mt-0" />
+              <div className="min-w-0">
+                <p className="font-semibold">Local Browser Storage Issue Detected</p>
+                <p className="text-red-900 dark:text-red-200 mt-0.5 leading-relaxed">
+                  {localCacheError}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleOpenSettingsTab('byos')}
+                className="studio-press h-8 px-3 bg-white dark:bg-slate-800 border border-red-200 dark:border-red-700 hover:bg-red-100 dark:hover:bg-slate-700 text-red-900 dark:text-red-200 font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+              >
+                Storage Settings
+              </button>
+              <button
+                type="button"
+                onClick={actions.dismissLocalCacheError}
+                className="font-semibold underline px-1 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!demoEntryActive && migrationState && migrationState.status !== 'completed' && (
+          <div
+            role="status"
+            data-testid="byos-migration-status-banner"
+            className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 rounded-xl text-xs text-blue-950 dark:text-blue-100 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="min-w-0">
+              <p className="font-semibold">
+                {migrationState.status === 'uploading' || migrationState.status === 'validating'
+                  ? `Synchronizing workspace data (${migrationState.completedRecords} of ${migrationState.totalRecords} records)...`
+                  : migrationState.status === 'conflict'
+                    ? 'Storage sync found an existing remote copy'
+                    : 'Storage synchronization interrupted — ready to resume'}
+              </p>
+              {migrationState.lastError && (
+                <p className="text-blue-900 dark:text-blue-200 mt-0.5">{migrationState.lastError}</p>
+              )}
+            </div>
+            {migrationState.status !== 'uploading' && migrationState.status !== 'validating' && (
+              <button
+                type="button"
+                disabled={retryingByosSync}
+                onClick={() => void actions.retryByosSync()}
+                className="studio-press h-8 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {retryingByosSync ? 'Resuming...' : 'Resume Sync'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {!demoEntryActive &&
           !byosSyncPaused &&
           (syncStatus === 'conflict' || syncStatus === 'read-only' || syncStatus === 'quota-exceeded') && (
             <div
@@ -1186,18 +1373,18 @@ export function CrmWorkspace() {
                 <div className="min-w-0">
                   <p className="font-semibold text-amber-950 dark:text-amber-100">
                     {syncStatus === 'conflict'
-                      ? 'BYOS Sync Conflict Detected'
+                      ? 'Storage Sync Conflict Detected'
                       : syncStatus === 'read-only'
-                        ? 'BYOS Storage Folder Is Read-Only'
-                        : 'BYOS or Browser Storage Quota Exceeded'}
+                        ? 'Storage Folder Is Read-Only'
+                        : 'Browser Storage Running Low'}
                   </p>
                   <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
                     {syncStatus === 'conflict'
-                      ? 'Remote storage changed concurrently. Local changes remain safely queued; inspect conflict copies or retry sync.'
+                      ? 'Remote storage changed from another session. Your local edits are safe; review saved copies or retry sync.'
                       : syncStatus === 'read-only'
-                        ? 'Grant write permission to your selected folder or reconnect storage to resume automatic writes.'
+                        ? 'Grant write permission to your selected folder or reconnect storage to resume automatic saving.'
                         : storageQuotaWarning?.message ||
-                          'Free space in your storage provider or export a JSON backup.'}
+                          'Your browser storage is running low. Connect your storage provider and synchronize your data before continuing to create more records.'}
                   </p>
                 </div>
               </div>
@@ -1236,7 +1423,7 @@ export function CrmWorkspace() {
                 </p>
                 {byosSyncPausedReason && (
                   <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
-                    {byosSyncPausedReason} · Local edits remain cached in this browser until cloud data is verified.
+                    {byosSyncPausedReason} · Local edits remain stored on this device until cloud data is verified.
                   </p>
                 )}
               </div>
@@ -1350,7 +1537,7 @@ export function CrmWorkspace() {
           </div>
         )}
 
-        <main className="flex-1 min-w-0 p-4 sm:p-5 lg:p-6 pb-24 sm:pb-28 lg:pb-32 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 min-w-0 p-4 sm:p-5 lg:p-6 pb-6 sm:pb-8 max-w-[1600px] w-full mx-auto">
           {loadingData && !workspace ? (
             <ViewSkeleton />
           ) : (
@@ -1405,7 +1592,10 @@ export function CrmWorkspace() {
                   retryingByosSync={retryingByosSync}
                   conflictCopies={conflictCopies}
                   pendingSyncCount={pendingSyncCount}
+                  hasUnsyncedChanges={hasUnsyncedChanges}
                   storageQuotaWarning={storageQuotaWarning}
+                  byosConnectionState={byosConnectionState}
+                  migrationState={migrationState}
                   onRetryByosSync={actions.retryByosSync}
                   activeStorageProvider={activeStorageProvider}
                   activeEmailProvider={activeEmailProvider}
@@ -1523,13 +1713,6 @@ export function CrmWorkspace() {
                         pageLimit={pageLimits.contacts}
                         interfaceMode={interfaceMode}
                         actions={workspaceActions}
-                        onEnqueueCsvImport={
-                          demoEntryActive || isPassLocked
-                            ? undefined
-                            : async (payload, label) => {
-                                await backgroundJobs.enqueueContactsCsvJob(payload, label);
-                              }
-                        }
                         onSelectRecord={setSelectedRecord}
                         onNewContact={() => {
                           if (isPassLocked) {
@@ -1552,13 +1735,6 @@ export function CrmWorkspace() {
                         pageLimit={pageLimits.companies}
                         currency={currency}
                         actions={workspaceActions}
-                        onEnqueueCsvImport={
-                          demoEntryActive || isPassLocked
-                            ? undefined
-                            : async (payload, label) => {
-                                await backgroundJobs.enqueueCompaniesCsvJob(payload, label);
-                              }
-                        }
                         onSelectRecord={setSelectedRecord}
                         onNewCompany={() => {
                           if (isPassLocked) {
@@ -1697,14 +1873,49 @@ export function CrmWorkspace() {
                       />
                     )}
 
+                    {effectiveSection === 'veylo-ai' && (
+                      <VeyloAiWorkspaceView
+                        workspaceId={workspace?.id || 'local'}
+                        defaultCurrency={currency}
+                        deals={deals}
+                        contacts={contacts}
+                        companies={companies}
+                        activities={activities}
+                        quotes={quotes}
+                        pipelines={pipelines}
+                        crmContextSummary={`Workspace: ${workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')} (${currency}). Contacts: ${contacts.length}, Companies: ${companies.length}, Open Deals: ${deals.filter((d) => d.status === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => d.status === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => a.status === 'Open').length}.`}
+                        accessContext={accessContext}
+                        staffVisibilityMode={workspace?.staffVisibilityMode}
+                        aiEnabled={workspaceAiEnabled}
+                        isDemoMode={demoEntryActive}
+                        isAdmin={effectiveIsAdmin}
+                        currentUid={effectiveCurrentUid}
+                        workspaceMembers={workspaceMembers}
+                        actions={workspaceActions}
+                        onSelectRecord={(kind, id) => setSelectedRecord({ kind, id })}
+                        onOpenCaptureModal={() => {
+                          if (isPassLocked) {
+                            setUpgradeModalOpen(true);
+                            return;
+                          }
+                          setAiCopilotOpen(true);
+                        }}
+                        onOpenAiSettings={() => handleOpenSettingsTab('byok')}
+                        onRequireAuth={requireAuthForDemo}
+                      />
+                    )}
+
                     {effectiveSection === 'history' && (
                       <HistoryView
                         workspaceId={workspace?.id || 'local'}
+                        currentUid={effectiveCurrentUid}
                         contacts={contacts}
                         companies={companies}
                         deals={deals}
                         activities={activities}
                         quotes={quotes}
+                        staffVisibilityMode={workspace?.staffVisibilityMode}
+                        isCompanyStaff={Boolean(accessContext.isCompanyStaff)}
                         onSelectRecord={(kind, id) => setSelectedRecord({ kind, id })}
                       />
                     )}
@@ -1857,6 +2068,12 @@ export function CrmWorkspace() {
             ownershipTransfers={ownershipTransfers}
             currentUid={effectiveCurrentUid}
             isCompanyAdmin={effectiveIsAdmin}
+            accessContext={accessContext}
+            staffVisibilityMode={workspace?.staffVisibilityMode}
+            onOpenVeyloAi={() => {
+              setSelectedRecord(null);
+              handleSelectSection('veylo-ai');
+            }}
             byosConnectionState={byosConnectionState}
             attachmentOrphans={attachmentOrphans}
             onNavigateSettings={() => handleOpenSettingsTab('byos')}
@@ -1987,6 +2204,9 @@ export function CrmWorkspace() {
           contacts={contacts}
           pipelines={pipelines}
           customFields={customFields}
+          existingDeals={deals}
+          accessContext={accessContext}
+          staffVisibilityMode={workspace?.staffVisibilityMode}
           onClose={() => setActiveModal(null)}
           onSave={async (payload) => {
             if (activeModal.editing) {
@@ -2204,11 +2424,90 @@ export function CrmWorkspace() {
           </div>
         )}
 
+      {signOutConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
+          <div
+            className="fixed inset-0 bg-black/65"
+            onClick={() => {
+              if (!signingOutDiscard) setSignOutConfirmOpen(false);
+            }}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Unsynchronized local changes"
+            data-testid="signout-unsynced-modal"
+            className="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+          >
+            <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
+                Save Your Changes Before Signing Out?
+              </h3>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-2.5 bg-white dark:bg-slate-900">
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                You have CRM changes stored only on this device that have not been saved to your personal storage provider yet.
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Connect Google Drive, OneDrive, Dropbox, or a Local Folder and finish synchronizing before leaving so you do not lose recent work.
+              </p>
+            </div>
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={signingOutDiscard}
+                onClick={() => setSignOutConfirmOpen(false)}
+                className="studio-press h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="signout-discard-btn"
+                disabled={signingOutDiscard}
+                onClick={async () => {
+                  setSigningOutDiscard(true);
+                  try {
+                    await actions.signOut({ forceDiscardLocal: true });
+                    setSignOutConfirmOpen(false);
+                  } finally {
+                    setSigningOutDiscard(false);
+                  }
+                }}
+                className="studio-press h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {signingOutDiscard ? 'Signing Out...' : 'Discard & Sign Out'}
+              </button>
+              <button
+                type="button"
+                data-testid="signout-connect-sync-btn"
+                disabled={signingOutDiscard}
+                onClick={() => {
+                  setSignOutConfirmOpen(false);
+                  if (workspace?.storageConnected && activeStorageProvider !== 'none') {
+                    void actions.retryByosSync().catch(() => {
+                      handleOpenSettingsTab('byos');
+                    });
+                  } else {
+                    handleOpenSettingsTab('byos');
+                  }
+                }}
+                className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
+              >
+                Connect &amp; Sync Now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Compact Mobile Bottom Navigation */}
       <nav
         aria-label="Mobile quick navigation"
         data-testid="mobile-bottom-nav"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-light-surface-container-lowest/95 dark:bg-dark-surface-container-lowest/95 backdrop-blur-sm border-t border-light-outline-variant dark:border-dark-outline-variant grid grid-cols-5 items-center px-1"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-white dark:bg-[#0F1623] border-t border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] grid grid-cols-5 items-center px-1"
       >
         <button
           type="button"

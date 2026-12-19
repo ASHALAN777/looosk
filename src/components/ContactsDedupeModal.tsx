@@ -102,8 +102,8 @@ export const ContactsDedupeModal: React.FC<ContactsDedupeModalProps> = ({
                           key={c.id}
                           className={`p-3 border rounded-xl cursor-pointer transition-colors ${
                             isPrimary
-                              ? 'border-[#2563EB] bg-[#EFF6FF]'
-                              : 'border-[rgba(15,23,42,0.08)] bg-white hover:bg-[#F4F7FA]'
+                              ? 'border-[#2563EB] dark:border-blue-500 bg-[#EFF6FF] dark:bg-blue-950/40'
+                              : 'border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-white dark:bg-[#161F30] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B]'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">

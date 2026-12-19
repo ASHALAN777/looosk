@@ -10,10 +10,12 @@ import {
   LayoutGrid,
   LogIn,
   Menu,
+  Moon,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
+  Sun,
 } from 'lucide-react';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
 import {
@@ -58,10 +60,13 @@ interface TopBarProps {
   isPlanLocked?: boolean;
   onOpenUpgradeModal?: () => void;
   onNavigateBilling?: () => void;
+  isDarkMode?: boolean;
+  onToggleTheme?: () => void;
 }
 
 const COMPLETE_TITLES: Record<NavSection, string> = {
   dashboard: 'Executive Overview',
+  'veylo-ai': 'Veylo AI Workspace',
   pipeline: 'Sales & Delivery Pipelines',
   contacts: 'Contacts & Leads',
   companies: 'Companies & Accounts',
@@ -85,6 +90,7 @@ const COMPLETE_TITLES: Record<NavSection, string> = {
 
 const SIMPLE_TITLES: Record<NavSection, string> = {
   dashboard: "Today's Workspace",
+  'veylo-ai': 'Veylo AI',
   pipeline: 'Deals',
   contacts: 'Contacts & Leads',
   companies: 'Companies',
@@ -136,6 +142,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   isPlanLocked = false,
   onOpenUpgradeModal,
   onNavigateBilling,
+  isDarkMode = true,
+  onToggleTheme,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -203,20 +211,20 @@ export const TopBar: React.FC<TopBarProps> = ({
       <div
         role="tablist"
         aria-label="CRM interface complexity"
-        className="inline-flex items-center p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md shrink-0"
+        className="inline-flex items-center p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-[8px] shrink-0"
       >
         <button
           type="button"
           role="tab"
           aria-selected={interfaceMode === 'simple'}
           onClick={() => onChangeInterfaceMode('simple')}
-          className={`px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-sm inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+          className={`px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
             interfaceMode === 'simple'
-              ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
+              ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
               : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
           }`}
         >
-          <LayoutGrid className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
+          <LayoutGrid className="hidden min-[420px]:inline w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
           <span>Simple</span>
         </button>
         <button
@@ -224,13 +232,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           role="tab"
           aria-selected={interfaceMode === 'complete'}
           onClick={() => onChangeInterfaceMode('complete')}
-          className={`px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-sm inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+          className={`px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
             interfaceMode === 'complete'
-              ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface shadow-xs border border-light-outline-variant dark:border-dark-outline-variant'
+              ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
               : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
           }`}
         >
-          <Layers className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-on-surface dark:text-dark-on-surface shrink-0" />
+          <Layers className="hidden min-[420px]:inline w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-on-surface dark:text-dark-on-surface shrink-0" />
           <span>Complete</span>
         </button>
       </div>
@@ -362,29 +370,50 @@ export const TopBar: React.FC<TopBarProps> = ({
               )}
             </div>
 
+        {onToggleTheme && (
+          <button
+            type="button"
+            data-testid="topbar-theme-toggle"
+            onClick={onToggleTheme}
+            title={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            aria-label={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:h-9 sm:w-9 flex items-center justify-center bg-light-surface-container-low dark:bg-[#161F30] border border-light-outline-variant dark:border-[#1E293B] hover:bg-light-surface-container-lowest dark:hover:bg-slate-800 text-light-on-surface-variant dark:text-slate-200 rounded-md shrink-0 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            {isDarkMode ? (
+              <Sun className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-400 shrink-0" />
+            ) : (
+              <Moon className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-700 shrink-0" />
+            )}
+          </button>
+        )}
+
         {isAuthenticated && (
           <div className="hidden xl:flex items-center shrink-0">
-            {!storageConnected || storageProvider === 'none' ? (
+            {!storageConnected || storageProvider === 'none' || syncStatus === 'local-only' ? (
               syncStatus === 'offline-queued' ? (
-                <span
+                <button
+                  type="button"
                   data-testid="topbar-sync-status"
                   data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
-                  title="Offline — changes are queued in local browser cache until connection returns."
-                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  onClick={onReconnectStorage}
+                  title="Offline — changes are stored on this device until you reconnect."
+                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-                  <span className="hidden 2xl:inline">Offline</span>
-                </span>
+                  <span className="hidden 2xl:inline">Offline · Local</span>
+                </button>
               ) : (
-                <span
+                <button
+                  type="button"
                   data-testid="topbar-sync-status"
-                  data-unsynced="false"
-                  title="Local Cache only — connect Google Drive, OneDrive, Dropbox, or Local Folder in Settings → BYOS Storage."
-                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
+                  onClick={onReconnectStorage}
+                  title="Stored on this device only — connect Google Drive, OneDrive, Dropbox, or Local Folder in Settings to save and synchronize your CRM data."
+                  className="h-9 px-2 2xl:px-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <HardDrive className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-                  <span className="hidden 2xl:inline">Local Cache</span>
-                </span>
+                  <HardDrive className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
+                  <span className="hidden 2xl:inline">Local only</span>
+                </button>
               )
             ) : syncStatus === 'needs-reconnect' ||
               syncStatus === 'error' ||
@@ -398,13 +427,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 onClick={onReconnectStorage}
                 title={
                   syncStatus === 'conflict'
-                    ? 'BYOS sync conflict detected — open Storage Settings or retry sync.'
+                    ? 'Storage sync conflict detected — open Storage Settings or retry sync.'
                     : syncStatus === 'read-only'
-                      ? 'BYOS storage permission is read-only — grant write access.'
+                      ? 'Storage folder permission is read-only — grant write access.'
                       : syncStatus === 'quota-exceeded'
-                        ? 'Storage quota exceeded — free space or export JSON.'
+                        ? 'Your browser storage is running low — connect and sync storage before continuing.'
                         : hasUnsyncedChanges
-                          ? 'Unsaved local changes are queued in IndexedDB. Keep this tab open and reconnect storage to finish syncing.'
+                          ? 'Local changes on this device have not been synchronized yet. Keep this tab open and reconnect storage to finish saving.'
                           : `Reconnect ${
                               storageProvider === 'google-drive'
                                 ? 'Google Drive'
@@ -424,7 +453,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     : syncStatus === 'read-only'
                       ? 'Read-Only Folder'
                       : syncStatus === 'quota-exceeded'
-                        ? 'Storage Full'
+                        ? 'Storage Low'
                         : syncStatus === 'error'
                           ? 'Sync Retry'
                           : `Reconnect ${
@@ -442,7 +471,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               <span
                 data-testid="topbar-sync-status"
                 data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
-                title="Syncing local IndexedDB changes — keep this tab open until saved."
+                title="Synchronizing local changes — keep this tab open until saved."
                 className="h-9 px-2 2xl:px-2.5 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
@@ -452,7 +481,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               <span
                 data-testid="topbar-sync-status"
                 data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
-                title="Offline — changes are queued in IndexedDB and will sync automatically when internet returns. Keep this tab open."
+                title="Offline — changes are saved on this device and will synchronize automatically when internet returns."
                 className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />

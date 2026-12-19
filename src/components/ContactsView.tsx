@@ -11,7 +11,6 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { BulkContactsJobPayload } from '../hooks/useBackgroundJobs';
 import { CrmActions } from '../hooks/useCrmData';
 import {
   AiJobError,
@@ -60,7 +59,6 @@ interface ContactsViewProps {
   pageLimit?: number;
   interfaceMode?: InterfaceMode;
   actions: CrmActions;
-  onEnqueueCsvImport?: (payload: BulkContactsJobPayload, label: string) => Promise<void>;
   onSelectRecord: (record: SelectedRecord) => void;
   onNewContact: () => void;
 }
@@ -96,7 +94,6 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   pageLimit = 200,
   interfaceMode = 'complete',
   actions,
-  onEnqueueCsvImport,
   onSelectRecord,
   onNewContact,
 }) => {
@@ -990,7 +987,6 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             companies={companies}
             customFields={customFields}
             actions={actions}
-            onEnqueueBackgroundImport={onEnqueueCsvImport}
             onClose={() => setImportOpen(false)}
           />
         )}

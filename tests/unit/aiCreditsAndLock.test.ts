@@ -19,10 +19,13 @@ describe('Veylo AI Credits & Workspace-Isolated Redis Single-Flight Lock', () =>
     expect(parseStarterCredits({ AI_STARTER_CREDITS: 'invalid' })).toBe(5);
   });
 
-  it('defines exact one-time AI request packs ($5/100, $10/250+50, $15/400+100)', () => {
-    expect(AI_CREDIT_PACKS.ai_5.requests + AI_CREDIT_PACKS.ai_5.bonusRequests).toBe(100);
-    expect(AI_CREDIT_PACKS.ai_10.requests + AI_CREDIT_PACKS.ai_10.bonusRequests).toBe(300);
-    expect(AI_CREDIT_PACKS.ai_15.requests + AI_CREDIT_PACKS.ai_15.bonusRequests).toBe(500);
+  it('defines exact one-time AI request packs ($5/100, $10/250, $15/400 base counts only)', () => {
+    expect(AI_CREDIT_PACKS.ai_5.requests).toBe(100);
+    expect(AI_CREDIT_PACKS.ai_5.bonusRequests).toBe(0);
+    expect(AI_CREDIT_PACKS.ai_10.requests).toBe(250);
+    expect(AI_CREDIT_PACKS.ai_10.bonusRequests).toBe(0);
+    expect(AI_CREDIT_PACKS.ai_15.requests).toBe(400);
+    expect(AI_CREDIT_PACKS.ai_15.bonusRequests).toBe(0);
   });
 
   it('grants lifetime starter allowance once per workspace exclusively to Company Admin (Staff get 0 free)', async () => {

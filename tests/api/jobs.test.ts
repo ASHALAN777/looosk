@@ -171,18 +171,66 @@ describe('Background Jobs Queue API (/api/jobs/*)', () => {
     expect(cancelRes.body.job.status).toBe('cancelled');
   });
 
-  it('supports guest session workspace isolation for local CRM sessions and reports telemetry in /api/ready', async () => {
+  it('enforces HMAC-signed single-use guest tokens, blocks unsigned X-Guest-Session, and prevents token replay & cross-guest access', async () => {
     const app = await createApp({
       enableVite: false,
       firestoreApi: { verifyToken },
     });
 
-    const guestHeadersA = { 'X-Guest-Session': 'guest_demo_session_alpha' };
-    const guestHeadersB = { 'X-Guest-Session': 'guest_demo_session_bravo' };
+    // Unsigned client-supplied X-Guest-Session header is strictly rejected with 401
+    await request(app)
+      .post('/api/jobs/enqueue')
+      .set({ 'X-Guest-Session': 'guest_demo_session_alpha' })
+      .send({
+        type: 'outreach_campaign_batch',
+        payload: {
+          campaignId: 'camp_spoof',
+          campaignName: 'Spoof',
+          channel: 'Email',
+          subjectTemplate: 'Hi',
+          bodyTemplate: 'Body',
+          recipients: [{ contactId: 'c1', firstName: 'A', lastName: 'B', email: 'a@b.co' }],
+        },
+      })
+      .expect(401);
+
+    // Mint guest session + single-use enqueue token for Guest A
+    const tokenResA1 = await request(app)
+      .post('/api/jobs/guest-token')
+      .send({ scope: ['jobs:enqueue'] })
+      .expect(200);
+    expect(tokenResA1.body.ok).toBe(true);
+    expect(tokenResA1.body.guestId).toMatch(/^guest_/);
+    const enqueueTokenA = tokenResA1.body.token as string;
+    const sessionTokenA = tokenResA1.body.sessionToken as string;
+
+    // Mint guest session for Guest B
+    const tokenResB = await request(app)
+      .post('/api/jobs/guest-token')
+      .send({ scope: ['jobs:read'] })
+      .expect(200);
+    const readTokenB = tokenResB.body.token as string;
+
+    // Wrong scope (read token used for enqueue) -> 403
+    await request(app)
+      .post('/api/jobs/enqueue')
+      .set({ 'X-Guest-Token': readTokenB })
+      .send({
+        type: 'outreach_campaign_batch',
+        payload: {
+          campaignId: 'camp_scope',
+          campaignName: 'Scope Check',
+          channel: 'Email',
+          subjectTemplate: 'Hi',
+          bodyTemplate: 'Body',
+          recipients: [{ contactId: 'c1', firstName: 'A', lastName: 'B', email: 'a@b.co' }],
+        },
+      })
+      .expect(403);
 
     const outreachRes = await request(app)
       .post('/api/jobs/enqueue')
-      .set(guestHeadersA)
+      .set({ 'X-Guest-Token': enqueueTokenA })
       .send({
         type: 'outreach_campaign_batch',
         payload: {
@@ -206,10 +254,54 @@ describe('Background Jobs Queue API (/api/jobs/*)', () => {
     expect(outreachRes.status).toBe(202);
     const jobId = outreachRes.body.job.id as string;
 
-    const otherGuestRead = await request(app).get(`/api/jobs/${jobId}`).set(guestHeadersB);
+    // Replaying the same single-use enqueue token must fail with 401
+    await request(app)
+      .post('/api/jobs/enqueue')
+      .set({ 'X-Guest-Token': enqueueTokenA })
+      .send({
+        type: 'outreach_campaign_batch',
+        payload: {
+          campaignId: 'camp_replay',
+          campaignName: 'Replay',
+          channel: 'Email',
+          subjectTemplate: 'Hi',
+          bodyTemplate: 'Body',
+          recipients: [{ contactId: 'c1', firstName: 'A', lastName: 'B', email: 'a@b.co' }],
+        },
+      })
+      .expect(401);
+
+    // Mint fresh read token bound to Guest A's session
+    const readTokenResA = await request(app)
+      .post('/api/jobs/guest-token')
+      .send({ sessionToken: sessionTokenA, scope: ['jobs:read'] })
+      .expect(200);
+    const readTokenA = readTokenResA.body.token as string;
+
+    // Guest B cannot read Guest A's job
+    const otherGuestReadRes = await request(app)
+      .post('/api/jobs/guest-token')
+      .send({ sessionToken: tokenResB.body.sessionToken, scope: ['jobs:read'] })
+      .expect(200);
+    const otherGuestRead = await request(app)
+      .get(`/api/jobs/${jobId}`)
+      .set({ 'X-Guest-Token': otherGuestReadRes.body.token });
     expect(otherGuestRead.status).toBe(404);
 
-    const doneRes = await pollJobUntilDone(app, jobId, guestHeadersA);
+    // Guest A polls using fresh read token
+    let doneRes = await request(app)
+      .get(`/api/jobs/${jobId}`)
+      .set({ 'X-Guest-Token': readTokenA });
+    for (let i = 0; i < 60 && !['completed', 'failed', 'cancelled'].includes(doneRes.body.job?.status); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      const nextTok = await request(app)
+        .post('/api/jobs/guest-token')
+        .send({ sessionToken: sessionTokenA, scope: ['jobs:read'] })
+        .expect(200);
+      doneRes = await request(app)
+        .get(`/api/jobs/${jobId}`)
+        .set({ 'X-Guest-Token': nextTok.body.token });
+    }
     expect(doneRes.body.job.status).toBe('completed');
     expect(doneRes.body.job.result.deliveries[0].subject).toBe('Welcome Elena');
 

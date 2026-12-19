@@ -77,14 +77,14 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
       role="alert"
       className={`p-3.5 sm:px-4 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
         isUrgent24h
-          ? 'bg-red-50 border-red-200 text-red-950'
-          : 'bg-amber-50 border-amber-200 text-amber-950'
+          ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800/70 text-red-950 dark:text-red-200'
+          : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-950 dark:text-amber-200'
       }`}
     >
       <div className="flex items-start sm:items-center gap-2.5 min-w-0">
         <AlertTriangle
           className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
-            isUrgent24h ? 'text-red-600' : 'text-amber-600'
+            isUrgent24h ? 'text-red-600 dark:text-red-400' : 'text-amber-600 dark:text-amber-400'
           }`}
         />
         <p className="min-w-0 leading-relaxed">

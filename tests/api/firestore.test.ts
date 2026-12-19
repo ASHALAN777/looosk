@@ -251,19 +251,25 @@ describe('Firestore API Security Rules & Access Control (Supertest)', () => {
       .set('Authorization', 'Bearer token-email-spoof');
     expect(emailSpoofRes.status).toBe(403);
 
-    // Verified master admin (admin === true) can read global audit logs and customer workspace oversight collections
+    // Verified master admin (admin === true) can read global audit logs, workspace control-plane metadata, and workspace payment ledger
     const adminLogsRes = await request(app)
       .get('/api/firestore/admin/audit-logs')
       .set('Authorization', 'Bearer token-super-admin');
     expect(adminLogsRes.status).toBe(200);
     expect(capturedRequests[0]?.url).toContain(':runQuery');
 
-    const adminWsRead = await request(app)
+    const adminPaymentsRead = await request(app)
+      .get('/api/firestore/workspaces/user_a_uid/payments')
+      .set('Authorization', 'Bearer token-super-admin');
+    expect(adminPaymentsRead.status).toBe(200);
+
+    // Master admin cannot read BYOS CRM collections (contacts/campaigns) or mutate customer records
+    const forbiddenContacts = await request(app)
       .get('/api/firestore/workspaces/user_a_uid/contacts')
       .set('Authorization', 'Bearer token-super-admin');
-    expect(adminWsRead.status).toBe(200);
+    expect(forbiddenContacts.status).toBe(403);
+    expect(forbiddenContacts.body.code).toBe('BYOS_ONLY_COLLECTION');
 
-    // Master admin cannot read non-oversight collections (e.g. campaigns) or mutate customer records
     const forbiddenCollection = await request(app)
       .get('/api/firestore/workspaces/user_a_uid/campaigns')
       .set('Authorization', 'Bearer token-super-admin');
@@ -275,14 +281,21 @@ describe('Firestore API Security Rules & Access Control (Supertest)', () => {
     expect(forbiddenWrite.status).toBe(403);
   });
 
-  it('allows company_staff CRM access in their companyId while blocking team management and workspace deletion', async () => {
+  it('allows company_staff control-plane access in their companyId while blocking CRM collections, team management, and workspace deletion', async () => {
     const { app } = await createTestAppWithStubs();
 
-    // Staff can read contacts within their assigned companyId
+    // Staff can read root control-plane workspace doc within their assigned companyId
     await request(app)
-      .get('/api/firestore/workspaces/user_a_uid/contacts')
+      .get('/api/firestore/workspaces/user_a_uid')
       .set('Authorization', 'Bearer token-company-staff')
       .expect(200);
+
+    // Strict BYOS: Staff cannot read CRM contacts from Firestore
+    const staffContacts = await request(app)
+      .get('/api/firestore/workspaces/user_a_uid/contacts')
+      .set('Authorization', 'Bearer token-company-staff')
+      .expect(403);
+    expect(staffContacts.body.code).toBe('BYOS_ONLY_COLLECTION');
 
     // Staff CANNOT add/modify teamMembers or delete the workspace
     await request(app)
@@ -379,14 +392,15 @@ describe('Firestore API Security Rules & Access Control (Supertest)', () => {
       .expect(403);
   });
 
-  it('enforces append-only immutability on auditLogs (allows POST, blocks PATCH/PUT/DELETE)', async () => {
+  it('blocks CRM auditLogs collection under Strict BYOS while preserving validateEntityPayload immutability rules', async () => {
     const { app } = await createTestAppWithStubs();
 
     const createLog = await request(app)
       .post('/api/firestore/workspaces/user_a_uid/auditLogs/log_1')
       .set('Authorization', 'Bearer token-user-a')
       .send(makeValidAuditLogPayload());
-    expect(createLog.status).toBe(201);
+    expect(createLog.status).toBe(403);
+    expect(createLog.body.code).toBe('BYOS_ONLY_COLLECTION');
 
     const patchLog = await request(app)
       .patch('/api/firestore/workspaces/user_a_uid/auditLogs/log_1')
@@ -398,165 +412,142 @@ describe('Firestore API Security Rules & Access Control (Supertest)', () => {
       .delete('/api/firestore/workspaces/user_a_uid/auditLogs/log_1')
       .set('Authorization', 'Bearer token-user-a');
     expect(deleteLog.status).toBe(403);
+
+    for (const crmCol of ['contacts', 'deals', 'quotes', 'auditLogs']) {
+      const res = validateEntityPayload(crmCol, makeValidAuditLogPayload(), 'user_a_uid', 'create');
+      expect(res.valid).toBe(false);
+      if (!res.valid) {
+        expect(res.status).toBe(403);
+        expect(res.error).toContain('BYOS provider');
+      }
+    }
   });
 });
 
-describe('Firestore API Data Integrity & Blueprint Validation (Supertest)', () => {
-  it('rejects ownerId spoofing, missing required fields, and unexpected injected fields', async () => {
+describe('Firestore API Data Integrity & Strict BYOS Blueprint Validation (Supertest)', () => {
+  it('rejects BYOS CRM collections, ownerId spoofing, missing required fields, and unexpected injected fields on control-plane schemas', async () => {
     const { app } = await createTestAppWithStubs();
 
-    // Spoofed ownerId
-    const spoofed = await request(app)
+    // REST & validator routes reject CRM collections with 403 BYOS_ONLY_COLLECTION
+    const restSpoofed = await request(app)
       .post('/api/firestore/workspaces/user_a_uid/contacts/cnt_1')
       .set('Authorization', 'Bearer token-user-a')
       .send(makeValidContactPayload('user_b_uid'));
-    expect(spoofed.status).toBe(403);
+    expect(restSpoofed.status).toBe(403);
+    expect(restSpoofed.body.code).toBe('BYOS_ONLY_COLLECTION');
 
-    // Missing required fields
-    const missingField = makeValidContactPayload() as Record<string, unknown>;
-    delete missingField.email;
-    const missingRes = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/contacts/cnt_1')
-      .set('Authorization', 'Bearer token-user-a')
-      .send(missingField);
-    expect(missingRes.status).toBe(400);
-    expect(missingRes.body.error).toContain('Missing required field');
+    const contactCheck = validateEntityPayload('contacts', makeValidContactPayload(), 'user_a_uid', 'create');
+    expect(contactCheck).toMatchObject({ valid: false, status: 403 });
 
-    // Injected unknown field
-    const extraFieldRes = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/contacts/cnt_1')
+    // Workspace root creation rejects spoofing, missing fields, and unknown fields
+    const wsSpoof = await request(app)
+      .post('/api/firestore/workspaces/user_a_uid')
       .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidContactPayload(), isAdmin: true });
-    expect(extraFieldRes.status).toBe(400);
-    expect(extraFieldRes.body.error).toContain('Unexpected field');
+      .send({
+        ownerId: 'user_b_uid',
+        ownerEmail: 'alice@example.com',
+        ownerName: 'Alice Owner',
+        name: 'Harbor Sales Workspace',
+      });
+    expect(wsSpoof.status).toBe(403);
+
+    const wsMissing = validateEntityPayload(
+      'workspaces',
+      { ownerId: 'user_a_uid', ownerName: 'Alice Owner', name: 'Harbor' },
+      'user_a_uid',
+      'create'
+    );
+    expect(wsMissing.valid).toBe(false);
+    if (!wsMissing.valid) {
+      expect(wsMissing.status).toBe(400);
+      expect(wsMissing.error).toContain('Missing required field');
+    }
+
+    const wsExtra = validateEntityPayload(
+      'workspaces',
+      {
+        ownerId: 'user_a_uid',
+        ownerEmail: 'alice@example.com',
+        ownerName: 'Alice Owner',
+        name: 'Harbor',
+        isAdmin: true,
+      },
+      'user_a_uid',
+      'create'
+    );
+    expect(wsExtra.valid).toBe(false);
+    if (!wsExtra.valid) {
+      expect(wsExtra.status).toBe(400);
+      expect(wsExtra.error).toContain('Unexpected field');
+    }
   });
 
-  it('enforces enum checks, numeric bounds, and string/array/map volumetric limits', async () => {
+  it('enforces enum checks, seat/license guards, and control-plane workspace schema validation', async () => {
     const { app } = await createTestAppWithStubs();
 
-    // Invalid lifecycleStage enum
-    const badEnum = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/contacts/cnt_1')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidContactPayload(), lifecycleStage: 'VIP_Platinum' });
-    expect(badEnum.status).toBe(400);
+    const contactRes = validateEntityPayload(
+      'contacts',
+      { ...makeValidContactPayload(), lifecycleStage: 'VIP_Platinum' },
+      'user_a_uid',
+      'create'
+    );
+    expect(contactRes.valid).toBe(false);
+    if (!contactRes.valid) {
+      expect(contactRes.status).toBe(403);
+    }
 
-    // leadScore out of bounds (> 100)
-    const badScore = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/contacts/cnt_1')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidContactPayload(), leadScore: 150 });
-    expect(badScore.status).toBe(400);
+    const dealRes = validateEntityPayload(
+      'deals',
+      { ...makeValidDealPayload(), value: -500 },
+      'user_a_uid',
+      'create'
+    );
+    expect(dealRes.valid).toBe(false);
+    if (!dealRes.valid) {
+      expect(dealRes.status).toBe(403);
+    }
 
-    // tags array > 10
-    const tooManyTags = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/contacts/cnt_1')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({
-        ...makeValidContactPayload(),
-        tags: Array.from({ length: 11 }, (_, i) => `tag_${i}`),
-      });
-    expect(tooManyTags.status).toBe(400);
-
-    // Negative deal value
-    const negativeDeal = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/deals/deal_1')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidDealPayload(), value: -500 });
-    expect(negativeDeal.status).toBe(400);
-
-    // Invalid audit log action enum
-    const badAudit = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/auditLogs/log_bad')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidAuditLogPayload(), action: 'ARBITRARY_ACTION' });
-    expect(badAudit.status).toBe(400);
-
-    // Invalid workspace currency enum
-    const badCurrency = await request(app)
+    // Invalid storageProvider on workspace fails validation
+    const badProvider = await request(app)
       .post('/api/firestore/workspaces/user_a_uid')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidWorkspacePayload(), currency: 'BTC' });
-    expect(badCurrency.status).toBe(400);
-
-    // Valid ISO 4217 workspace baseCurrency + currency (e.g. INR, JPY, KWD)
-    await request(app)
-      .post('/api/firestore/workspaces/user_a_uid')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidWorkspacePayload(), currency: 'INR', baseCurrency: 'INR' })
-      .expect(201);
-
-    // Foreign deal with valid immutable exchangeRateSnapshot succeeds
-    await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/deals/deal_kwd')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({
-        ...makeValidDealPayload(),
-        value: 1500.375,
-        currencyCode: 'KWD',
-        exchangeRateSnapshot: {
-          rateToBase: 3.257329,
-          baseCurrency: 'USD',
-          capturedAt: '2026-12-10T12:00:00.000Z',
-        },
-      })
-      .expect(201);
-
-    // Invalid currencyCode or malformed exchangeRateSnapshot is rejected with 400
-    await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/deals/deal_bad_curr')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ ...makeValidDealPayload(), currencyCode: 'BTC' })
-      .expect(400);
-
-    await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/deals/deal_bad_snap')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({
-        ...makeValidDealPayload(),
-        currencyCode: 'JPY',
-        exchangeRateSnapshot: {
-          rateToBase: -2.5,
-          baseCurrency: 'USD',
-          capturedAt: '2026-12-10T12:00:00.000Z',
-        },
-      })
-      .expect(400);
-
-    await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/quotes/qt_jpy')
       .set('Authorization', 'Bearer token-user-a')
       .send({
         ownerId: 'user_a_uid',
+        ownerEmail: 'alice@example.com',
         ownerName: 'Alice Owner',
-        number: 'QT-JPY-1',
-        kind: 'Quote',
-        title: 'Tokyo Rollout',
-        dealId: 'deal_1',
-        dealTitle: 'Annual Wholesale Contract',
-        contactId: 'cnt_1',
-        contactName: 'Maya Lin',
-        companyId: 'cmp_1',
-        companyName: 'Harbor Roasters',
-        status: 'Sent',
-        issueDate: '2026-12-01',
-        dueDate: '2026-12-30',
-        taxRate: 10,
-        discount: 0,
-        total: 550000,
-        currencyCode: 'JPY',
-        exchangeRateSnapshot: {
-          rateToBase: 0.006515,
-          baseCurrency: 'USD',
-          capturedAt: '2026-12-10T12:00:00.000Z',
-        },
-        items: [{ id: 'li_1', description: 'Setup', quantity: 1, unitPrice: 500000 }],
-        notes: 'Net 30',
+        name: 'Harbor Sales Workspace',
+        storageProvider: 's3-bucket',
+      });
+    expect(badProvider.status).toBe(400);
+
+    // Self-activating workspace license on client create fails with 403
+    const selfActivate = await request(app)
+      .post('/api/firestore/workspaces/user_a_uid')
+      .set('Authorization', 'Bearer token-user-a')
+      .send({
+        ownerId: 'user_a_uid',
+        ownerEmail: 'alice@example.com',
+        ownerName: 'Alice Owner',
+        name: 'Harbor Sales Workspace',
+        licenseStatus: 'active',
+      });
+    expect(selfActivate.status).toBe(403);
+
+    // Valid SaaS control-plane workspace creation succeeds
+    await request(app)
+      .post('/api/firestore/workspaces/user_a_uid')
+      .set('Authorization', 'Bearer token-user-a')
+      .send({
+        ownerId: 'user_a_uid',
+        ownerEmail: 'alice@example.com',
+        ownerName: 'Alice Owner',
+        name: 'Harbor Sales Workspace',
+        storageProvider: 'google-drive',
       })
       .expect(201);
   });
 
-  it('enforces state-transition immutability on Closed Deals, Completed Activities, and Paid Quotes', async () => {
+  it('blocks Firestore CRM mutations under Strict BYOS even for trash or state transitions', async () => {
     const { app } = await createTestAppWithStubs({
       existingStatusByPath: {
         'deals/deal_won': 'Won',
@@ -570,50 +561,26 @@ describe('Firestore API Data Integrity & Blueprint Validation (Supertest)', () =
       .set('Authorization', 'Bearer token-user-a')
       .send({ value: 999999 });
     expect(editWonDeal.status).toBe(403);
+    expect(editWonDeal.body.code).toBe('BYOS_ONLY_COLLECTION');
 
-    const editDoneAct = await request(app)
-      .patch('/api/firestore/workspaces/user_a_uid/activities/act_done')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ subject: 'Reopen task' });
-    expect(editDoneAct.status).toBe(403);
-
-    const editPaidQuote = await request(app)
-      .patch('/api/firestore/workspaces/user_a_uid/quotes/quote_paid')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ total: 0 });
-    expect(editPaidQuote.status).toBe(403);
-
-    // Moving closed/completed/paid records to 30-day Trash or restoring them (deletedAt only) succeeds
     const trashWonDeal = await request(app)
       .patch('/api/firestore/workspaces/user_a_uid/deals/deal_won')
       .set('Authorization', 'Bearer token-user-a')
       .send({ deletedAt: '2026-12-08T10:00:00.000Z' });
-    expect(trashWonDeal.status).toBe(200);
-
-    const restorePaidQuote = await request(app)
-      .patch('/api/firestore/workspaces/user_a_uid/quotes/quote_paid')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ deletedAt: null });
-    expect(restorePaidQuote.status).toBe(200);
-
-    // Mixing deletedAt with content edits on a locked record must still be rejected
-    const mixedEditOnClosed = await request(app)
-      .patch('/api/firestore/workspaces/user_a_uid/deals/deal_won')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({ deletedAt: null, value: 999999 });
-    expect(mixedEditOnClosed.status).toBe(403);
+    expect(trashWonDeal.status).toBe(403);
+    expect(trashWonDeal.body.code).toBe('BYOS_ONLY_COLLECTION');
   });
 
-  it('validates workspace serviceCatalog, savedViews, and fileLinks updates', async () => {
+  it('rejects BYOS business settings (serviceCatalog, savedViews, fileLinks, currency) on Firestore workspace patches', async () => {
     const { app } = await createTestAppWithStubs();
 
-    await request(app)
-      .patch('/api/firestore/workspaces/user_a_uid')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({
+    for (const patchBody of [
+      {
         serviceCatalog: [
           { id: 'cat_1', description: 'Discovery Workshop', unitPrice: 1500, defaultTaxRate: 5 },
         ],
+      },
+      {
         savedViews: [
           {
             id: 'view_1',
@@ -625,39 +592,47 @@ describe('Firestore API Data Integrity & Blueprint Validation (Supertest)', () =
             pinned: true,
           },
         ],
+      },
+      {
         fileLinks: [
           {
             id: 'file_1',
             name: 'Master_Services_Agreement.pdf',
             mimeType: 'application/pdf',
             sizeBytes: 20480,
-            provider: 'demo-vault',
+            provider: 'google-drive',
             externalId: 'file_1',
             uploadedAt: '2026-12-08T10:00:00.000Z',
-            linkedEntityType: 'deal',
-            linkedEntityId: 'deal_1',
-            linkedEntityName: 'Annual Wholesale Contract',
           },
         ],
-      })
-      .expect(200);
-
-    await request(app)
-      .patch('/api/firestore/workspaces/user_a_uid')
-      .set('Authorization', 'Bearer token-user-a')
-      .send({
-        savedViews: [{ id: 'bad', entity: 'invoices', name: 'Bad' }],
-      })
-      .expect(400);
+      },
+      { currency: 'EUR', monthlyGoal: 60000 },
+    ]) {
+      const res = await request(app)
+        .patch('/api/firestore/workspaces/user_a_uid')
+        .set('Authorization', 'Bearer token-user-a')
+        .send(patchBody);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toContain('Unexpected field');
+    }
   });
 
-  it('forwards valid authenticated records serialized to Firestore REST fields format', async () => {
+  it('forwards valid authenticated inviteCodes serialized to Firestore REST fields format', async () => {
     const { app, capturedRequests } = await createTestAppWithStubs();
 
     const res = await request(app)
-      .post('/api/firestore/workspaces/user_a_uid/contacts/cnt_valid')
+      .post('/api/firestore/workspaces/user_a_uid/inviteCodes/inv_valid')
       .set('Authorization', 'Bearer token-user-a')
-      .send(makeValidContactPayload());
+      .send({
+        code: 'KST-8H2P-9W',
+        email: 'rep@harbor.co',
+        companyId: 'user_a_uid',
+        systemRole: 'company_staff',
+        status: 'pending',
+        invitedByUid: 'user_a_uid',
+        invitedByEmail: 'alice@example.com',
+        expiresAt: '2026-12-31T00:00:00.000Z',
+      });
 
     expect(res.status).toBe(201);
     expect(capturedRequests).toHaveLength(1);
@@ -666,15 +641,12 @@ describe('Firestore API Data Integrity & Blueprint Validation (Supertest)', () =
     const expectedProjectId = firebaseConfig.projectId || 'kestrel-unconfigured-project';
     const expectedDatabaseId = firebaseConfig.firestoreDatabaseId;
     expect(capturedRequests[0].url).toContain(
-      `projects/${expectedProjectId}/databases/${expectedDatabaseId}/documents/workspaces/user_a_uid/contacts?documentId=cnt_valid`
+      `projects/${expectedProjectId}/databases/${expectedDatabaseId}/documents/workspaces/user_a_uid/inviteCodes?documentId=inv_valid`
     );
 
     const body = capturedRequests[0].body as { fields: Record<string, unknown> };
-    expect(body.fields.firstName).toEqual({ stringValue: 'Maya' });
-    expect(body.fields.leadScore).toEqual({ integerValue: '72' });
-    expect(body.fields.customValues).toEqual({
-      mapValue: { fields: { cf_budget_tier: { stringValue: 'Email' } } },
-    });
+    expect(body.fields.code).toEqual({ stringValue: 'KST-8H2P-9W' });
+    expect(body.fields.email).toEqual({ stringValue: 'rep@harbor.co' });
   });
 
   it('enforces admin-only REST writes on members and blocks role escalation in user_memberships & invite_directory', async () => {

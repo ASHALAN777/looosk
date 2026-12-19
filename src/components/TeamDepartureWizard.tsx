@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ShieldAlert, UserMinus } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
-import { appendByosCrmHistoryEvent } from '../lib/crmHistory';
+import { appendByosCrmHistoryEventAsync } from '../lib/crmHistory';
 import {
   DepartureBatchState,
   buildDepartureManifest,
@@ -132,15 +132,19 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
           'BYOS storage is currently unavailable. Batch safely paused without modifying ownership or deactivating the member.'
         );
       } else if (outcome.canSafelyDeactivate) {
-        appendByosCrmHistoryEvent(workspaceId, {
-          entityKind: 'team',
-          entityId: outcome.state.batchId,
-          entityLabel: `Reassignment Batch (${outcome.manifest.totalToReassign} records)`,
-          action: 'Ownership Reassigned',
-          actorUid: currentUid,
-          timestampIso: new Date().toISOString(),
-          details: `Transferred verified workspace records from ${departingUid} to ${replacementUid}. Original creator attribution preserved.`,
-        });
+        await appendByosCrmHistoryEventAsync(
+          workspaceId,
+          {
+            entityKind: 'team',
+            entityId: outcome.state.batchId,
+            entityLabel: `Reassignment Batch (${outcome.manifest.totalToReassign} records)`,
+            action: 'Ownership Reassigned',
+            actorUid: currentUid,
+            timestampIso: new Date().toISOString(),
+            details: `Transferred verified workspace records from ${departingUid} to ${replacementUid}. Original creator attribution preserved.`,
+          },
+          currentUid
+        ).catch(() => undefined);
         setNotice('All 9 integrity checks passed. Ready to safely deactivate workspace membership.');
         setStep(5);
       }

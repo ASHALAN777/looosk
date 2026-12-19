@@ -97,20 +97,6 @@ type FilterTab = 'All' | 'Quote' | 'Invoice' | 'Overdue' | 'Paid';
 type PreviewMode = 'internal' | 'client';
 type NudgeChannel = 'Email' | 'WhatsApp' | 'SMS';
 
-const SERVICE_CATALOG_KEY = 'kestrel_service_catalog_v1';
-
-function loadCatalog(): ServiceCatalogItem[] {
-  try {
-    const raw = window.localStorage.getItem(SERVICE_CATALOG_KEY);
-    if (!raw) return DEFAULT_SERVICE_CATALOG;
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_SERVICE_CATALOG;
-    return parsed.slice(0, 20);
-  } catch {
-    return DEFAULT_SERVICE_CATALOG;
-  }
-}
-
 export const QuotesView: React.FC<QuotesViewProps> = ({
   quotes,
   deals,
@@ -152,15 +138,10 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingQuote, setEditingQuote] = useState<Quote | null>(null);
 
-  // Saved Service Catalog (synced with Workspace + localStorage fallback outside Demo Mode)
+  // Saved Service Catalog (backed strictly by workspace BYOS / IndexedDB state)
   const [catalog, setCatalog] = useState<ServiceCatalogItem[]>(() =>
-    serviceCatalog && serviceCatalog.length > 0
-      ? serviceCatalog
-      : isDemoMode
-        ? DEFAULT_SERVICE_CATALOG
-        : loadCatalog()
+    serviceCatalog && serviceCatalog.length > 0 ? serviceCatalog : DEFAULT_SERVICE_CATALOG
   );
-  const migratedCatalogRef = useRef(false);
 
   // 1-Line AI Quote Builder state
   const [aiPrompt, setAiPrompt] = useState('');
@@ -272,34 +253,8 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   useEffect(() => {
     if (serviceCatalog && serviceCatalog.length > 0) {
       setCatalog(serviceCatalog);
-      return;
     }
-    if (isDemoMode) return;
-    if (!migratedCatalogRef.current) {
-      migratedCatalogRef.current = true;
-      const localItems = loadCatalog();
-      const hasCustomLocal =
-        localItems.length !== DEFAULT_SERVICE_CATALOG.length ||
-        localItems.some(
-          (item, idx) =>
-            item.description !== DEFAULT_SERVICE_CATALOG[idx]?.description ||
-            item.unitPrice !== DEFAULT_SERVICE_CATALOG[idx]?.unitPrice
-        );
-      if (hasCustomLocal) {
-        setCatalog(localItems);
-        void actions.updateServiceCatalog(localItems);
-      }
-    }
-  }, [serviceCatalog, actions, isDemoMode]);
-
-  useEffect(() => {
-    if (isDemoMode) return;
-    try {
-      window.localStorage.setItem(SERVICE_CATALOG_KEY, JSON.stringify(catalog));
-    } catch {
-      // ignore storage errors
-    }
-  }, [catalog, isDemoMode]);
+  }, [serviceCatalog]);
 
   const openCreateModal = (presetDealId?: string) => {
     const linkedDeal = presetDealId ? deals.find((d) => d.id === presetDealId) : undefined;

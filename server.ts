@@ -253,6 +253,7 @@ export interface CreateAppOptions {
   aiRateLimiter?: SlidingWindowRateLimiter;
   redisPool?: RedisConnectionPool;
   jobProcessor?: BackgroundJobProcessor;
+  guestTokenSecret?: string;
   maxConcurrentAiJobs?: number;
   firestoreApi?: FirestoreRouterOptions;
   aiChat?: AiChatServiceOptions;
@@ -1037,7 +1038,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type,Authorization,X-Guest-Session,X-Workspace-Id,Idempotency-Key'
+        'Content-Type,Authorization,X-Guest-Session,X-Guest-Token,X-Workspace-Id,Idempotency-Key'
       );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -1693,6 +1694,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     '/api/jobs',
     createJobsRouter({
       processor: jobProcessor,
+      guestTokenSecret: options.guestTokenSecret,
       verifyToken: options.firestoreApi?.verifyToken || masterTokenVerifier,
       canAccessWorkspace: verifyWorkspaceMemberAccess,
       isWorkspaceSuspended:
@@ -2039,9 +2041,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     req: express.Request,
     res: express.Response,
     taskType: VeyloAiTaskType,
-    payloadBody: Record<string, unknown>
+    payloadBody: Record<string, unknown>,
+    preAuthenticatedCtx?: VerifiedAiCallerContext
   ): Promise<void> => {
-    const ctx = await authenticateAiCaller(req, res);
+    const ctx = preAuthenticatedCtx ?? (await authenticateAiCaller(req, res));
     if (!ctx) return;
 
     const isMaster = Boolean(ctx.caller.emailVerified && ctx.caller.admin === true);
@@ -2229,6 +2232,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   };
 
   app.post('/api/ai/extract-crm', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = extractCrmSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid extraction request.' });
@@ -2247,15 +2252,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
     }
-    await submitVeyloAiJob(req, res, 'extract_crm', {
-      text: rawText ? wrapUntrustedPromptContext('user_pasted_notes', rawText, 6000) : '',
-      mediaBase64: mediaBase64 || undefined,
-      mediaMimeType: mediaMimeType || undefined,
-      stages: bodyCheck.data.stages || [],
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'extract_crm',
+      {
+        text: rawText ? wrapUntrustedPromptContext('user_pasted_notes', rawText, 6000) : '',
+        mediaBase64: mediaBase64 || undefined,
+        mediaMimeType: mediaMimeType || undefined,
+        stages: bodyCheck.data.stages || [],
+      },
+      ctx
+    );
   });
 
   app.post('/api/ai/draft-outreach', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = draftOutreachSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid outreach draft request.' });
@@ -2267,31 +2280,47 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       recentActivities: (bodyCheck.data.recentActivities || []).slice(0, 6),
       extra: bodyCheck.data.context || '',
     });
-    await submitVeyloAiJob(req, res, 'draft_outreach', {
-      channel: bodyCheck.data.channel || 'Email',
-      tone: (bodyCheck.data.tone || 'Professional & warm').slice(0, 80),
-      goal: (bodyCheck.data.goal || bodyCheck.data.customInstruction || 'Follow up cleanly').slice(0, 1000),
-      context: wrapUntrustedPromptContext('crm_context', contextText, 4000),
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'draft_outreach',
+      {
+        channel: bodyCheck.data.channel || 'Email',
+        tone: (bodyCheck.data.tone || 'Professional & warm').slice(0, 80),
+        goal: (bodyCheck.data.goal || bodyCheck.data.customInstruction || 'Follow up cleanly').slice(0, 1000),
+        context: wrapUntrustedPromptContext('crm_context', contextText, 4000),
+      },
+      ctx
+    );
   });
 
   app.post('/api/ai/deal-coach', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = dealCoachSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid deal analysis request.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'deal_coach', {
-      deal: {
-        deal: bodyCheck.data.deal || {},
-        contact: bodyCheck.data.contact || null,
-        company: bodyCheck.data.company || null,
-        activities: (bodyCheck.data.activities || []).slice(0, 10),
+    await submitVeyloAiJob(
+      req,
+      res,
+      'deal_coach',
+      {
+        deal: {
+          deal: bodyCheck.data.deal || {},
+          contact: bodyCheck.data.contact || null,
+          company: bodyCheck.data.company || null,
+          activities: (bodyCheck.data.activities || []).slice(0, 10),
+        },
       },
-    });
+      ctx
+    );
   });
 
   app.post('/api/ai/generate-quote', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = generateQuoteSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid quote request.' });
@@ -2302,28 +2331,44 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Please describe the services or deliverables to quote.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'generate_quote', {
-      brief,
-      currency: normalizeCurrencyCode(bodyCheck.data.currency || 'USD', 'USD'),
-      dealTitle: (bodyCheck.data.dealTitle || '').slice(0, 160),
-      clientName: (bodyCheck.data.clientName || '').slice(0, 160),
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'generate_quote',
+      {
+        brief,
+        currency: normalizeCurrencyCode(bodyCheck.data.currency || 'USD', 'USD'),
+        dealTitle: (bodyCheck.data.dealTitle || '').slice(0, 160),
+        clientName: (bodyCheck.data.clientName || '').slice(0, 160),
+      },
+      ctx
+    );
   });
 
   app.post('/api/ai/generate-invoice', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = generateInvoiceSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid invoice request.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'generate_invoice', {
-      brief: bodyCheck.data.brief,
-      currency: normalizeCurrencyCode(bodyCheck.data.currency || 'USD', 'USD'),
-      clientName: (bodyCheck.data.clientName || '').slice(0, 160),
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'generate_invoice',
+      {
+        brief: bodyCheck.data.brief,
+        currency: normalizeCurrencyCode(bodyCheck.data.currency || 'USD', 'USD'),
+        clientName: (bodyCheck.data.clientName || '').slice(0, 160),
+      },
+      ctx
+    );
   });
 
   app.post('/api/ai/batch-wrapup', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = batchWrapupSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid wrap-up request.' });
@@ -2334,56 +2379,88 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Please enter a short summary of your day.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'batch_wrapup', {
-      notes,
-      openTasks: (bodyCheck.data.openTasks || []).slice(0, 25),
-      openDeals: (bodyCheck.data.openDeals || []).slice(0, 25),
-      availableStages: (bodyCheck.data.availableStages || []).slice(0, 15),
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'batch_wrapup',
+      {
+        notes,
+        openTasks: (bodyCheck.data.openTasks || []).slice(0, 25),
+        openDeals: (bodyCheck.data.openDeals || []).slice(0, 25),
+        availableStages: (bodyCheck.data.availableStages || []).slice(0, 15),
+      },
+      ctx
+    );
   });
 
   app.post('/api/ai/morning-briefing', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = morningBriefingSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: 'Invalid morning briefing snapshot.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'morning_briefing', {
-      snapshot: bodyCheck.data.snapshot,
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'morning_briefing',
+      {
+        snapshot: bodyCheck.data.snapshot,
+      },
+      ctx
+    );
   });
 
   app.post('/api/ai/lead-qualification', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = leadQualificationSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: 'Invalid lead qualification payload.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'lead_qualification', {
-      lead: bodyCheck.data.lead,
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'lead_qualification',
+      {
+        lead: bodyCheck.data.lead,
+      },
+      ctx
+    );
   });
 
   app.post('/api/ai/csv-mapping', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = csvMappingSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid CSV mapping payload.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'csv_mapping', bodyCheck.data);
+    await submitVeyloAiJob(req, res, 'csv_mapping', bodyCheck.data, ctx);
   });
 
   app.post('/api/ai/chat', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
     const bodyCheck = aiChatSchema.safeParse(req.body);
     if (!bodyCheck.success) {
       res.status(400).json({ error: bodyCheck.error.issues[0]?.message || 'Invalid Veylo AI chat request.' });
       return;
     }
-    await submitVeyloAiJob(req, res, 'chat', {
-      systemPrompt: bodyCheck.data.systemPrompt,
-      crmContext: bodyCheck.data.crmContext,
-      messages: bodyCheck.data.messages,
-    });
+    await submitVeyloAiJob(
+      req,
+      res,
+      'chat',
+      {
+        systemPrompt: bodyCheck.data.systemPrompt,
+        crmContext: bodyCheck.data.crmContext,
+        messages: bodyCheck.data.messages,
+      },
+      ctx
+    );
   });
 
   // Workspace Admin AI Wallet Management (Staff strictly blocked from other users' wallets or allocations)
@@ -2425,15 +2502,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Invalid workspace or member identifier.' });
       return;
     }
-    const parsed = aiWalletAccessSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid access update payload.' });
-      return;
-    }
     const ctx = await authenticateAiCaller({ ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request, res);
     if (!ctx) return;
     if (!ctx.isAdmin) {
       res.status(403).json({ error: 'Forbidden: only Company Admins can manage team AI access.' });
+      return;
+    }
+    const parsed = aiWalletAccessSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid access update payload.' });
       return;
     }
     try {
@@ -2455,15 +2532,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Invalid workspaceId format.' });
       return;
     }
-    const parsed = aiWalletReassignSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reassignment payload.' });
-      return;
-    }
     const ctx = await authenticateAiCaller({ ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request, res);
     if (!ctx) return;
     if (!ctx.isAdmin) {
       res.status(403).json({ error: 'Forbidden: only Company Admins can reassign AI credits.' });
+      return;
+    }
+    const parsed = aiWalletReassignSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reassignment payload.' });
       return;
     }
     try {

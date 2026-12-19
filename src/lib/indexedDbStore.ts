@@ -1,5 +1,6 @@
 import type {
   AttachmentOrphanRecoveryRecord,
+  ByosMigrationState,
   ConflictCopyRecord,
   CrmFileLink,
   StorageProviderId,
@@ -7,6 +8,44 @@ import type {
   SyncQueueOperation,
   WorkspaceBackupSnapshot,
 } from '../types/crm';
+
+export const QUOTA_EXCEEDED_MESSAGE =
+  'Your browser storage is running low. Connect your storage provider and synchronize your data before continuing to create more records.';
+
+export const STORAGE_UNAVAILABLE_MESSAGE =
+  'Browser local storage is unavailable or restricted in this browsing session. Connect a storage provider or use a standard browser window before making changes.';
+
+export const CACHE_CORRUPTION_MESSAGE =
+  'Some locally stored workspace data appears incomplete or corrupted. Existing local records have been preserved—recover from a backup or reconnect your storage provider.';
+
+export class LocalStorageQuotaError extends Error {
+  readonly code = 'QUOTA_EXCEEDED';
+
+  constructor(message = QUOTA_EXCEEDED_MESSAGE) {
+    super(message);
+    this.name = 'LocalStorageQuotaError';
+  }
+}
+
+export class LocalStorageUnavailableError extends Error {
+  readonly code = 'STORAGE_UNAVAILABLE';
+
+  constructor(message = STORAGE_UNAVAILABLE_MESSAGE) {
+    super(message);
+    this.name = 'LocalStorageUnavailableError';
+  }
+}
+
+export class CacheCorruptionError extends Error {
+  readonly code = 'CACHE_CORRUPTED';
+  readonly workspaceKey: string;
+
+  constructor(message = CACHE_CORRUPTION_MESSAGE, workspaceKey = '') {
+    super(message);
+    this.name = 'CacheCorruptionError';
+    this.workspaceKey = workspaceKey;
+  }
+}
 
 export interface CachedWorkspaceRecord {
   workspaceKey: string;
@@ -41,22 +80,23 @@ export interface PreviewBlobCacheEntry {
   expiresAtMs: number;
 }
 
-const DB_NAME = 'kestrel_crm_byos_v1';
-const DB_VERSION = 5;
-const STORE_NAME = 'workspaces';
-const FILES_STORE_NAME = 'byos_files';
-const SYNC_QUEUE_STORE = 'sync_queue';
-const CONFLICTS_STORE = 'conflict_copies';
-const LOCAL_HANDLES_STORE = 'local_handles';
-const PARTITION_CACHE_STORE = 'partition_cache';
-const ATTACHMENT_ORPHAN_STORE = 'attachment_orphans';
-const PREVIEW_CACHE_STORE = 'attachment_preview_cache';
-
-const MAX_MEMORY_FILE_CACHE_BYTES = 25 * 1024 * 1024;
-const MAX_CONFLICT_COPIES_PER_WORKSPACE = 10;
-const MAX_PREVIEW_CACHE_TOTAL_BYTES = 30 * 1024 * 1024;
-const MAX_SINGLE_PREVIEW_CACHE_BYTES = 10 * 1024 * 1024;
-const PREVIEW_CACHE_TTL_MS = 15 * 60 * 1000;
+export interface StoredCrmHistoryRecord {
+  id: string;
+  workspaceKey: string;
+  eventKey: string;
+  entityKind: 'contact' | 'company' | 'deal' | 'activity' | 'quote' | 'team';
+  entityId: string;
+  entityLabel: string;
+  action: string;
+  actorUid?: string;
+  actorName?: string;
+  timestampIso: string | null;
+  details?: string;
+  stage?: string;
+  outcome?: 'Won' | 'Lost' | 'Open';
+  currencyCode?: string;
+  value?: number;
+}
 
 export interface PartitionCacheEntry {
   cacheKey: string;
@@ -67,6 +107,26 @@ export interface PartitionCacheEntry {
   cachedAt: string;
 }
 
+const DB_NAME = 'kestrel_crm_byos_v1';
+const DB_VERSION = 6;
+const STORE_NAME = 'workspaces';
+const FILES_STORE_NAME = 'byos_files';
+const SYNC_QUEUE_STORE = 'sync_queue';
+const CONFLICTS_STORE = 'conflict_copies';
+const LOCAL_HANDLES_STORE = 'local_handles';
+const PARTITION_CACHE_STORE = 'partition_cache';
+const ATTACHMENT_ORPHAN_STORE = 'attachment_orphans';
+const PREVIEW_CACHE_STORE = 'attachment_preview_cache';
+const MIGRATION_STATE_STORE = 'migration_state';
+const CRM_HISTORY_STORE = 'crm_history';
+
+const MAX_MEMORY_FILE_CACHE_BYTES = 25 * 1024 * 1024;
+const MAX_PREVIEW_CACHE_TOTAL_BYTES = 30 * 1024 * 1024;
+const MAX_SINGLE_PREVIEW_CACHE_BYTES = 10 * 1024 * 1024;
+const PREVIEW_CACHE_TTL_MS = 15 * 60 * 1000;
+const QUOTA_PRESSURE_THRESHOLD = 0.95;
+const IDB_OPEN_BLOCKED_TIMEOUT_MS = 1500;
+
 const memoryFallback = new Map<string, CachedWorkspaceRecord>();
 const fileMemoryFallback = new Map<string, LocalVaultFileRecord>();
 const syncQueueMemoryFallback = new Map<string, SyncQueueOperation>();
@@ -75,6 +135,12 @@ const localHandlesMemoryFallback = new Map<string, FileSystemDirectoryHandle>();
 const partitionCacheMemoryFallback = new Map<string, PartitionCacheEntry>();
 const orphanRecoveryMemoryFallback = new Map<string, AttachmentOrphanRecoveryRecord>();
 const previewBlobCacheMemoryFallback = new Map<string, PreviewBlobCacheEntry>();
+const migrationStateMemoryFallback = new Map<string, ByosMigrationState>();
+const crmHistoryMemoryFallback = new Map<string, StoredCrmHistoryRecord[]>();
+
+const workspaceWriteChains = new Map<string, Promise<unknown>>();
+const workspaceSeqCounters = new Map<string, number>();
+const inProcessMigrationLocks = new Map<string, { ownerId: string; expiresAtMs: number }>();
 
 type QuotaListener = (status: StorageQuotaStatus) => void;
 const quotaListeners = new Set<QuotaListener>();
@@ -82,8 +148,89 @@ let lastQuotaStatus: StorageQuotaStatus = { exceeded: false };
 
 let dbOpenPromise: Promise<IDBDatabase> | null = null;
 
+export interface IndexedDbTestOptions {
+  simulateUnavailable?: boolean;
+  simulateQuotaExceeded?: boolean;
+  corruptedWorkspaceKeys?: string[];
+  simulateEstimate?: { usage: number; quota: number } | null;
+}
+
+let testOptions: IndexedDbTestOptions = {};
+
+export function setIndexedDbTestOptions(opts: IndexedDbTestOptions): void {
+  testOptions = { ...opts };
+}
+
+export function resetIndexedDbTestState(): void {
+  testOptions = {};
+  memoryFallback.clear();
+  fileMemoryFallback.clear();
+  syncQueueMemoryFallback.clear();
+  conflictMemoryFallback.clear();
+  localHandlesMemoryFallback.clear();
+  partitionCacheMemoryFallback.clear();
+  orphanRecoveryMemoryFallback.clear();
+  previewBlobCacheMemoryFallback.clear();
+  migrationStateMemoryFallback.clear();
+  crmHistoryMemoryFallback.clear();
+  workspaceWriteChains.clear();
+  workspaceSeqCounters.clear();
+  inProcessMigrationLocks.clear();
+  lastQuotaStatus = { exceeded: false };
+  dbOpenPromise = null;
+}
+
+export function buildPartitionKey(workspaceId: string, uid?: string | null): string {
+  const cleanWs = (workspaceId || 'local').trim() || 'local';
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid || cleanWs === 'local') {
+    return cleanWs;
+  }
+  if (cleanWs.startsWith(`${cleanUid}::`)) {
+    return cleanWs;
+  }
+  return `${cleanUid}::${cleanWs}`;
+}
+
+function isBrowserContext(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as { document?: unknown }).document !== 'undefined'
+  );
+}
+
 function hasIndexedDb(): boolean {
-  return typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined';
+  return isBrowserContext() && typeof window.indexedDB !== 'undefined' && Boolean(window.indexedDB);
+}
+
+function isQuotaError(err: unknown): boolean {
+  return (
+    err instanceof LocalStorageQuotaError ||
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      (err.name === 'QuotaExceededError' ||
+        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        err.code === 22)) ||
+    (err instanceof Error && /quota|storage full|ns_error_dom_quota_reached/i.test(err.message))
+  );
+}
+
+function isStorageAccessDeniedError(err: unknown): boolean {
+  if (err instanceof LocalStorageUnavailableError) return true;
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException) {
+    return err.name === 'SecurityError' || err.name === 'InvalidStateError';
+  }
+  return (
+    err instanceof Error &&
+    /securityerror|storage.*restricted|indexeddb.*unavailable|private browsing/i.test(err.message)
+  );
+}
+
+export function emitStorageStatus(status: StorageQuotaStatus): void {
+  lastQuotaStatus = status;
+  for (const listener of quotaListeners) {
+    listener(lastQuotaStatus);
+  }
 }
 
 export function onStorageQuotaChange(listener: QuotaListener): () => void {
@@ -98,6 +245,155 @@ export function onStorageQuotaChange(listener: QuotaListener): () => void {
 
 export function getStorageQuotaStatus(): StorageQuotaStatus {
   return lastQuotaStatus;
+}
+
+function notifyQuotaError(err: unknown): void {
+  if (!isQuotaError(err)) return;
+  // Never automatically delete CRM records or queues to free capacity.
+  emitStorageStatus({
+    exceeded: true,
+    reason: 'quota',
+    message: QUOTA_EXCEEDED_MESSAGE,
+    occurredAt: new Date().toISOString(),
+  });
+}
+
+export function clearStorageQuotaWarning(): void {
+  emitStorageStatus({ exceeded: false });
+}
+
+export async function checkBrowserStorageCapacity(): Promise<{
+  ok: boolean;
+  usageBytes?: number;
+  quotaBytes?: number;
+  usageRatio?: number;
+}> {
+  if (testOptions.simulateUnavailable) {
+    emitStorageStatus({
+      exceeded: true,
+      reason: 'restricted',
+      message: STORAGE_UNAVAILABLE_MESSAGE,
+      occurredAt: new Date().toISOString(),
+    });
+    throw new LocalStorageUnavailableError();
+  }
+  if (testOptions.simulateQuotaExceeded) {
+    emitStorageStatus({
+      exceeded: true,
+      reason: 'quota',
+      message: QUOTA_EXCEEDED_MESSAGE,
+      occurredAt: new Date().toISOString(),
+      usageRatio: 0.99,
+    });
+    throw new LocalStorageQuotaError(QUOTA_EXCEEDED_MESSAGE);
+  }
+
+  let estimate: { usage?: number; quota?: number } | null = testOptions.simulateEstimate ?? null;
+  if (
+    !estimate &&
+    typeof navigator !== 'undefined' &&
+    navigator.storage &&
+    typeof navigator.storage.estimate === 'function'
+  ) {
+    try {
+      estimate = await navigator.storage.estimate();
+    } catch {
+      estimate = null;
+    }
+  }
+
+  if (
+    estimate &&
+    typeof estimate.usage === 'number' &&
+    typeof estimate.quota === 'number' &&
+    estimate.quota > 0
+  ) {
+    const ratio = estimate.usage / estimate.quota;
+    if (ratio >= QUOTA_PRESSURE_THRESHOLD) {
+      emitStorageStatus({
+        exceeded: true,
+        reason: 'quota',
+        message: QUOTA_EXCEEDED_MESSAGE,
+        occurredAt: new Date().toISOString(),
+        usageBytes: estimate.usage,
+        quotaBytes: estimate.quota,
+        usageRatio: ratio,
+      });
+      throw new LocalStorageQuotaError(QUOTA_EXCEEDED_MESSAGE);
+    }
+    return {
+      ok: true,
+      usageBytes: estimate.usage,
+      quotaBytes: estimate.quota,
+      usageRatio: ratio,
+    };
+  }
+  return { ok: true };
+}
+
+export function validateCachedWorkspaceRecord(
+  record: unknown,
+  expectedWorkspaceKey?: string
+): CachedWorkspaceRecord {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new CacheCorruptionError(CACHE_CORRUPTION_MESSAGE, expectedWorkspaceKey || '');
+  }
+  const rec = record as Partial<CachedWorkspaceRecord>;
+  const key = typeof rec.workspaceKey === 'string' ? rec.workspaceKey : expectedWorkspaceKey || '';
+  if (key && testOptions.corruptedWorkspaceKeys?.includes(key)) {
+    throw new CacheCorruptionError(CACHE_CORRUPTION_MESSAGE, key);
+  }
+  if (
+    typeof rec.workspaceKey !== 'string' ||
+    !rec.workspaceKey.trim() ||
+    (Boolean(expectedWorkspaceKey) && rec.workspaceKey !== expectedWorkspaceKey) ||
+    typeof rec.localRevision !== 'number' ||
+    !Number.isFinite(rec.localRevision) ||
+    !rec.snapshot ||
+    typeof rec.snapshot !== 'object' ||
+    Array.isArray(rec.snapshot) ||
+    !rec.snapshot.workspace ||
+    typeof rec.snapshot.workspace !== 'object'
+  ) {
+    throw new CacheCorruptionError(CACHE_CORRUPTION_MESSAGE, key);
+  }
+  const collectionKeys: Array<keyof WorkspaceBackupSnapshot> = [
+    'companies',
+    'contacts',
+    'deals',
+    'activities',
+    'campaigns',
+    'quotes',
+    'bookingLinks',
+    'teamMembers',
+  ];
+  for (const col of collectionKeys) {
+    const val = rec.snapshot[col];
+    if (val !== undefined && !Array.isArray(val)) {
+      throw new CacheCorruptionError(
+        `${CACHE_CORRUPTION_MESSAGE} (Invalid "${col}" section.)`,
+        key
+      );
+    }
+  }
+  return rec as CachedWorkspaceRecord;
+}
+
+export async function withWorkspaceWriteLock<T>(
+  workspaceKey: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const lockKey = workspaceKey || 'local';
+  const previous = workspaceWriteChains.get(lockKey) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(fn);
+  workspaceWriteChains.set(lockKey, next);
+  try {
+    return await next;
+  } finally {
+    if (workspaceWriteChains.get(lockKey) === next) {
+      workspaceWriteChains.delete(lockKey);
+    }
+  }
 }
 
 export async function evictRebuildableCaches(workspaceKey?: string): Promise<number> {
@@ -119,9 +415,7 @@ export async function evictRebuildableCaches(workspaceKey?: string): Promise<num
           const tx = db.transaction(PARTITION_CACHE_STORE, 'readwrite');
           const store = tx.objectStore(PARTITION_CACHE_STORE);
           if (!workspaceKey) {
-            const req = store.clear();
-            req.onsuccess = () => resolve();
-            req.onerror = () => resolve();
+            store.clear();
           } else {
             const idx = store.index('by_workspace');
             const req = idx.getAllKeys(IDBKeyRange.only(workspaceKey));
@@ -131,56 +425,80 @@ export async function evictRebuildableCaches(workspaceKey?: string): Promise<num
                 store.delete(k);
                 evicted += 1;
               }
-              resolve();
             };
-            req.onerror = () => resolve();
           }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         });
       }
     } catch {
-      // Best-effort cache eviction only; never touches pending sync_queue or dirty workspace records
+      // Rebuildable caches only; never clears CRM records or pending queues
     }
   }
   return evicted;
-}
-
-function notifyQuotaError(err: unknown): void {
-  const isQuota =
-    (err instanceof DOMException &&
-      (err.name === 'QuotaExceededError' ||
-        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
-        err.code === 22)) ||
-    (err instanceof Error && /quota|storage full|exceeded/i.test(err.message));
-  if (!isQuota) return;
-  void evictRebuildableCaches();
-  lastQuotaStatus = {
-    exceeded: true,
-    message:
-      'Browser local storage quota was reached. Rebuildable caches were cleared safely without dropping queued sync edits.',
-    occurredAt: new Date().toISOString(),
-  };
-  for (const listener of quotaListeners) {
-    listener(lastQuotaStatus);
-  }
-}
-
-export function clearStorageQuotaWarning(): void {
-  lastQuotaStatus = { exceeded: false };
-  for (const listener of quotaListeners) {
-    listener(lastQuotaStatus);
-  }
 }
 
 function resetDbPromise(): void {
   dbOpenPromise = null;
 }
 
+function assertWritableBrowserStorage(): void {
+  if (testOptions.simulateUnavailable) {
+    emitStorageStatus({
+      exceeded: true,
+      reason: 'restricted',
+      message: STORAGE_UNAVAILABLE_MESSAGE,
+      occurredAt: new Date().toISOString(),
+    });
+    throw new LocalStorageUnavailableError();
+  }
+  if (isBrowserContext() && !hasIndexedDb()) {
+    emitStorageStatus({
+      exceeded: true,
+      reason: 'restricted',
+      message: STORAGE_UNAVAILABLE_MESSAGE,
+      occurredAt: new Date().toISOString(),
+    });
+    throw new LocalStorageUnavailableError();
+  }
+}
+
 function openDatabase(): Promise<IDBDatabase> {
+  if (testOptions.simulateUnavailable) {
+    return Promise.reject(new LocalStorageUnavailableError());
+  }
+  if (!hasIndexedDb()) {
+    return Promise.reject(new LocalStorageUnavailableError());
+  }
   if (dbOpenPromise) {
     return dbOpenPromise;
   }
   dbOpenPromise = new Promise((resolve, reject) => {
-    const req = window.indexedDB.open(DB_NAME, DB_VERSION);
+    let settled = false;
+    let blockedTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimer = () => {
+      if (blockedTimer) {
+        clearTimeout(blockedTimer);
+        blockedTimer = null;
+      }
+    };
+    const failOpen = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      resetDbPromise();
+      reject(err instanceof Error ? err : new LocalStorageUnavailableError(String(err)));
+    };
+
+    let req: IDBOpenDBRequest;
+    try {
+      req = window.indexedDB.open(DB_NAME, DB_VERSION);
+    } catch (err) {
+      failOpen(isStorageAccessDeniedError(err) ? new LocalStorageUnavailableError() : err);
+      return;
+    }
+
     req.onupgradeneeded = () => {
       const db = req.result;
       const tx = req.transaction;
@@ -229,11 +547,39 @@ function openDatabase(): Promise<IDBDatabase> {
         const previewStore = db.createObjectStore(PREVIEW_CACHE_STORE, { keyPath: 'cacheKey' });
         previewStore.createIndex('by_workspace', 'workspaceKey', { unique: false });
       }
+
+      if (!db.objectStoreNames.contains(MIGRATION_STATE_STORE)) {
+        db.createObjectStore(MIGRATION_STATE_STORE, { keyPath: 'workspaceKey' });
+      }
+
+      if (!db.objectStoreNames.contains(CRM_HISTORY_STORE)) {
+        const histStore = db.createObjectStore(CRM_HISTORY_STORE, { keyPath: 'id' });
+        histStore.createIndex('by_workspace', 'workspaceKey', { unique: false });
+      }
     };
+
     req.onblocked = () => {
-      resetDbPromise();
+      if (blockedTimer) return;
+      blockedTimer = setTimeout(() => {
+        failOpen(
+          new LocalStorageUnavailableError(
+            'Local storage update is blocked by another open tab. Close duplicate tabs and try again.'
+          )
+        );
+      }, IDB_OPEN_BLOCKED_TIMEOUT_MS);
     };
+
     req.onsuccess = () => {
+      if (settled) {
+        try {
+          req.result.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      settled = true;
+      clearTimer();
       const db = req.result;
       db.onversionchange = () => {
         try {
@@ -248,12 +594,49 @@ function openDatabase(): Promise<IDBDatabase> {
       };
       resolve(db);
     };
+
     req.onerror = () => {
-      resetDbPromise();
-      reject(req.error || new Error('Failed to open IndexedDB cache.'));
+      const err = req.error || new Error('Failed to open IndexedDB cache.');
+      failOpen(isStorageAccessDeniedError(err) ? new LocalStorageUnavailableError() : err);
     };
   });
   return dbOpenPromise;
+}
+
+async function runSingleStoreTx<T>(
+  db: IDBDatabase,
+  storeName: string,
+  mode: IDBTransactionMode,
+  fn: (store: IDBObjectStore) => IDBRequest<T>
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const tx = db.transaction(storeName, mode);
+    const store = tx.objectStore(storeName);
+    let resultValue: T;
+    let hasResult = false;
+    const req = fn(store);
+    req.onsuccess = () => {
+      resultValue = req.result;
+      hasResult = true;
+      if (mode === 'readonly') {
+        resolve(resultValue);
+      }
+    };
+    req.onerror = () => {
+      reject(req.error || new Error(`IndexedDB operation failed on ${storeName}.`));
+    };
+    tx.oncomplete = () => {
+      if (mode !== 'readonly') {
+        resolve(hasResult ? resultValue : (undefined as T));
+      }
+    };
+    tx.onabort = () => {
+      reject(tx.error || new LocalStorageUnavailableError(`IndexedDB transaction aborted on ${storeName}.`));
+    };
+    tx.onerror = () => {
+      reject(tx.error || new Error(`IndexedDB transaction error on ${storeName}.`));
+    };
+  });
 }
 
 async function withStore<T>(
@@ -263,27 +646,90 @@ async function withStore<T>(
 ): Promise<T> {
   let db = await openDatabase();
   try {
-    return await new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(storeName, mode);
-      const store = tx.objectStore(storeName);
-      const req = fn(store);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error(`IndexedDB operation failed on ${storeName}.`));
-      tx.onabort = () => reject(tx.error || new Error(`IndexedDB transaction aborted on ${storeName}.`));
-    });
+    return await runSingleStoreTx(db, storeName, mode, fn);
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'InvalidStateError') {
+    if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'InvalidStateError') {
       resetDbPromise();
       db = await openDatabase();
-      return await new Promise<T>((resolve, reject) => {
-        const tx = db.transaction(storeName, mode);
-        const store = tx.objectStore(storeName);
-        const req = fn(store);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error || new Error(`IndexedDB retry failed on ${storeName}.`));
-      });
+      return await runSingleStoreTx(db, storeName, mode, fn);
     }
-    notifyQuotaError(err);
+    if (isQuotaError(err)) {
+      notifyQuotaError(err);
+      throw new LocalStorageQuotaError(QUOTA_EXCEEDED_MESSAGE);
+    }
+    if (isStorageAccessDeniedError(err)) {
+      throw new LocalStorageUnavailableError();
+    }
+    throw err;
+  }
+}
+
+async function withMultiStoreTx<T>(
+  storeNames: string[],
+  mode: IDBTransactionMode,
+  fn: (stores: Record<string, IDBObjectStore>, tx: IDBTransaction) => void | Promise<T>
+): Promise<T | undefined> {
+  const exec = async (db: IDBDatabase): Promise<T | undefined> => {
+    const activeStores = storeNames.filter((name) => db.objectStoreNames.contains(name));
+    if (activeStores.length === 0) {
+      throw new LocalStorageUnavailableError('Required local database stores are unavailable.');
+    }
+    return new Promise<T | undefined>((resolve, reject) => {
+      const tx = db.transaction(activeStores, mode);
+      const stores: Record<string, IDBObjectStore> = {};
+      for (const name of activeStores) {
+        stores[name] = tx.objectStore(name);
+      }
+      let returnedValue: T | undefined;
+      tx.oncomplete = () => resolve(returnedValue);
+      tx.onabort = () =>
+        reject(tx.error || new LocalStorageUnavailableError('Local database transaction aborted.'));
+      tx.onerror = () =>
+        reject(tx.error || new Error('Local database transaction failed.'));
+
+      try {
+        const maybe = fn(stores, tx);
+        if (maybe && typeof (maybe as Promise<T>).then === 'function') {
+          (maybe as Promise<T>)
+            .then((val) => {
+              returnedValue = val;
+            })
+            .catch((err) => {
+              try {
+                tx.abort();
+              } catch {
+                // ignore abort errors
+              }
+              reject(err);
+            });
+        }
+      } catch (err) {
+        try {
+          tx.abort();
+        } catch {
+          // ignore abort errors
+        }
+        reject(err);
+      }
+    });
+  };
+
+  let db = await openDatabase();
+  try {
+    return await exec(db);
+  } catch (err) {
+    if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'InvalidStateError') {
+      resetDbPromise();
+      db = await openDatabase();
+      return await exec(db);
+    }
+    if (isQuotaError(err)) {
+      notifyQuotaError(err);
+      throw new LocalStorageQuotaError(QUOTA_EXCEEDED_MESSAGE);
+    }
+    if (isStorageAccessDeniedError(err)) {
+      throw new LocalStorageUnavailableError();
+    }
     throw err;
   }
 }
@@ -317,34 +763,164 @@ export async function loadCachedWorkspace(
   workspaceKey: string
 ): Promise<CachedWorkspaceRecord | null> {
   if (!workspaceKey) return null;
+  if (testOptions.corruptedWorkspaceKeys?.includes(workspaceKey)) {
+    throw new CacheCorruptionError(CACHE_CORRUPTION_MESSAGE, workspaceKey);
+  }
+  if (testOptions.simulateUnavailable) {
+    throw new LocalStorageUnavailableError();
+  }
   if (!hasIndexedDb()) {
-    return memoryFallback.get(workspaceKey) ?? null;
+    if (isBrowserContext()) {
+      throw new LocalStorageUnavailableError();
+    }
+    const mem = memoryFallback.get(workspaceKey) ?? null;
+    return mem ? validateCachedWorkspaceRecord(mem, workspaceKey) : null;
   }
-  try {
-    const result = await withStore<CachedWorkspaceRecord | undefined>(
-      STORE_NAME,
-      'readonly',
-      (store) => store.get(workspaceKey)
-    );
-    return result ?? null;
-  } catch {
-    return memoryFallback.get(workspaceKey) ?? null;
-  }
+  const result = await withStore<CachedWorkspaceRecord | undefined>(
+    STORE_NAME,
+    'readonly',
+    (store) => store.get(workspaceKey)
+  );
+  if (!result) return null;
+  return validateCachedWorkspaceRecord(result, workspaceKey);
 }
 
 export async function saveCachedWorkspace(
   record: CachedWorkspaceRecord
 ): Promise<CachedWorkspaceRecord> {
-  memoryFallback.set(record.workspaceKey, record);
-  if (!hasIndexedDb()) {
-    return record;
-  }
-  try {
+  assertWritableBrowserStorage();
+  await checkBrowserStorageCapacity();
+  return withWorkspaceWriteLock(record.workspaceKey, async () => {
+    validateCachedWorkspaceRecord(record, record.workspaceKey);
+    if (!hasIndexedDb()) {
+      memoryFallback.set(record.workspaceKey, record);
+      return record;
+    }
     await withStore(STORE_NAME, 'readwrite', (store) => store.put(record));
-  } catch (err) {
-    notifyQuotaError(err);
+    memoryFallback.set(record.workspaceKey, record);
+    return record;
+  });
+}
+
+async function allocateNextSequence(workspaceKey: string): Promise<number> {
+  const existing = workspaceSeqCounters.get(workspaceKey);
+  if (typeof existing === 'number') {
+    const next = existing + 1;
+    workspaceSeqCounters.set(workspaceKey, next);
+    return next;
   }
-  return record;
+  const ops = await getPendingSyncOperations(workspaceKey).catch(() => [] as SyncQueueOperation[]);
+  let maxSeq = 0;
+  for (const op of ops) {
+    if (typeof op.sequence === 'number' && op.sequence > maxSeq) {
+      maxSeq = op.sequence;
+    }
+  }
+  const next = Math.max(maxSeq + 1, ops.length + 1);
+  workspaceSeqCounters.set(workspaceKey, next);
+  return next;
+}
+
+export async function commitWorkspaceMutationAtomic(params: {
+  workspaceKey: string;
+  snapshot: WorkspaceBackupSnapshot;
+  activeProviderId: StorageProviderId;
+  syncOperation?: Omit<SyncQueueOperation, 'id' | 'createdAt' | 'retryCount' | 'status' | 'sequence' | 'workspaceKey'> & {
+    id?: string;
+    workspaceKey?: string;
+    createdAt?: string;
+    retryCount?: number;
+    status?: SyncQueueOperation['status'];
+  };
+  historyEvent?: StoredCrmHistoryRecord;
+}): Promise<{
+  cachedRecord: CachedWorkspaceRecord;
+  syncOp: SyncQueueOperation | null;
+}> {
+  assertWritableBrowserStorage();
+  await checkBrowserStorageCapacity();
+
+  return withWorkspaceWriteLock(params.workspaceKey, async () => {
+    const existing = await loadCachedWorkspace(params.workspaceKey).catch((err) => {
+      if (err instanceof CacheCorruptionError) throw err;
+      return null;
+    });
+    const nextRevision = (existing?.localRevision ?? 0) + 1;
+    const cachedRecord: CachedWorkspaceRecord = {
+      workspaceKey: params.workspaceKey,
+      snapshot: params.snapshot,
+      localRevision: nextRevision,
+      syncedRevision: existing?.syncedRevision ?? 0,
+      activeProviderId: params.activeProviderId,
+      remoteFileId: existing?.remoteFileId,
+      remoteUpdatedAt: existing?.remoteUpdatedAt,
+      dirty: true,
+      updatedAt: params.snapshot.exportedAt || new Date().toISOString(),
+    };
+    validateCachedWorkspaceRecord(cachedRecord, params.workspaceKey);
+
+    let syncOp: SyncQueueOperation | null = null;
+    if (params.syncOperation) {
+      const seq = await allocateNextSequence(params.workspaceKey);
+      syncOp = {
+        id:
+          params.syncOperation.id ||
+          `sync_${Date.now()}_${seq}_${Math.random().toString(36).slice(2, 8)}`,
+        workspaceKey: params.workspaceKey,
+        entityType: params.syncOperation.entityType,
+        operation: params.syncOperation.operation,
+        recordId: params.syncOperation.recordId,
+        payload: params.syncOperation.payload,
+        createdAt: params.syncOperation.createdAt || new Date().toISOString(),
+        sequence: seq,
+        retryCount: params.syncOperation.retryCount ?? 0,
+        status: params.syncOperation.status || 'pending',
+        lastError: params.syncOperation.lastError,
+        nextAttemptAt: params.syncOperation.nextAttemptAt,
+      };
+    }
+
+    if (!hasIndexedDb()) {
+      memoryFallback.set(cachedRecord.workspaceKey, cachedRecord);
+      if (syncOp) {
+        syncQueueMemoryFallback.set(syncOp.id, syncOp);
+      }
+      if (params.historyEvent) {
+        const list = crmHistoryMemoryFallback.get(params.workspaceKey) || [];
+        if (!list.some((item) => item.eventKey === params.historyEvent!.eventKey)) {
+          crmHistoryMemoryFallback.set(params.workspaceKey, [params.historyEvent, ...list].slice(0, 2500));
+        }
+      }
+      return { cachedRecord, syncOp };
+    }
+
+    const storesToOpen = [STORE_NAME];
+    if (syncOp) storesToOpen.push(SYNC_QUEUE_STORE);
+    if (params.historyEvent) storesToOpen.push(CRM_HISTORY_STORE);
+
+    await withMultiStoreTx(storesToOpen, 'readwrite', (stores) => {
+      stores[STORE_NAME].put(cachedRecord);
+      if (syncOp && stores[SYNC_QUEUE_STORE]) {
+        stores[SYNC_QUEUE_STORE].put(syncOp);
+      }
+      if (params.historyEvent && stores[CRM_HISTORY_STORE]) {
+        stores[CRM_HISTORY_STORE].put(params.historyEvent);
+      }
+    });
+
+    memoryFallback.set(cachedRecord.workspaceKey, cachedRecord);
+    if (syncOp) {
+      syncQueueMemoryFallback.set(syncOp.id, syncOp);
+    }
+    if (params.historyEvent) {
+      const list = crmHistoryMemoryFallback.get(params.workspaceKey) || [];
+      if (!list.some((item) => item.eventKey === params.historyEvent!.eventKey)) {
+        crmHistoryMemoryFallback.set(params.workspaceKey, [params.historyEvent, ...list].slice(0, 2500));
+      }
+    }
+
+    return { cachedRecord, syncOp };
+  });
 }
 
 export async function queueLocalWorkspaceEdit(params: {
@@ -352,20 +928,12 @@ export async function queueLocalWorkspaceEdit(params: {
   snapshot: WorkspaceBackupSnapshot;
   activeProviderId: StorageProviderId;
 }): Promise<CachedWorkspaceRecord> {
-  const existing = await loadCachedWorkspace(params.workspaceKey);
-  const nextRevision = (existing?.localRevision ?? 0) + 1;
-  const record: CachedWorkspaceRecord = {
+  const { cachedRecord } = await commitWorkspaceMutationAtomic({
     workspaceKey: params.workspaceKey,
     snapshot: params.snapshot,
-    localRevision: nextRevision,
-    syncedRevision: existing?.syncedRevision ?? 0,
     activeProviderId: params.activeProviderId,
-    remoteFileId: existing?.remoteFileId,
-    remoteUpdatedAt: existing?.remoteUpdatedAt,
-    dirty: true,
-    updatedAt: params.snapshot.exportedAt || new Date().toISOString(),
-  };
-  return saveCachedWorkspace(record);
+  });
+  return cachedRecord;
 }
 
 export async function markWorkspaceSynced(params: {
@@ -375,19 +943,32 @@ export async function markWorkspaceSynced(params: {
   remoteFileId?: string;
   remoteUpdatedAt?: string;
 }): Promise<CachedWorkspaceRecord | null> {
-  const existing = await loadCachedWorkspace(params.workspaceKey);
-  if (!existing) return null;
-  const dirty = existing.localRevision > params.syncedRevision;
-  const updated: CachedWorkspaceRecord = {
-    ...existing,
-    syncedRevision: Math.max(existing.syncedRevision, params.syncedRevision),
-    activeProviderId: params.activeProviderId,
-    remoteFileId: params.remoteFileId ?? existing.remoteFileId,
-    remoteUpdatedAt: params.remoteUpdatedAt ?? new Date().toISOString(),
-    dirty,
-    updatedAt: new Date().toISOString(),
-  };
-  return saveCachedWorkspace(updated);
+  // Never mark a workspace as synced if no BYOS provider is connected
+  if (params.activeProviderId === 'none') {
+    return loadCachedWorkspace(params.workspaceKey);
+  }
+  return withWorkspaceWriteLock(params.workspaceKey, async () => {
+    const existing = await loadCachedWorkspace(params.workspaceKey);
+    if (!existing) return null;
+    const dirty = existing.localRevision > params.syncedRevision;
+    const updated: CachedWorkspaceRecord = {
+      ...existing,
+      syncedRevision: Math.max(existing.syncedRevision, params.syncedRevision),
+      activeProviderId: params.activeProviderId,
+      remoteFileId: params.remoteFileId ?? existing.remoteFileId,
+      remoteUpdatedAt: params.remoteUpdatedAt ?? new Date().toISOString(),
+      dirty,
+      updatedAt: new Date().toISOString(),
+    };
+    if (!hasIndexedDb()) {
+      assertWritableBrowserStorage();
+      memoryFallback.set(updated.workspaceKey, updated);
+      return updated;
+    }
+    await withStore(STORE_NAME, 'readwrite', (store) => store.put(updated));
+    memoryFallback.set(updated.workspaceKey, updated);
+    return updated;
+  });
 }
 
 export async function clearCachedWorkspace(workspaceKey: string): Promise<void> {
@@ -396,7 +977,7 @@ export async function clearCachedWorkspace(workspaceKey: string): Promise<void> 
   try {
     await withStore(STORE_NAME, 'readwrite', (store) => store.delete(workspaceKey));
   } catch {
-    // Already cleared from fallback map
+    // Best-effort explicit clear on workspace deletion only
   }
 }
 
@@ -424,6 +1005,8 @@ export async function saveVaultFile(
   file: File,
   workspaceKey?: string
 ): Promise<CrmFileLink> {
+  assertWritableBrowserStorage();
+  await checkBrowserStorageCapacity();
   const id = `vault_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const uploadedAt = new Date().toISOString();
   const mimeType = file.type || 'application/octet-stream';
@@ -437,16 +1020,12 @@ export async function saveVaultFile(
     uploadedAt,
     data: buffer,
   };
-  fileMemoryFallback.set(id, record);
-  pruneFileMemoryCacheIfNeeded();
 
   if (hasIndexedDb()) {
-    try {
-      await withStore(FILES_STORE_NAME, 'readwrite', (store) => store.put(record));
-    } catch (err) {
-      notifyQuotaError(err);
-    }
+    await withStore(FILES_STORE_NAME, 'readwrite', (store) => store.put(record));
   }
+  fileMemoryFallback.set(id, record);
+  pruneFileMemoryCacheIfNeeded();
 
   return {
     id,
@@ -508,11 +1087,22 @@ export async function deleteVaultFile(id: string): Promise<void> {
   try {
     await withStore(FILES_STORE_NAME, 'readwrite', (store) => store.delete(id));
   } catch {
-    // Removed from fallback map
+    // Already removed from fallback map
   }
 }
 
-// ---------- Persistent Sync Queue ----------
+// ---------- Persistent FIFO Sync Queue ----------
+
+function sortQueueOpsFifo(ops: SyncQueueOperation[], workspaceKey: string): SyncQueueOperation[] {
+  return ops
+    .filter((op) => op.workspaceKey === workspaceKey)
+    .sort((a, b) => {
+      const seqA = typeof a.sequence === 'number' ? a.sequence : Number.MAX_SAFE_INTEGER;
+      const seqB = typeof b.sequence === 'number' ? b.sequence : Number.MAX_SAFE_INTEGER;
+      if (seqA !== seqB) return seqA - seqB;
+      return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+    });
+}
 
 export async function enqueueSyncOperation(
   input: Omit<SyncQueueOperation, 'id' | 'createdAt' | 'retryCount' | 'status'> & {
@@ -520,84 +1110,87 @@ export async function enqueueSyncOperation(
     createdAt?: string;
     retryCount?: number;
     status?: SyncQueueOperation['status'];
+    sequence?: number;
   }
 ): Promise<SyncQueueOperation> {
-  const op: SyncQueueOperation = {
-    id: input.id || `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    workspaceKey: input.workspaceKey,
-    entityType: input.entityType,
-    operation: input.operation,
-    recordId: input.recordId,
-    payload: input.payload,
-    createdAt: input.createdAt || new Date().toISOString(),
-    retryCount: input.retryCount ?? 0,
-    status: input.status || 'pending',
-    lastError: input.lastError,
-    nextAttemptAt: input.nextAttemptAt,
-  };
-  syncQueueMemoryFallback.set(op.id, op);
-  if (hasIndexedDb()) {
-    try {
+  assertWritableBrowserStorage();
+  await checkBrowserStorageCapacity();
+  return withWorkspaceWriteLock(input.workspaceKey, async () => {
+    const sequence = input.sequence ?? (await allocateNextSequence(input.workspaceKey));
+    const op: SyncQueueOperation = {
+      id: input.id || `sync_${Date.now()}_${sequence}_${Math.random().toString(36).slice(2, 8)}`,
+      workspaceKey: input.workspaceKey,
+      entityType: input.entityType,
+      operation: input.operation,
+      recordId: input.recordId,
+      payload: input.payload,
+      createdAt: input.createdAt || new Date().toISOString(),
+      sequence,
+      retryCount: input.retryCount ?? 0,
+      status: input.status || 'pending',
+      lastError: input.lastError,
+      nextAttemptAt: input.nextAttemptAt,
+    };
+    if (hasIndexedDb()) {
       await withStore(SYNC_QUEUE_STORE, 'readwrite', (store) => store.put(op));
-    } catch (err) {
-      notifyQuotaError(err);
     }
-  }
-  return op;
+    syncQueueMemoryFallback.set(op.id, op);
+    return op;
+  });
 }
 
 export async function getPendingSyncOperations(
   workspaceKey: string
 ): Promise<SyncQueueOperation[]> {
-  const sortOps = (ops: SyncQueueOperation[]) =>
-    ops
-      .filter((op) => op.workspaceKey === workspaceKey)
-      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-
+  if (testOptions.simulateUnavailable) {
+    throw new LocalStorageUnavailableError();
+  }
   if (!hasIndexedDb()) {
-    return sortOps(Array.from(syncQueueMemoryFallback.values()));
+    if (isBrowserContext()) {
+      throw new LocalStorageUnavailableError();
+    }
+    return sortQueueOpsFifo(Array.from(syncQueueMemoryFallback.values()), workspaceKey);
   }
-  try {
-    const db = await openDatabase();
-    const ops = await new Promise<SyncQueueOperation[]>((resolve, reject) => {
-      const tx = db.transaction(SYNC_QUEUE_STORE, 'readonly');
-      const store = tx.objectStore(SYNC_QUEUE_STORE);
-      const index = store.index('by_workspace');
-      const req = index.getAll(IDBKeyRange.only(workspaceKey));
-      req.onsuccess = () => resolve((req.result as SyncQueueOperation[]) || []);
-      req.onerror = () => reject(req.error || new Error('Failed to read sync queue.'));
-    });
-    return sortOps(ops);
-  } catch {
-    return sortOps(Array.from(syncQueueMemoryFallback.values()));
-  }
+  const db = await openDatabase();
+  const ops = await new Promise<SyncQueueOperation[]>((resolve, reject) => {
+    const tx = db.transaction(SYNC_QUEUE_STORE, 'readonly');
+    const store = tx.objectStore(SYNC_QUEUE_STORE);
+    const index = store.index('by_workspace');
+    const req = index.getAll(IDBKeyRange.only(workspaceKey));
+    req.onsuccess = () => resolve((req.result as SyncQueueOperation[]) || []);
+    req.onerror = () => reject(req.error || new Error('Failed to read sync queue.'));
+  });
+  return sortQueueOpsFifo(ops, workspaceKey);
 }
 
 export async function updateSyncOperation(op: SyncQueueOperation): Promise<SyncQueueOperation> {
-  syncQueueMemoryFallback.set(op.id, op);
+  assertWritableBrowserStorage();
   if (hasIndexedDb()) {
-    try {
-      await withStore(SYNC_QUEUE_STORE, 'readwrite', (store) => store.put(op));
-    } catch (err) {
-      notifyQuotaError(err);
-    }
+    await withStore(SYNC_QUEUE_STORE, 'readwrite', (store) => store.put(op));
   }
+  syncQueueMemoryFallback.set(op.id, op);
   return op;
 }
 
 export async function removeSyncOperation(id: string): Promise<void> {
   syncQueueMemoryFallback.delete(id);
   if (!hasIndexedDb()) return;
-  try {
-    await withStore(SYNC_QUEUE_STORE, 'readwrite', (store) => store.delete(id));
-  } catch {
-    // Removed from fallback map
-  }
+  await withStore(SYNC_QUEUE_STORE, 'readwrite', (store) => store.delete(id));
 }
 
-export async function clearWorkspaceSyncOperations(workspaceKey: string): Promise<void> {
+export async function clearWorkspaceSyncOperations(
+  workspaceKey: string,
+  options?: { upToSequence?: number }
+): Promise<void> {
   const ops = await getPendingSyncOperations(workspaceKey);
   for (const op of ops) {
+    if (
+      options?.upToSequence !== undefined &&
+      typeof op.sequence === 'number' &&
+      op.sequence > options.upToSequence
+    ) {
+      continue;
+    }
     await removeSyncOperation(op.id);
   }
 }
@@ -607,6 +1200,8 @@ export async function clearWorkspaceSyncOperations(workspaceKey: string): Promis
 export async function saveConflictCopy(
   input: Omit<ConflictCopyRecord, 'id' | 'savedAt'> & { id?: string; savedAt?: string }
 ): Promise<ConflictCopyRecord> {
+  assertWritableBrowserStorage();
+  await checkBrowserStorageCapacity();
   const record: ConflictCopyRecord = {
     id: input.id || `conflict_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     workspaceKey: input.workspaceKey,
@@ -617,23 +1212,10 @@ export async function saveConflictCopy(
     remoteUpdatedAt: input.remoteUpdatedAt,
     snapshot: input.snapshot,
   };
-  conflictMemoryFallback.set(record.id, record);
   if (hasIndexedDb()) {
-    try {
-      await withStore(CONFLICTS_STORE, 'readwrite', (store) => store.put(record));
-    } catch (err) {
-      notifyQuotaError(err);
-    }
+    await withStore(CONFLICTS_STORE, 'readwrite', (store) => store.put(record));
   }
-
-  // Prune old conflict copies beyond MAX_CONFLICT_COPIES_PER_WORKSPACE
-  const all = await listConflictCopies(record.workspaceKey);
-  if (all.length > MAX_CONFLICT_COPIES_PER_WORKSPACE) {
-    for (const stale of all.slice(MAX_CONFLICT_COPIES_PER_WORKSPACE)) {
-      await deleteConflictCopy(stale.id);
-    }
-  }
-
+  conflictMemoryFallback.set(record.id, record);
   return record;
 }
 
@@ -665,11 +1247,7 @@ export async function listConflictCopies(workspaceKey: string): Promise<Conflict
 export async function deleteConflictCopy(id: string): Promise<void> {
   conflictMemoryFallback.delete(id);
   if (!hasIndexedDb()) return;
-  try {
-    await withStore(CONFLICTS_STORE, 'readwrite', (store) => store.delete(id));
-  } catch {
-    // Removed from fallback map
-  }
+  await withStore(CONFLICTS_STORE, 'readwrite', (store) => store.delete(id));
 }
 
 export async function clearWorkspaceConflicts(workspaceKey: string): Promise<void> {
@@ -679,10 +1257,184 @@ export async function clearWorkspaceConflicts(workspaceKey: string): Promise<voi
   }
 }
 
+// ---------- Partitioned CRM History Store ----------
+
+export async function listCrmHistoryFromStore(
+  workspaceKey: string
+): Promise<StoredCrmHistoryRecord[]> {
+  if (!workspaceKey) return [];
+  if (!hasIndexedDb()) {
+    return crmHistoryMemoryFallback.get(workspaceKey) || [];
+  }
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(CRM_HISTORY_STORE)) {
+      return crmHistoryMemoryFallback.get(workspaceKey) || [];
+    }
+    const rows = await new Promise<StoredCrmHistoryRecord[]>((resolve, reject) => {
+      const tx = db.transaction(CRM_HISTORY_STORE, 'readonly');
+      const store = tx.objectStore(CRM_HISTORY_STORE);
+      const index = store.index('by_workspace');
+      const req = index.getAll(IDBKeyRange.only(workspaceKey));
+      req.onsuccess = () => resolve((req.result as StoredCrmHistoryRecord[]) || []);
+      req.onerror = () => reject(req.error || new Error('Failed to read CRM history.'));
+    });
+    crmHistoryMemoryFallback.set(workspaceKey, rows);
+    return rows;
+  } catch {
+    return crmHistoryMemoryFallback.get(workspaceKey) || [];
+  }
+}
+
+export async function saveCrmHistoryEventToStore(
+  record: StoredCrmHistoryRecord
+): Promise<void> {
+  assertWritableBrowserStorage();
+  const existing = crmHistoryMemoryFallback.get(record.workspaceKey) || [];
+  if (!existing.some((e) => e.eventKey === record.eventKey)) {
+    crmHistoryMemoryFallback.set(record.workspaceKey, [record, ...existing].slice(0, 2500));
+  }
+  if (!hasIndexedDb()) return;
+  const db = await openDatabase();
+  if (!db.objectStoreNames.contains(CRM_HISTORY_STORE)) return;
+  await withStore(CRM_HISTORY_STORE, 'readwrite', (store) => store.put(record));
+}
+
+export async function clearWorkspaceCrmHistory(workspaceKey: string): Promise<void> {
+  crmHistoryMemoryFallback.delete(workspaceKey);
+  if (!hasIndexedDb()) return;
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(CRM_HISTORY_STORE)) return;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(CRM_HISTORY_STORE, 'readwrite');
+      const store = tx.objectStore(CRM_HISTORY_STORE);
+      const index = store.index('by_workspace');
+      const req = index.getAllKeys(IDBKeyRange.only(workspaceKey));
+      req.onsuccess = () => {
+        for (const key of (req.result || []) as IDBValidKey[]) {
+          store.delete(key);
+        }
+      };
+      req.onerror = () => reject(req.error || new Error('Failed to clear CRM history.'));
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error || new Error('CRM history delete aborted.'));
+    });
+  } catch {
+    // Non-fatal on explicit workspace deletion
+  }
+}
+
+// ---------- Persistent Migration Recovery State & Single-Flight Lock ----------
+
+export async function loadMigrationState(
+  workspaceKey: string
+): Promise<ByosMigrationState | null> {
+  if (!workspaceKey) return null;
+  if (!hasIndexedDb()) {
+    return migrationStateMemoryFallback.get(workspaceKey) ?? null;
+  }
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(MIGRATION_STATE_STORE)) {
+      return migrationStateMemoryFallback.get(workspaceKey) ?? null;
+    }
+    const rec = await withStore<ByosMigrationState | undefined>(
+      MIGRATION_STATE_STORE,
+      'readonly',
+      (store) => store.get(workspaceKey)
+    );
+    return rec ?? migrationStateMemoryFallback.get(workspaceKey) ?? null;
+  } catch {
+    return migrationStateMemoryFallback.get(workspaceKey) ?? null;
+  }
+}
+
+export async function saveMigrationState(
+  state: ByosMigrationState
+): Promise<ByosMigrationState> {
+  assertWritableBrowserStorage();
+  if (hasIndexedDb()) {
+    const db = await openDatabase();
+    if (db.objectStoreNames.contains(MIGRATION_STATE_STORE)) {
+      await withStore(MIGRATION_STATE_STORE, 'readwrite', (store) => store.put(state));
+    }
+  }
+  migrationStateMemoryFallback.set(state.workspaceKey, state);
+  return state;
+}
+
+export async function clearMigrationState(workspaceKey: string): Promise<void> {
+  migrationStateMemoryFallback.delete(workspaceKey);
+  inProcessMigrationLocks.delete(workspaceKey);
+  if (!hasIndexedDb()) return;
+  try {
+    const db = await openDatabase();
+    if (db.objectStoreNames.contains(MIGRATION_STATE_STORE)) {
+      await withStore(MIGRATION_STATE_STORE, 'readwrite', (store) => store.delete(workspaceKey));
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function acquireMigrationLock(
+  workspaceKey: string,
+  ownerId: string,
+  ttlMs = 120_000
+): Promise<boolean> {
+  const nowMs = Date.now();
+  const memLock = inProcessMigrationLocks.get(workspaceKey);
+  if (memLock && memLock.expiresAtMs > nowMs && memLock.ownerId !== ownerId) {
+    return false;
+  }
+  const existing = await loadMigrationState(workspaceKey);
+  if (
+    existing?.lockOwnerId &&
+    existing.lockOwnerId !== ownerId &&
+    existing.lockExpiresAt &&
+    Date.parse(existing.lockExpiresAt) > nowMs
+  ) {
+    return false;
+  }
+  const expiresAtIso = new Date(nowMs + ttlMs).toISOString();
+  inProcessMigrationLocks.set(workspaceKey, { ownerId, expiresAtMs: nowMs + ttlMs });
+  if (existing) {
+    await saveMigrationState({
+      ...existing,
+      lockOwnerId: ownerId,
+      lockExpiresAt: expiresAtIso,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+  }
+  return true;
+}
+
+export async function releaseMigrationLock(
+  workspaceKey: string,
+  ownerId: string
+): Promise<void> {
+  const memLock = inProcessMigrationLocks.get(workspaceKey);
+  if (memLock && memLock.ownerId === ownerId) {
+    inProcessMigrationLocks.delete(workspaceKey);
+  }
+  const existing = await loadMigrationState(workspaceKey);
+  if (existing && existing.lockOwnerId === ownerId) {
+    await saveMigrationState({
+      ...existing,
+      lockOwnerId: null,
+      lockExpiresAt: null,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+}
+
 export async function clearWorkspaceIndexedDbData(workspaceKey: string): Promise<void> {
   await clearCachedWorkspace(workspaceKey);
   await clearWorkspaceSyncOperations(workspaceKey);
   await clearWorkspaceConflicts(workspaceKey);
+  await clearWorkspaceCrmHistory(workspaceKey);
+  await clearMigrationState(workspaceKey);
   await clearLocalDirectoryHandle(workspaceKey);
   await evictRebuildableCaches(workspaceKey);
   await clearWorkspaceAttachmentOrphans(workspaceKey);
@@ -848,6 +1600,9 @@ export async function getDependencyOrderedSyncOperations(
       (ENTITY_DEPENDENCY_RANK[a.entityType] ?? 99) -
       (ENTITY_DEPENDENCY_RANK[b.entityType] ?? 99);
     if (rankDiff !== 0) return rankDiff;
+    const seqA = typeof a.sequence === 'number' ? a.sequence : Number.MAX_SAFE_INTEGER;
+    const seqB = typeof b.sequence === 'number' ? b.sequence : Number.MAX_SAFE_INTEGER;
+    if (seqA !== seqB) return seqA - seqB;
     return Date.parse(a.createdAt) - Date.parse(b.createdAt);
   });
 }
@@ -889,7 +1644,8 @@ export async function recordSyncOperationFailure(
 export async function saveAttachmentOrphanRecovery(
   record: AttachmentOrphanRecoveryRecord
 ): Promise<AttachmentOrphanRecoveryRecord> {
-  // Explicitly strip any unexpected sensitive/binary keys — persist only minimal recovery metadata
+  assertWritableBrowserStorage();
+  await checkBrowserStorageCapacity();
   const sanitized: AttachmentOrphanRecoveryRecord = {
     attachmentId: record.attachmentId,
     workspaceKey: record.workspaceKey,
@@ -908,14 +1664,10 @@ export async function saveAttachmentOrphanRecovery(
     reason: record.reason,
     createdAt: record.createdAt || new Date().toISOString(),
   };
-  orphanRecoveryMemoryFallback.set(sanitized.attachmentId, sanitized);
   if (hasIndexedDb()) {
-    try {
-      await withStore(ATTACHMENT_ORPHAN_STORE, 'readwrite', (store) => store.put(sanitized));
-    } catch (err) {
-      notifyQuotaError(err);
-    }
+    await withStore(ATTACHMENT_ORPHAN_STORE, 'readwrite', (store) => store.put(sanitized));
   }
+  orphanRecoveryMemoryFallback.set(sanitized.attachmentId, sanitized);
   return sanitized;
 }
 
@@ -985,7 +1737,6 @@ export async function savePreviewBlobCache(params: {
   const cacheKey = `${params.workspaceKey}::${params.attachmentId}`;
   const data = await params.blob.arrayBuffer();
 
-  // Enforce global budget across memory cache
   for (const [k, existing] of previewBlobCacheMemoryFallback.entries()) {
     if (existing.expiresAtMs <= nowMs) {
       previewBlobCacheMemoryFallback.delete(k);
@@ -1017,7 +1768,6 @@ export async function savePreviewBlobCache(params: {
   try {
     const db = await openDatabase();
     if (!db.objectStoreNames.contains(PREVIEW_CACHE_STORE)) return;
-    // Prune expired / oldest entries before inserting
     const allEntries = await withStore<PreviewBlobCacheEntry[]>(
       PREVIEW_CACHE_STORE,
       'readonly',
@@ -1120,9 +1870,7 @@ export async function clearPreviewBlobCache(workspaceKey?: string): Promise<void
       const tx = db.transaction(PREVIEW_CACHE_STORE, 'readwrite');
       const store = tx.objectStore(PREVIEW_CACHE_STORE);
       if (!workspaceKey) {
-        const req = store.clear();
-        req.onsuccess = () => resolve();
-        req.onerror = () => resolve();
+        store.clear();
       } else {
         const idx = store.index('by_workspace');
         const req = idx.getAllKeys(IDBKeyRange.only(workspaceKey));
@@ -1130,10 +1878,11 @@ export async function clearPreviewBlobCache(workspaceKey?: string): Promise<void
           for (const k of (req.result || []) as IDBValidKey[]) {
             store.delete(k);
           }
-          resolve();
         };
-        req.onerror = () => resolve();
       }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     });
   } catch {
     // Non-fatal

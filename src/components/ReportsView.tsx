@@ -317,22 +317,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const getStageBadgeStyle = (stage: string, isWon: boolean) => {
     if (isWon) {
-      return 'text-emerald-700';
+      return 'text-emerald-700 dark:text-emerald-400';
     }
     const s = stage.toLowerCase();
     if (s.includes('discovery')) {
-      return 'text-[#1D4ED8]';
+      return 'text-[#1D4ED8] dark:text-blue-400';
     }
     if (s.includes('qualif')) {
-      return 'text-indigo-700';
+      return 'text-indigo-700 dark:text-indigo-400';
     }
     if (s.includes('propos')) {
-      return 'text-violet-700';
+      return 'text-violet-700 dark:text-violet-400';
     }
     if (s.includes('negot')) {
-      return 'text-amber-700';
+      return 'text-amber-700 dark:text-amber-400';
     }
-    return 'text-[#475569]';
+    return 'text-[#475569] dark:text-slate-300';
   };
 
   const renderStageFunnelCard = () => {
@@ -340,33 +340,33 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       <div className={`${CARD_SURFACE_CLASS} p-5 sm:p-6 min-w-0 flex flex-col justify-between h-full`}>
         <div>
           <div className="mb-3">
-            <h2 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+            <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
               Pipeline Stage Conversion Funnel
             </h2>
-            <p className="text-xs text-[#64748B] mt-0.5">
+            <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
               Base currency ({currency}) volume, weighted forecast, and stage-to-stage progression
             </p>
           </div>
 
           {/* Invariant-height inspection strip */}
-          <div className="h-8 mb-3 flex items-center justify-between px-3 py-1 bg-[#F4F7FA] border border-[rgba(15,23,42,0.08)] rounded-lg text-xs font-mono tabular-nums transition-all duration-150 overflow-hidden">
+          <div className="h-8 mb-3 flex items-center justify-between px-3 py-1 bg-[#F4F7FA] dark:bg-[#161F30] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-lg text-xs font-mono tabular-nums transition-all duration-150 overflow-hidden">
             {activeStage ? (
-              <div className="flex items-center justify-between w-full">
+              <div className="flex items-center justify-between w-full gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="font-semibold text-slate-900 truncate">{activeStage.stage}</span>
+                  <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">{activeStage.stage}</span>
                   <span className="text-slate-400">·</span>
-                  <span className="text-blue-700 font-medium whitespace-nowrap">
+                  <span className="text-blue-700 dark:text-blue-400 font-medium whitespace-nowrap">
                     {activeStage.count} {activeStage.count === 1 ? 'deal' : 'deals'} ({activeStage.probability}% prob)
                   </span>
                 </div>
-                <div className="flex items-center gap-2 text-slate-900 font-semibold shrink-0">
+                <div className="flex items-center gap-2 text-slate-900 dark:text-slate-100 font-semibold shrink-0">
                   <span>Total: {formatCurrency(activeStage.total, currency)}</span>
-                  <span className="text-slate-300 font-normal">|</span>
-                  <span className="text-slate-600 font-normal">Wtd: {formatCompactCurrency(activeStage.weighted, currency)}</span>
+                  <span className="text-slate-300 dark:text-slate-600 font-normal">|</span>
+                  <span className="text-slate-600 dark:text-slate-300 font-normal">Wtd: {formatCompactCurrency(activeStage.weighted, currency)}</span>
                 </div>
               </div>
             ) : (
-              <span className="text-slate-400 text-[11px]">
+              <span className="text-slate-500 dark:text-slate-400 text-[11px] truncate">
                 Click or hover any pipeline stage to inspect stage-to-stage volume & conversion
               </span>
             )}
@@ -374,7 +374,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         </div>
 
         {stageFunnel.length === 0 ? (
-          <p className="text-xs text-slate-500 py-6">No pipeline stages configured.</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 py-6">No pipeline stages configured.</p>
         ) : (
           <div className="space-y-2 flex-1 flex flex-col justify-around">
             {stageFunnel.map((row) => {
@@ -400,16 +400,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       setSelectedStage((prev) => (prev === row.stage ? null : row.stage));
                     }
                   }}
-                  className={`group p-2.5 rounded-lg transition-colors duration-150 cursor-pointer grid grid-cols-[130px_1fr_auto] items-center gap-3 ${
+                  className={`group p-2.5 rounded-lg transition-colors duration-150 cursor-pointer grid grid-cols-[110px_1fr_auto] sm:grid-cols-[130px_1fr_auto] items-center gap-3 ${
                     isActive
                       ? isWon
-                        ? 'bg-emerald-50/80 ring-1 ring-emerald-500/30'
-                        : 'bg-blue-50/80 ring-1 ring-blue-500/30'
-                      : 'hover:bg-slate-50/80'
+                        ? 'bg-emerald-50/80 dark:bg-emerald-950/40 ring-1 ring-emerald-500/30'
+                        : 'bg-blue-50/80 dark:bg-blue-950/40 ring-1 ring-blue-500/30'
+                      : 'hover:bg-slate-50/80 dark:hover:bg-[#161F30]'
                   }`}
                 >
                   {/* Column 1 (130px fixed): Clean unboxed stage name & deal count/prob */}
-                  <div className="w-[130px] shrink-0 min-w-0">
+                  <div className="w-[110px] sm:w-[130px] shrink-0 min-w-0">
                     <span
                       className={`block text-xs font-semibold truncate max-w-full ${getStageBadgeStyle(
                         row.stage,
@@ -419,14 +419,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     >
                       {row.stage}
                     </span>
-                    <p className="text-[10px] font-mono tabular-nums text-[#64748B] mt-0.5 truncate">
+                    <p className="text-[10px] font-mono tabular-nums text-[#64748B] dark:text-slate-400 mt-0.5 truncate">
                       {row.count} {row.count === 1 ? 'deal' : 'deals'} · {row.probability}% prob
                     </p>
                   </div>
 
                   {/* Column 2 (1fr): Progress Bar & Conversion Indicator */}
                   <div className="min-w-0 flex items-center gap-2">
-                    <div className="flex-1 h-6 bg-[#F1F5F9] rounded-md overflow-hidden relative">
+                    <div className="flex-1 h-6 bg-[#F1F5F9] dark:bg-[#161F30] rounded-md overflow-hidden relative">
                       <div
                         className={`h-full rounded-md transition-colors duration-150 ${
                           isWon
@@ -439,22 +439,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       />
                     </div>
                     {row.conversionPct !== null ? (
-                      <span className="text-[11px] font-mono tabular-nums font-medium text-[#1D4ED8] px-1.5 py-0.5 whitespace-nowrap shrink-0">
+                      <span className="text-[11px] font-mono tabular-nums font-medium text-[#1D4ED8] dark:text-blue-400 px-1.5 py-0.5 whitespace-nowrap shrink-0">
                         {row.conversionPct}% conv
                       </span>
                     ) : (
-                      <span className="text-[11px] font-mono text-slate-300 px-1.5 py-0.5 whitespace-nowrap shrink-0">
+                      <span className="text-[11px] font-mono text-slate-300 dark:text-slate-600 px-1.5 py-0.5 whitespace-nowrap shrink-0">
                         —
                       </span>
                     )}
                   </div>
 
                   {/* Column 3 (auto): Stage Volume & Weighted Amount */}
-                  <div className="text-right font-mono tabular-nums shrink-0 min-w-[100px]">
-                    <div className="font-semibold text-xs text-slate-900">
+                  <div className="text-right font-mono tabular-nums shrink-0 min-w-[84px] sm:min-w-[100px]">
+                    <div className="font-semibold text-xs text-slate-900 dark:text-slate-100">
                       {formatCurrency(row.total, currency)}
                     </div>
-                    <div className="text-[10px] text-slate-500">
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
                       Wtd {formatCompactCurrency(row.weighted, currency)}
                     </div>
                   </div>
@@ -472,19 +472,19 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       <div>
         <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-slate-900 font-display">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
               Monthly Revenue Won vs. Open Weighted Forecast
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Closed-won actuals compared against stage-weighted open pipeline ({currency})
             </p>
           </div>
           <div className="flex items-center gap-4 text-xs shrink-0">
-            <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+            <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-medium">
               <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" aria-hidden="true" />
               Won Revenue
             </span>
-            <span className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+            <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-medium">
               <span className="w-2.5 h-2.5 rounded-xs bg-blue-600 inline-block" aria-hidden="true" />
               Weighted Forecast
             </span>
@@ -492,21 +492,21 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         </div>
 
         {/* Stable inspection strip */}
-        <div className="h-8 mb-2 flex items-center justify-between px-3 py-1 bg-[#F4F7FA] border border-[rgba(15,23,42,0.08)] rounded-lg text-xs font-mono tabular-nums pointer-events-none transition-all duration-150 ease-out">
+        <div className="h-8 mb-2 flex items-center justify-between px-3 py-1 bg-[#F4F7FA] dark:bg-[#161F30] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-lg text-xs font-mono tabular-nums pointer-events-none transition-all duration-150 ease-out">
           {activeHoveredMonth ? (
             <div className="flex items-center justify-between w-full transition-opacity duration-150 opacity-100">
-              <span className="font-semibold text-slate-900">{activeHoveredMonth.label}</span>
+              <span className="font-semibold text-slate-900 dark:text-slate-100">{activeHoveredMonth.label}</span>
               <div className="flex items-center gap-3">
-                <span className="text-emerald-700 font-medium">
+                <span className="text-emerald-700 dark:text-emerald-400 font-medium">
                   Won: {formatCurrency(activeHoveredMonth.wonRevenue, currency)} ({activeHoveredMonth.wonCount})
                 </span>
-                <span className="text-blue-700 font-medium">
+                <span className="text-blue-700 dark:text-blue-400 font-medium">
                   Forecast: {formatCurrency(activeHoveredMonth.weightedForecast, currency)} ({activeHoveredMonth.openCount})
                 </span>
               </div>
             </div>
           ) : (
-            <span className="text-slate-400 text-[11px] transition-opacity duration-150">
+            <span className="text-slate-500 dark:text-slate-400 text-[11px] transition-opacity duration-150 truncate">
               Click or hover any month bar to inspect revenue vs weighted forecast
             </span>
           )}
@@ -610,7 +610,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     width={monthlyChart.groupW - 8}
                     height={monthlyChart.plotH}
                     rx="6"
-                    fill="#F8FAFC"
+                    className="fill-slate-100/70 dark:fill-slate-800/50"
                   />
                 )}
                 <rect
@@ -634,7 +634,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   y={monthlyChart.height - 8}
                   textAnchor="middle"
                   className={`text-[11px] font-mono tabular-nums ${
-                    isActive ? 'fill-slate-900 font-semibold' : 'fill-slate-500'
+                    isActive
+                      ? 'fill-slate-900 dark:fill-slate-100 font-semibold'
+                      : 'fill-slate-500 dark:fill-slate-400'
                   }`}
                 >
                   {bucket.label}
@@ -652,20 +654,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       <div className={`${CARD_SURFACE_CLASS} p-5 sm:p-6 min-w-0`}>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-slate-900 font-display">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
               Lead Source Breakdown
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Won revenue and open pipeline attributed per acquisition channel
             </p>
           </div>
           <div className="h-7 flex items-center justify-start sm:justify-end shrink-0">
             {activeSrc ? (
-              <span className="text-[11px] font-mono tabular-nums px-2.5 py-1 rounded-md bg-[#0B1120] text-white whitespace-nowrap">
+              <span className="text-[11px] font-mono tabular-nums px-2.5 py-1 rounded-md bg-[#0B1120] dark:bg-blue-600 text-white whitespace-nowrap">
                 {activeSrc.source}: {activeSrc.contacts} contacts · Avg score {activeSrc.avgScore}
               </span>
             ) : (
-              <span className="text-[11px] text-[#94A3B8] font-mono hidden sm:inline">
+              <span className="text-[11px] text-[#94A3B8] dark:text-slate-400 font-mono hidden sm:inline">
                 Click or hover source for detail
               </span>
             )}
@@ -673,7 +675,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         </div>
 
         {sourceRows.length === 0 ? (
-          <p className="text-xs text-slate-500 py-8 text-center">
+          <p className="text-xs text-slate-500 dark:text-slate-400 py-8 text-center">
             No lead source attribution recorded yet.
           </p>
         ) : (
@@ -701,27 +703,29 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     }
                   }}
                   className={`p-2.5 rounded-lg transition-colors cursor-pointer ${
-                    isActive ? 'bg-blue-50/70 ring-1 ring-blue-500/20' : 'hover:bg-slate-50/80'
+                    isActive
+                      ? 'bg-blue-50/70 dark:bg-blue-950/40 ring-1 ring-blue-500/20'
+                      : 'hover:bg-slate-50/80 dark:hover:bg-[#161F30]'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 text-xs mb-1.5">
                     <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-semibold text-slate-900 truncate">{row.source}</span>
-                      <span className="text-[11px] text-slate-500 font-mono tabular-nums whitespace-nowrap">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">{row.source}</span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums whitespace-nowrap">
                         {row.deals} {row.deals === 1 ? 'deal' : 'deals'} · {row.contacts} {row.contacts === 1 ? 'contact' : 'contacts'}
                       </span>
                     </div>
                     <div className="flex items-center gap-2 font-mono tabular-nums shrink-0 text-xs">
-                      <span className="text-emerald-700 font-semibold">
+                      <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
                         {formatCompactCurrency(row.wonVal, currency)} won
                       </span>
-                      <span className="text-slate-300">/</span>
-                      <span className="text-slate-600 font-medium">
+                      <span className="text-slate-300 dark:text-slate-600">/</span>
+                      <span className="text-slate-600 dark:text-slate-300 font-medium">
                         {formatCompactCurrency(row.openVal, currency)} open
                       </span>
                     </div>
                   </div>
-                  <div className="w-full h-5 bg-slate-100 rounded-md overflow-hidden flex">
+                  <div className="w-full h-5 bg-slate-100 dark:bg-[#161F30] rounded-md overflow-hidden flex">
                     <div
                       className="h-full bg-emerald-600 transition-all duration-300"
                       style={{ width: `${wonPct}%` }}
@@ -742,12 +746,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const renderRepLeaderboardCard = () => (
     <div className={`${CARD_SURFACE_CLASS} min-w-0 overflow-hidden`}>
-      <div className="p-5 sm:p-6 border-b border-[rgba(15,23,42,0.08)] flex flex-wrap items-center justify-between gap-2">
+      <div className="p-5 sm:p-6 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+          <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
             Rep Win-Rate Leaderboard
           </h2>
-          <p className="text-xs text-[#64748B] mt-0.5">
+          <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
             Deals won, win rate, average deal size, and sales cycle velocity ({activities.filter((a) => a.status === 'Completed').length} completed activities)
           </p>
         </div>
@@ -755,8 +759,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       <div className="overflow-x-auto">
         <table className="w-full min-w-[700px] text-left border-collapse">
           <thead>
-            <tr className="bg-[#F4F7FA] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
-              <th className="py-3 px-4 sticky left-0 bg-[#F4F7FA] z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.05)]">
+            <tr className="bg-[#F4F7FA] dark:bg-[#161F30] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] dark:shadow-[inset_0_-1px_0_0_#1E293B] text-[11px] font-medium text-[#64748B] dark:text-slate-400">
+              <th className="py-3 px-4 sticky left-0 bg-[#F4F7FA] dark:bg-[#161F30] z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.05)]">
                 Rep
               </th>
               <th className="py-3 px-4 text-right">Deals Won</th>
@@ -767,54 +771,54 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               <th className="py-3 px-4 text-right pr-6">Monthly Quota</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-[rgba(15,23,42,0.06)] text-sm">
+          <tbody className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B] text-sm">
             {repLeaderboard.length === 0 ? (
               <tr>
-                <td colSpan={7} className="py-8 px-4 text-center text-xs text-[#64748B]">
+                <td colSpan={7} className="py-8 px-4 text-center text-xs text-[#64748B] dark:text-slate-400">
                   No rep performance records yet. Assign deals to team members to populate the leaderboard.
                 </td>
               </tr>
             ) : (
               repLeaderboard.map((rep, idx) => (
-                <tr key={`${rep.repName}-${idx}`} className="h-12 hover:bg-[#F4F7FA] dark:hover:bg-slate-800/50 group transition-colors">
-                  <td className="py-2.5 px-4 sticky left-0 bg-white dark:bg-slate-900 group-hover:bg-[#F4F7FA] dark:group-hover:bg-slate-800 z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.05)] transition-colors">
+                <tr key={`${rep.repName}-${idx}`} className="h-12 hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] group transition-colors">
+                  <td className="py-2.5 px-4 sticky left-0 bg-white dark:bg-[#0F1623] group-hover:bg-[#F4F7FA] dark:group-hover:bg-[#161F30] z-10 shadow-[2px_0_5px_-2px_rgba(15,23,42,0.05)] transition-colors">
                     <div className="flex items-center gap-2.5 min-w-[160px]">
-                      <span className="w-5 h-5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-mono tabular-nums font-semibold inline-flex items-center justify-center shrink-0">
+                      <span className="w-5 h-5 rounded-md bg-slate-100 dark:bg-[#161F30] text-slate-700 dark:text-slate-200 border border-slate-200/70 dark:border-[#1E293B] text-[11px] font-mono tabular-nums font-semibold inline-flex items-center justify-center shrink-0">
                         {idx + 1}
                       </span>
                       <div className="min-w-0">
-                        <p className="font-semibold text-xs text-slate-900 truncate">{rep.repName}</p>
-                        <p className="text-[11px] text-slate-500 truncate">
+                        <p className="font-semibold text-xs text-slate-900 dark:text-slate-100 truncate">{rep.repName}</p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           {rep.role}
                           {rep.email ? ` · ${rep.email}` : ''}
                         </p>
                       </div>
                     </div>
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-xs text-slate-900">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-xs text-slate-900 dark:text-slate-100">
                     {rep.wonCount}
                   </td>
                   <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs">
                     <span
                       className={
                         rep.winRate >= 50
-                          ? 'text-emerald-700 font-semibold'
-                          : 'text-slate-700 font-medium'
+                          ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                          : 'text-slate-700 dark:text-slate-300 font-medium'
                       }
                     >
                       {rep.winRate}%
                     </span>
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-200">
                     {formatCurrency(rep.avgDealSize, currency)}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-600">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300">
                     {rep.avgDaysToClose !== null ? `${rep.avgDaysToClose}d` : '—'}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs font-semibold text-emerald-700">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                     {formatCurrency(rep.wonRevenue, currency)}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-500 pr-6">
+                  <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-500 dark:text-slate-400 pr-6">
                     {rep.monthlyQuota > 0 ? formatCurrency(rep.monthlyQuota, currency) : '—'}
                   </td>
                 </tr>
@@ -899,38 +903,38 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         {/* Executive KPI Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className={`${CARD_SURFACE_CLASS} p-5 min-w-0`}>
-            <span className="text-xs font-medium text-slate-500">Closed Won Revenue</span>
-            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-emerald-700 truncate">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Closed Won Revenue</span>
+            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 truncate">
               {formatCurrency(winLossSummary.wonVal, currency)}
             </p>
-            <p className="mt-1 text-xs text-slate-500 tabular-nums">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {winLossSummary.won.length} won deals
             </p>
           </div>
           <div className={`${CARD_SURFACE_CLASS} p-5 min-w-0`}>
-            <span className="text-xs font-medium text-slate-500">Open Weighted Forecast</span>
-            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-blue-700 truncate">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Open Weighted Forecast</span>
+            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-blue-700 dark:text-blue-400 truncate">
               {formatCurrency(winLossSummary.openWeightedVal, currency)}
             </p>
-            <p className="mt-1 text-xs text-slate-500 tabular-nums">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {winLossSummary.open.length} open deals
             </p>
           </div>
           <div className={`${CARD_SURFACE_CLASS} p-5 min-w-0`}>
-            <span className="text-xs font-medium text-slate-500">Overall Win Rate</span>
-            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Overall Win Rate</span>
+            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
               {winLossSummary.winRate}%
             </p>
-            <p className="mt-1 text-xs text-slate-500 tabular-nums">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {winLossSummary.won.length} won · {winLossSummary.lost.length} lost
             </p>
           </div>
           <div className={`${CARD_SURFACE_CLASS} p-5 min-w-0`}>
-            <span className="text-xs font-medium text-slate-500">Avg. Won Deal Size</span>
-            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900 truncate">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Avg. Won Deal Size</span>
+            <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 truncate">
               {formatCurrency(winLossSummary.avgDealSize, currency)}
             </p>
-            <p className="mt-1 text-xs text-slate-500 tabular-nums">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               Closed Lost: {formatCompactCurrency(winLossSummary.lostVal, currency)}
             </p>
           </div>
@@ -951,18 +955,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <div className="space-y-6">
             {renderStageFunnelCard()}
             <div className={`${CARD_SURFACE_CLASS} overflow-hidden`}>
-              <div className="p-5 border-b border-[rgba(15,23,42,0.08)]">
-                <h2 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+              <div className="p-5 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B]">
+                <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
                   Stage-by-Stage Forecast Breakdown
                 </h2>
-                <p className="text-xs text-[#64748B] mt-0.5">
+                <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
                   Expected deal revenue weighted by stage close probability ({currency})
                 </p>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[640px] text-left border-collapse">
                   <thead>
-                    <tr className="bg-[#F4F7FA] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
+                    <tr className="bg-[#F4F7FA] dark:bg-[#161F30] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] dark:shadow-[inset_0_-1px_0_0_#1E293B] text-[11px] font-medium text-[#64748B] dark:text-slate-400">
                       <th className="py-2.5 px-4">Stage</th>
                       <th className="py-2.5 px-4 text-right">Probability</th>
                       <th className="py-2.5 px-4 text-right">Deals</th>
@@ -972,26 +976,26 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       <th className="py-2.5 px-4 text-right">Avg. Deal Size</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[rgba(15,23,42,0.06)] text-sm">
+                  <tbody className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B] text-sm">
                     {stageFunnel.map((row) => (
-                      <tr key={row.stage} className="h-11 hover:bg-[#F4F7FA] transition-colors">
-                        <td className="py-2.5 px-4 font-medium text-[#0F172A]">{row.stage}</td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#64748B]">
+                      <tr key={row.stage} className="h-11 hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] transition-colors">
+                        <td className="py-2.5 px-4 font-medium text-[#0F172A] dark:text-slate-100">{row.stage}</td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                           {row.probability}%
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569] dark:text-slate-300">
                           {row.count}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#1D4ED8]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#1D4ED8] dark:text-blue-400">
                           {row.conversionPct !== null ? `${row.conversionPct}%` : '—'}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#0F172A]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-100">
                           {formatCurrency(row.total, currency)}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-[#1D4ED8]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-[#1D4ED8] dark:text-blue-400">
                           {formatCurrency(row.weighted, currency)}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#64748B]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#64748B] dark:text-slate-400">
                           {formatCurrency(row.avg, currency)}
                         </td>
                       </tr>
@@ -1008,18 +1012,18 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             {renderMonthlyRevenueCard()}
 
             <div className={`${CARD_SURFACE_CLASS} overflow-hidden`}>
-              <div className="p-5 border-b border-[rgba(15,23,42,0.08)]">
-                <h3 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+              <div className="p-5 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B]">
+                <h3 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
                   Closed Outcomes Audit Log
                 </h3>
-                <p className="text-xs text-[#64748B] mt-0.5">
+                <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
                   Historical deals showing original transaction currency and frozen exchange-rate snapshot
                 </p>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[600px] text-left border-collapse">
                   <thead>
-                    <tr className="bg-[#F4F7FA] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
+                    <tr className="bg-[#F4F7FA] dark:bg-[#161F30] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] dark:shadow-[inset_0_-1px_0_0_#1E293B] text-[11px] font-medium text-[#64748B] dark:text-slate-400">
                       <th className="py-2.5 px-4">Deal</th>
                       <th className="py-2.5 px-4">Account</th>
                       <th className="py-2.5 px-4">Outcome</th>
@@ -1027,7 +1031,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       <th className="py-2.5 px-4">Notes / Loss Reason</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[rgba(15,23,42,0.06)] text-sm">
+                  <tbody className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B] text-sm">
                     {[...winLossSummary.won, ...winLossSummary.lost].map((d) => {
                       const dealCurr = d.currencyCode || currency;
                       const conv = convertToBaseCurrency(
@@ -1037,32 +1041,32 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         currency
                       );
                       return (
-                        <tr key={d.id} className="h-11 hover:bg-[#F4F7FA] transition-colors">
-                          <td className="py-2.5 px-4 font-medium text-[#0F172A]">{d.title}</td>
-                          <td className="py-2.5 px-4 text-[#475569]">{d.companyName || '—'}</td>
+                        <tr key={d.id} className="h-11 hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] transition-colors">
+                          <td className="py-2.5 px-4 font-medium text-[#0F172A] dark:text-slate-100">{d.title}</td>
+                          <td className="py-2.5 px-4 text-[#475569] dark:text-slate-300">{d.companyName || '—'}</td>
                           <td className="py-2.5 px-4">
                             <span
                               className={
                                 d.status === 'Won'
-                                  ? 'text-emerald-700 font-medium'
-                                  : 'text-red-700 font-medium'
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                                  : 'text-red-700 dark:text-red-400 font-medium'
                               }
                             >
                               {d.status}
                             </span>
                           </td>
-                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#0F172A]">
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-100">
                             <span className="font-semibold block">
                               {formatCurrency(d.value, dealCurr)}
                             </span>
                             {(conv.convertedFromForeign || conv.isLegacyBase) && (
-                              <span className="block text-[11px] text-[#64748B] font-normal">
+                              <span className="block text-[11px] text-[#64748B] dark:text-slate-400 font-normal">
                                 ≈ {formatCurrency(conv.baseAmount, conv.snapshotBaseCurrency || currency)}
                                 {conv.isLegacyBase ? ` · Legacy (${conv.snapshotBaseCurrency})` : ''}
                               </span>
                             )}
                           </td>
-                          <td className="py-2.5 px-4 text-xs text-[#475569]">
+                          <td className="py-2.5 px-4 text-xs text-[#475569] dark:text-slate-300">
                             {d.lostReason || d.notes || '—'}
                           </td>
                         </tr>
@@ -1079,15 +1083,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <div className="space-y-6">
             {renderLeadSourceChartCard()}
             <div className={`${CARD_SURFACE_CLASS} overflow-hidden`}>
-              <div className="p-5 border-b border-[rgba(15,23,42,0.08)]">
-                <h2 className="text-base font-semibold text-[#0F172A] font-display tracking-[-0.02em]">
+              <div className="p-5 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B]">
+                <h2 className="text-base font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
                   Lead Source &amp; Channel Performance
                 </h2>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[600px] text-left border-collapse">
                   <thead>
-                    <tr className="bg-[#F4F7FA] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] text-[11px] font-medium text-[#64748B]">
+                    <tr className="bg-[#F4F7FA] dark:bg-[#161F30] shadow-[inset_0_-1px_0_0_rgba(15,23,42,0.08)] dark:shadow-[inset_0_-1px_0_0_#1E293B] text-[11px] font-medium text-[#64748B] dark:text-slate-400">
                       <th className="py-2.5 px-4">Channel Source</th>
                       <th className="py-2.5 px-4 text-right">Contacts</th>
                       <th className="py-2.5 px-4 text-right">Avg. Lead Score</th>
@@ -1096,23 +1100,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       <th className="py-2.5 px-4 text-right">Won Revenue</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[rgba(15,23,42,0.06)] text-sm">
+                  <tbody className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B] text-sm">
                     {sourceRows.map((row) => (
-                      <tr key={row.source} className="h-11 hover:bg-[#F4F7FA] transition-colors">
-                        <td className="py-2.5 px-4 font-medium text-[#0F172A]">{row.source}</td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569]">
+                      <tr key={row.source} className="h-11 hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] transition-colors">
+                        <td className="py-2.5 px-4 font-medium text-[#0F172A] dark:text-slate-100">{row.source}</td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569] dark:text-slate-300">
                           {row.contacts}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569] dark:text-slate-300">
                           {row.avgScore}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#475569] dark:text-slate-300">
                           {row.deals}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#0F172A]">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#0F172A] dark:text-slate-100">
                           {formatCurrency(row.openVal, currency)}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700">
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
                           {formatCurrency(row.wonVal, currency)}
                         </td>
                       </tr>

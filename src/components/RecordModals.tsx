@@ -24,6 +24,7 @@ import {
 } from '../types/crm';
 import { CurrencySelector } from './CurrencySelector';
 import { FxSnapshotField } from './FxSnapshotField';
+import { UserAccessContext } from '../lib/rbac';
 import {
   getBaselineRateToBase,
   getCurrencyPlaceholder,
@@ -479,7 +480,7 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+          <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-sm text-red-700 dark:text-red-300">
             {error}
           </div>
         )}
@@ -647,6 +648,9 @@ interface DealModalProps {
   contacts: Contact[];
   pipelines?: PipelineDefinition[];
   customFields?: CustomFieldDefinition[];
+  existingDeals?: Deal[];
+  accessContext?: UserAccessContext;
+  staffVisibilityMode?: 'all' | 'assigned';
   onClose: () => void;
   onSave: (data: Omit<Deal, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>) => Promise<void>;
 }
@@ -835,7 +839,7 @@ export const DealModal: React.FC<DealModalProps> = ({
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+          <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-sm text-red-700 dark:text-red-300">
             {error}
           </div>
         )}
@@ -1139,7 +1143,7 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+          <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-sm text-red-700 dark:text-red-300">
             {error}
           </div>
         )}

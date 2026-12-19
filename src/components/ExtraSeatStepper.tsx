@@ -204,14 +204,14 @@ export function ExtraSeatStepper({
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         {/* Interactive - [ N ] + Counter */}
         <div className="flex items-center gap-2">
-          <div className="inline-flex items-center border border-[rgba(15,23,42,0.12)] rounded-lg bg-white overflow-hidden">
+          <div className="inline-flex items-center border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] rounded-lg bg-white dark:bg-[#161F30] overflow-hidden">
             <button
               type="button"
               disabled={disabled || clampedValue <= min}
               data-testid={`${testIdPrefix}-decrement`}
               aria-label="Decrease extra seats"
               onClick={() => commitSeats(clampedValue - 1)}
-              className="studio-press h-10 w-10 flex items-center justify-center text-[#334155] hover:bg-[#F4F7FA] disabled:opacity-40 disabled:cursor-not-allowed border-r border-[rgba(15,23,42,0.08)] cursor-pointer"
+              className="studio-press h-10 w-10 flex items-center justify-center text-[#334155] dark:text-slate-200 hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-40 disabled:cursor-not-allowed border-r border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] cursor-pointer"
             >
               <Minus className="w-4 h-4" />
             </button>
@@ -225,7 +225,7 @@ export function ExtraSeatStepper({
               onChange={handleInputChange}
               onBlur={handleInputBlur}
               onKeyDown={handleInputKeyDown}
-              className="h-10 w-20 px-2 text-center text-sm font-bold font-mono tabular-nums text-[#0F172A] bg-white focus:outline-none focus:bg-[#EFF6FF]"
+              className="h-10 w-20 px-2 text-center text-sm font-bold font-mono tabular-nums text-[#0F172A] dark:text-slate-100 bg-white dark:bg-[#0F1623] focus:outline-none focus:bg-[#EFF6FF] dark:focus:bg-blue-950/40"
             />
             <button
               type="button"
@@ -233,13 +233,13 @@ export function ExtraSeatStepper({
               data-testid={`${testIdPrefix}-increment`}
               aria-label="Increase extra seats"
               onClick={() => commitSeats(clampedValue + 1)}
-              className="studio-press h-10 w-10 flex items-center justify-center text-[#334155] hover:bg-[#F4F7FA] disabled:opacity-40 disabled:cursor-not-allowed border-l border-[rgba(15,23,42,0.08)] cursor-pointer"
+              className="studio-press h-10 w-10 flex items-center justify-center text-[#334155] dark:text-slate-200 hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-40 disabled:cursor-not-allowed border-l border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] cursor-pointer"
             >
               <Plus className="w-4 h-4" />
             </button>
           </div>
 
-          <span className="text-xs text-[#64748B] font-mono tabular-nums whitespace-nowrap">
+          <span className="text-xs text-[#64748B] dark:text-slate-400 font-mono tabular-nums whitespace-nowrap">
             Max {max}
           </span>
         </div>
@@ -252,7 +252,7 @@ export function ExtraSeatStepper({
               disabled={disabled || clampedValue === 0}
               data-testid={`${testIdPrefix}-reset`}
               onClick={() => commitSeats(0)}
-              className="studio-press h-9 px-3 bg-[#F4F7FA] border border-[rgba(15,23,42,0.08)] hover:bg-[#E2E8F0] disabled:opacity-40 disabled:cursor-not-allowed text-[#334155] text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="studio-press h-9 px-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] hover:bg-[#E2E8F0] dark:hover:bg-[#1E293B] disabled:opacity-40 disabled:cursor-not-allowed text-[#334155] dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>Reset to 0</span>
@@ -263,7 +263,7 @@ export function ExtraSeatStepper({
             disabled={disabled || clampedValue >= max}
             data-testid={`${testIdPrefix}-preset-1`}
             onClick={() => handleAdditivePreset(1)}
-            className="studio-press h-9 px-3 bg-white border border-[rgba(15,23,42,0.12)] hover:border-[#0F172A] hover:bg-[#F4F7FA] disabled:opacity-40 disabled:cursor-not-allowed text-[#0F172A] text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap cursor-pointer"
+            className="studio-press h-9 px-3 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:border-[#0F172A] dark:hover:border-blue-500 hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-40 disabled:cursor-not-allowed text-[#0F172A] dark:text-slate-100 text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap cursor-pointer"
           >
             {presetLabels.one}
           </button>
@@ -272,7 +272,7 @@ export function ExtraSeatStepper({
             disabled={disabled || clampedValue >= max}
             data-testid={`${testIdPrefix}-preset-5`}
             onClick={() => handleAdditivePreset(5)}
-            className="studio-press h-9 px-3 bg-white border border-[rgba(15,23,42,0.12)] hover:border-[#0F172A] hover:bg-[#F4F7FA] disabled:opacity-40 disabled:cursor-not-allowed text-[#0F172A] text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap cursor-pointer"
+            className="studio-press h-9 px-3 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:border-[#0F172A] dark:hover:border-blue-500 hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-40 disabled:cursor-not-allowed text-[#0F172A] dark:text-slate-100 text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap cursor-pointer"
           >
             {presetLabels.five}
           </button>
@@ -281,7 +281,7 @@ export function ExtraSeatStepper({
             disabled={disabled || clampedValue >= max}
             data-testid={`${testIdPrefix}-preset-10`}
             onClick={() => handleAdditivePreset(10)}
-            className="studio-press h-9 px-3 bg-white border border-[rgba(15,23,42,0.12)] hover:border-[#0F172A] hover:bg-[#F4F7FA] disabled:opacity-40 disabled:cursor-not-allowed text-[#0F172A] text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap cursor-pointer"
+            className="studio-press h-9 px-3 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:border-[#0F172A] dark:hover:border-blue-500 hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-40 disabled:cursor-not-allowed text-[#0F172A] dark:text-slate-100 text-xs font-semibold font-mono tabular-nums rounded-lg whitespace-nowrap cursor-pointer"
           >
             {presetLabels.ten}
           </button>
