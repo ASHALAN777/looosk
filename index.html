@@ -9,7 +9,7 @@
     <meta property="og:description" content="Revenue CRM for small and micro businesses combining pipeline management, contact intelligence, deal forecasting, activity timelines, and outreach automation." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#090D16" />
+    <meta id="veylo-theme-color" name="theme-color" content="#090D16" />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231D6FF2'/%3E%3Cstop offset='100%25' stop-color='%235B21B6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M12 18L30 24L35 42L19 29L30 50L52 24C49 20 43 21 39 27L35 42L12 18Z' fill='%23fff'/%3E%3C/svg%3E" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
@@ -45,20 +45,25 @@
         try {
           var stored = localStorage.getItem('veylo_dark_mode');
           var isDark = stored !== null ? stored === '1' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var meta = document.getElementById('veylo-theme-color');
           if (isDark) {
             document.documentElement.classList.add('dark');
             document.documentElement.classList.remove('light');
             document.documentElement.setAttribute('data-theme', 'dark');
+            document.documentElement.style.colorScheme = 'dark';
+            if (meta) meta.setAttribute('content', '#090D16');
           } else {
             document.documentElement.classList.remove('dark');
             document.documentElement.classList.add('light');
             document.documentElement.setAttribute('data-theme', 'light');
+            document.documentElement.style.colorScheme = 'light';
+            if (meta) meta.setAttribute('content', '#F8FAFC');
           }
         } catch (e) {}
       })();
     </script>
   </head>
-  <body class="bg-light-background dark:bg-dark-background text-light-on-surface dark:text-dark-on-surface antialiased selection:bg-blue-500/20 selection:text-blue-200 font-sans min-h-screen">
+  <body class="bg-light-background dark:bg-dark-background text-light-on-surface dark:text-dark-on-surface antialiased selection:bg-blue-500/20 selection:text-blue-900 dark:selection:text-blue-100 font-sans min-h-screen">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -16,6 +16,7 @@ import {
   roundCurrencyAmount,
 } from '../utils/currency';
 import { formatCurrency, formatShortDate } from '../utils/formatters';
+import { canReopenDeal } from '../lib/dealLockSecurity';
 import { SelectedRecord } from './RecordDetailDrawer';
 import { VirtualizedTable } from './VirtualizedTable';
 
@@ -29,6 +30,9 @@ interface DealsTableViewProps {
   resetScrollKey?: string;
   onSelectRecord: (record: SelectedRecord) => void;
   onInlineStageChange: (deal: Deal, nextStage: string) => Promise<void>;
+  currentUid?: string;
+  isCompanyAdmin?: boolean;
+  onRequestReopenDeal?: (deal: Deal) => void;
 }
 
 export const DealsTableView: React.FC<DealsTableViewProps> = ({
@@ -41,6 +45,9 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
   resetScrollKey,
   onSelectRecord,
   onInlineStageChange,
+  currentUid = 'local',
+  isCompanyAdmin = false,
+  onRequestReopenDeal,
 }) => {
   usePerformanceMonitor('DealsTableView');
   const [editingValueId, setEditingValueId] = useState<string | null>(null);
@@ -283,7 +290,27 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                 <td className="py-2 px-4 font-medium text-slate-900 dark:text-[#F8FAFC]">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate max-w-[240px]">{deal.title}</span>
-                    {!isOpen && <Lock className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0" />}
+                    {!isOpen &&
+                      (onRequestReopenDeal && canReopenDeal({ uid: currentUid, isCompanyAdmin }, deal) ? (
+                        <button
+                          type="button"
+                          data-testid={`table-reopen-deal-lock-${deal.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRequestReopenDeal(deal);
+                          }}
+                          title="Closed — click to reopen deal"
+                          aria-label={`Reopen locked deal ${deal.title}`}
+                          className="p-0.5 rounded text-slate-400 dark:text-slate-500 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer shrink-0 transition-colors"
+                        >
+                          <Lock className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <Lock
+                          className="w-3 h-3 text-slate-400 dark:text-slate-500 shrink-0"
+                          aria-label={`Locked ${deal.status}`}
+                        />
+                      ))}
                   </div>
                 </td>
                 <td className="py-2 px-4 text-slate-600 dark:text-[#94A3B8]">

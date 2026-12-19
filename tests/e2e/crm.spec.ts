@@ -184,7 +184,7 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
     await page.getByTestId('walkthrough-next-button').click();
     await expect(modal).toContainText('Quotes & Invoices');
     await page.getByTestId('walkthrough-next-button').click();
-    await expect(modal).toContainText('AI Copilot (BYOK)');
+    await expect(modal).toContainText('Veylo AI Copilot');
     await page.getByTestId('walkthrough-next-button').click();
     await expect(modal).toContainText('Tasks & Daily Follow-Ups');
 
@@ -269,36 +269,23 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
     expect(tableMetrics.length).toBeGreaterThan(0);
   });
 
-  test('adds, selects, and removes a custom AI chat & speech model inside AI Copilot and Settings without exposing key inputs', async ({
+  test('displays Veylo AI Copilot and Settings AI wallet without exposing BYOK key or custom endpoint inputs', async ({
     page,
   }) => {
     await page.getByTestId('topbar-ai-copilot-button').click();
     await expect(page.getByTestId('ai-chat-panel')).toBeVisible();
 
-    // Ensure no API key input field exists anywhere inside the modal
     const modal = page.getByRole('dialog', { name: 'Veylo AI Copilot' });
     await expect(modal.locator('input[type="password"]')).toHaveCount(0);
+    await expect(page.getByTestId('ai-add-custom-model-toggle')).toHaveCount(0);
 
-    await page.getByTestId('ai-add-custom-model-toggle').click();
-    await page.getByTestId('custom-model-label-input').fill('Groq Llama 3.3 70B');
-    await page.getByTestId('custom-model-id-input').fill('llama-3.3-70b-versatile');
-    await page.getByTestId('custom-model-provider-select').selectOption('custom-api');
-    await page.getByTestId('custom-model-endpoint-input').fill('https://api.groq.com/openai/v1');
-    await page.getByTestId('save-custom-model-button').click();
-
-    const modelSelect = page.getByTestId('ai-chat-model-select');
-    await expect(modelSelect).toContainText('Groq Llama 3.3 70B');
-    await expect(page.getByTestId('ai-chat-panel')).toContainText('https://api.groq.com/openai/v1');
-
-    // Verify Voice Memo tab shows Speech-to-Text model selector
     await page.getByTestId('ai-tab-voice').click();
-    await expect(page.getByTestId('ai-speech-model-select')).toBeVisible();
+    await expect(page.getByTestId('ai-tab-voice')).toBeVisible();
 
-    // Verify custom model persists in localStorage and shows in SettingsView routing card
     const savedModels = await page.evaluate(() =>
       window.localStorage.getItem('kestrel_custom_ai_models')
     );
-    expect(savedModels).toContain('llama-3.3-70b-versatile');
+    expect(savedModels).toBeNull();
 
     await page.getByRole('button', { name: 'Close AI copilot' }).click();
     await page.locator('aside').getByRole('button', { name: 'Settings' }).click();
@@ -306,11 +293,5 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
     const settingsAiCard = page.getByTestId('settings-ai-models-card');
     await expect(settingsAiCard).toBeVisible();
     await expect(settingsAiCard.locator('input[type="password"]')).toHaveCount(0);
-    await expect(page.getByTestId('settings-general-ai-select')).toContainText('Groq Llama 3.3 70B');
-
-    // Remove the custom model cleanly from AI Copilot
-    await page.getByTestId('topbar-ai-copilot-button').click();
-    await page.getByTestId('ai-delete-custom-model').click();
-    await expect(page.getByTestId('ai-chat-model-select')).not.toContainText('Groq Llama 3.3 70B');
   });
 });

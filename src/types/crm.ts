@@ -804,6 +804,19 @@ export interface Contact {
   updatedAt: Date;
 }
 
+export interface DealOutcomeEvent {
+  id: string;
+  action: 'closed' | 'reopened';
+  outcome: DealStatus;
+  stage: DealStage;
+  previousOpenStage?: string;
+  actorUid: string;
+  actorName: string;
+  timestamp: string;
+  note?: string;
+  clientEventId?: string;
+}
+
 export interface Deal {
   id: string;
   ownerId: string;
@@ -828,6 +841,15 @@ export interface Deal {
   lostReason: string;
   notes: string;
   customValues: Record<string, string>;
+  lastOpenStage?: string;
+  closedAt?: string;
+  closedByUid?: string;
+  closedByName?: string;
+  reopenedAt?: string;
+  reopenedByUid?: string;
+  reopenedByName?: string;
+  outcomeHistory?: DealOutcomeEvent[];
+  pendingReopenEventId?: string;
   deletedAt?: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -843,6 +865,9 @@ export interface Activity {
   status: ActivityStatus;
   priority: PriorityLevel;
   dueDate: string;
+  meetingTime?: string;
+  meetingLink?: string;
+  clientRequestId?: string;
   outcome: string;
   contactId: string;
   contactName: string;

@@ -264,19 +264,19 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
       {/* Left: Team Booking Links & Config */}
       <div className="lg:col-span-5 min-w-0 space-y-4">
         <div className="studio-card overflow-hidden">
-          <div className="p-4 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex items-center justify-between gap-2">
+          <div className="p-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.015em]">
+              <h2 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface font-display tracking-[-0.015em]">
                 Team Booking Links
               </h2>
-              <p className="text-xs text-[#64748B] dark:text-slate-400">
+              <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
                 Connect Cal.com, Google Calendar, or Calendly to sync meetings
               </p>
             </div>
             <button
               type="button"
               onClick={() => setCreating((v) => !v)}
-              className="studio-press px-3 py-1.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              className="studio-press px-3 py-1.5 text-xs font-medium text-white bg-light-primary dark:bg-blue-600 hover:opacity-95 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>{creating ? 'Close' : 'New Link'}</span>
@@ -284,9 +284,9 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
           </div>
 
           {creating && (
-            <form onSubmit={handleCreateLink} className="p-4 bg-[#F4F7FA] dark:bg-[#161F30] border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] space-y-3">
+            <form onSubmit={handleCreateLink} className="p-4 bg-light-surface-container-low dark:bg-dark-surface-container-low border-b border-light-outline-variant dark:border-dark-outline-variant space-y-3">
               <div>
-                <label className="block text-xs font-medium text-[#475569] dark:text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-light-on-surface dark:text-dark-on-surface mb-1">
                   Meeting Title *
                 </label>
                 <input
@@ -295,19 +295,19 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="e.g. 20-Min Discovery Call"
-                  className="studio-input w-full h-9 px-3 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500"
+                  className="studio-input w-full h-9 px-3 text-sm"
                 />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block text-xs font-medium text-[#475569] dark:text-slate-300 mb-1">
+                  <label className="block text-xs font-medium text-light-on-surface dark:text-dark-on-surface mb-1">
                     Calendar Provider
                   </label>
                   <select
                     value={provider}
                     onChange={(e) => setProvider(e.target.value as BookingProvider)}
-                    className="studio-input w-full h-9 px-2.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    className="studio-input w-full h-9 px-2.5 text-xs"
                   >
                     <option value="calcom">Cal.com</option>
                     <option value="google_calendar">Google Calendar Schedule</option>
@@ -316,7 +316,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block text-xs font-medium text-light-on-surface dark:text-dark-on-surface mb-1">
                     Host / Rep Name
                   </label>
                   <input
@@ -324,7 +324,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     value={ownerName}
                     onChange={(e) => setOwnerName(e.target.value)}
                     placeholder="e.g. Alex Mercer"
-                    className="w-full h-9 px-3 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 rounded-lg"
+                    className="studio-input w-full h-9 px-3 text-xs"
                   />
                 </div>
               </div>
@@ -422,8 +422,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         onClick={() => toggleDay(day)}
                         className={`studio-press px-2 py-1 text-xs rounded-md border cursor-pointer ${
                           active
-                            ? 'bg-[#0B1120] dark:bg-blue-600 text-white border-[#0B1120] dark:border-blue-600'
-                            : 'bg-white dark:bg-slate-800 text-[#475569] dark:text-slate-300 border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:border-[rgba(15,23,42,0.2)] dark:hover:border-slate-600'
+                            ? 'bg-light-on-surface dark:bg-blue-600 text-white border-light-on-surface dark:border-blue-600'
+                            : 'bg-light-surface-container-lowest dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant hover:border-light-outline/40 dark:hover:border-slate-600'
                         }`}
                       >
                         {day}
@@ -460,7 +460,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  className="studio-press px-3.5 py-1.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
+                  className="studio-press px-3.5 py-1.5 text-xs font-medium text-white bg-light-primary dark:bg-blue-600 hover:opacity-95 rounded-lg cursor-pointer"
                 >
                   Save Booking Link
                 </button>
@@ -468,9 +468,9 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             </form>
           )}
 
-          <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B]">
+          <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
             {bookingLinks.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[#64748B] dark:text-slate-400">
+              <div className="p-6 text-center text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
                 No booking links created yet.
               </div>
             ) : (
@@ -488,21 +488,21 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     }}
                     className={`p-4 cursor-pointer transition-colors ${
                       isSelected
-                        ? 'bg-[#EFF6FF] dark:bg-blue-950/40'
-                        : 'hover:bg-[#F4F7FA] dark:hover:bg-[#161F30]'
+                        ? 'bg-light-primary-container dark:bg-dark-primary-container/40'
+                        : 'hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <p className="text-sm font-semibold text-[#0F172A] dark:text-slate-100 truncate">
+                          <p className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface truncate">
                             {link.title}
                           </p>
-                          <span className="text-[11px] font-medium text-[#1D4ED8] dark:text-blue-400 shrink-0">
+                          <span className="text-[11px] font-medium text-light-primary dark:text-dark-primary shrink-0">
                             {linkProviderLabel}
                           </span>
                         </div>
-                        <p className="text-xs font-mono text-[#64748B] dark:text-slate-400 truncate mt-0.5">
+                        <p className="text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant truncate mt-0.5">
                           {linkUrl || `Connect scheduling URL (${link.slug})`}
                         </p>
                       </div>
@@ -516,7 +516,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                               setCopiedId(link.id);
                               setTimeout(() => setCopiedId(null), 1800);
                             }}
-                            className="studio-press px-2 py-1 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                            className="studio-press px-2 py-1 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container rounded-lg inline-flex items-center gap-1 cursor-pointer"
                           >
                             {copiedId === link.id ? (
                               <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
@@ -564,21 +564,21 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
       {/* Right: Team Booking Link & Live Calendar Hub */}
       <div className="lg:col-span-7 min-w-0 studio-card p-5 sm:p-6">
         {!activeLink ? (
-          <div className="py-12 text-center text-sm text-[#64748B] dark:text-slate-400">
+          <div className="py-12 text-center text-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
             Select or create a booking link to configure your Cal.com or Google Calendar scheduling hub.
           </div>
         ) : (
           <div className="space-y-5">
             {/* Hub Header */}
-            <div className="pb-4 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex flex-wrap items-start justify-between gap-3">
+            <div className="pb-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-start justify-between gap-3">
               <div>
-                <span className="text-xs font-semibold text-[#1D4ED8] dark:text-blue-400">
+                <span className="text-xs font-semibold text-light-primary dark:text-dark-primary">
                   Team Booking Link &amp; Live Calendar Hub
                 </span>
-                <h3 className="mt-0.5 text-lg font-bold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
+                <h3 className="mt-0.5 text-lg font-bold text-light-on-surface dark:text-dark-on-surface font-display tracking-[-0.02em]">
                   {activeLink.title}
                 </h3>
-                <p className="text-xs text-[#64748B] dark:text-slate-400 mt-1 tabular-nums">
+                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1 tabular-nums">
                   {PROVIDER_LABELS[activeProvider]} · {activeLink.durationMinutes} min ·{' '}
                   {activeLink.locationOrUrl}
                   {activeLink.ownerName ? ` · Host: ${activeLink.ownerName}` : ''}
@@ -593,7 +593,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   className={`studio-press px-3 py-1.5 text-xs font-medium border rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
                     activeLink.active
                       ? 'text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40'
-                      : 'text-[#64748B] dark:text-slate-400 border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] bg-[#F4F7FA] dark:bg-[#161F30]'
+                      : 'text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low'
                   }`}
                 >
                   {activeLink.active ? 'Accepting Bookings' : 'Paused'}
@@ -601,7 +601,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setEditingUrl((v) => !v)}
-                  className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  className="studio-press px-2.5 py-1.5 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Pencil className="w-3 h-3" />
                   <span>{editingUrl ? 'Close Editor' : 'Edit Link'}</span>
@@ -615,22 +615,22 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setRightTab('hub')}
-                  className={`flex-1 min-h-[38px] px-3 py-1.5 rounded-[6px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+                  className={`flex-1 min-h-[38px] px-3 py-1.5 studio-segmented-item font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
                     rightTab === 'hub'
-                      ? 'bg-white dark:bg-[#0F1623] text-[#0F172A] dark:text-slate-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)] border border-slate-200 dark:border-[#1E293B]'
-                      : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
+                      ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
+                      : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
                   }`}
                 >
-                  <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <Calendar className="w-3.5 h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
                   <span>Live Calendar View</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setRightTab('log')}
-                  className={`flex-1 min-h-[38px] px-3 py-1.5 rounded-[6px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+                  className={`flex-1 min-h-[38px] px-3 py-1.5 studio-segmented-item font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
                     rightTab === 'log'
-                      ? 'bg-white dark:bg-[#0F1623] text-[#0F172A] dark:text-slate-100 shadow-[0_1px_2px_rgba(15,23,42,0.06)] border border-slate-200 dark:border-[#1E293B]'
-                      : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
+                      ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
+                      : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
                   }`}
                 >
                   <CalendarCheck2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
@@ -648,7 +648,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         setCopiedId(activeLink.id);
                         setTimeout(() => setCopiedId(null), 1800);
                       }}
-                      className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                      className="studio-press px-2.5 py-1.5 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       {copiedId === activeLink.id ? (
                         <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -663,7 +663,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         onClick={() =>
                           onInsertIntoOutreach(activeValidExternalUrl, activeLink.title)
                         }
-                        className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#1D4ED8] dark:text-blue-300 bg-[#EFF6FF] dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/60 rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                        className="studio-press px-2.5 py-1.5 text-xs font-medium text-light-on-primary-container dark:text-dark-on-primary-container bg-light-primary-container dark:bg-dark-primary-container/60 border border-blue-200 dark:border-blue-800 hover:opacity-90 rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                       >
                         <Send className="w-3 h-3" />
                         <span>Insert into Outreach Template</span>
@@ -673,7 +673,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       href={activeValidExternalUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-slate-800 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                      className="studio-press px-2.5 py-1.5 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                     >
                       <span>Open Booking Page</span>
                       <ExternalLink className="w-3 h-3" />
@@ -713,7 +713,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     <select
                       value={quickProviderDraft}
                       onChange={(e) => setQuickProviderDraft(e.target.value as BookingProvider)}
-                      className="w-full h-9 px-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg"
+                      className="studio-input w-full h-9 px-2.5 text-xs"
                     >
                       <option value="calcom">Cal.com</option>
                       <option value="google_calendar">Google Calendar Schedule</option>
@@ -722,7 +722,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     </select>
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    <label className="block text-[11px] font-medium text-light-on-surface dark:text-dark-on-surface mb-1">
                       Host / Rep Name
                     </label>
                     <input
@@ -730,13 +730,13 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       value={quickOwnerDraft}
                       onChange={(e) => setQuickOwnerDraft(e.target.value)}
                       placeholder="Alex Mercer"
-                      className="w-full h-9 px-3 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
+                      className="studio-input w-full h-9 px-3 text-xs"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block text-[11px] font-medium text-light-on-surface dark:text-dark-on-surface mb-1">
                     Scheduling URL (HTTPS)
                   </label>
                   <div className="flex flex-col sm:flex-row gap-2">
@@ -750,18 +750,18 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         }
                       }}
                       placeholder="https://cal.com/acme/30min or https://calendar.app.google/..."
-                      className="flex-1 h-9 px-3 text-xs font-mono bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
+                      className="studio-input flex-1 h-9 px-3 text-xs font-mono"
                     />
                     <button
                       type="submit"
                       disabled={savingQuickUrl}
-                      className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer"
+                      className="h-9 px-4 text-xs font-semibold text-white bg-light-primary dark:bg-blue-600 hover:opacity-95 disabled:opacity-60 rounded-lg whitespace-nowrap cursor-pointer"
                     >
                       {savingQuickUrl ? 'Saving...' : 'Save Calendar Link'}
                     </button>
                   </div>
                   {quickUrlError && (
-                    <p className="mt-1 text-[11px] font-medium text-red-600 dark:text-red-400">{quickUrlError}</p>
+                    <p className="mt-1 text-[11px] font-medium text-light-error dark:text-dark-error">{quickUrlError}</p>
                   )}
                 </div>
               </form>
@@ -771,7 +771,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             {rightTab === 'hub' ? (
               activeValidExternalUrl ? (
                 <div className="space-y-2.5">
-                  <div className="border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-xl overflow-hidden bg-[#F4F7FA] dark:bg-[#161F30]">
+                  <div className="border border-light-outline-variant dark:border-dark-outline-variant rounded-xl overflow-hidden bg-light-surface-container-low dark:bg-dark-surface-container-low">
                     <iframe
                       title={`${activeLink.title} Calendar`}
                       src={activeEmbedSrc}
@@ -781,7 +781,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       className="w-full h-[540px] border-0 bg-white block"
                     />
                   </div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B] dark:text-slate-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
                     <span>
                       Previewing {PROVIDER_LABELS[activeProvider]} inside a sandboxed frame.
                     </span>
@@ -789,7 +789,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       href={activeValidExternalUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="text-[#2563EB] dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                      className="text-light-primary dark:text-dark-primary hover:underline inline-flex items-center gap-1"
                     >
                       <span>Open Booking Page in new tab</span>
                       <ExternalLink className="w-3 h-3" />
@@ -797,12 +797,12 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="border border-dashed border-[rgba(15,23,42,0.14)] dark:border-[#1E293B] rounded-xl p-8 text-center space-y-2">
-                  <Calendar className="w-8 h-8 text-slate-300 dark:text-slate-600 mx-auto" />
-                  <p className="text-sm font-semibold text-[#0F172A] dark:text-slate-100">
+                <div className="border border-dashed border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-8 text-center space-y-2">
+                  <Calendar className="w-8 h-8 text-light-on-surface-variant/40 dark:text-dark-on-surface-variant/40 mx-auto" />
+                  <p className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
                     No external scheduling link saved yet
                   </p>
-                  <p className="text-xs text-[#64748B] dark:text-slate-400 max-w-md mx-auto">
+                  <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-md mx-auto">
                     Paste your Cal.com, Google Calendar Appointment Schedule, or Calendly URL above to view your live booking calendar right here, or switch to &ldquo;Log Confirmed Meeting&rdquo; to attach an upcoming call directly to a Contact and Deal.
                   </p>
                 </div>
@@ -813,7 +813,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   {/* Date & Slot Picker */}
                   <div className="space-y-3">
                     <div>
-                      <span className="block text-xs font-semibold text-[#475569] dark:text-slate-300 mb-2">
+                      <span className="block text-xs font-semibold text-light-on-surface dark:text-dark-on-surface mb-2">
                         1. Meeting Date
                       </span>
                       <div className="grid grid-cols-2 gap-2">
@@ -824,8 +824,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                             onClick={() => setSelectedDate(d)}
                             className={`studio-press p-2 text-xs font-mono tabular-nums border rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer ${
                               selectedDate === d
-                                ? 'bg-[#0B1120] dark:bg-blue-600 text-white border-[#0B1120] dark:border-blue-600'
-                                : 'bg-[#F4F7FA] dark:bg-[#161F30] text-[#475569] dark:text-slate-300 border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] hover:bg-white dark:hover:bg-slate-800'
+                                ? 'bg-light-on-surface dark:bg-blue-600 text-white border-light-on-surface dark:border-blue-600'
+                                : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-lowest dark:hover:bg-dark-surface-container'
                             }`}
                           >
                             <Calendar className="w-3.5 h-3.5" />
@@ -836,7 +836,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                     </div>
 
                     <div>
-                      <span className="block text-xs font-semibold text-[#475569] dark:text-slate-300 mb-2">
+                      <span className="block text-xs font-semibold text-light-on-surface dark:text-dark-on-surface mb-2">
                         2. Confirmed Time ({activeLink.durationMinutes} min)
                       </span>
                       <div className="grid grid-cols-3 gap-2">
@@ -847,8 +847,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                             onClick={() => setSelectedSlot(slot)}
                             className={`studio-press py-2 text-xs font-mono tabular-nums border rounded-lg cursor-pointer ${
                               selectedSlot === slot
-                                ? 'bg-[#2563EB] text-white border-[#2563EB] font-semibold'
-                                : 'bg-white dark:bg-[#161F30] text-[#475569] dark:text-slate-300 border-[rgba(15,23,42,0.1)] dark:border-[#1E293B] hover:border-blue-400'
+                                ? 'bg-light-primary dark:bg-blue-600 text-white border-light-primary dark:border-blue-600 font-semibold'
+                                : 'bg-light-surface-container-lowest dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant hover:border-light-primary dark:hover:border-dark-primary'
                             }`}
                           >
                             {slot}
@@ -860,7 +860,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
 
                   {/* Guest Details */}
                   <div className="space-y-3">
-                    <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <span className="block text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
                       3. Guest &amp; CRM Deal Details
                     </span>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -870,7 +870,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         placeholder="First Name *"
                         value={guestFirst}
                         onChange={(e) => setGuestFirst(e.target.value)}
-                        className="h-9 px-3 text-sm bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg min-w-0"
+                        className="studio-input h-9 px-3 text-sm min-w-0"
                       />
                       <input
                         type="text"
@@ -878,7 +878,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         placeholder="Last Name *"
                         value={guestLast}
                         onChange={(e) => setGuestLast(e.target.value)}
-                        className="h-9 px-3 text-sm bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg min-w-0"
+                        className="studio-input h-9 px-3 text-sm min-w-0"
                       />
                     </div>
                     <input
@@ -887,7 +887,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       placeholder="Work Email *"
                       value={guestEmail}
                       onChange={(e) => setGuestEmail(e.target.value)}
-                      className="w-full h-9 px-3 text-sm bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
+                      className="studio-input w-full h-9 px-3 text-sm"
                     />
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <input
@@ -895,27 +895,27 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                         placeholder="Company"
                         value={guestCompany}
                         onChange={(e) => setGuestCompany(e.target.value)}
-                        className="h-9 px-3 text-sm bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg min-w-0"
+                        className="studio-input h-9 px-3 text-sm min-w-0"
                       />
                       <input
                         type="text"
                         placeholder="Phone / WhatsApp"
                         value={guestPhone}
                         onChange={(e) => setGuestPhone(e.target.value)}
-                        className="h-9 px-3 text-sm bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg min-w-0"
+                        className="studio-input h-9 px-3 text-sm min-w-0"
                       />
                     </div>
 
                     {linkCustomFields.map((cf) => (
                       <div key={cf.id}>
-                        <label className="block text-xs text-slate-600 dark:text-slate-400 mb-1">{cf.label}</label>
+                        <label className="block text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">{cf.label}</label>
                         {cf.type === 'select' ? (
                           <select
                             value={guestCustomValues[cf.id] || ''}
                             onChange={(e) =>
                               setGuestCustomValues((prev) => ({ ...prev, [cf.id]: e.target.value }))
                             }
-                            className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg"
+                            className="studio-input w-full h-8 px-2.5 text-xs"
                           >
                             <option value="">Select...</option>
                             {cf.options.map((opt) => (
@@ -931,7 +931,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                             onChange={(e) =>
                               setGuestCustomValues((prev) => ({ ...prev, [cf.id]: e.target.value }))
                             }
-                            className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-lg"
+                            className="studio-input w-full h-8 px-2.5 text-xs"
                           />
                         )}
                       </div>
@@ -942,7 +942,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       placeholder="Meeting agenda or confirmed notes..."
                       value={guestNotes}
                       onChange={(e) => setGuestNotes(e.target.value)}
-                      className="w-full p-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
+                      className="studio-input w-full p-2.5 text-xs"
                     />
 
                     <button

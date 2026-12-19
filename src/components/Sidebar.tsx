@@ -118,7 +118,6 @@ const SIMPLE_NAV_GROUPS: {
       { id: 'companies', label: 'Companies', icon: Building2 },
       { id: 'quotes', label: 'Quotes & Bills', icon: FileText },
       { id: 'activities', label: 'Tasks', icon: CheckSquare },
-      { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
       { id: 'outreach', label: 'Outreach & Forms', icon: Send },
     ],
   },

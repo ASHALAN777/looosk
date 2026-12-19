@@ -195,7 +195,7 @@ service cloud.firestore {
     // Minimal SaaS Workspace Metadata Validator (zero CRM records or business configs in Firestore)
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'companyId', 'storageProvider', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'activeMigrationJobId', 'migrationLockExpiresAt', 'aiFreeStarterRemaining', 'aiFreeStarterTotalGranted', 'aiFreeStarterGranted', 'aiFreeStarterGrantedAt', 'aiEnabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'companyId', 'storageProvider', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'activeMigrationJobId', 'migrationLockExpiresAt', 'aiFreeStarterRemaining', 'aiFreeStarterTotalGranted', 'aiFreeStarterGranted', 'aiFreeStarterGrantedAt', 'aiWalletMigrationStatus', 'aiEnabled', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
@@ -221,6 +221,7 @@ service cloud.firestore {
         && (!('aiFreeStarterTotalGranted' in data) || (isNum(data.aiFreeStarterTotalGranted) && data.aiFreeStarterTotalGranted >= 0 && data.aiFreeStarterTotalGranted <= 100000))
         && (!('aiFreeStarterGranted' in data) || data.aiFreeStarterGranted is bool)
         && (!('aiFreeStarterGrantedAt' in data) || data.aiFreeStarterGrantedAt == null || data.aiFreeStarterGrantedAt is timestamp)
+        && (!('aiWalletMigrationStatus' in data) || data.aiWalletMigrationStatus in ['unmigrated', 'in_progress', 'completed', 'quarantined'])
         && (!('aiEnabled' in data) || data.aiEnabled is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
@@ -254,6 +255,7 @@ service cloud.firestore {
         && !('aiFreeStarterTotalGranted' in changed)
         && !('aiFreeStarterGranted' in changed)
         && !('aiFreeStarterGrantedAt' in changed)
+        && !('aiWalletMigrationStatus' in changed)
         && !('aiEnabled' in changed);
     }
 
@@ -619,6 +621,7 @@ service cloud.firestore {
           && !('aiFreeStarterTotalGranted' in incoming())
           && !('aiFreeStarterGranted' in incoming())
           && !('aiFreeStarterGrantedAt' in incoming())
+          && !('aiWalletMigrationStatus' in incoming())
           && !('aiEnabled' in incoming())
         )
       );
@@ -720,12 +723,23 @@ service cloud.firestore {
         allow create, update, delete: if false;
       }
 
+      // Workspace-scoped member AI access settings (Admin SDK writes only)
+      match /ai_member_settings/{memberUid} {
+        allow get: if isPlatformOperator()
+          || isCompanyAdmin(workspaceId)
+          || (isCompanyMember(workspaceId) && isValidId(memberUid) && memberUid == request.auth.uid);
+        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
+        allow create, update, delete: if false;
+      }
+
       // Server-managed Veylo AI credit reservations (zero prompts/outputs stored; zero client writes)
       match /ai_reservations/{reservationId} {
         allow get: if isPlatformOperator()
           || isCompanyAdmin(workspaceId)
           || (isCompanyMember(workspaceId) && resource != null && resource.data.uid == request.auth.uid);
-        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
+        allow list: if isPlatformOperator()
+          || isCompanyAdmin(workspaceId)
+          || (isCompanyMember(workspaceId) && resource.data.uid == request.auth.uid);
         allow create, update, delete: if false;
       }
 
@@ -734,7 +748,9 @@ service cloud.firestore {
         allow get: if isPlatformOperator()
           || isCompanyAdmin(workspaceId)
           || (isCompanyMember(workspaceId) && resource != null && resource.data.uid == request.auth.uid);
-        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
+        allow list: if isPlatformOperator()
+          || isCompanyAdmin(workspaceId)
+          || (isCompanyMember(workspaceId) && resource.data.uid == request.auth.uid);
         allow create, update, delete: if false;
       }
 
@@ -845,6 +861,57 @@ service cloud.firestore {
     match /platform_settings/{settingId} {
       allow get: if isPlatformOperator() || (isSignedIn() && isVerified() && settingId == 'ai_control');
       allow list, create, update, delete: if false;
+    }
+
+    // Global per-UID Veylo AI wallets (Admin SDK writes only; strict self-read or platform operator)
+    match /ai_user_wallets/{uid} {
+      allow get: if isPlatformOperator()
+        || (isSignedIn() && isVerified() && isCallerStatusActive() && isValidId(uid) && uid == request.auth.uid);
+      allow list: if isPlatformOperator();
+      allow create, update, delete: if false;
+    }
+
+    // Global once-per-UID 5 lifetime free subscription request grants (Admin SDK writes only)
+    match /free_entitlement_grants/{uid} {
+      allow get: if isPlatformOperator()
+        || (isSignedIn() && isVerified() && isCallerStatusActive() && isValidId(uid) && uid == request.auth.uid);
+      allow list: if isPlatformOperator();
+      allow create, update, delete: if false;
+    }
+
+    // Global FIFO AI purchase / allocation / handover lots (Admin SDK writes only; strict owner read)
+    match /ai_purchase_lots/{lotId} {
+      allow get: if isPlatformOperator()
+        || (isSignedIn() && isVerified() && isCallerStatusActive() && isValidId(lotId) && resource != null && resource.data.ownerUid == request.auth.uid);
+      allow list: if isPlatformOperator()
+        || (isSignedIn() && isVerified() && isCallerStatusActive() && resource.data.ownerUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Global immutable personal AI credit ledger (Admin SDK writes only; strict owner read)
+    match /ai_credit_ledger/{ledgerId} {
+      allow get: if isPlatformOperator()
+        || (isSignedIn() && isVerified() && isCallerStatusActive() && isValidId(ledgerId) && resource != null && resource.data.uid == request.auth.uid);
+      allow list: if isPlatformOperator()
+        || (isSignedIn() && isVerified() && isCallerStatusActive() && resource.data.uid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    // Backend-only AI accounting, checkout intents, payment grants, refund events, handover operations, and migration audits
+    match /ai_payment_grants/{paymentId} {
+      allow read, write: if false;
+    }
+    match /ai_checkout_intents/{sessionId} {
+      allow read, write: if false;
+    }
+    match /ai_refund_events/{eventId} {
+      allow read, write: if false;
+    }
+    match /ai_handover_operations/{opId} {
+      allow read, write: if false;
+    }
+    match /ai_migration_audits/{auditId} {
+      allow read, write: if false;
     }
 
     // Legacy nested audit logs blocked across any path in Firestore (client writes strictly forbidden)

@@ -23,9 +23,13 @@ import {
 } from 'lucide-react';
 import { TeamAiAllocationPanel } from './TeamAiAllocationPanel';
 import { TeamDepartureWizard } from './TeamDepartureWizard';
+import { ReopenDealModal } from './ReopenDealModal';
+import type { SelectedRecord } from './RecordDetailDrawer';
 import type { CrmActions } from '../hooks/useCrmData';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
+import { canReopenDeal, isClosedDealStatus, resolveReopenStage } from '../lib/dealLockSecurity';
 import { canManageTeam, UserAccessContext } from '../lib/rbac';
+import { offsetDaysISO } from '../utils/formatters';
 import {
   Activity,
   ALLOWED_CUSTOM_ROLE_PERMISSIONS,
@@ -98,6 +102,7 @@ interface TeamHubViewProps {
   isPlanLocked?: boolean;
   onNavigateBilling?: () => void;
   onOpenUpgradeModal?: () => void;
+  onSelectRecord?: (record: SelectedRecord) => void;
 }
 
 type TeamHubSubTabId = TeamHubSectionId | 'team-ai' | 'team-departure';
@@ -153,11 +158,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   isPlanLocked = false,
   onNavigateBilling,
   onOpenUpgradeModal,
+  onSelectRecord,
 }) => {
   const isSimple = interfaceMode === 'simple';
   const isCompanyAdmin = isDemoMode || canManageTeam(accessContext);
   const [localSubTab, setLocalSubTab] = useState<'team-ai' | 'team-departure' | null>(null);
   const displayedSection: TeamHubSubTabId = localSubTab || activeSection;
+  const [selectedOversightUid, setSelectedOversightUid] = useState<string | null>(null);
+  const [pendingReopenDeal, setPendingReopenDeal] = useState<Deal | null>(null);
 
   const [refreshing, setRefreshing] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -379,7 +387,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     [teamNotifications]
   );
 
-  // Auto-calculated Closed-Won Revenue & Individual Revenue Breakdown across team members
+  // Auto-calculated Closed-Won Revenue & Team Deal Oversight across workspace members
   const companyRevenueSummary = useMemo(() => {
     const baseCurr = workspace?.baseCurrency || workspace?.currency || currency;
     const toBase = (d: Deal): number =>
@@ -390,10 +398,27 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         baseCurr
       ).baseAmount;
 
+    const sevenDaysAheadIso = offsetDaysISO(7);
+    const todayStartIso = offsetDaysISO(0);
+    const pipelines = workspace?.pipelines || [];
+    const firstStageByPipeline = new Map<string, string>();
+    for (const p of pipelines) {
+      const firstOpen = p.stages.find((s) => s.kind === 'open');
+      if (firstOpen) firstStageByPipeline.set(p.id, firstOpen.stage);
+    }
+
     const wonDeals = deals.filter((d) => d.status === 'Won');
     const openDeals = deals.filter((d) => d.status === 'Open');
     const totalCompanyWonValue = wonDeals.reduce((sum, d) => sum + toBase(d), 0);
     const totalCompanyOpenValue = openDeals.reduce((sum, d) => sum + toBase(d), 0);
+
+    const lastActivityByDealId = new Map<string, number>();
+    for (const act of activities) {
+      if (act.deletedAt || !act.dealId) continue;
+      const ms = act.updatedAt ? new Date(act.updatedAt).getTime() : 0;
+      const prev = lastActivityByDealId.get(act.dealId) || 0;
+      if (ms > prev) lastActivityByDealId.set(act.dealId, ms);
+    }
 
     const memberStatsMap = new Map<
       string,
@@ -404,9 +429,16 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         roleLabel: string;
         wonValue: number;
         wonCount: number;
+        lostCount: number;
+        newCount: number;
+        activeCount: number;
+        closingSoonCount: number;
         openValue: number;
         openCount: number;
+        totalDealValue: number;
         sharedCount: number;
+        lastActivityMs: number;
+        dealsList: Deal[];
       }
     >();
 
@@ -419,9 +451,16 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
           m.customRoleName || (m.systemRole === 'company_admin' ? 'Company Admin' : 'Company Staff'),
         wonValue: 0,
         wonCount: 0,
+        lostCount: 0,
+        newCount: 0,
+        activeCount: 0,
+        closingSoonCount: 0,
         openValue: 0,
         openCount: 0,
+        totalDealValue: 0,
         sharedCount: 0,
+        lastActivityMs: 0,
+        dealsList: [],
       });
     }
 
@@ -434,17 +473,50 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         roleLabel: ownerKey === (workspace?.ownerId || 'local') ? 'Company Admin' : 'Team Member',
         wonValue: 0,
         wonCount: 0,
+        lostCount: 0,
+        newCount: 0,
+        activeCount: 0,
+        closingSoonCount: 0,
         openValue: 0,
         openCount: 0,
+        totalDealValue: 0,
         sharedCount: 0,
+        lastActivityMs: 0,
+        dealsList: [],
       };
       const baseVal = toBase(d);
+      existing.totalDealValue += baseVal;
+      existing.dealsList.push(d);
+
+      const dealActMs = Math.max(
+        lastActivityByDealId.get(d.id) || 0,
+        d.updatedAt ? new Date(d.updatedAt).getTime() : 0
+      );
+      if (dealActMs > existing.lastActivityMs) {
+        existing.lastActivityMs = dealActMs;
+      }
+
       if (d.status === 'Won') {
         existing.wonValue += baseVal;
         existing.wonCount += 1;
+      } else if (d.status === 'Lost') {
+        existing.lostCount += 1;
       } else if (d.status === 'Open') {
         existing.openValue += baseVal;
         existing.openCount += 1;
+        const firstStage = firstStageByPipeline.get(d.pipelineId);
+        if (firstStage && d.stage === firstStage) {
+          existing.newCount += 1;
+        } else {
+          existing.activeCount += 1;
+        }
+        if (
+          d.expectedCloseDate &&
+          d.expectedCloseDate >= todayStartIso &&
+          d.expectedCloseDate <= sevenDaysAheadIso
+        ) {
+          existing.closingSoonCount += 1;
+        }
       }
       memberStatsMap.set(ownerKey, existing);
 
@@ -467,7 +539,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       totalCompanyOpenCount: openDeals.length,
       memberRows,
     };
-  }, [deals, directoryMembers, workspace?.baseCurrency, workspace?.currency, workspace?.ownerId, currency]);
+  }, [deals, activities, directoryMembers, workspace?.baseCurrency, workspace?.currency, workspace?.ownerId, workspace?.pipelines, currency]);
 
   const handleRefreshAll = async () => {
     setRefreshing(true);
@@ -2298,25 +2370,29 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     <tr className="border-b border-light-outline-variant dark:border-dark-outline-variant text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
                       <th className="py-2 pr-3 font-medium">Member</th>
                       <th className="py-2 pr-3 font-medium">Role</th>
-                      <th className="py-2 pr-3 font-medium">Revenue Generated</th>
-                      <th className="py-2 pr-3 font-medium">Won Deals</th>
-                      <th className="py-2 pr-3 font-medium">Share of Company Revenue</th>
-                      {!isSimple && (
-                        <>
-                          <th className="py-2 pr-3 font-medium">Open Pipeline</th>
-                          <th className="py-2 font-medium">Co-Access Deals</th>
-                        </>
-                      )}
+                      <th className="py-2 pr-3 font-medium text-right">New</th>
+                      <th className="py-2 pr-3 font-medium text-right">Active</th>
+                      <th className="py-2 pr-3 font-medium text-right">Closing ≤7d</th>
+                      <th className="py-2 pr-3 font-medium text-right">Won</th>
+                      <th className="py-2 pr-3 font-medium text-right">Lost</th>
+                      <th className="py-2 pr-3 font-medium text-right">Total Value</th>
+                      <th className="py-2 pr-3 font-medium">Last Activity</th>
+                      {isCompanyAdmin && <th className="py-2 font-medium text-right">Deals</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
                     {companyRevenueSummary.memberRows.map((row) => {
-                      const sharePct =
-                        companyRevenueSummary.totalCompanyWonValue > 0
-                          ? Math.round((row.wonValue / companyRevenueSummary.totalCompanyWonValue) * 100)
-                          : 0;
+                      const isExpanded = selectedOversightUid === row.uid;
                       return (
-                        <tr key={row.uid} data-testid={`performance-row-${row.uid}`}>
+                        <tr
+                          key={row.uid}
+                          data-testid={`performance-row-${row.uid}`}
+                          className={
+                            isExpanded
+                              ? 'bg-light-primary-container/30 dark:bg-dark-primary-container/30'
+                              : ''
+                          }
+                        >
                           <td className="py-3 pr-3">
                             <p className="font-semibold text-light-on-surface dark:text-dark-on-surface">
                               {row.displayName}
@@ -2328,34 +2404,46 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             )}
                           </td>
                           <td className="py-3 pr-3">
-                            <span className="px-2 py-0.5 text-[10px] font-medium rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            <span className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
                               {row.roleLabel}
                             </span>
                           </td>
-                          <td className="py-3 pr-3 font-mono font-semibold text-emerald-700 dark:text-emerald-400">
-                            {formatCurrency(row.wonValue, currency)}
+                          <td className="py-3 pr-3 font-mono tabular-nums text-right">
+                            {row.newCount}
                           </td>
-                          <td className="py-3 pr-3 font-mono">{row.wonCount}</td>
-                          <td className="py-3 pr-3 min-w-[140px]">
-                            <div className="flex items-center gap-2">
-                              <div className="flex-1 h-1.5 rounded-full bg-light-surface-container dark:bg-dark-surface-container overflow-hidden">
-                                <div
-                                  className="h-full bg-emerald-600 dark:bg-emerald-500 rounded-full"
-                                  style={{ width: `${sharePct}%` }}
-                                />
-                              </div>
-                              <span className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant w-8 text-right">
-                                {sharePct}%
-                              </span>
-                            </div>
+                          <td className="py-3 pr-3 font-mono tabular-nums text-right">
+                            {row.activeCount}
                           </td>
-                          {!isSimple && (
-                            <>
-                              <td className="py-3 pr-3 font-mono">
-                                {formatCurrency(row.openValue, currency)}
-                              </td>
-                              <td className="py-3 font-mono">{row.sharedCount}</td>
-                            </>
+                          <td className="py-3 pr-3 font-mono tabular-nums text-right text-amber-text dark:text-amber-dark-text">
+                            {row.closingSoonCount}
+                          </td>
+                          <td className="py-3 pr-3 font-mono tabular-nums text-right text-emerald-700 dark:text-emerald-400">
+                            {row.wonCount}
+                          </td>
+                          <td className="py-3 pr-3 font-mono tabular-nums text-right text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            {row.lostCount}
+                          </td>
+                          <td className="py-3 pr-3 font-mono tabular-nums text-right font-semibold text-light-on-surface dark:text-dark-on-surface">
+                            {formatCurrency(row.totalDealValue, currency)}
+                          </td>
+                          <td className="py-3 pr-3 font-mono tabular-nums text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant whitespace-nowrap">
+                            {row.lastActivityMs > 0
+                              ? new Date(row.lastActivityMs).toLocaleDateString()
+                              : '—'}
+                          </td>
+                          {isCompanyAdmin && (
+                            <td className="py-3 text-right">
+                              <button
+                                type="button"
+                                data-testid={`oversight-inspect-${row.uid}`}
+                                onClick={() =>
+                                  setSelectedOversightUid(isExpanded ? null : row.uid)
+                                }
+                                className="h-7 px-2.5 text-[11px] font-medium rounded-md border border-light-outline-variant dark:border-dark-outline-variant text-light-primary dark:text-dark-primary hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer whitespace-nowrap"
+                              >
+                                {isExpanded ? 'Hide' : `Inspect (${row.dealsList.length})`}
+                              </button>
+                            </td>
                           )}
                         </tr>
                       );
@@ -2364,9 +2452,142 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 </table>
               </div>
             )}
+
+            {isCompanyAdmin &&
+              selectedOversightUid &&
+              (() => {
+                const selectedRow = companyRevenueSummary.memberRows.find(
+                  (r) => r.uid === selectedOversightUid
+                );
+                if (!selectedRow) return null;
+                return (
+                  <div
+                    data-testid="company-admin-deal-drilldown"
+                    className="mt-4 pt-4 border-t border-light-outline-variant dark:border-dark-outline-variant space-y-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                          Deals Owned by {selectedRow.displayName}
+                        </h4>
+                        <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                          Direct Company Admin oversight without impersonating staff accounts.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedOversightUid(null)}
+                        className="p-1 rounded text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
+                        aria-label="Close staff deal drill-down"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    {selectedRow.dealsList.length === 0 ? (
+                      <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        No deals assigned to this team member yet.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs">
+                          <thead>
+                            <tr className="border-b border-light-outline-variant dark:border-dark-outline-variant text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                              <th className="py-2 pr-3 font-medium">Deal</th>
+                              <th className="py-2 pr-3 font-medium">Pipeline / Stage</th>
+                              <th className="py-2 pr-3 font-medium">Status</th>
+                              <th className="py-2 pr-3 font-medium text-right">Value</th>
+                              <th className="py-2 pr-3 font-medium">History</th>
+                              <th className="py-2 font-medium text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+                            {selectedRow.dealsList.map((d) => {
+                              const closed = isClosedDealStatus(d.status);
+                              const historyCount = Array.isArray(d.outcomeHistory)
+                                ? d.outcomeHistory.length
+                                : 0;
+                              const pipeName =
+                                (workspace?.pipelines || []).find((p) => p.id === d.pipelineId)
+                                  ?.name || d.pipelineId;
+                              return (
+                                <tr key={d.id}>
+                                  <td className="py-2.5 pr-3">
+                                    {onSelectRecord ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => onSelectRecord({ kind: 'deal', id: d.id })}
+                                        className="font-medium text-light-primary dark:text-dark-primary hover:underline text-left cursor-pointer"
+                                      >
+                                        {d.title}
+                                      </button>
+                                    ) : (
+                                      <span className="font-medium text-light-on-surface dark:text-dark-on-surface">
+                                        {d.title}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 pr-3 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                                    {pipeName} · {d.stage}
+                                  </td>
+                                  <td className="py-2.5 pr-3">
+                                    <span className="text-[11px] font-medium text-light-on-surface dark:text-dark-on-surface inline-flex items-center gap-1">
+                                      {closed && <Lock className="w-3 h-3" />}
+                                      {d.status === 'Won'
+                                        ? 'Closed Won'
+                                        : d.status === 'Lost'
+                                          ? 'Closed Lost'
+                                          : 'Open'}
+                                    </span>
+                                  </td>
+                                  <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
+                                    {formatCurrency(d.value, d.currencyCode || currency)}
+                                  </td>
+                                  <td className="py-2.5 pr-3 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                                    {historyCount > 0
+                                      ? `${historyCount} event${historyCount === 1 ? '' : 's'}`
+                                      : d.closedAt
+                                        ? `Closed ${new Date(d.closedAt).toLocaleDateString()}`
+                                        : '—'}
+                                  </td>
+                                  <td className="py-2.5 text-right">
+                                    {closed &&
+                                      canReopenDeal({ uid: currentUserUid, isCompanyAdmin }, d) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setPendingReopenDeal(d)}
+                                          className="h-7 px-2.5 text-[11px] font-medium rounded-md border border-light-outline-variant dark:border-dark-outline-variant hover:border-light-primary dark:hover:border-dark-primary text-light-on-surface dark:text-dark-on-surface cursor-pointer whitespace-nowrap"
+                                        >
+                                          Reopen Deal
+                                        </button>
+                                      )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
           </div>
         </div>
       )}
+
+      <ReopenDealModal
+        deal={pendingReopenDeal}
+        targetStageLabel={
+          pendingReopenDeal
+            ? resolveReopenStage(pendingReopenDeal, workspace?.pipelines)?.stage ?? null
+            : null
+        }
+        onConfirm={async () => {
+          if (!pendingReopenDeal) return;
+          await actions.reopenDeal(pendingReopenDeal.id);
+        }}
+        onClose={() => setPendingReopenDeal(null)}
+      />
     </div>
   );
 };

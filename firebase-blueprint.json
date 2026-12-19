@@ -26,6 +26,7 @@
         "activatedLicenseKey": { "type": "string", "maxLength": 64 },
         "activeMigrationJobId": { "type": ["string", "null"], "maxLength": 128 },
         "migrationLockExpiresAt": { "type": ["string", "null"], "format": "date-time" },
+        "aiWalletMigrationStatus": { "type": "string", "enum": ["unmigrated", "in_progress", "completed", "quarantined"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -411,6 +412,70 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["updatedAt"]
+    },
+    "AiUserWallet": {
+      "title": "AiUserWallet",
+      "description": "Global per-UID Veylo AI wallet tracking purchased, allocated, handed-over, frozen, and shortfall balances (never stores prompts or outputs).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "purchasedRemaining": { "type": "number" },
+        "allocatedRemaining": { "type": "number" },
+        "totalPurchased": { "type": "number" },
+        "totalAllocatedIn": { "type": "number" },
+        "totalAllocatedOut": { "type": "number" },
+        "totalHandedOverIn": { "type": "number" },
+        "totalHandedOverOut": { "type": "number" },
+        "totalUsed": { "type": "number" },
+        "shortfallCredits": { "type": "number" },
+        "aiRefundHold": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "purchasedRemaining", "allocatedRemaining", "totalUsed", "shortfallCredits", "aiRefundHold", "updatedAt"]
+    },
+    "FreeEntitlementGrant": {
+      "title": "FreeEntitlementGrant",
+      "description": "Global once-per-UID 5 lifetime free subscription AI request grant bound to verified eligible subscription checkout purchaser.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "grantedTotal": { "type": "number" },
+        "remaining": { "type": "number" },
+        "used": { "type": "number" },
+        "paymentId": { "type": "string", "maxLength": 160 },
+        "productId": { "type": "string", "maxLength": 160 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "grantedTotal", "remaining", "used", "paymentId", "grantedAt"]
+    },
+    "AiPurchaseLot": {
+      "title": "AiPurchaseLot",
+      "description": "FIFO AI credit lot tracking origin, direct purchase vs allocation vs handover provenance, freeze/dispute status, and refund lineage.",
+      "type": "object",
+      "properties": {
+        "lotId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "originalPurchaserUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sourceType": { "type": "string", "enum": ["direct_purchase", "admin_assigned_purchase", "admin_allocation", "resignation_handover"] },
+        "initialCredits": { "type": "number" },
+        "remainingCredits": { "type": "number" },
+        "frozen": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lotId", "ownerUid", "originalPurchaserUid", "sourceType", "initialCredits", "remainingCredits", "createdAt", "updatedAt"]
+    },
+    "AiMemberSetting": {
+      "title": "AiMemberSetting",
+      "description": "Workspace-scoped per-member Veylo AI opt-in access toggle.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "aiAccessEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "aiAccessEnabled", "updatedAt"]
     }
   },
   "firestore": {
@@ -476,7 +541,11 @@
     },
     "/workspaces/{workspaceId}/ai_wallets/{memberUid}": {
       "schema": { "$ref": "#/entities/AiWallet" },
-      "description": "Isolated per-member purchased Veylo AI request wallet."
+      "description": "Legacy per-member workspace Veylo AI request wallet (kept read-only during explicit legacy migration)."
+    },
+    "/workspaces/{workspaceId}/ai_member_settings/{memberUid}": {
+      "schema": { "$ref": "#/entities/AiMemberSetting" },
+      "description": "Workspace-scoped member Veylo AI access setting."
     },
     "/workspaces/{workspaceId}/ai_reservations/{jobId}": {
       "schema": { "$ref": "#/entities/AiReservation" },
@@ -484,11 +553,27 @@
     },
     "/workspaces/{workspaceId}/ai_credit_ledger/{entryId}": {
       "schema": { "$ref": "#/entities/AiCreditLedgerEntry" },
-      "description": "Immutable server-written audit ledger of AI credit grants, usage, refunds, gifts, and reassignments."
+      "description": "Immutable server-written audit ledger of workspace AI credit events."
     },
     "/workspaces/{workspaceId}/departure_batches/{batchId}": {
       "schema": { "$ref": "#/entities/DepartureBatch" },
       "description": "Non-PII control record for resumable team member departure reassignment batches."
+    },
+    "/ai_user_wallets/{uid}": {
+      "schema": { "$ref": "#/entities/AiUserWallet" },
+      "description": "Global per-UID Veylo AI wallet with purchased/allocated balances, refund hold, and shortfall tracking."
+    },
+    "/free_entitlement_grants/{uid}": {
+      "schema": { "$ref": "#/entities/FreeEntitlementGrant" },
+      "description": "Global once-per-UID 5 lifetime free subscription AI request grant."
+    },
+    "/ai_purchase_lots/{lotId}": {
+      "schema": { "$ref": "#/entities/AiPurchaseLot" },
+      "description": "Global FIFO AI credit purchase, allocation, and handover lot ledger."
+    },
+    "/ai_credit_ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/AiCreditLedgerEntry" },
+      "description": "Global immutable personal AI credit transaction ledger."
     },
     "/platform_settings/{settingId}": {
       "schema": { "$ref": "#/entities/PlatformSetting" },

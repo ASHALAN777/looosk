@@ -15,13 +15,21 @@ export interface AiStatusResponse {
   globalPaused: boolean;
   workspaceAiEnabled: boolean;
   memberAiAccessEnabled: boolean;
+  sharedWorkspaceWallet?: boolean;
+  individualWallet?: boolean;
   role: 'company_admin' | 'company_staff';
   starterRemaining: number;
   starterTotalGranted: number;
+  freeRemaining?: number;
+  freeTotalGranted?: number;
   purchasedRemaining: number;
+  allocatedRemaining?: number;
+  availablePaidRemaining?: number;
   totalPurchased: number;
   totalUsed: number;
   availableRequests: number;
+  aiRefundHold?: boolean;
+  shortfallCredits?: number;
   packs: AiCreditPackPublic[];
   tasks: VeyloAiTaskInfo[];
 }
@@ -30,6 +38,13 @@ export interface AiJobHistoryItem {
   event: string;
   atMs: number;
 }
+
+export type AiCreditBucketClient =
+  | 'free_lifetime'
+  | 'purchased_wallet'
+  | 'allocated_wallet'
+  | 'workspace_starter'
+  | 'user_wallet';
 
 export interface AiJobStatusResponse {
   jobId: string;
@@ -47,7 +62,7 @@ export interface AiJobStatusResponse {
     | 'cancelled'
     | 'outcome_unknown';
   progressEvent: string;
-  bucket: 'workspace_starter' | 'user_wallet';
+  bucket: AiCreditBucketClient;
   hasResult: boolean;
   resultAcknowledged: boolean;
   refunded: boolean;
@@ -63,10 +78,59 @@ export interface AiJobSubmitResponse {
   taskType: string;
   status: string;
   progressEvent: string;
-  bucket: 'workspace_starter' | 'user_wallet';
+  bucket: AiCreditBucketClient;
   remainingStarterForAdmin: number | null;
   remainingWalletPurchased: number;
   deduplicated?: boolean;
+}
+
+export interface AiPersonalLedgerEntry {
+  id: string;
+  type: string;
+  ledgerType?: string;
+  bucket: string;
+  delta: number;
+  balanceAfter: number;
+  reason?: string;
+  actorUid?: string;
+  counterpartyUid?: string;
+  originalPurchaserUid?: string;
+  paymentId?: string;
+  packId?: string;
+  lotId?: string;
+  createdAtMs: number;
+}
+
+export interface AiHandoverPreview {
+  workspaceId: string;
+  sourceUid: string;
+  recipientUid: string;
+  eligibleCredits: number;
+  excludedFreeCredits: number;
+  excludedReservedCredits: number;
+  excludedFrozenOrQuarantinedCredits: number;
+  activeReservationCount: number;
+  blocked: boolean;
+  blockReason: string | null;
+  status: 'ready' | 'not_applicable' | 'blocked';
+  eligibleLotsSummary?: Array<{
+    lotId: string;
+    remainingCredits: number;
+    originalPurchaserUid: string;
+    paymentId: string;
+    packId: string;
+  }>;
+}
+
+export interface AiHandoverExecutionResult {
+  ok?: boolean;
+  status: 'transferred' | 'not_applicable';
+  operationId: string;
+  deduplicated: boolean;
+  transferredCredits: number;
+  sourceEligibleBalanceAfter: number;
+  recipientBalanceAfter: number;
+  transferredLotIds: string[];
 }
 
 export class AiJobError extends Error {
@@ -371,9 +435,166 @@ export async function submitAndPollAiJob<T>(
 
 export function formatAiTaskBalanceText(status: AiStatusResponse | null): string {
   if (!status) return 'Loading credits…';
-  if (status.role === 'company_admin' && status.starterRemaining > 0) {
-    const total = status.starterRemaining + status.purchasedRemaining;
-    return `${total} left (${status.starterRemaining} free starter)`;
+  if (status.role === 'company_admin') {
+    const freeRem = Math.max(0, Number(status.freeRemaining ?? status.starterRemaining ?? 0));
+    const paidRem = Math.max(
+      0,
+      Number(
+        status.availablePaidRemaining ??
+          Number(status.purchasedRemaining || 0) + Number(status.allocatedRemaining || 0)
+      )
+    );
+    if (freeRem > 0) {
+      return `${freeRem + paidRem} left (${freeRem} free + ${paidRem} purchased)`;
+    }
+    return `${paidRem} AI ${paidRem === 1 ? 'request' : 'requests'} left`;
   }
-  return `${status.availableRequests} AI ${status.availableRequests === 1 ? 'request' : 'requests'} left`;
+  const staffRem = Math.max(
+    0,
+    Number(
+      status.availablePaidRemaining ??
+        Number(status.purchasedRemaining || 0) + Number(status.allocatedRemaining || 0)
+    )
+  );
+  return `${staffRem} AI ${staffRem === 1 ? 'request' : 'requests'} left`;
+}
+
+export async function fetchAiPersonalLedger(): Promise<{
+  uid: string;
+  wallet: Record<string, unknown>;
+  entries: AiPersonalLedgerEntry[];
+}> {
+  const headers = await getAuthRequestHeaders();
+  const res = await fetch('/api/ai/me/ledger', { headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new AiJobError(
+      res.status,
+      typeof data?.error === 'string' ? data.error : 'Unable to load your AI credit ledger.',
+      typeof data?.code === 'string' ? data.code : undefined
+    );
+  }
+  return {
+    uid: String(data?.uid || ''),
+    wallet: (data?.wallet as Record<string, unknown>) || {},
+    entries: Array.isArray(data?.entries) ? (data.entries as AiPersonalLedgerEntry[]) : [],
+  };
+}
+
+export async function allocateAiCreditsToStaff(
+  workspaceId: string,
+  params: { staffUid: string; amount: number; reason?: string; idempotencyKey: string }
+): Promise<{ ok: boolean; deduplicated?: boolean }> {
+  const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+  const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/ai-wallets/allocate`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new AiJobError(
+      res.status,
+      typeof data?.error === 'string' ? data.error : 'Unable to allocate AI credits.',
+      typeof data?.code === 'string' ? data.code : undefined
+    );
+  }
+  return data as { ok: boolean; deduplicated?: boolean };
+}
+
+export async function previewDepartureAiHandover(
+  workspaceId: string,
+  params: { sourceUid: string; recipientUid?: string }
+): Promise<AiHandoverPreview> {
+  const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/departure-batches/ai-preview`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.preview) {
+    throw new AiJobError(
+      res.status,
+      typeof data?.error === 'string' ? data.error : 'Unable to preview AI credit handover.',
+      typeof data?.code === 'string' ? data.code : undefined
+    );
+  }
+  return data.preview as AiHandoverPreview;
+}
+
+export async function executeDepartureAiHandover(
+  workspaceId: string,
+  params: {
+    sourceUid: string;
+    recipientUid: string;
+    operationId: string;
+    crmIntegrityPassed: boolean;
+    emergencyOverride?: boolean;
+    reason?: string;
+  }
+): Promise<AiHandoverExecutionResult> {
+  const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/departure-batches/ai-transfer`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new AiJobError(
+      res.status,
+      typeof data?.error === 'string' ? data.error : 'Unable to transfer AI credits during handover.',
+      typeof data?.code === 'string' ? data.code : undefined
+    );
+  }
+  return data as AiHandoverExecutionResult;
+}
+
+export async function fetchWorkspaceMigrationAudit(workspaceId: string): Promise<{
+  audit: Record<string, unknown>;
+}> {
+  const headers = await getAuthRequestHeaders();
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/ai/migration-audit`,
+    { headers }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new AiJobError(
+      res.status,
+      typeof data?.error === 'string' ? data.error : 'Unable to audit legacy AI wallets.',
+      typeof data?.code === 'string' ? data.code : undefined
+    );
+  }
+  return data as { audit: Record<string, unknown> };
+}
+
+export async function executeWorkspaceLegacyMigration(
+  workspaceId: string
+): Promise<Record<string, unknown>> {
+  const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/ai/migrate-legacy-wallets`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ confirmApply: true }),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new AiJobError(
+      res.status,
+      typeof data?.error === 'string' ? data.error : 'Unable to run legacy AI wallet migration.',
+      typeof data?.code === 'string' ? data.code : undefined
+    );
+  }
+  return data as Record<string, unknown>;
 }

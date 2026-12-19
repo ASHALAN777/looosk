@@ -750,7 +750,11 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
                 onRequireAuth?.(VEYLO_AI_BRAND_NAME);
                 return;
               }
-              setShowTopUp(true);
+              if (resolvedIsAdmin) {
+                setShowTopUp(true);
+              } else {
+                onOpenAiSettings?.();
+              }
             }}
             className="min-h-[40px] px-3.5 py-1.5 rounded-[8px] border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#161F30] hover:border-blue-500/50 transition-colors inline-flex items-center gap-2.5 cursor-pointer shrink-0"
           >
@@ -883,6 +887,24 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
           />
         )}
 
+        {!isDemoMode && aiStatus?.aiRefundHold && (
+          <div
+            data-testid="ai-refund-hold-banner"
+            className="p-3 rounded-[8px] bg-rose-50 dark:bg-[#4C0519]/40 border border-rose-300/60 dark:border-rose-500/30 text-xs text-rose-700 dark:text-rose-300"
+          >
+            AI usage on your wallet is temporarily paused due to a refund or payment dispute shortfall ({aiStatus.shortfallCredits || 0} credits).
+          </div>
+        )}
+
+        {!isDemoMode && !resolvedIsAdmin && aiStatus && aiStatus.availableRequests === 0 && !aiStatus.aiRefundHold && (
+          <div
+            data-testid="staff-zero-credits-banner"
+            className="p-3 rounded-[8px] bg-amber-50 dark:bg-[#451A03]/40 border border-amber-200 dark:border-amber-500/30 text-xs text-amber-950 dark:text-amber-200"
+          >
+            You have 0 AI requests in your personal wallet. Ask your Company Admin to purchase or assign AI requests for your account.
+          </div>
+        )}
+
         {error && (
           <div
             data-testid="veylo-ai-error"
@@ -890,13 +912,19 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
           >
             <span>{error}</span>
             {needsTopUp && (
-              <button
-                type="button"
-                onClick={() => setShowTopUp(true)}
-                className="px-3 py-1.5 rounded-[6px] bg-blue-600 hover:bg-blue-700 text-white font-medium cursor-pointer"
-              >
-                {resolvedIsAdmin ? 'Buy AI Requests' : 'View Balance Info'}
-              </button>
+              resolvedIsAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => setShowTopUp(true)}
+                  className="px-3 py-1.5 rounded-[6px] bg-blue-600 hover:bg-blue-700 text-white font-medium cursor-pointer"
+                >
+                  Buy AI Requests
+                </button>
+              ) : (
+                <span className="text-[11px] font-medium">
+                  Ask your Company Admin to purchase or assign AI requests.
+                </span>
+              )
             )}
           </div>
         )}

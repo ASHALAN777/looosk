@@ -23,7 +23,9 @@ import {
   generateRecordId,
   isOverdue,
 } from '../utils/formatters';
+import { canReopenDeal, resolveReopenStage } from '../lib/dealLockSecurity';
 import { SelectedRecord } from './RecordDetailDrawer';
+import { ReopenDealModal } from './ReopenDealModal';
 import { SavedViewsBar } from './SavedViewsBar';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 
@@ -41,6 +43,8 @@ interface PipelineViewProps {
   actions: CrmActions;
   onSelectRecord: (record: SelectedRecord) => void;
   onNewDeal: (pipelineId: string) => void;
+  currentUid?: string;
+  isCompanyAdmin?: boolean;
 }
 
 export const PipelineView: React.FC<PipelineViewProps> = ({
@@ -53,12 +57,15 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   actions,
   onSelectRecord,
   onNewDeal,
+  currentUid = 'local',
+  isCompanyAdmin = false,
 }) => {
   const [activePipelineId, setActivePipelineId] = useState<string>(
     pipelines[0]?.id || 'pipe_sales'
   );
   const [addingPipeline, setAddingPipeline] = useState(false);
   const [newPipelineName, setNewPipelineName] = useState('');
+  const [pendingReopenDeal, setPendingReopenDeal] = useState<Deal | null>(null);
 
   useEffect(() => {
     if (!pipelines.some((p) => p.id === activePipelineId) && pipelines[0]) {
@@ -698,12 +705,27 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                                 <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface font-headline leading-snug line-clamp-2">
                                   {deal.title}
                                 </p>
-                                {isLocked && (
-                                  <Lock
-                                    className="w-3.5 h-3.5 text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0 mt-0.5"
-                                    aria-label={`Locked ${deal.status}`}
-                                  />
-                                )}
+                                {isLocked &&
+                                  (canReopenDeal({ uid: currentUid, isCompanyAdmin }, deal) ? (
+                                    <button
+                                      type="button"
+                                      data-testid={`reopen-deal-lock-${deal.id}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setPendingReopenDeal(deal);
+                                      }}
+                                      title="Closed — click to reopen deal"
+                                      aria-label={`Reopen locked deal ${deal.title}`}
+                                      className="p-1 -m-1 rounded text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-primary dark:hover:text-dark-primary hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low shrink-0 cursor-pointer transition-colors"
+                                    >
+                                      <Lock className="w-3.5 h-3.5" />
+                                    </button>
+                                  ) : (
+                                    <Lock
+                                      className="w-3.5 h-3.5 text-light-on-surface-variant dark:text-dark-on-surface-variant shrink-0 mt-0.5"
+                                      aria-label={`Locked ${deal.status}`}
+                                    />
+                                  ))}
                               </div>
 
                               <p className="mt-1 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant font-body truncate">
@@ -786,6 +808,9 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             resetScrollKey={`${activePipeline?.id || ''}:${searchQuery}:${priorityFilter}`}
             onSelectRecord={onSelectRecord}
             onInlineStageChange={handleInlineStageChange}
+            currentUid={currentUid}
+            isCompanyAdmin={isCompanyAdmin}
+            onRequestReopenDeal={(d) => setPendingReopenDeal(d)}
           />
         </Suspense>
       )}
@@ -841,6 +866,20 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
           </form>
         </div>
       )}
+
+      <ReopenDealModal
+        deal={pendingReopenDeal}
+        targetStageLabel={
+          pendingReopenDeal
+            ? resolveReopenStage(pendingReopenDeal, pipelines)?.stage ?? null
+            : null
+        }
+        onConfirm={async () => {
+          if (!pendingReopenDeal) return;
+          await actions.reopenDeal(pendingReopenDeal.id);
+        }}
+        onClose={() => setPendingReopenDeal(null)}
+      />
     </div>
   );
 };

@@ -2,6 +2,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
   --bg-canvas: #F8FAFC;
   --surface-lowest: #FFFFFF;
   --surface-low: #F4F7FA;
@@ -31,6 +32,7 @@
 }
 
 .dark, [data-theme="dark"] {
+  color-scheme: dark;
   --bg-canvas: #090D16;
   --surface-lowest: #0F1623;
   --surface-low: #161F30;
@@ -363,6 +365,32 @@ html.dark .studio-divider,
 
 ::-webkit-scrollbar-thumb:hover {
   background: #64748b;
+}
+
+/* Scoped color-only theme switch transition (no layout/transform properties) */
+.theme-transitioning,
+.theme-transitioning *,
+.theme-transitioning *::before,
+.theme-transitioning *::after {
+  transition-property: background-color, border-color, color, fill, stroke !important;
+  transition-duration: 150ms !important;
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-transitioning,
+  .theme-transitioning *,
+  .theme-transitioning *::before,
+  .theme-transitioning *::after,
+  .studio-animate-in,
+  .studio-press,
+  .studio-input,
+  .studio-btn {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 @media print {

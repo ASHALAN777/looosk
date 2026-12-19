@@ -1605,6 +1605,9 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       workspaceId: string;
       snapshot: WorkspaceBackupSnapshot;
       expectedManifestVersionToken?: string | null;
+      transformBeforeSave?: (
+        existingSnapshot: WorkspaceBackupSnapshot | null
+      ) => WorkspaceBackupSnapshot | Promise<WorkspaceBackupSnapshot>;
     }) {
       return withWorkspaceLock(params.workspaceId, async () => {
         const conn = await resolveActiveCloudConnection(params.workspaceId);
@@ -1615,11 +1618,28 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
             'Workspace owner Cloud BYOS storage is not connected.'
           );
         }
-        const serializedSize = utf8ByteLength(JSON.stringify(params.snapshot));
+        let snapshotToSave = params.snapshot;
+        if (params.transformBeforeSave) {
+          let loaded: Awaited<ReturnType<typeof loadPartitionedWorkspace>>;
+          try {
+            loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
+          } catch (err) {
+            if (err instanceof ByosTransportError && (err.code === 'auth_expired' || err.code === 'conflict')) {
+              throw err;
+            }
+            throw new ByosBrokerError(
+              503,
+              'BYOS_STATE_UNVERIFIABLE',
+              'Unable to verify existing workspace records before saving. Changes were not written.'
+            );
+          }
+          snapshotToSave = await params.transformBeforeSave(loaded?.snapshot ?? null);
+        }
+        const serializedSize = utf8ByteLength(JSON.stringify(snapshotToSave));
         if (serializedSize > 32 * 1024 * 1024) {
           throw new ByosBrokerError(413, 'SNAPSHOT_TOO_LARGE', 'Brokered snapshot exceeds 32 MB request limit.');
         }
-        const saved = await savePartitionedWorkspace(conn.transport, params.snapshot, {
+        const saved = await savePartitionedWorkspace(conn.transport, snapshotToSave, {
           workspaceId: params.workspaceId,
           expectedManifestVersionToken: params.expectedManifestVersionToken,
         });

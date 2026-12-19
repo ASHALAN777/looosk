@@ -158,7 +158,6 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'companies',
   'quotes',
   'activities',
-  'scheduler',
   'outreach',
   'team-overview',
   'team-members',
@@ -323,22 +322,57 @@ export function CrmWorkspace() {
       return true;
     }
   });
+  const isInitialThemeMountRef = useRef(true);
+  const themeTransitionTimerRef = useRef<number | null>(null);
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try {
+      const root = document.documentElement;
+      const shouldTransition =
+        !isInitialThemeMountRef.current &&
+        !(
+          window.matchMedia &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        );
+
+      if (shouldTransition) {
+        if (themeTransitionTimerRef.current !== null) {
+          window.clearTimeout(themeTransitionTimerRef.current);
+        }
+        root.classList.add('theme-transitioning');
+        themeTransitionTimerRef.current = window.setTimeout(() => {
+          root.classList.remove('theme-transitioning');
+          themeTransitionTimerRef.current = null;
+        }, 220);
+      }
+
       window.localStorage.setItem('veylo_dark_mode', isDarkMode ? '1' : '0');
       if (isDarkMode) {
-        document.documentElement.classList.add('dark');
-        document.documentElement.classList.remove('light');
-        document.documentElement.setAttribute('data-theme', 'dark');
+        root.classList.add('dark');
+        root.classList.remove('light');
+        root.setAttribute('data-theme', 'dark');
+        root.style.colorScheme = 'dark';
       } else {
-        document.documentElement.classList.remove('dark');
-        document.documentElement.classList.add('light');
-        document.documentElement.setAttribute('data-theme', 'light');
+        root.classList.remove('dark');
+        root.classList.add('light');
+        root.setAttribute('data-theme', 'light');
+        root.style.colorScheme = 'light';
       }
+
+      const themeMeta = document.getElementById('veylo-theme-color');
+      if (themeMeta) {
+        themeMeta.setAttribute('content', isDarkMode ? '#090D16' : '#F8FAFC');
+      }
+      isInitialThemeMountRef.current = false;
     } catch {
       // ignore storage errors
     }
+    return () => {
+      if (themeTransitionTimerRef.current !== null) {
+        window.clearTimeout(themeTransitionTimerRef.current);
+        themeTransitionTimerRef.current = null;
+      }
+    };
   }, [isDarkMode]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedRecord, setSelectedRecord] = useState<SelectedRecord>(null);
@@ -1547,6 +1581,7 @@ export function CrmWorkspace() {
                   workspace={workspace}
                   billingSummary={billingSummary}
                   payments={payments}
+                  workspaceMembers={workspaceMembers}
                   activeStaffCount={activeStaffCount}
                   pendingInvitesCount={pendingInvitesCount}
                   isAuthenticated={Boolean(user)}
@@ -1650,9 +1685,12 @@ export function CrmWorkspace() {
                     isDemoMode={demoEntryActive}
                     onRequireAuth={requireAuthForDemo}
                     billingSummary={billingSummary}
-                    isCompanyAdmin={isCompanyAdmin}
+                    isCompanyAdmin={effectiveIsAdmin}
                     isAuthenticated={Boolean(user)}
                     onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                    currentUid={effectiveCurrentUid}
+                    teamMembers={teamMembers}
+                    teamDirectoryMembers={teamDirectoryMembers}
                   />
                 ) : (
                   <DashboardView
@@ -1700,6 +1738,8 @@ export function CrmWorkspace() {
                           }
                           setActiveModal({ kind: 'deal', defaultPipelineId: pipelineId });
                         }}
+                        currentUid={effectiveCurrentUid}
+                        isCompanyAdmin={effectiveIsAdmin}
                       />
                     )}
 
@@ -1977,6 +2017,7 @@ export function CrmWorkspace() {
                         isPlanLocked={isPassLocked}
                         onNavigateBilling={() => setActiveSection('billing')}
                         onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                        onSelectRecord={(rec) => setSelectedRecord(rec)}
                       />
                     )}
                   </>

@@ -62,6 +62,7 @@ import {
   createFirestoreAiCreditStore,
   getPublicAiCreditPacks,
   parseStarterCredits,
+  resolveAiPackExpectedCents,
   resolveServerAiPackProductId,
   type AiCreditStore,
   type AiPackId,
@@ -177,6 +178,10 @@ import {
   normalizeLinkedEntityType,
 } from './src/lib/byosAttachmentPolicy.ts';
 import { ByosTransportError } from './src/lib/byosPartitionEngine.ts';
+import {
+  DealLockError,
+  validateAndReconcileSnapshotDealSecurity,
+} from './src/lib/dealLockSecurity.ts';
 import { AttachmentOrphanRecoveryRecord, WorkspaceBackupSnapshot } from './src/types/crm.ts';
 import {
   BASELINE_UNITS_PER_USD,
@@ -435,12 +440,40 @@ const aiWalletAccessSchema = z
   })
   .strict();
 
+const aiWalletAllocateSchema = z
+  .object({
+    staffUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    amount: z.number().int().min(1).max(100_000),
+    reason: z.string().trim().min(3).max(200).optional(),
+    idempotencyKey: z.string().trim().min(4).max(128).optional(),
+  })
+  .strict();
+
 const aiWalletReassignSchema = z
   .object({
     sourceUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
     recipientUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-    amount: z.number().int().min(1).max(100_000),
+    amount: z.number().int().min(1).max(100_000).optional(),
+    operationId: z.string().trim().min(4).max(128).optional(),
     reason: z.string().trim().min(3).max(200),
+  })
+  .strict();
+
+const departureAiPreviewSchema = z
+  .object({
+    sourceUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    recipientUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
+  })
+  .strict();
+
+const departureAiTransferSchema = z
+  .object({
+    sourceUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    recipientUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    operationId: z.string().trim().min(4).max(128),
+    crmIntegrityPassed: z.boolean(),
+    emergencyOverride: z.boolean().optional(),
+    reason: z.string().trim().max(240).optional(),
   })
   .strict();
 
@@ -698,9 +731,65 @@ function applyRateLimitHeaders(res: express.Response, check: RateCheckResult) {
   }
 }
 
+const MAX_MEDIA_DECODED_BYTES = 6 * 1024 * 1024;
+
 function isValidBase64Payload(str: string): boolean {
   if (!str || str.length > MAX_MEDIA_BASE64_CHARS) return false;
   return /^[A-Za-z0-9+/=]+$/.test(str);
+}
+
+function isValidMediaMagicBytes(base64Str: string, mimeType: string): boolean {
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(base64Str, 'base64');
+  } catch {
+    return false;
+  }
+  if (buf.length < 4 || buf.length > MAX_MEDIA_DECODED_BYTES) {
+    return false;
+  }
+  switch (mimeType) {
+    case 'image/png':
+      return (
+        buf.length >= 8 &&
+        buf[0] === 0x89 &&
+        buf[1] === 0x50 &&
+        buf[2] === 0x4e &&
+        buf[3] === 0x47 &&
+        buf[4] === 0x0d &&
+        buf[5] === 0x0a &&
+        buf[6] === 0x1a &&
+        buf[7] === 0x0a
+      );
+    case 'image/jpeg':
+      return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    case 'image/webp':
+      return (
+        buf.length >= 12 &&
+        buf.toString('ascii', 0, 4) === 'RIFF' &&
+        buf.toString('ascii', 8, 12) === 'WEBP'
+      );
+    case 'audio/wav':
+      return (
+        buf.length >= 12 &&
+        buf.toString('ascii', 0, 4) === 'RIFF' &&
+        buf.toString('ascii', 8, 12) === 'WAVE'
+      );
+    case 'audio/ogg':
+      return buf.toString('ascii', 0, 4) === 'OggS';
+    case 'audio/webm':
+      return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+    case 'audio/mp4':
+      return buf.length >= 8 && buf.toString('ascii', 4, 8) === 'ftyp';
+    case 'audio/mp3':
+    case 'audio/mpeg':
+      return (
+        buf.toString('ascii', 0, 3) === 'ID3' ||
+        (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+      );
+    default:
+      return false;
+  }
 }
 
 function isPrivateOrBlockedIpv4(ip: string): boolean {
@@ -1090,7 +1179,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     next();
   });
 
-  const billingStore = options.billingStore ?? createFirebaseBillingStore();
+  const aiCreditStore: AiCreditStore = options.aiCreditStore ?? createFirestoreAiCreditStore();
+  const billingStore =
+    options.billingStore ?? createFirebaseBillingStore({ aiCreditStore });
   const billingFetch: typeof fetch = options.dodoFetch || fetch;
   const readDodoEnv = (key: string): string => {
     if (options.dodoEnvConfig && typeof options.dodoEnvConfig[key] === 'string') {
@@ -1269,6 +1360,65 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           eventType,
           payload,
         });
+        if (!result.duplicate && !result.aiHandled && options.billingStore && options.aiCreditStore) {
+          const d = payload.data || {};
+          const meta = d.metadata || {};
+          const evLower = eventType.toLowerCase();
+          const paymentId = String(d.payment_id || webhookId || '').trim();
+          const wsId = String(meta.workspaceId || result.workspaceId || '').trim();
+          if (evLower === 'payment.succeeded' && paymentId && wsId) {
+            const amountCents = Number(d.total_amount ?? 0);
+            const isTrial = Boolean(d.is_trial);
+            if (meta.addonType === 'ai_credits' && meta.aiPackId) {
+              await aiCreditStore.grantPurchasedAiPackWithLineage({
+                workspaceId: wsId,
+                purchaserUid: String(meta.purchaserUid || wsId),
+                recipientUid: String(meta.targetUserId || meta.purchaserUid || wsId),
+                packId: meta.aiPackId,
+                paymentId,
+                checkoutSessionId:
+                  String(d.checkout_session_id || meta.checkoutSessionId || '').trim() || null,
+                amountCents,
+                currency: String(d.currency || 'USD'),
+                requestsGranted: Number(meta.requestsGranted || 0) || undefined,
+                expectedWorkspaceId: wsId,
+                webhookId,
+              });
+            } else if ((meta.addonType ?? 'plan') === 'plan' && amountCents > 0 && !isTrial) {
+              await aiCreditStore.grantLifetimeFreeRequestsForSubscription({
+                purchaserUid: String(meta.purchaserUid || wsId),
+                workspaceId: wsId,
+                paymentId,
+                planId: String(meta.tier || 'starter'),
+                amountCents,
+                billingCategory: String(meta.billingCategory || meta.billingCycle || ''),
+                isTrial: false,
+              });
+            }
+          } else if ((evLower === 'refund.succeeded' || evLower === 'payment.refunded') && paymentId) {
+            await aiCreditStore.applyDodoRefundWithLineage({
+              workspaceId: wsId || undefined,
+              paymentId,
+              webhookId,
+              cumulativeRefundCents:
+                typeof d.refunded_amount === 'number' ? d.refunded_amount : undefined,
+              refundDeltaCents: typeof d.refund_amount === 'number' ? d.refund_amount : undefined,
+              originalAmountCents: typeof d.total_amount === 'number' ? d.total_amount : undefined,
+            });
+          } else if (evLower.startsWith('dispute.') && paymentId) {
+            const dStatus = evLower.includes('won')
+              ? 'won'
+              : evLower.includes('lost')
+                ? 'lost'
+                : 'opened';
+            await aiCreditStore.applyDodoDisputeWithLineage({
+              workspaceId: wsId || undefined,
+              paymentId,
+              webhookId,
+              status: dStatus,
+            });
+          }
+        }
         if (!result.duplicate) {
           invalidateMasterDirectoryWorkspace(result.workspaceId);
         }
@@ -1831,13 +1981,34 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   // ===========================================================================
   // Veylo AI — Server-Managed, Credit-Gated, Redis-Locked, BullMQ Async Gateway
-  // (Zero BYOK, zero vendor/model disclosure, zero CRM/prompt storage in Firestore)
+  // (Individual Per-UID Wallets, Zero BYOK, Zero CRM/Prompt Storage in Firestore)
   // ===========================================================================
-  const aiCreditStore: AiCreditStore = options.aiCreditStore ?? createFirestoreAiCreditStore();
   const aiLockManager: AiUserLockManager =
     options.aiLockManager ?? new AiUserLockManager(createIoRedisLockBackend());
   const aiQueueManager: AiQueueManager = options.aiQueueManager ?? createBullMqAiQueueManager();
   const aiSpool: EncryptedTtlSpool = options.encryptedSpool ?? defaultEncryptedSpool;
+
+  if (process.env.NODE_ENV !== 'test') {
+    const staleSweeper = setInterval(() => {
+      void (async () => {
+        try {
+          const stale = await aiCreditStore.listStaleReservations(undefined, Date.now());
+          for (const rec of stale.slice(0, 25)) {
+            await aiCreditStore
+              .reconcileStaleReservation({
+                workspaceId: rec.workspaceId,
+                reservationId: rec.reservationId,
+                nowMs: Date.now(),
+              })
+              .catch(() => undefined);
+          }
+        } catch {
+          // Ignore sweeper ticks when Firebase Admin is unconfigured in local dev
+        }
+      })();
+    }, 60_000);
+    staleSweeper.unref?.();
+  }
 
   interface VerifiedAiCallerContext {
     caller: VerifiedCaller;
@@ -1895,52 +2066,66 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     return { caller, workspaceId, role, isAdmin, idToken };
   };
 
-  // Status & caller-scoped AI balance (zero keys, zero vendor/model identifiers)
+  // Status & strictly individual caller-scoped AI balance (zero keys, zero vendor/model identifiers)
   app.get('/api/ai/status', async (req, res) => {
     const ctx = await authenticateAiCaller(req, res);
     if (!ctx) return;
     try {
-      const [globalDisabled, wsSummary, wallet] = await Promise.all([
-        aiCreditStore.getGlobalKillSwitch(),
-        aiCreditStore.getWorkspaceAiSummary(ctx.workspaceId),
-        aiCreditStore.getMemberWallet(ctx.workspaceId, ctx.caller.uid),
-      ]);
-      // Mandatory policy: shared workspace balance for BOTH Company Admin and Company Staff
-      const starterRemaining = wsSummary.aiFreeStarterRemaining;
-      const starterTotalGranted = wsSummary.aiFreeStarterTotalGranted;
-      const purchasedRemaining =
-        typeof wsSummary.aiPurchasedRemaining === 'number'
-          ? wsSummary.aiPurchasedRemaining
-          : wallet.purchasedRemaining;
-      const totalPurchased =
-        typeof wsSummary.aiTotalPurchased === 'number'
-          ? wsSummary.aiTotalPurchased
-          : wallet.totalPurchased;
-      const totalUsed =
-        typeof wsSummary.aiTotalUsed === 'number'
-          ? wsSummary.aiTotalUsed
-          : wallet.totalUsed;
-      const availableRequests = starterRemaining + purchasedRemaining;
+      const [globalDisabled, wsSummary, memberSettings, personalWallet, freeEntitlement] =
+        await Promise.all([
+          aiCreditStore.getGlobalKillSwitch(),
+          aiCreditStore.getWorkspaceAiSummary(ctx.workspaceId),
+          aiCreditStore.getMemberWallet(ctx.workspaceId, ctx.caller.uid),
+          aiCreditStore.getPersonalWallet(ctx.caller.uid, ctx.workspaceId),
+          ctx.isAdmin
+            ? aiCreditStore.getUserFreeEntitlement(ctx.caller.uid)
+            : Promise.resolve(null),
+        ]);
+
+      // Strict Individual Wallet policy:
+      // - Company Admin: own UID 5 lifetime free requests + own purchased balance
+      // - Company Staff: 0 free requests + own purchased/allocated balance ONLY
+      const freeRemaining = ctx.isAdmin && freeEntitlement ? freeEntitlement.remaining : 0;
+      const freeTotalGranted = ctx.isAdmin && freeEntitlement ? freeEntitlement.totalGranted : 0;
+      const purchasedRemaining = personalWallet.purchasedRemaining;
+      const allocatedRemaining = personalWallet.allocatedRemaining;
+      const availablePaidRemaining =
+        typeof personalWallet.availablePaidRemaining === 'number'
+          ? personalWallet.availablePaidRemaining
+          : purchasedRemaining + allocatedRemaining;
+      const availableRequests = freeRemaining + availablePaidRemaining;
+      const memberAccessEnabled = ctx.isAdmin ? true : memberSettings.aiAccessEnabled;
+
       res.json({
         brand: VEYLO_AI_BRAND_NAME,
         available:
           !globalDisabled &&
           wsSummary.aiEnabled &&
-          (ctx.isAdmin || wallet.aiAccessEnabled) &&
+          memberAccessEnabled &&
+          !personalWallet.aiRefundHold &&
           wsSummary.aiWalletMigrationStatus !== 'quarantined',
         globalPaused: globalDisabled,
         workspaceAiEnabled: wsSummary.aiEnabled,
-        memberAiAccessEnabled: ctx.isAdmin ? true : wallet.aiAccessEnabled,
-        sharedWorkspaceWallet: true,
+        memberAiAccessEnabled: memberAccessEnabled,
+        sharedWorkspaceWallet: false,
+        individualWallet: true,
+        aiRefundHold: Boolean(personalWallet.aiRefundHold),
+        shortfallCredits: personalWallet.shortfallCredits ?? 0,
         walletMigrationStatus: wsSummary.aiWalletMigrationStatus || 'not_needed',
         role: ctx.role,
-        starterRemaining,
-        starterTotalGranted,
+        starterRemaining: freeRemaining,
+        starterTotalGranted: freeTotalGranted,
+        freeRemaining,
+        freeTotalGranted,
         purchasedRemaining,
-        totalPurchased,
-        totalUsed,
+        allocatedRemaining,
+        availablePaidRemaining,
+        totalPurchased: personalWallet.totalPurchased,
+        totalUsed: personalWallet.totalUsed,
         availableRequests,
-        packs: ctx.isAdmin ? getPublicAiCreditPacks({ ...process.env, ...(options.dodoEnvConfig || {}) }) : [],
+        packs: ctx.isAdmin
+          ? getPublicAiCreditPacks({ ...process.env, ...(options.dodoEnvConfig || {}) })
+          : [],
         tasks: Object.values(VEYLO_AI_TASKS),
       });
     } catch {
@@ -2181,6 +2366,67 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
 
+    // Reject BYOK / external AI headers before acquiring any lock or reserving credits
+    if (
+      req.headers['x-byok-api-key'] ||
+      req.headers['x-custom-ai-endpoint'] ||
+      req.headers['x-openai-api-key']
+    ) {
+      res.status(400).json({
+        error: 'Custom AI keys and external endpoints are not supported. Veylo AI uses server-managed AI.',
+      });
+      return;
+    }
+
+    const rawIdemHeader =
+      typeof req.headers['idempotency-key'] === 'string'
+        ? req.headers['idempotency-key'].trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+        : '';
+    const randSuffix = `${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
+    const jobId = rawIdemHeader ? `aijob_${rawIdemHeader}` : `aijob_${randSuffix}`;
+    const reservationId = rawIdemHeader ? `airesv_${rawIdemHeader}` : `airesv_${randSuffix}`;
+    const payloadSha256 = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({ taskType, payloadBody }))
+      .digest('hex');
+
+    if (rawIdemHeader) {
+      try {
+        const existingRes = await aiCreditStore.getReservation(ctx.workspaceId, reservationId);
+        if (existingRes && existingRes.uid === ctx.caller.uid) {
+          if (existingRes.payloadSha256 && existingRes.payloadSha256 !== payloadSha256) {
+            res.status(409).json({
+              code: 'IDEMPOTENCY_KEY_CONFLICT',
+              error: 'Idempotency-Key conflict: request payload does not match original.',
+            });
+            return;
+          }
+          const [personalSnap, freeEnt] = await Promise.all([
+            aiCreditStore.getPersonalWallet(ctx.caller.uid, ctx.workspaceId),
+            ctx.isAdmin
+              ? aiCreditStore.getUserFreeEntitlement(ctx.caller.uid)
+              : Promise.resolve(null),
+          ]);
+          res.status(202).json({
+            jobId: existingRes.jobId,
+            reservationId: existingRes.reservationId,
+            taskType,
+            status: existingRes.status,
+            progressEvent: existingRes.progressEvent,
+            bucket: existingRes.bucket,
+            remainingStarterForAdmin: ctx.isAdmin && freeEnt ? freeEnt.remaining : null,
+            remainingWalletPurchased:
+              Number(personalSnap.purchasedRemaining || 0) +
+              Number(personalSnap.allocatedRemaining || 0),
+            deduplicated: true,
+          });
+          return;
+        }
+      } catch {
+        // Fall through to transactional reservation check
+      }
+    }
+
     // 3. Acquire workspace-isolated single-flight lock (workspaceId + uid)
     const lockRes = await aiLockManager.acquire({
       workspaceId: ctx.workspaceId,
@@ -2202,18 +2448,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
 
     const lockHandle = lockRes.handle;
-    const rawIdemHeader =
-      typeof req.headers['idempotency-key'] === 'string'
-        ? req.headers['idempotency-key'].trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
-        : '';
-    const randSuffix = `${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
-    const jobId = rawIdemHeader ? `aijob_${rawIdemHeader}` : `aijob_${randSuffix}`;
-    const reservationId = rawIdemHeader ? `airesv_${rawIdemHeader}` : `airesv_${randSuffix}`;
 
     let reserved = false;
     let inputSpoolId: string | null = null;
     try {
-      // 4. Transactional credit reservation (Admin uses lifetime workspace starter pool before wallet; Staff uses wallet only)
+      // 4. Transactional per-UID credit reservation (free_lifetime for Admin only, then own FIFO lots)
       const resv = await aiCreditStore.reserveCredit({
         reservationId,
         jobId,
@@ -2221,6 +2460,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         uid: ctx.caller.uid,
         role: ctx.role,
         taskType,
+        idempotencyKey: rawIdemHeader || null,
+        payloadSha256,
         inputSpoolId: `aiin_${jobId}`,
         lockKey: lockHandle.key,
         lockToken: lockHandle.token,
@@ -2328,8 +2569,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     if (mediaBase64 || mediaMimeType) {
-      if (!ALLOWED_MEDIA_MIME_TYPES.has(mediaMimeType) || !isValidBase64Payload(mediaBase64)) {
-        res.status(400).json({ error: 'Unsupported or oversized media attachment (max ~6MB).' });
+      if (
+        !ALLOWED_MEDIA_MIME_TYPES.has(mediaMimeType) ||
+        !isValidBase64Payload(mediaBase64) ||
+        !isValidMediaMagicBytes(mediaBase64, mediaMimeType)
+      ) {
+        res.status(400).json({ error: 'Unsupported, corrupted, or oversized media attachment (max 6MB).' });
         return;
       }
     }
@@ -2544,6 +2789,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     );
   });
 
+  // Caller's own personal AI credit ledger & lots (Admin & Staff each inspect their own UID history)
+  app.get('/api/ai/me/ledger', async (req, res) => {
+    const ctx = await authenticateAiCaller(req, res);
+    if (!ctx) return;
+    try {
+      const [entries, lots] = await Promise.all([
+        aiCreditStore.listPersonalLedger(ctx.caller.uid, 50),
+        aiCreditStore.listUserLots ? aiCreditStore.listUserLots(ctx.caller.uid) : Promise.resolve([]),
+      ]);
+      res.json({ entries, lots });
+    } catch {
+      res.status(500).json({ error: 'Unable to load your personal AI credit ledger.' });
+    }
+  });
+
   // Workspace Admin AI Wallet Management (Staff strictly blocked from other users' wallets or allocations)
   app.get('/api/workspaces/:workspaceId/ai-wallets', async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
@@ -2551,26 +2811,61 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Invalid workspaceId format.' });
       return;
     }
-    const ctx = await authenticateAiCaller({ ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request, res);
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
     if (!ctx) return;
     if (!ctx.isAdmin) {
       res.status(403).json({ error: 'Forbidden: only Company Admins can view team AI wallets.' });
       return;
     }
     try {
-      const [wsSummary, wallets, ledger] = await Promise.all([
+      const queryMemberUids =
+        typeof req.query.memberUids === 'string'
+          ? req.query.memberUids
+              .split(',')
+              .map((s) => s.trim())
+              .filter((s) => isValidFirestoreId(s))
+          : [];
+      const memberUidSet = new Set<string>([ctx.caller.uid, ...queryMemberUids]);
+      if (process.env.NODE_ENV !== 'test') {
+        try {
+          const memSnap = await getFirebaseAdminFirestore()
+            .collection('workspaces')
+            .doc(workspaceId)
+            .collection('members')
+            .get();
+          for (const d of memSnap.docs) {
+            memberUidSet.add(d.id);
+          }
+        } catch {
+          // Ignore member directory error when test mock store is used
+        }
+      }
+
+      const [wsSummary, adminWallet, adminFree, wallets, ledger, adminLots] = await Promise.all([
         aiCreditStore.getWorkspaceAiSummary(workspaceId),
-        aiCreditStore.listWorkspaceWallets(workspaceId),
+        aiCreditStore.getPersonalWallet(ctx.caller.uid, workspaceId),
+        aiCreditStore.getUserFreeEntitlement(ctx.caller.uid),
+        aiCreditStore.listWorkspaceWallets(workspaceId, Array.from(memberUidSet)),
         aiCreditStore.listWorkspaceLedger(workspaceId, 50),
+        aiCreditStore.listUserLots ? aiCreditStore.listUserLots(ctx.caller.uid) : Promise.resolve([]),
       ]);
       res.json({
         workspaceId,
-        sharedWorkspaceWallet: true,
-        starterRemaining: wsSummary.aiFreeStarterRemaining,
-        starterTotalGranted: wsSummary.aiFreeStarterTotalGranted,
-        purchasedRemaining: wsSummary.aiPurchasedRemaining ?? 0,
-        totalPurchased: wsSummary.aiTotalPurchased ?? 0,
-        totalUsed: wsSummary.aiTotalUsed ?? 0,
+        sharedWorkspaceWallet: false,
+        individualWallet: true,
+        starterRemaining: adminFree.remaining,
+        starterTotalGranted: adminFree.totalGranted,
+        freeRemaining: adminFree.remaining,
+        freeTotalGranted: adminFree.totalGranted,
+        purchasedRemaining: adminWallet.purchasedRemaining,
+        allocatedRemaining: adminWallet.allocatedRemaining,
+        totalPurchased: adminWallet.totalPurchased,
+        totalUsed: adminWallet.totalUsed,
+        adminWallet,
+        adminLots,
         walletMigrationStatus: wsSummary.aiWalletMigrationStatus || 'not_needed',
         walletMigrationNote: wsSummary.aiWalletMigrationNote || null,
         aiEnabled: wsSummary.aiEnabled,
@@ -2579,6 +2874,29 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
     } catch {
       res.status(500).json({ error: 'Unable to load workspace AI wallets.' });
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/ai/migration-audit', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
+    if (!ctx) return;
+    if (!ctx.isAdmin) {
+      res.status(403).json({ error: 'Forbidden: only Company Admins can inspect migration audits.' });
+      return;
+    }
+    try {
+      const report = await aiCreditStore.auditLegacyMigrationDryRun(workspaceId);
+      res.json({ ok: true, report });
+    } catch {
+      res.status(500).json({ error: 'Unable to run migration audit.' });
     }
   });
 
@@ -2594,24 +2912,85 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     );
     if (!ctx) return;
     if (!ctx.isAdmin) {
-      res.status(403).json({ error: 'Forbidden: only Company Admins can consolidate workspace AI balances.' });
-      return;
-    }
-    if (!aiCreditStore.migrateLegacyUserWalletsToShared) {
-      res.status(501).json({ error: 'Legacy AI wallet migration is not supported by this store.' });
+      res.status(403).json({ error: 'Forbidden: only Company Admins can execute AI wallet migration.' });
       return;
     }
     try {
-      const result = await aiCreditStore.migrateLegacyUserWalletsToShared(workspaceId, {
+      const result = await aiCreditStore.executeLegacyMigrationWithQuarantine({
+        workspaceId,
         actorUid: ctx.caller.uid,
       });
-      res.status(result.status === 'quarantined' ? 409 : 200).json({ ok: result.status === 'completed', ...result });
+      res.status(result.status === 'quarantined' ? 409 : 200).json({
+        ok: result.status === 'completed',
+        ...result,
+      });
     } catch (err) {
       if (err instanceof AiCreditError) {
         res.status(err.status).json({ error: err.message, code: err.code });
         return;
       }
-      res.status(500).json({ error: 'Unable to consolidate workspace AI balances right now.' });
+      res.status(500).json({ error: 'Unable to migrate legacy AI balances right now.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/ai-wallets/allocate', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
+    if (!ctx) return;
+    if (!ctx.isAdmin) {
+      res.status(403).json({ error: 'Forbidden: only Company Admins can allocate AI credits.' });
+      return;
+    }
+    const parsed = aiWalletAllocateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid allocation payload.' });
+      return;
+    }
+    if (parsed.data.staffUid === ctx.caller.uid) {
+      res.status(400).json({ error: 'Cannot allocate credits from your own wallet to yourself.' });
+      return;
+    }
+    if (options.checkWorkspaceMember) {
+      const memStatus = await options.checkWorkspaceMember(workspaceId, parsed.data.staffUid, ctx.idToken);
+      if (memStatus !== 'active' && memStatus !== 'owner') {
+        res.status(400).json({ error: 'Recipient must be an active member of this workspace.' });
+        return;
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      const memSnap = await getFirebaseAdminFirestore()
+        .collection('workspaces')
+        .doc(workspaceId)
+        .collection('members')
+        .doc(parsed.data.staffUid)
+        .get();
+      if (!memSnap.exists || memSnap.data()?.status !== 'active') {
+        res.status(400).json({ error: 'Recipient must be an active member of this workspace.' });
+        return;
+      }
+    }
+    try {
+      const result = await aiCreditStore.allocatePurchasedCreditsToStaff({
+        workspaceId,
+        adminUid: ctx.caller.uid,
+        staffUid: parsed.data.staffUid,
+        amount: parsed.data.amount,
+        reason: parsed.data.reason || 'Admin credit allocation to workspace staff',
+        referenceId: parsed.data.idempotencyKey,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof AiCreditError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to allocate AI credits.' });
     }
   });
 
@@ -2622,7 +3001,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Invalid workspace or member identifier.' });
       return;
     }
-    const ctx = await authenticateAiCaller({ ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request, res);
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
     if (!ctx) return;
     if (!ctx.isAdmin) {
       res.status(403).json({ error: 'Forbidden: only Company Admins can manage team AI access.' });
@@ -2652,7 +3034,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Invalid workspaceId format.' });
       return;
     }
-    const ctx = await authenticateAiCaller({ ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request, res);
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
     if (!ctx) return;
     if (!ctx.isAdmin) {
       res.status(403).json({ error: 'Forbidden: only Company Admins can reassign AI credits.' });
@@ -2671,6 +3056,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         amount: parsed.data.amount,
         actorUid: ctx.caller.uid,
         reason: parsed.data.reason,
+        referenceId: parsed.data.operationId,
       });
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -2682,6 +3068,129 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  app.post('/api/workspaces/:workspaceId/departure-batches/ai-preview', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
+    if (!ctx) return;
+    if (!ctx.isAdmin) {
+      res.status(403).json({ error: 'Forbidden: only Company Admins can preview departure AI handovers.' });
+      return;
+    }
+    const parsed = departureAiPreviewSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid handover preview request.' });
+      return;
+    }
+    if (parsed.data.recipientUid && parsed.data.sourceUid === parsed.data.recipientUid) {
+      res.status(400).json({ error: 'Departing employee and replacement employee must be distinct.' });
+      return;
+    }
+    try {
+      const preview = await aiCreditStore.previewHandoverCredits({
+        workspaceId,
+        sourceUid: parsed.data.sourceUid,
+        recipientUid: parsed.data.recipientUid,
+      });
+      res.json({ ok: true, preview });
+    } catch (err) {
+      if (err instanceof AiCreditError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to preview AI credit handover.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/departure-batches/ai-transfer', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
+    if (!ctx) return;
+    if (!ctx.isAdmin) {
+      res.status(403).json({ error: 'Forbidden: only Company Admins can execute departure AI credit handovers.' });
+      return;
+    }
+    const parsed = departureAiTransferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid handover execution payload.' });
+      return;
+    }
+    if (parsed.data.sourceUid === parsed.data.recipientUid) {
+      res.status(400).json({ error: 'Departing employee and replacement employee must be different.' });
+      return;
+    }
+    if (!parsed.data.crmIntegrityPassed && !parsed.data.emergencyOverride) {
+      res.status(409).json({
+        code: 'CRM_HANDOVER_REQUIRED',
+        error: 'BYOS CRM record handover verification must complete before AI credit transfer unless emergency override is enabled.',
+      });
+      return;
+    }
+    if (options.checkWorkspaceMember) {
+      const [srcStatus, dstStatus] = await Promise.all([
+        options.checkWorkspaceMember(workspaceId, parsed.data.sourceUid, ctx.idToken),
+        options.checkWorkspaceMember(workspaceId, parsed.data.recipientUid, ctx.idToken),
+      ]);
+      if (srcStatus === 'none') {
+        res.status(400).json({ error: 'Departing employee does not belong to this workspace.' });
+        return;
+      }
+      if (dstStatus !== 'active' && dstStatus !== 'owner') {
+        res.status(400).json({ error: 'Replacement employee must be an active member of this workspace.' });
+        return;
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      const db = getFirebaseAdminFirestore();
+      const [srcSnap, dstSnap] = await Promise.all([
+        db.collection('workspaces').doc(workspaceId).collection('members').doc(parsed.data.sourceUid).get(),
+        db.collection('workspaces').doc(workspaceId).collection('members').doc(parsed.data.recipientUid).get(),
+      ]);
+      if (!srcSnap.exists) {
+        res.status(400).json({ error: 'Departing employee does not belong to this workspace.' });
+        return;
+      }
+      if (!dstSnap.exists || dstSnap.data()?.status !== 'active') {
+        res.status(400).json({ error: 'Replacement employee must be an active member of this workspace.' });
+        return;
+      }
+    }
+
+    try {
+      const outcome = await aiCreditStore.executeHandoverCreditTransfer({
+        workspaceId,
+        sourceUid: parsed.data.sourceUid,
+        recipientUid: parsed.data.recipientUid,
+        actorUid: ctx.caller.uid,
+        operationId: parsed.data.operationId,
+        reason:
+          parsed.data.reason ||
+          (parsed.data.emergencyOverride
+            ? 'Emergency override resignation AI credit handover'
+            : 'Employee resignation AI credit handover'),
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      if (err instanceof AiCreditError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to complete AI credit handover.' });
+    }
+  });
+
   app.get('/api/workspaces/:workspaceId/ai-wallets/:uid/ledger', async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const targetUid = String(req.params.uid || '').trim();
@@ -2689,7 +3198,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Invalid workspace or member identifier.' });
       return;
     }
-    const ctx = await authenticateAiCaller({ ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request, res);
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
     if (!ctx) return;
     if (!ctx.isAdmin && ctx.caller.uid !== targetUid) {
       res.status(403).json({ error: 'Forbidden: you can only inspect your own AI credit history.' });
@@ -3269,6 +3781,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     let resolvedTargetUserId: string | undefined;
     let resolvedRequestsGranted = 0;
 
+    let expectedAmountCents = 0;
     let resolvedBillingCycle: ExtraSeatBillingCycle | undefined;
     const overrideCurrentPass = Boolean(parsed.data.overrideCurrentPass);
     const targetEntitlementId = parsed.data.targetEntitlementId;
@@ -3311,6 +3824,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       resolvedTier = 'ai_credits';
       resolvedAiPackId = packId;
       resolvedRequestsGranted = packCfg.requests + packCfg.bonusRequests;
+      expectedAmountCents = resolveAiPackExpectedCents(packId, envMap);
       productCart.push({ product_id: aiProductId, quantity: 1 });
     } else if (addonType === 'extra_seats') {
       const requestedTier = parsed.data.tier ?? parsed.data.planTier;
@@ -3379,6 +3893,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       resolvedTier = planCfg.id;
       baseSeats = planCfg.seats;
       durationDays = planCfg.durationDays;
+      expectedAmountCents = Math.round((Number(planCfg.price) || 0) * 100);
+      resolvedRequestsGranted = parseStarterCredits(envMap);
 
       const requestedExtraSeats = parsed.data.extraSeats ?? parsed.data.extraSeatPackCount ?? 0;
       let grantedBundledSeats = 0;
@@ -3504,6 +4020,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           'Unable to create Dodo Payments checkout session.';
         res.status(502).json({ error: sanitizeExternalText(msg, 240) });
         return;
+      }
+
+      if (dodoData.session_id && aiCreditStore.recordCheckoutIntent) {
+        await aiCreditStore
+          .recordCheckoutIntent({
+            sessionId: dodoData.session_id,
+            purchaserUid: caller.uid,
+            workspaceId,
+            addonType,
+            packId: resolvedAiPackId,
+            tier: resolvedTier,
+            targetUserId: resolvedTargetUserId,
+            expectedAmountCents,
+            expectedRequests: resolvedRequestsGranted,
+            currency: 'USD',
+            createdAtMs: Date.now(),
+          })
+          .catch(() => undefined);
       }
 
       const requestPath = (req.originalUrl || req.path || '').split('?')[0];
@@ -3963,7 +4497,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           return false;
         }
 
-        const starterCredits = parseStarterCredits();
         tx.set(wsRef, {
           ownerId: uid,
           ownerUid: uid,
@@ -3979,10 +4512,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           seatLimit: 0,
           licenseExpiresAt: null,
           activatedAt: null,
-          aiFreeStarterRemaining: starterCredits,
-          aiFreeStarterTotalGranted: starterCredits,
-          aiFreeStarterGranted: true,
-          aiFreeStarterGrantedAt: FieldValue.serverTimestamp(),
+          // Lifetime 5 free AI requests are granted ONLY after verified subscription payment (not on signup/bootstrap)
+          aiFreeStarterRemaining: 0,
+          aiFreeStarterTotalGranted: 0,
+          aiFreeStarterGranted: false,
+          aiFreeStarterGrantedAt: null,
           aiEnabled: true,
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
@@ -4290,6 +4824,40 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.json({ ok: true, globalPaused: parsed.data.disabled });
     } catch {
       res.status(500).json({ error: 'Unable to update Veylo AI kill switch.' });
+    }
+  });
+
+  app.get('/api/master/ai/migration-audit', async (_req, res) => {
+    try {
+      const report = await aiCreditStore.auditLegacyMigrationDryRun();
+      res.json({ ok: true, report });
+    } catch {
+      res.status(500).json({ error: 'Unable to run global AI migration audit.' });
+    }
+  });
+
+  app.post('/api/master/workspaces/:workspaceId/migrate-ai-wallets', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const session = res.locals.masterSession as VerifiedMasterSession;
+    try {
+      const result = await aiCreditStore.executeLegacyMigrationWithQuarantine({
+        workspaceId,
+        actorUid: session.uid,
+      });
+      res.status(result.status === 'quarantined' ? 409 : 200).json({
+        ok: result.status === 'completed',
+        ...result,
+      });
+    } catch (err) {
+      if (err instanceof AiCreditError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to execute workspace AI wallet migration.' });
     }
   });
 
@@ -5799,59 +6367,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         res.status(400).json({ error: 'Snapshot workspace payload is required.' });
         return;
       }
-      // Enforce staff visibility isolation on writes: if assigned-only is enabled on the owner's snapshot,
-      // company_staff may not alter owner-only workspace settings or drop records belonging to other reps.
-      let snapshotToPersist: WorkspaceBackupSnapshot = {
-        ...incoming,
-        workspace: {
-          ...incoming.workspace,
-          id: workspaceId,
-        },
-      };
-      if (auth.teamCaller.role === 'company_staff' && !auth.teamCaller.isMaster) {
-        const existingFull = await serverByosBroker
-          .readBrokeredSnapshot({
-            workspaceId,
-            caller: { uid: auth.caller.uid, role: 'company_admin', isMaster: true },
-          })
-          .catch(() => null);
-        if (existingFull?.snapshot) {
-          snapshotToPersist.workspace = {
-            ...existingFull.snapshot.workspace,
-            id: workspaceId,
-          };
-          if (existingFull.snapshot.workspace?.staffVisibilityMode === 'assigned') {
-            const mergeArray = <T extends { id?: string; ownerId?: string; assignedToUid?: string; sharedWithUids?: string[] }>(
-              existingArr: T[] | undefined,
-              incomingArr: T[] | undefined
-            ): T[] => {
-              const incomingIds = new Set((incomingArr || []).map((r) => r.id).filter(Boolean));
-              const preservedHidden = (existingArr || []).filter((rec) => {
-                const isOwn =
-                  rec.ownerId === auth.caller.uid ||
-                  rec.assignedToUid === auth.caller.uid ||
-                  (Array.isArray(rec.sharedWithUids) && rec.sharedWithUids.includes(auth.caller.uid));
-                return !isOwn && (!rec.id || !incomingIds.has(rec.id));
-              });
-              return [...preservedHidden, ...(incomingArr || [])];
-            };
-            snapshotToPersist = {
-              ...snapshotToPersist,
-              companies: mergeArray(existingFull.snapshot.companies, incoming.companies),
-              contacts: mergeArray(existingFull.snapshot.contacts, incoming.contacts),
-              deals: mergeArray(existingFull.snapshot.deals, incoming.deals),
-              activities: mergeArray(existingFull.snapshot.activities, incoming.activities),
-              campaigns: mergeArray(existingFull.snapshot.campaigns, incoming.campaigns),
-              quotes: mergeArray(existingFull.snapshot.quotes, incoming.quotes),
-            };
-          }
-        }
-      }
+      const verifiedActorName =
+        auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || auth.caller.uid;
 
       const result = await serverByosBroker.writeBrokeredSnapshot({
         workspaceId,
-        snapshot: snapshotToPersist,
+        snapshot: incoming,
         expectedManifestVersionToken: parsed.data.expectedManifestVersionToken,
+        transformBeforeSave: (existingSnapshot) =>
+          validateAndReconcileSnapshotDealSecurity({
+            workspaceId,
+            existingSnapshot,
+            incomingSnapshot: incoming,
+            actor: {
+              uid: auth.caller.uid,
+              name: verifiedActorName,
+              role: auth.teamCaller.role,
+              isMaster: Boolean(auth.teamCaller.isMaster),
+            },
+          }),
       });
       res.json({
         ok: true,
@@ -5860,6 +6394,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ...result,
       });
     } catch (err) {
+      if (err instanceof DealLockError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
       if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
@@ -7577,8 +8115,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           });
           return;
         }
+        const forfeitOutcome = await aiCreditStore
+          .forfeitUserCreditsOnAccountDeletion({
+            uid: caller.uid,
+            workspaceId: wsId,
+            reason: 'Self-service personal account deletion credit forfeiture',
+          })
+          .catch(() => ({ forfeitedPurchasedAndAllocated: 0, forfeitedFree: 0, alreadyZero: true }));
+
         await wsRef.collection('members').doc(caller.uid).delete().catch(() => undefined);
         await wsRef.collection('ai_wallets').doc(caller.uid).delete().catch(() => undefined);
+        await wsRef.collection('ai_member_settings').doc(caller.uid).delete().catch(() => undefined);
         await adminDb.collection('users').doc(caller.uid).delete().catch(() => undefined);
         await adminDb.collection('user_memberships').doc(caller.uid).delete().catch(() => undefined);
         await feedbackService
@@ -7597,7 +8144,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             console.warn('[account/delete] Failed to delete Firebase Auth user:', redactSecretsForLog(authErr));
           }
         }
-        res.json({ ok: true, scope: 'self', deletedWorkspace: false, deletedAuthAccount });
+        res.json({
+          ok: true,
+          scope: 'self',
+          deletedWorkspace: false,
+          deletedAuthAccount,
+          forfeitedCredits:
+            forfeitOutcome.forfeitedPurchasedAndAllocated + forfeitOutcome.forfeitedFree,
+        });
         return;
       }
 
@@ -7639,8 +8193,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const affectedMemberUids = new Set<string>([caller.uid]);
       let deletedWorkspace = false;
       if (wsSnap?.exists) {
-        // Confirmed policy: RETAIN payments and ai_credit_ledger permanently for accounting/audit.
-        // Purge operational metadata subcollections including ai_wallets, ai_reservations, departure_batches, and nested migration_jobs.
+        // Confirmed policy: RETAIN global personal UID wallets (ai_user_wallets, free_entitlement_grants, ai_purchase_lots),
+        // payments, and ai_credit_ledger permanently across workspace deletion so unaffected users keep their personal credits.
+        // Purge workspace-scoped operational metadata subcollections only.
         const subcollections = [
           'members',
           'customRoles',
@@ -7649,6 +8204,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           'auditLogs',
           'entitlements',
           'ai_wallets',
+          'ai_member_settings',
           'ai_reservations',
           'departure_batches',
           'migration_jobs',

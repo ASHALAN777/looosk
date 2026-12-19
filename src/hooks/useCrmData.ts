@@ -49,6 +49,12 @@ import {
   mergeFileLinksConcurrent,
 } from '../lib/byosAttachmentPolicy';
 import {
+  canReopenDeal,
+  isClosedDealStatus,
+  resolveReopenStage,
+  sanitizeMeetingUrl,
+} from '../lib/dealLockSecurity';
+import {
   ByosConnectionState,
   deleteCrmFileRemote,
   discardOrphanAttachmentRecovery,
@@ -806,11 +812,15 @@ export interface CrmActions {
     patch: Partial<Omit<Deal, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
   ) => Promise<void>;
   moveDealStage: (id: string, stage: DealStage, lostReason?: string) => Promise<void>;
+  reopenDeal: (id: string) => Promise<void>;
   cloneDeal: (deal: Deal) => Promise<string>;
   sendDealToOnboarding: (deal: Deal) => Promise<string>;
   deleteDeal: (id: string) => Promise<void>;
   createActivity: (
-    input: Omit<Activity, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>
+    input: Omit<Activity, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'> & {
+      assigneeOwnerId?: string;
+      assigneeOwnerName?: string;
+    }
   ) => Promise<string>;
   completeActivity: (id: string, outcome: string) => Promise<void>;
   updateActivity: (
@@ -4527,7 +4537,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       return id;
     },
-    [user, isDemoMode, ownerName, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
+    [user, isDemoMode, ownerName, accessContext, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const updateCompany = useCallback<CrmActions['updateCompany']>(
@@ -4622,16 +4632,56 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const createActivity = useCallback<CrmActions['createActivity']>(
     async (input) => {
       assertActivePaidPlan('create activities');
+      const prevActivities = latestCrmStateRef.current.activities;
+      const reqId =
+        typeof input.clientRequestId === 'string' && input.clientRequestId.trim()
+          ? input.clientRequestId.trim().slice(0, 128)
+          : undefined;
+      if (reqId) {
+        const dup = prevActivities.find((a) => a.clientRequestId === reqId && !a.deletedAt);
+        if (dup) return dup.id;
+      }
+      const meetingLinkCheck = sanitizeMeetingUrl(input.meetingLink);
+      if (!meetingLinkCheck.valid) {
+        throw new Error(meetingLinkCheck.reason || 'Enter a valid meeting URL.');
+      }
+      const safeMeetingTime =
+        typeof input.meetingTime === 'string' && /^\d{2}:\d{2}$/.test(input.meetingTime.trim())
+          ? input.meetingTime.trim()
+          : undefined;
+      const callerUid = user?.uid || 'local';
+      const canAssignOther = isDemoMode || canManageTeam(accessContext);
+      const requestedOwnerId =
+        typeof input.assigneeOwnerId === 'string' && input.assigneeOwnerId.trim()
+          ? clampString(input.assigneeOwnerId.trim(), 128)
+          : '';
+      const requestedOwnerName =
+        typeof input.assigneeOwnerName === 'string' && input.assigneeOwnerName.trim()
+          ? clampString(input.assigneeOwnerName.trim(), FIELD_LIMITS.companyName)
+          : '';
+      const effectiveOwnerId =
+        requestedOwnerId && (canAssignOther || requestedOwnerId === callerUid)
+          ? requestedOwnerId
+          : callerUid;
+      const effectiveOwnerName =
+        requestedOwnerId && requestedOwnerId !== callerUid && canAssignOther && requestedOwnerName
+          ? requestedOwnerName
+          : effectiveOwnerId === callerUid && requestedOwnerName && canAssignOther
+            ? requestedOwnerName
+            : ownerName;
       const id = generateRecordId('act');
       const payload = {
-        ownerId: user?.uid || 'local',
-        ownerName,
+        ownerId: effectiveOwnerId,
+        ownerName: effectiveOwnerName,
         type: input.type,
         subject: clampString(input.subject, FIELD_LIMITS.subject) || 'Follow-up activity',
         body: clampString(input.body, FIELD_LIMITS.activityBody),
         status: input.status,
         priority: input.priority,
         dueDate: clampString(input.dueDate || todayISO(), 20),
+        ...(safeMeetingTime ? { meetingTime: safeMeetingTime } : {}),
+        ...(meetingLinkCheck.normalizedUrl ? { meetingLink: meetingLinkCheck.normalizedUrl } : {}),
+        ...(reqId ? { clientRequestId: reqId } : {}),
         outcome: clampString(input.outcome, FIELD_LIMITS.outcome),
         contactId: clampString(input.contactId, 128),
         contactName: clampString(input.contactName, FIELD_LIMITS.companyName),
@@ -4641,7 +4691,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         dealTitle: clampString(input.dealTitle, FIELD_LIMITS.title),
       };
       const now = new Date();
-      const prevActivities = latestCrmStateRef.current.activities;
       const nextActivities = [{ id, ...payload, createdAt: now, updatedAt: now }, ...prevActivities].sort(
         (a, b) => a.dueDate.localeCompare(b.dueDate)
       );
@@ -5221,12 +5270,39 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (nextFx !== undefined) {
         updatedFields.exchangeRateSnapshot = nextFx;
       }
+      const nowIso = new Date().toISOString();
+      const closingNow = isClosedDealStatus(nextStatus);
+      const existingHistory = Array.isArray(existing.outcomeHistory) ? existing.outcomeHistory : [];
+      const nextHistory = closingNow
+        ? [
+            ...existingHistory,
+            {
+              id: `evt_closed_${id.slice(-8)}_${Date.now()}`,
+              action: 'closed' as const,
+              outcome: nextStatus,
+              stage: nextStage,
+              previousOpenStage: existing.stage,
+              actorUid: user?.uid || 'local',
+              actorName: ownerName,
+              timestamp: nowIso,
+              ...(updatedFields.lostReason ? { note: String(updatedFields.lostReason) } : {}),
+            },
+          ]
+        : existingHistory;
+      updatedFields.lastOpenStage = closingNow ? existing.stage : nextStage;
+      if (closingNow) {
+        updatedFields.closedAt = nowIso;
+        updatedFields.closedByUid = user?.uid || 'local';
+        updatedFields.closedByName = ownerName;
+        updatedFields.outcomeHistory = nextHistory;
+      }
       const nextDeals = prevDeals.map((d) =>
         d.id === id
           ? {
               ...d,
               ...(updatedFields as Partial<Deal>),
               exchangeRateSnapshot: nextFx || undefined,
+              outcomeHistory: nextHistory,
               updatedAt: new Date(),
             }
           : d
@@ -5278,14 +5354,45 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const status = getStageStatus(safeStage, targetStages);
       const probability = getStageProbability(safeStage, targetStages);
       const nextReason = clampString(lostReason || existing.lostReason, FIELD_LIMITS.lostReason);
+      const nowIso = new Date().toISOString();
+      const closingNow = isClosedDealStatus(status);
+      const existingHistory = Array.isArray(existing.outcomeHistory) ? existing.outcomeHistory : [];
+      const nextHistory = closingNow
+        ? [
+            ...existingHistory,
+            {
+              id: `evt_closed_${id.slice(-8)}_${Date.now()}`,
+              action: 'closed' as const,
+              outcome: status,
+              stage: safeStage,
+              previousOpenStage: existing.stage,
+              actorUid: user?.uid || 'local',
+              actorName: ownerName,
+              timestamp: nowIso,
+              ...(nextReason ? { note: nextReason } : {}),
+            },
+          ]
+        : existingHistory;
+      const dealPatch: Partial<Deal> = {
+        stage: safeStage,
+        probability,
+        status,
+        lostReason: nextReason,
+        lastOpenStage: closingNow ? existing.stage : safeStage,
+        ...(closingNow
+          ? {
+              closedAt: nowIso,
+              closedByUid: user?.uid || 'local',
+              closedByName: ownerName,
+              outcomeHistory: nextHistory,
+            }
+          : {}),
+      };
       const nextDeals = prevDeals.map((d) =>
         d.id === id
           ? {
               ...d,
-              stage: safeStage,
-              probability,
-              status,
-              lostReason: nextReason,
+              ...dealPatch,
               updatedAt: new Date(),
             }
           : d
@@ -5297,7 +5404,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           entityType: 'deal',
           operation: 'update',
           recordId: id,
-          payload: { stage: safeStage, probability, status, lostReason: nextReason },
+          payload: dealPatch,
           snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
           rollback: () => {
             latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
@@ -5309,12 +5416,121 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [
       user,
       isDemoMode,
+      ownerName,
       getPipelineStages,
       accessContext,
       workspace?.staffVisibilityMode,
       assertActivePaidPlan,
       enqueueByosOperation,
       buildSnapshotFromState,
+    ]
+  );
+
+  const reopenDeal = useCallback<CrmActions['reopenDeal']>(
+    async (id) => {
+      assertActivePaidPlan('reopen deals');
+      const prevDeals = latestCrmStateRef.current.deals;
+      const existing = prevDeals.find((d) => d.id === id);
+      if (!existing) {
+        throw new Error('Deal not found.');
+      }
+      if (existing.status === 'Open') {
+        return;
+      }
+      const actorUid = user?.uid || 'local';
+      const canReopen = canReopenDeal(
+        {
+          uid: actorUid,
+          isCompanyAdmin: isDemoMode || accessContext.isCompanyAdmin,
+        },
+        existing
+      );
+      if (!canReopen) {
+        throw new Error('Only the deal owner or a Company Admin can reopen this deal.');
+      }
+      const restored = resolveReopenStage(existing, workspace?.pipelines);
+      if (!restored) {
+        throw new Error('No open pipeline stage is available to restore this deal.');
+      }
+      const nowIso = new Date().toISOString();
+      const pendingReopenEventId = `reopen_${id.slice(-8)}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const existingHistory = Array.isArray(existing.outcomeHistory) ? existing.outcomeHistory : [];
+      const reopenEvent = {
+        id: `evt_reopened_${id.slice(-8)}_${Date.now()}`,
+        action: 'reopened' as const,
+        outcome: 'Open' as const,
+        stage: restored.stage,
+        previousOpenStage: existing.lastOpenStage || restored.stage,
+        actorUid,
+        actorName: ownerName,
+        timestamp: nowIso,
+        clientEventId: pendingReopenEventId,
+      };
+      const nextDeals = prevDeals.map((d) =>
+        d.id === id
+          ? {
+              ...d,
+              stage: restored.stage,
+              probability: restored.probability,
+              status: 'Open' as const,
+              lostReason: '',
+              lastOpenStage: restored.stage,
+              reopenedAt: nowIso,
+              reopenedByUid: actorUid,
+              reopenedByName: ownerName,
+              outcomeHistory: [...existingHistory, reopenEvent],
+              pendingReopenEventId,
+              updatedAt: new Date(),
+            }
+          : d
+      );
+      latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+      setDeals(nextDeals);
+      if (user && !isDemoMode) {
+        await enqueueByosOperation({
+          entityType: 'deal',
+          operation: 'update',
+          recordId: id,
+          payload: {
+            stage: restored.stage,
+            probability: restored.probability,
+            status: 'Open',
+            lostReason: '',
+            pendingReopenEventId,
+          },
+          snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+          rollback: () => {
+            latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
+            setDeals(prevDeals);
+          },
+        });
+      }
+      await createActivity({
+        type: 'Note',
+        subject: `Deal reopened from ${existing.status === 'Won' ? 'Closed Won' : 'Closed Lost'}`,
+        body: `${ownerName} reopened "${existing.title}" and restored it to ${restored.stage}.`,
+        status: 'Completed',
+        priority: 'Medium',
+        dueDate: todayISO(),
+        outcome: `Restored to ${restored.stage}`,
+        contactId: existing.contactId,
+        contactName: existing.contactName,
+        companyId: existing.companyId,
+        companyName: existing.companyName,
+        dealId: existing.id,
+        dealTitle: existing.title,
+      });
+    },
+    [
+      user,
+      isDemoMode,
+      ownerName,
+      accessContext.isCompanyAdmin,
+      workspace?.pipelines,
+      assertActivePaidPlan,
+      enqueueByosOperation,
+      buildSnapshotFromState,
+      createActivity,
     ]
   );
 
@@ -5352,6 +5568,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const prevDeals = latestCrmStateRef.current.deals;
       const target = prevDeals.find((d) => d.id === id);
       if (!target || target.deletedAt) return;
+      if (isClosedDealStatus(target.status)) {
+        throw new Error('Closed deals are locked and cannot be deleted. Reopen the deal first.');
+      }
       if (!canAccessAssignedRecord(accessContext, target.ownerId, workspace?.staffVisibilityMode, target.sharedWithUids)) {
         return;
       }
@@ -7948,6 +8167,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             lostReason: clampString(d.lostReason || '', FIELD_LIMITS.lostReason),
             notes: clampString(d.notes || '', FIELD_LIMITS.notes),
             customValues: sanitizeCustomValues(d.customValues),
+            ...(typeof d.lastOpenStage === 'string' && d.lastOpenStage.trim()
+              ? { lastOpenStage: clampString(d.lastOpenStage, 80) }
+              : {}),
+            ...(typeof d.closedAt === 'string' && d.closedAt ? { closedAt: d.closedAt } : {}),
+            ...(typeof d.closedByUid === 'string' && d.closedByUid ? { closedByUid: d.closedByUid } : {}),
+            ...(typeof d.closedByName === 'string' && d.closedByName ? { closedByName: d.closedByName } : {}),
+            ...(typeof d.reopenedAt === 'string' && d.reopenedAt ? { reopenedAt: d.reopenedAt } : {}),
+            ...(typeof d.reopenedByUid === 'string' && d.reopenedByUid ? { reopenedByUid: d.reopenedByUid } : {}),
+            ...(typeof d.reopenedByName === 'string' && d.reopenedByName ? { reopenedByName: d.reopenedByName } : {}),
+            ...(Array.isArray(d.outcomeHistory) ? { outcomeHistory: d.outcomeHistory } : {}),
             deletedAt: sanitizeDeletedAt(d.deletedAt),
             createdAt: preserveDate(d.createdAt),
             updatedAt: preserveDate(d.updatedAt),
@@ -7965,6 +8194,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           status: a.status === 'Completed' ? 'Completed' : 'Open',
           priority: pickEnum(a.priority, PRIORITIES, 'Medium'),
           dueDate: clampString(a.dueDate || todayISO(), 20) || todayISO(),
+          ...(typeof a.meetingTime === 'string' && /^\d{2}:\d{2}$/.test(a.meetingTime.trim())
+            ? { meetingTime: a.meetingTime.trim() }
+            : {}),
+          ...(typeof a.meetingLink === 'string' && a.meetingLink.trim() && sanitizeMeetingUrl(a.meetingLink).valid
+            ? { meetingLink: sanitizeMeetingUrl(a.meetingLink).normalizedUrl }
+            : {}),
+          ...(typeof a.clientRequestId === 'string' && a.clientRequestId.trim()
+            ? { clientRequestId: a.clientRequestId.trim().slice(0, 128) }
+            : {}),
           outcome: clampString(a.outcome || '', FIELD_LIMITS.outcome),
           contactId: clampString(a.contactId || '', 128),
           contactName: clampString(a.contactName || '', FIELD_LIMITS.companyName),
@@ -10594,6 +10832,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       createDeal,
       updateDeal,
       moveDealStage,
+      reopenDeal,
       cloneDeal,
       sendDealToOnboarding,
       deleteDeal,
@@ -10708,6 +10947,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       createDeal,
       updateDeal,
       moveDealStage,
+      reopenDeal,
       cloneDeal,
       sendDealToOnboarding,
       deleteDeal,

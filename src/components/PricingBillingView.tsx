@@ -28,7 +28,7 @@ import {
   getClientPlanCatalog,
   resolvePlanSeatBillingCycle,
 } from '../lib/billingPlans';
-import { PaymentRecord, Workspace } from '../types/crm';
+import { PaymentRecord, Workspace, WorkspaceMember } from '../types/crm';
 import { ExtraSeatStepper } from './ExtraSeatStepper';
 import { requestDodoCheckoutSession } from '../lib/clientCheckout';
 import { auth } from '../lib/firebase';
@@ -39,6 +39,7 @@ interface PricingBillingViewProps {
   workspace: Workspace | null;
   billingSummary: WorkspaceBillingSummary;
   payments: PaymentRecord[];
+  workspaceMembers?: WorkspaceMember[];
   activeStaffCount: number;
   pendingInvitesCount: number;
   isAuthenticated: boolean;
@@ -139,6 +140,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   workspace,
   billingSummary,
   payments,
+  workspaceMembers = [],
   activeStaffCount,
   pendingInvitesCount,
   isAuthenticated,
@@ -607,7 +609,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                       : 'Activate a workspace pass to unlock CRM actions'}
               </h3>
               <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                CRM record creation, edits, BYOS cloud sync, File Manager, and BYOK AI are paused while you can still open <strong>Pricing &amp; Billing</strong> and <strong>Settings</strong>.
+                CRM record creation, edits, BYOS cloud sync, File Manager, and Veylo AI are paused while you can still open <strong>Pricing &amp; Billing</strong> and <strong>Settings</strong>.
               </p>
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-700 dark:text-slate-200 flex items-start gap-2.5">
                 <HardDrive className="w-4 h-4 text-slate-600 dark:text-slate-400 shrink-0 mt-0.5" />
@@ -975,7 +977,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                       </span>
                       <span className="inline-flex items-center gap-1.5">
                         <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                        Full BYOS cloud sync &amp; BYOK AI
+                        Full BYOS cloud sync &amp; Veylo AI (5 Admin lifetime free requests included)
                       </span>
                     </div>
                   </div>
@@ -1792,10 +1794,11 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
         </section>
       )}
 
-      {showAiTopUp && (
+      {showAiTopUp && isCompanyAdmin && (
         <AiTopUpModal
           isAdmin={isCompanyAdmin}
           currentUid={auth?.currentUser?.uid || ''}
+          members={workspaceMembers}
           onClose={() => setShowAiTopUp(false)}
         />
       )}

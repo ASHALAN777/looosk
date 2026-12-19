@@ -29,7 +29,12 @@ import {
   isDemoVaultFileLink,
   isSeededRecord,
 } from './seededCleanup.ts';
-import { AI_CREDIT_PACKS, type AiPackId } from './aiCredits.ts';
+import {
+  AI_CREDIT_PACKS,
+  createFirestoreAiCreditStore,
+  type AiCreditStore,
+  type AiPackId,
+} from './aiCredits.ts';
 
 export class BillingHttpError extends Error {
   status: number;
@@ -238,6 +243,7 @@ export interface DodoWebhookMetadata {
   aiPackId?: string;
   targetUserId?: string;
   requestsGranted?: string | number;
+  checkoutSessionId?: string;
 }
 
 export interface DodoWebhookPayload {
@@ -247,7 +253,12 @@ export interface DodoWebhookPayload {
     metadata?: DodoWebhookMetadata;
     payment_id?: string;
     subscription_id?: string;
+    checkout_session_id?: string;
     total_amount?: number;
+    refund_amount?: number;
+    refunded_amount?: number;
+    status?: string;
+    is_trial?: boolean;
     currency?: string;
   };
 }
@@ -457,7 +468,7 @@ export interface BillingPersistenceStore {
     eventType: string;
     payload: DodoWebhookPayload;
     now?: Date;
-  }) => Promise<{ duplicate: boolean; workspaceId?: string }>;
+  }) => Promise<{ duplicate: boolean; workspaceId?: string; aiHandled?: boolean }>;
   refundWorkspacePlan: (params: {
     workspaceId: string;
     callerUid: string;
@@ -962,7 +973,10 @@ function generateSecureInviteCode(): string {
   return `KST-${suffix}`;
 }
 
-export function createFirebaseBillingStore(): BillingPersistenceStore {
+export function createFirebaseBillingStore(deps?: {
+  aiCreditStore?: AiCreditStore;
+}): BillingPersistenceStore {
+  const aiStore = deps?.aiCreditStore ?? createFirestoreAiCreditStore();
   return {
     async verifyWorkspaceAdmin(workspaceId, callerUid) {
       try {
@@ -1057,8 +1071,190 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
       try {
         const db = getAdminFirestore();
         const webhookRef = db.collection('processed_webhooks').doc(cleanWebhookId);
+        const existingWebhookPre = await webhookRef.get();
+        if (existingWebhookPre.exists) {
+          const prevMeta = payload.data?.metadata || {};
+          return {
+            duplicate: true,
+            workspaceId: String(prevMeta.workspaceId || '').trim() || undefined,
+          };
+        }
+
         const metadata = payload.data?.metadata || {};
         const workspaceId = String(metadata.workspaceId || '').trim();
+        const normalizedEvent = eventType.trim().toLowerCase();
+        const paymentIdStr = String(payload.data?.payment_id || webhookId).slice(0, 160);
+        const addonType = String(metadata.addonType || 'plan').trim().toLowerCase();
+        const checkoutSessionId = String(
+          payload.data?.checkout_session_id || metadata.checkoutSessionId || ''
+        ).trim();
+
+        const wsRefPre = workspaceId ? db.collection('workspaces').doc(workspaceId) : null;
+        const wsSnapPre = wsRefPre ? await wsRefPre.get() : null;
+        const wsDataPre = wsSnapPre?.exists ? wsSnapPre.data() || {} : {};
+        const ownerIdPre = String(wsDataPre.ownerId || workspaceId);
+
+        let precomputedAiPackResult: Awaited<
+          ReturnType<AiCreditStore['grantPurchasedAiPackWithLineage']>
+        > | null = null;
+        let precomputedAiRefundResult: Awaited<
+          ReturnType<AiCreditStore['applyDodoRefundWithLineage']>
+        > | null = null;
+        let precomputedAiDisputeResult: Awaited<
+          ReturnType<AiCreditStore['applyDodoDisputeWithLineage']>
+        > | null = null;
+
+        // Execute idempotent individual wallet / lot / entitlement hooks BEFORE marking processed_webhooks
+        if (wsSnapPre?.exists && normalizedEvent === 'payment.succeeded') {
+          if (addonType === 'ai_credits') {
+            const rawPackId = String(metadata.aiPackId || '').trim().toLowerCase() as AiPackId;
+            const packCfg = AI_CREDIT_PACKS[rawPackId];
+            const checkoutIntent = checkoutSessionId
+              ? await aiStore.getCheckoutIntent?.(checkoutSessionId).catch(() => null)
+              : null;
+            const purchaserUid = String(
+              checkoutIntent?.purchaserUid || metadata.purchaserUid || ownerIdPre
+            ).trim();
+            const recipientUid = String(
+              checkoutIntent?.targetUserId || metadata.targetUserId || purchaserUid
+            ).trim();
+            const baseReq = packCfg
+              ? packCfg.requests
+              : Math.max(0, Math.floor(Number(metadata.requestsGranted) || 0));
+            const bonusReq = packCfg ? packCfg.bonusRequests : 0;
+            const totalReq = baseReq + bonusReq;
+            const rawPayloadAmount =
+              typeof payload.data?.total_amount === 'number' ? payload.data.total_amount : undefined;
+            const paidCents =
+              rawPayloadAmount === 0
+                ? 0
+                : resolvePackUsdCents(
+                    'custom',
+                    'ai_credits',
+                    metadata,
+                    Number(payload.data?.total_amount) || 0
+                  );
+
+            precomputedAiPackResult = await aiStore.grantPurchasedAiPackWithLineage({
+              workspaceId,
+              purchaserUid,
+              recipientUid,
+              packId: rawPackId || 'custom',
+              paymentId: paymentIdStr,
+              checkoutSessionId: checkoutSessionId || null,
+              amountCents: paidCents,
+              currency: String(payload.data?.currency || 'USD').slice(0, 10),
+              requestsGranted: totalReq,
+              expectedWorkspaceId: workspaceId,
+              webhookId: cleanWebhookId,
+              reason: `${packCfg?.name || 'AI Request Pack'} (+${totalReq} requests)`,
+              nowMs: now.getTime(),
+            });
+          } else if (addonType === 'plan') {
+            const checkoutIntent = checkoutSessionId
+              ? await aiStore.getCheckoutIntent?.(checkoutSessionId).catch(() => null)
+              : null;
+            const tier = normalizeLegacyOrTierPlan(metadata.tier);
+            const targetTier: BillingTierId = tier === 'unactivated' ? 'starter' : tier;
+            const planPaidCents =
+              typeof payload.data?.total_amount === 'number' && payload.data.total_amount === 0
+                ? 0
+                : resolvePackUsdCents(
+                    targetTier,
+                    'plan',
+                    metadata,
+                    Number(payload.data?.total_amount) || 0
+                  );
+            const purchaserUid = String(
+              checkoutIntent?.purchaserUid || metadata.purchaserUid || ownerIdPre
+            ).trim();
+            const isTrial =
+              payload.data?.is_trial === true ||
+              String(metadata.tier || '').toLowerCase() === 'free' ||
+              String(payload.data?.status || '').toLowerCase() === 'trialing';
+
+            if (purchaserUid && planPaidCents > 0 && !isTrial) {
+              await aiStore.grantLifetimeFreeRequestsForSubscription({
+                purchaserUid,
+                workspaceId,
+                paymentId: paymentIdStr,
+                planId: targetTier,
+                amountCents: planPaidCents,
+                isTrial,
+                nowMs: now.getTime(),
+              });
+            }
+          }
+        } else if (wsSnapPre?.exists && normalizedEvent === 'refund.succeeded') {
+          const explicitPayId =
+            typeof payload.data?.payment_id === 'string' && payload.data.payment_id.trim()
+              ? payload.data.payment_id.trim().slice(0, 160)
+              : '';
+          let isAiRefund = addonType === 'ai_credits';
+          let matchedAiPayData: Record<string, unknown> | null = null;
+          if (!isAiRefund && explicitPayId && wsRefPre) {
+            const payCheck = await wsRefPre
+              .collection('payments')
+              .where('paymentId', '==', explicitPayId)
+              .limit(5)
+              .get();
+            const foundAi = payCheck.docs.find((d) => {
+              const pd = d.data() || {};
+              return pd.kind === 'ai_credits' || pd.addonType === 'ai_credits';
+            });
+            if (foundAi) {
+              isAiRefund = true;
+              matchedAiPayData = foundAi.data() || null;
+            }
+          }
+          if (isAiRefund && explicitPayId) {
+            const refundCentsRaw =
+              payload.data?.refund_amount ??
+              payload.data?.refunded_amount ??
+              payload.data?.total_amount;
+            const origCents = Math.max(
+              0,
+              Math.floor(Number(matchedAiPayData?.amountCents) || 0)
+            );
+            precomputedAiRefundResult = await aiStore.applyDodoRefundWithLineage({
+              workspaceId,
+              paymentId: explicitPayId,
+              webhookId: cleanWebhookId,
+              ...(refundCentsRaw !== undefined
+                ? { refundDeltaCents: Math.max(0, Math.round(Number(refundCentsRaw) || 0)) }
+                : {}),
+              ...(origCents > 0 ? { originalAmountCents: origCents } : {}),
+              reason: 'Dodo payment refund reversal',
+              nowMs: now.getTime(),
+            });
+          }
+        } else if (
+          wsSnapPre?.exists &&
+          (normalizedEvent === 'dispute.opened' ||
+            normalizedEvent === 'dispute.won' ||
+            normalizedEvent === 'dispute.lost')
+        ) {
+          const explicitPayId =
+            typeof payload.data?.payment_id === 'string' && payload.data.payment_id.trim()
+              ? payload.data.payment_id.trim().slice(0, 160)
+              : '';
+          if (explicitPayId) {
+            const disputeStatus =
+              normalizedEvent === 'dispute.opened'
+                ? 'opened'
+                : normalizedEvent === 'dispute.won'
+                  ? 'won'
+                  : 'lost';
+            precomputedAiDisputeResult = await aiStore.applyDodoDisputeWithLineage({
+              workspaceId,
+              paymentId: explicitPayId,
+              webhookId: cleanWebhookId,
+              status: disputeStatus,
+              amountCents: Math.max(0, Math.round(Number(payload.data?.total_amount) || 0)),
+              nowMs: now.getTime(),
+            });
+          }
+        }
 
         const result = await db.runTransaction(async (tx) => {
           const existingWebhook = await tx.get(webhookRef);
@@ -1071,7 +1267,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           let entitlementsSnap: FirebaseFirestore.QuerySnapshot | null = null;
           let preloadedPaysSnap: FirebaseFirestore.QuerySnapshot | null = null;
           const wsRef = workspaceId ? db.collection('workspaces').doc(workspaceId) : null;
-          const normalizedEvent = eventType.trim().toLowerCase();
           if (wsRef) {
             wsSnap = await tx.get(wsRef);
             if (wsSnap.exists) {
@@ -1106,6 +1301,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           const WEBHOOK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
           const webhookTtlTimestamp = Timestamp.fromMillis(now.getTime() + WEBHOOK_TTL_MS);
 
+          // All Firestore reads complete above; commit webhook marker & updates below.
           tx.set(webhookRef, {
             webhookId,
             eventType,
@@ -1121,18 +1317,65 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           const wsData = wsSnap.data() || {};
           const ownerId = String(wsData.ownerId || workspaceId);
           const companyId = String(wsData.companyId || workspaceId);
-          const addonType = String(metadata.addonType || 'plan').trim().toLowerCase();
-          const paymentIdStr = String(payload.data?.payment_id || webhookId).slice(0, 160);
-          const cleanPayIdForDoc = paymentIdStr.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
           const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
 
-          if (normalizedEvent === 'payment.succeeded' || normalizedEvent === 'subscription.active') {
+          if (normalizedEvent === 'subscription.active') {
+            if (payload.data?.subscription_id) {
+              tx.set(
+                wsRef,
+                {
+                  dodoSubscriptionId: String(payload.data.subscription_id).slice(0, 160),
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
+            tx.set(db.collection('master_audit_logs').doc(), {
+              actorUid: ownerId,
+              actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
+              action: 'SUBSCRIPTION_ACTIVE_RECORDED',
+              targetType: 'billing',
+              targetId: workspaceId,
+              workspaceId,
+              summary: 'Subscription active status webhook synced (credits require verified payment.succeeded)',
+              metadata: sanitizeAuditMetadata({
+                subscriptionId: String(payload.data?.subscription_id || ''),
+              }),
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          } else if (normalizedEvent === 'payment.succeeded') {
             const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
 
             if (addonType === 'ai_credits') {
+              if (precomputedAiPackResult?.status === 'duplicate') {
+                return { duplicate: true, workspaceId };
+              }
+              if (precomputedAiPackResult?.status === 'quarantined') {
+                tx.set(db.collection('master_audit_logs').doc(), {
+                  actorUid: String(metadata.purchaserUid || ownerId).slice(0, 128),
+                  actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
+                  action: 'AI_CREDITS_QUARANTINED',
+                  targetType: 'billing',
+                  targetId: workspaceId,
+                  workspaceId,
+                  summary: `Quarantined suspicious or invalid AI pack payment ${paymentIdStr}`,
+                  metadata: sanitizeAuditMetadata({
+                    paymentId: paymentIdStr,
+                    reason: precomputedAiPackResult.quarantinedReason || 'quarantined',
+                  }),
+                  createdAt: FieldValue.serverTimestamp(),
+                });
+                return { duplicate: false, workspaceId };
+              }
+
               const rawPackId = String(metadata.aiPackId || '').trim().toLowerCase() as AiPackId;
               const packCfg = AI_CREDIT_PACKS[rawPackId];
-              const targetUid = String(metadata.targetUserId || metadata.purchaserUid || ownerId).trim();
+              const purchaserUid = String(metadata.purchaserUid || ownerId).trim();
+              const targetUid = String(
+                precomputedAiPackResult?.lot?.intendedRecipientUid ||
+                  metadata.targetUserId ||
+                  purchaserUid
+              ).trim();
               const baseReq = packCfg ? packCfg.requests : Math.max(1, Math.floor(Number(metadata.requestsGranted) || 0));
               const bonusReq = packCfg ? packCfg.bonusRequests : 0;
               const totalReq = Math.max(1, baseReq + bonusReq);
@@ -1142,45 +1385,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 metadata,
                 Number(payload.data?.total_amount) || 0
               );
-
-              // Permanent post-TTL idempotency check on immutable ledger reference
-              const ledgerId = `led_buy_${cleanPayIdForDoc}`;
-              const ledgerDocRef = wsRef.collection('ai_credit_ledger').doc(ledgerId);
-              const existingLedgerSnap = await tx.get(ledgerDocRef);
-              if (existingLedgerSnap.exists) {
-                return { duplicate: true, workspaceId };
-              }
-
-              const nextRemaining =
-                Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0)) + totalReq;
-              const nextTotalPurchased =
-                Math.max(0, Math.floor(Number(wsData.aiTotalPurchased) || 0)) + totalReq;
-
-              tx.set(
-                wsRef,
-                {
-                  aiPurchasedRemaining: nextRemaining,
-                  aiTotalPurchased: nextTotalPurchased,
-                  aiTotalUsed: Math.max(0, Math.floor(Number(wsData.aiTotalUsed) || 0)),
-                  updatedAt: FieldValue.serverTimestamp(),
-                },
-                { merge: true }
-              );
-
-              tx.set(ledgerDocRef, {
-                id: ledgerId,
-                workspaceId,
-                uid: targetUid,
-                type: 'purchase',
-                bucket: 'workspace_purchased',
-                delta: totalReq,
-                balanceAfter: nextRemaining,
-                referenceId: paymentIdStr,
-                actorUid: String(metadata.purchaserUid || ownerId).slice(0, 128),
-                reason: `${packCfg?.name || 'AI Request Pack'} (+${totalReq} requests)`,
-                createdAtMs: now.getTime(),
-                createdAt: FieldValue.serverTimestamp(),
-              });
 
               const paymentDocId = `pay_ai_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
               tx.set(wsRef.collection('payments').doc(paymentDocId), {
@@ -1192,7 +1396,9 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 kind: 'ai_credits',
                 addonType: 'ai_credits',
                 aiPackId: rawPackId || 'custom',
+                purchaserUid,
                 targetUserId: targetUid,
+                lotId: precomputedAiPackResult?.lot?.lotId || `lot_${paymentIdStr}`,
                 tier: normalizeLegacyOrTierPlan(wsData.plan),
                 planName: `${packCfg?.name || 'Veylo AI Request Pack'} (+${totalReq} requests)`,
                 amountCents: paidCents,
@@ -1206,16 +1412,17 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               });
 
               tx.set(db.collection('master_audit_logs').doc(), {
-                actorUid: String(metadata.purchaserUid || ownerId).slice(0, 128),
+                actorUid: purchaserUid.slice(0, 128),
                 actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
                 action: 'AI_CREDITS_PURCHASED',
                 targetType: 'billing',
                 targetId: workspaceId,
                 workspaceId,
-                summary: `Purchased ${packCfg?.name || 'AI Request Pack'} (+${totalReq} requests) for ${targetUid}`,
+                summary: `Purchased ${packCfg?.name || 'AI Request Pack'} (+${totalReq} requests) for personal wallet ${targetUid}`,
                 metadata: sanitizeAuditMetadata({
                   addonType: 'ai_credits',
                   aiPackId: rawPackId || 'custom',
+                  purchaserUid,
                   targetUserId: targetUid,
                   requestsGranted: totalReq,
                   bonusRequests: bonusReq,
@@ -1372,7 +1579,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 ...stateBefore.scheduledQueue,
               ];
 
-              // Permanent backward refund lock: purchasing a newer paid pass marks all prior live passes superseded
               if (liveBefore.length > 0) {
                 const priorLiveIds = new Set(liveBefore.map((p) => p.entitlementId));
                 for (const item of rawEntitlements) {
@@ -1557,7 +1763,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             normalizedEvent === 'payment.failed' ||
             normalizedEvent === 'subscription.on_hold'
           ) {
-            // Confirmed policy: keep 5-day grace period active on payment failure or on-hold
             const graceEndsAt = new Date(now.getTime() + PASS_GRACE_PERIOD_MS);
             tx.set(
               wsRef,
@@ -1613,7 +1818,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               targetType: 'billing',
               targetId: workspaceId,
               workspaceId,
-              summary: 'Subscription renewed and grace period cleared',
+              summary: 'Subscription renewed and grace period cleared (no additional free AI credits)',
               metadata: sanitizeAuditMetadata({ paymentId: paymentIdStr }),
               createdAt: FieldValue.serverTimestamp(),
             });
@@ -1675,7 +1880,6 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 now,
               });
             } else {
-              // Confirmed policy: suspend workspace on dispute loss
               tx.set(
                 wsRef,
                 {
@@ -1696,11 +1900,17 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               targetId: workspaceId,
               workspaceId,
               summary: `Dispute transition: ${normalizedEvent}`,
-              metadata: sanitizeAuditMetadata({ paymentId: paymentIdStr, disputeStatus: normalizedEvent }),
+              metadata: sanitizeAuditMetadata({
+                paymentId: paymentIdStr,
+                disputeStatus: normalizedEvent,
+                frozenAiCredits: precomputedAiDisputeResult?.frozenAmount ?? 0,
+                releasedAiCredits: precomputedAiDisputeResult?.releasedAmount ?? 0,
+                reversedAiCredits: precomputedAiDisputeResult?.reversedAmount ?? 0,
+                shortfallAiCredits: precomputedAiDisputeResult?.shortfallAmount ?? 0,
+              }),
               createdAt: FieldValue.serverTimestamp(),
             });
           } else if (normalizedEvent === 'subscription.cancelled') {
-            // Keep cancellation tracking strictly separate from refunds & never overwrite succeeded payments
             tx.set(
               wsRef,
               {
@@ -1766,47 +1976,12 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             const isAiCreditRefund = addonType === 'ai_credits' || Boolean(matchedAiCreditPayment);
 
             if (isAiCreditRefund) {
-              const cleanRefKey = (targetPaymentId || webhookId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
-              const reversalLedgerId = `led_ai_ref_${cleanRefKey}`;
-              const revRef = wsRef.collection('ai_credit_ledger').doc(reversalLedgerId);
-              const revSnap = await tx.get(revRef);
-              if (revSnap.exists) {
+              if (precomputedAiRefundResult?.deduplicated) {
                 return { duplicate: true, workspaceId };
               }
-              const grantedCount = Math.max(
-                0,
-                Math.floor(
-                  Number(matchedAiCreditPayment?.data()?.requestsGranted) ||
-                    Number(metadata.requestsGranted) ||
-                    0
-                )
-              );
-              const currentSharedBal = Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0));
-              const reversedCredits = grantedCount > 0 ? Math.min(currentSharedBal, grantedCount) : 0;
-              const alreadyUsedCredits = Math.max(0, grantedCount - reversedCredits);
-              const nextSharedBal = currentSharedBal - reversedCredits;
+              const reversedCredits = precomputedAiRefundResult?.reversedAmount ?? 0;
+              const alreadyUsedCredits = precomputedAiRefundResult?.shortfallAmount ?? 0;
 
-              tx.set(
-                wsRef,
-                {
-                  aiPurchasedRemaining: nextSharedBal,
-                  updatedAt: FieldValue.serverTimestamp(),
-                },
-                { merge: true }
-              );
-              tx.set(revRef, {
-                id: reversalLedgerId,
-                workspaceId,
-                uid: String(metadata.targetUserId || ownerId),
-                type: 'refund_reversal',
-                bucket: 'workspace_purchased',
-                delta: -reversedCredits,
-                balanceAfter: nextSharedBal,
-                referenceId: targetPaymentId || webhookId,
-                reason: `AI credit pack refund reversal${alreadyUsedCredits > 0 ? ` (${alreadyUsedCredits} already used)` : ''}`.slice(0, 200),
-                createdAtMs: now.getTime(),
-                createdAt: FieldValue.serverTimestamp(),
-              });
               const refPayId = `pay_ref_ai_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
               tx.set(wsRef.collection('payments').doc(refPayId), {
                 id: refPayId,
@@ -1816,9 +1991,20 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 webhookId,
                 kind: 'refund',
                 addonType: 'ai_credits',
+                purchaserUid: precomputedAiRefundResult?.purchaserUid || ownerId,
                 tier: normalizeLegacyOrTierPlan(wsData.plan),
                 planName: 'AI Request Pack (Refunded)',
-                amountCents: Math.max(0, Math.round(Number(payload.data?.total_amount) || 0)),
+                amountCents: Math.max(
+                  0,
+                  Math.round(
+                    Number(
+                      payload.data?.refund_amount ??
+                        payload.data?.refunded_amount ??
+                        payload.data?.total_amount ??
+                        0
+                    ) || 0
+                  )
+                ),
                 currency: String(payload.data?.currency || 'USD').slice(0, 10),
                 status: 'refunded',
                 seatsGranted: 0,
@@ -1913,7 +2099,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             }
           }
 
-          return { duplicate: false, workspaceId };
+          return { duplicate: false, workspaceId, aiHandled: true };
         });
 
         return result;

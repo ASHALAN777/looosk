@@ -34,8 +34,10 @@ import { AiProgressPanel } from './AiProgressPanel';
 import { HistoricalDealIntelligencePanel } from './HistoricalDealIntelligencePanel';
 import { ByosConnectionState, getProviderDisplayLabel } from '../lib/byosFiles';
 import { SyncedEmailItem, createEmailProvider } from '../lib/emailProviders';
+import { canReopenDeal, resolveReopenStage } from '../lib/dealLockSecurity';
 import { UserAccessContext } from '../lib/rbac';
 import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
+import { ReopenDealModal } from './ReopenDealModal';
 import {
   Activity,
   ActivityType,
@@ -173,6 +175,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   const [composerBody, setComposerBody] = useState('');
   const [composerDueDate, setComposerDueDate] = useState(todayISO());
   const [submittingLog, setSubmittingLog] = useState(false);
+  const [pendingReopenDeal, setPendingReopenDeal] = useState<Deal | null>(null);
   const [lostPromptStage, setLostPromptStage] = useState<string | null>(null);
   const [lostReasonInput, setLostReasonInput] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -789,11 +792,22 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   Sales Path &amp; Outcome
                 </span>
                 {deal.status !== 'Open' ? (
-                  <div className="flex items-center gap-3">
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-[#64748B] dark:text-slate-400">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
                       <Lock className="w-3.5 h-3.5" />
-                      <span>Locked outcome ({deal.status})</span>
+                      <span>Locked ({deal.status === 'Won' ? 'Closed Won' : 'Closed Lost'})</span>
                     </span>
+                    {!readOnly && canReopenDeal({ uid: currentUid, isCompanyAdmin }, deal) && (
+                      <button
+                        type="button"
+                        data-testid="drawer-reopen-deal-button"
+                        onClick={() => setPendingReopenDeal(deal)}
+                        className="studio-press inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:border-light-primary dark:hover:border-dark-primary rounded-lg cursor-pointer"
+                      >
+                        <Lock className="w-3 h-3" />
+                        <span>Reopen Deal</span>
+                      </button>
+                    )}
                     {!readOnly && (
                       <button
                         type="button"
@@ -801,7 +815,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           const newId = await actions.cloneDeal(deal);
                           onSelectRecord({ kind: 'deal', id: newId });
                         }}
-                        className="studio-press inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-[#2563EB] dark:text-blue-300 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-blue-700/70 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg cursor-pointer"
+                        className="studio-press inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-light-primary dark:text-dark-primary bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-lg cursor-pointer"
                       >
                         <Copy className="w-3 h-3" />
                         <span>Clone as Renewal</span>
@@ -849,6 +863,43 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   );
                 })}
               </div>
+
+              {Array.isArray(deal.outcomeHistory) && deal.outcomeHistory.length > 0 && (
+                <div
+                  data-testid="deal-outcome-history"
+                  className="mt-3 pt-3 border-t border-light-outline-variant dark:border-dark-outline-variant space-y-1.5"
+                >
+                  <p className="text-[11px] font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    Outcome History ({deal.outcomeHistory.length})
+                  </p>
+                  <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
+                    {[...deal.outcomeHistory].reverse().map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant flex flex-wrap items-baseline justify-between gap-2"
+                      >
+                        <span className="min-w-0">
+                          <span className="font-medium text-light-on-surface dark:text-dark-on-surface">
+                            {ev.action === 'closed'
+                              ? ev.outcome === 'Won'
+                                ? 'Closed Won'
+                                : 'Closed Lost'
+                              : `Reopened to ${ev.stage}`}
+                          </span>
+                          {ev.action === 'closed' && ev.previousOpenStage && (
+                            <span> · from {ev.previousOpenStage}</span>
+                          )}
+                          <span> · {ev.actorName || 'Team Member'}</span>
+                          {ev.note && <span> · &ldquo;{ev.note}&rdquo;</span>}
+                        </span>
+                        <span className="font-mono tabular-nums text-[10px] shrink-0">
+                          {new Date(ev.timestamp).toLocaleString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {lostPromptStage && (
                 <div className="mt-3 p-3 bg-white dark:bg-slate-900 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 rounded-lg flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
@@ -1833,7 +1884,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   )}
                   <span>
                     {!isDemoMode && effectiveDrawerAiLocked
-                      ? 'AI Locked (BYOK)'
+                      ? 'Veylo AI Locked'
                       : coachLoading
                         ? 'Analyzing Deal...'
                         : isDemoMode
@@ -1847,19 +1898,19 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
             {isDemoMode ? (
               <div className="p-2.5 bg-[#EFF6FF] dark:bg-blue-950/50 border border-[#BFDBFE] dark:border-blue-800 rounded-lg text-xs text-[#1E40AF] dark:text-blue-200 flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  <strong>Sample AI Demo Mode:</strong> Preview sample AI coaching &amp; outreach drafts without an API key.
+                  <strong>Sample AI Demo Mode:</strong> Preview sample AI coaching &amp; outreach drafts before signing in.
                 </span>
                 <button
                   type="button"
-                  onClick={() => onRequireAuth?.('BYOK AI Copilot')}
+                  onClick={() => onRequireAuth?.('Veylo AI Copilot')}
                   className="font-semibold underline text-[#2563EB] dark:text-blue-300 hover:text-[#1D4ED8] dark:hover:text-blue-100 cursor-pointer"
                 >
-                  Sign up to enter your own API key
+                  Sign up to unlock Veylo AI
                 </button>
               </div>
             ) : aiDisabledByOptIn ? (
               <div className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                <span>AI features are disabled. Enable BYOK AI in Settings to analyze deals or draft outreach.</span>
+                <span>Veylo AI features are disabled in Settings. Enable Veylo AI in Settings to analyze deals or draft outreach.</span>
                 {onOpenAiSettings && (
                   <button
                     type="button"
@@ -1992,7 +2043,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   className="studio-press h-8 px-3 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {!isDemoMode && effectiveDrawerAiLocked
-                    ? 'BYOK Required'
+                    ? 'Veylo AI Locked'
                     : draftLoading
                       ? 'Drafting...'
                       : isDemoMode
@@ -2449,6 +2500,20 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
           </div>
         </div>
       </aside>
+
+      <ReopenDealModal
+        deal={pendingReopenDeal}
+        targetStageLabel={
+          pendingReopenDeal
+            ? resolveReopenStage(pendingReopenDeal, pipelines)?.stage ?? null
+            : null
+        }
+        onConfirm={async () => {
+          if (!pendingReopenDeal) return;
+          await actions.reopenDeal(pendingReopenDeal.id);
+        }}
+        onClose={() => setPendingReopenDeal(null)}
+      />
     </div>
   );
 };

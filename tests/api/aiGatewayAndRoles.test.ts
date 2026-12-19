@@ -28,7 +28,7 @@ describe('Veylo AI Worker Execution, Result Persistence & Stale-Lease Crash Reco
     const creditStore = createInMemoryAiCreditStoreForTests({ starterCredits: 5 });
     const lockManager = new AiUserLockManager(createTestMemoryLockBackend());
 
-    creditStore.seedWorkspace('ws_1', 5, true);
+    creditStore.seedWorkspace('ws_1', 5, true, 'admin_1');
     const reserved = await creditStore.reserveCredit({
       reservationId: 'res_ok',
       jobId: 'job_ok',
@@ -94,7 +94,7 @@ describe('Veylo AI Worker Execution, Result Persistence & Stale-Lease Crash Reco
 
   it('transitions to outcome_unknown (NOT blind refund) when worker lease expires after dispatch started', async () => {
     const creditStore = createInMemoryAiCreditStoreForTests({ starterCredits: 5 });
-    creditStore.seedWorkspace('ws_2', 5, true);
+    creditStore.seedWorkspace('ws_2', 5, true, 'admin_2');
     const nowMs = Date.now();
 
     const reserved = await creditStore.reserveCredit({
@@ -130,7 +130,7 @@ describe('Veylo AI Worker Execution, Result Persistence & Stale-Lease Crash Reco
 
   it('refunds cleanly when worker lease expires BEFORE dispatch started', async () => {
     const creditStore = createInMemoryAiCreditStoreForTests({ starterCredits: 5 });
-    creditStore.seedWorkspace('ws_3', 5, true);
+    creditStore.seedWorkspace('ws_3', 5, true, 'admin_3');
     const nowMs = Date.now();
 
     const reserved = await creditStore.reserveCredit({

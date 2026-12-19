@@ -300,7 +300,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [aiSavedNotice, setAiSavedNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (isDemoMode || rawTab !== 'byok') return;
+    if (isDemoMode || (rawTab !== 'byok' && rawTab !== 'security')) return;
     let active = true;
     setAiStatusLoading(true);
     fetchAiStatus()
@@ -392,8 +392,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmEmptyTrashOpen, setConfirmEmptyTrashOpen] = useState(false);
   const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [deleteFullAccount, setDeleteFullAccount] = useState(false);
+  const [deleteForfeitAck, setDeleteForfeitAck] = useState(false);
   const [togglingAi, setTogglingAi] = useState(false);
   const [conflictBusyId, setConflictBusyId] = useState<string | null>(null);
+
+  const unusedPersonalAiCredits = Math.max(
+    0,
+    (aiStatus?.role === 'company_admin'
+      ? Number(aiStatus.freeRemaining ?? aiStatus.starterRemaining ?? 0)
+      : 0) +
+      Number(aiStatus?.purchasedRemaining ?? 0) +
+      Number(aiStatus?.allocatedRemaining ?? 0)
+  );
 
   const allowTeamManagement = canManageTeam(accessContext);
   const allowStorageManagement = canManageStorageConnections(accessContext);
@@ -2196,7 +2206,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <div className="p-3.5 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30]">
                 <p className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
                   Available Requests
@@ -2205,12 +2215,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {aiStatusLoading ? '…' : formatAiTaskBalanceText(aiStatus)}
                 </p>
               </div>
+              {accessContext.isCompanyAdmin && (
+                <div className="p-3.5 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30]">
+                  <p className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                    Admin Lifetime Free
+                  </p>
+                  <p className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-[#F8FAFC] mt-1">
+                    {aiStatusLoading
+                      ? '…'
+                      : `${aiStatus?.freeRemaining ?? aiStatus?.starterRemaining ?? 0} / ${aiStatus?.freeTotalGranted ?? aiStatus?.starterTotalGranted ?? 0}`}
+                  </p>
+                </div>
+              )}
               <div className="p-3.5 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30]">
                 <p className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
-                  Purchased Remaining
+                  {accessContext.isCompanyAdmin ? 'Purchased & Allocated' : 'Personal Paid & Assigned'}
                 </p>
                 <p className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-[#F8FAFC] mt-1">
-                  {aiStatusLoading ? '…' : aiStatus?.purchasedRemaining ?? 0}
+                  {aiStatusLoading
+                    ? '…'
+                    : (aiStatus?.purchasedRemaining ?? 0) + (aiStatus?.allocatedRemaining ?? 0)}
                 </p>
               </div>
               <div className="p-3.5 rounded-[8px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30]">
@@ -2223,6 +2247,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
+            {aiStatus?.aiRefundHold && (
+              <div className="p-3 rounded-[6px] border border-[#E11D48]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185]">
+                Your AI wallet has an active refund/dispute shortfall hold ({aiStatus.shortfallCredits || 0} credits). AI execution is paused until reconciled.
+              </div>
+            )}
+
             {aiStatusError && (
               <div className="p-3 rounded-[6px] border border-[#E11D48]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185]">
                 {aiStatusError}
@@ -2232,8 +2262,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E2E8F0] dark:border-[#1E293B]">
               <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
                 {accessContext.isCompanyAdmin
-                  ? 'New workspaces receive a one-time lifetime starter allowance exclusively for the Company Admin. Buy non-expiring packs to allocate requests to yourself or staff.'
-                  : 'Purchased AI requests are managed and allocated by your Company Admin.'}
+                  ? 'Purchasing an eligible paid subscription grants the purchasing Company Admin 5 one-time lifetime free AI requests (Staff receive 0). Buy non-expiring packs for your own wallet or active Staff members.'
+                  : 'Every member has an isolated personal AI wallet. Ask your Company Admin to purchase or assign AI requests.'}
               </p>
               {accessContext.isCompanyAdmin && (
                 <button
@@ -2819,7 +2849,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Danger Zone · Delete Workspace &amp; Account Data
                   </h2>
                   <p className="text-xs text-red-700 dark:text-red-300/85 mt-0.5">
-                    Permanently deletes workspace collections, BYOS tokens, local IndexedDB cache, and session credentials. Type{' '}
+                    Permanently deletes workspace collections, BYOS tokens, local IndexedDB cache, and session credentials. Other workspace members retain their personal UID AI wallets and permanent payment/credit ledgers. Type{' '}
                     <span className="font-mono font-semibold">DELETE</span> to confirm.
                   </p>
                 </div>
@@ -2829,13 +2859,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   type="checkbox"
                   data-testid="settings-delete-full-account-checkbox"
                   checked={deleteFullAccount}
-                  onChange={(e) => setDeleteFullAccount(e.target.checked)}
+                  onChange={(e) => {
+                    setDeleteFullAccount(e.target.checked);
+                    if (!e.target.checked) setDeleteForfeitAck(false);
+                  }}
                   className="mt-0.5 rounded border-red-300 dark:border-red-700 text-red-600 focus:ring-red-500"
                 />
                 <span>
                   Also permanently delete my Firebase login account and user profile (right to erasure).
                 </span>
               </label>
+              {deleteFullAccount && unusedPersonalAiCredits > 0 && (
+                <label
+                  data-testid="settings-admin-forfeit-ai-warning"
+                  className="flex items-start gap-2 p-3 rounded-lg border border-red-300 dark:border-red-800 bg-red-50/70 dark:bg-red-950/30 text-xs text-red-900 dark:text-red-200 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="settings-admin-forfeit-ai-checkbox"
+                    checked={deleteForfeitAck}
+                    onChange={(e) => setDeleteForfeitAck(e.target.checked)}
+                    className="mt-0.5 rounded border-red-400 text-red-600 focus:ring-red-500"
+                  />
+                  <span>
+                    I understand deleting my Firebase account permanently forfeits my{' '}
+                    <strong className="font-mono">{unusedPersonalAiCredits}</strong> unused personal AI credit(s).
+                  </span>
+                </label>
+              )}
               <div className="flex flex-wrap items-center gap-2.5">
                 <input
                   type="text"
@@ -2847,7 +2898,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   data-testid="settings-delete-workspace-btn"
-                  disabled={deleteConfirmText !== 'DELETE' || deletingWorkspace}
+                  disabled={
+                    deleteConfirmText !== 'DELETE' ||
+                    deletingWorkspace ||
+                    (deleteFullAccount && unusedPersonalAiCredits > 0 && !deleteForfeitAck)
+                  }
                   onClick={async () => {
                     setDeletingWorkspace(true);
                     try {
@@ -2881,11 +2936,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Personal Account Deletion (Right to Erasure)
                   </h2>
                   <p className="text-xs text-red-700 dark:text-red-300/85 mt-0.5">
-                    Permanently leaves this workspace, revokes staff access, and deletes your personal user profile and login account. Type{' '}
+                    Permanently leaves this workspace, revokes staff access, forfeits any unused personal AI credits on your UID wallet, and deletes your personal user profile and login account. Type{' '}
                     <span className="font-mono font-semibold">DELETE</span> to confirm.
                   </p>
                 </div>
               </div>
+              {unusedPersonalAiCredits > 0 && (
+                <label
+                  data-testid="settings-staff-forfeit-ai-warning"
+                  className="flex items-start gap-2 p-3 rounded-lg border border-red-300 dark:border-red-800 bg-red-50/70 dark:bg-red-950/30 text-xs text-red-900 dark:text-red-200 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="settings-staff-forfeit-ai-checkbox"
+                    checked={deleteForfeitAck}
+                    onChange={(e) => setDeleteForfeitAck(e.target.checked)}
+                    className="mt-0.5 rounded border-red-400 text-red-600 focus:ring-red-500"
+                  />
+                  <span>
+                    Warning: Your personal wallet currently holds{' '}
+                    <strong className="font-mono">{unusedPersonalAiCredits}</strong> unused AI credit(s). Deleting your account permanently forfeits all{' '}
+                    <strong className="font-mono">{unusedPersonalAiCredits}</strong> unused AI credits (irreversible).
+                  </span>
+                </label>
+              )}
               <div className="flex flex-wrap items-center gap-2.5">
                 <input
                   type="text"
@@ -2897,7 +2971,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   data-testid="settings-delete-personal-account-btn"
-                  disabled={deleteConfirmText !== 'DELETE' || deletingWorkspace}
+                  disabled={
+                    deleteConfirmText !== 'DELETE' ||
+                    deletingWorkspace ||
+                    (unusedPersonalAiCredits > 0 && !deleteForfeitAck)
+                  }
                   onClick={async () => {
                     setDeletingWorkspace(true);
                     try {

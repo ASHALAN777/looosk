@@ -123,7 +123,7 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
                   Managed by your Company Admin
                 </p>
                 <p className="text-xs text-[#475569] dark:text-[#94A3B8] leading-relaxed">
-                  Your account has no remaining Veylo AI requests. Purchased AI requests are assigned per member by your Company Admin—please reach out to them to allocate a pack for your account.
+                  Only your Company Admin can purchase AI request packs or allocate credits to Staff accounts. Ask your Company Admin to purchase or assign AI requests to your personal AI wallet.
                 </p>
               </div>
             </div>

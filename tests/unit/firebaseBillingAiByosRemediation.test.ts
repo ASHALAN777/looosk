@@ -91,10 +91,10 @@ describe('Firebase Auth dual-mode verification (fast JWT vs revocation check)', 
   });
 });
 
-describe('Shared AI wallet legacy migration, quarantine & terminal TTL', () => {
-  it('consolidates legacy per-user wallets (Admin 200 + Staff 100 -> shared 300) idempotently with zero double-grants', async () => {
+describe('Individual AI wallet legacy migration audit, quarantine & terminal TTL', () => {
+  it('runs non-mutating dry-run audit and cleanly completes idempotent migration for valid per-user wallets', async () => {
     const store = createInMemoryAiCreditStoreForTests({ starterCredits: 5 });
-    store.seedWorkspace('ws_mig', 3, true);
+    store.seedWorkspace('ws_mig', 3, true, 'admin_u');
     store.seedLegacyUserWallet('ws_mig', 'admin_u', {
       purchasedRemaining: 200,
       totalPurchased: 220,
@@ -106,30 +106,46 @@ describe('Shared AI wallet legacy migration, quarantine & terminal TTL', () => {
       totalUsed: 10,
     });
 
-    const mig1 = await store.migrateLegacyUserWalletsToShared!('ws_mig', { actorUid: 'admin_u' });
+    const dryRun = await store.auditLegacyMigrationDryRun('ws_mig');
+    expect(dryRun.dryRun).toBe(true);
+    expect(dryRun.items[0]?.action).toBe('clean');
+
+    const mig1 = await store.executeLegacyMigrationWithQuarantine({
+      workspaceId: 'ws_mig',
+      actorUid: 'admin_u',
+    });
     expect(mig1.status).toBe('completed');
     expect(mig1.migratedCount).toBe(2);
-    expect(mig1.addedPurchasedCredits).toBe(300);
 
-    const after1 = await store.getWorkspaceAiSummary('ws_mig');
-    expect(after1.aiPurchasedRemaining).toBe(300);
-    expect(after1.aiFreeStarterRemaining).toBe(3); // never double-grants free starter
+    const after1 = await store.getPersonalWallet('admin_u', 'ws_mig');
+    expect(after1.purchasedRemaining).toBe(200);
+    expect(after1.freeRemaining).toBe(3); // never double-grants free starter
+    expect((await store.getPersonalWallet('staff_u', 'ws_mig')).purchasedRemaining).toBe(100);
 
     // Re-running migration is completely idempotent (0 double-grants)
-    const mig2 = await store.migrateLegacyUserWalletsToShared!('ws_mig', { actorUid: 'admin_u' });
-    expect(mig2.migratedCount).toBe(0);
+    const mig2 = await store.executeLegacyMigrationWithQuarantine({
+      workspaceId: 'ws_mig',
+      actorUid: 'admin_u',
+    });
+    expect(mig2.deduplicated).toBe(true);
     expect(mig2.addedPurchasedCredits).toBe(0);
-    expect((await store.getWorkspaceAiSummary('ws_mig')).aiPurchasedRemaining).toBe(300);
+    expect((await store.getPersonalWallet('admin_u', 'ws_mig')).purchasedRemaining).toBe(200);
   });
 
   it('quarantines corrupted/negative legacy balances instead of silently normalizing them', async () => {
     const store = createInMemoryAiCreditStoreForTests({ starterCredits: 5 });
-    store.seedWorkspace('ws_bad', 5, true);
+    store.seedWorkspace('ws_bad', 5, true, 'admin_u');
     store.seedLegacyUserWallet('ws_bad', 'staff_bad', {
       purchasedRemaining: -12,
     });
 
-    const mig = await store.migrateLegacyUserWalletsToShared!('ws_bad', { actorUid: 'admin_u' });
+    const dryRun = await store.auditLegacyMigrationDryRun('ws_bad');
+    expect(dryRun.items[0]?.action).toBe('quarantine_ambiguous');
+
+    const mig = await store.executeLegacyMigrationWithQuarantine({
+      workspaceId: 'ws_bad',
+      actorUid: 'admin_u',
+    });
     expect(mig.status).toBe('quarantined');
 
     // Subsequent reservations fail closed with 409 AI_WALLET_QUARANTINED
@@ -147,7 +163,7 @@ describe('Shared AI wallet legacy migration, quarantine & terminal TTL', () => {
 
   it('sets expireAt (+90d) on completed/refunded/cancelled reservations and NEVER on outcome_unknown', async () => {
     const store = createInMemoryAiCreditStoreForTests({ starterCredits: 5 });
-    store.seedWorkspace('ws_ttl', 5, true);
+    store.seedWorkspace('ws_ttl', 5, true, 'u1');
     const now = Date.now();
 
     await store.reserveCredit({

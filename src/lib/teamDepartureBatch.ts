@@ -31,6 +31,15 @@ export interface DepartureIntegrityCheckResult {
   failedChecks: string[];
 }
 
+export interface AiHandoverExecutionState {
+  status: 'pending' | 'ready' | 'transferred' | 'not_applicable' | 'blocked' | 'failed';
+  operationId: string;
+  transferredCredits: number;
+  sourceRemainingAfter?: number;
+  recipientRemainingAfter?: number;
+  error?: string | null;
+}
+
 export interface DepartureBatchState {
   batchId: string;
   workspaceId: string;
@@ -41,6 +50,7 @@ export interface DepartureBatchState {
   totalIds: string[];
   manifestHash: string;
   integrity?: DepartureIntegrityCheckResult;
+  aiHandover?: AiHandoverExecutionState;
   createdAtIso: string;
   updatedAtIso: string;
 }
@@ -123,6 +133,11 @@ export interface ExecuteDepartureBatchInput {
   fileLinks: CrmFileLink[];
   verifyAttachmentBinary?: (fileLink: CrmFileLink) => Promise<boolean>;
   persistRecordUpdate?: (kind: string, id: string, nextOwnerUid: string) => Promise<void>;
+  executeAiHandover?: (params: {
+    batchId: string;
+    departingUid: string;
+    replacementUid: string;
+  }) => Promise<AiHandoverExecutionState>;
   maxItemsPerRun?: number;
 }
 
@@ -278,10 +293,35 @@ export async function executeDepartureReassignmentBatch(
     .map(([name]) => name);
 
   const allPassed = failedChecks.length === 0;
+  const resolvedBatchId =
+    input.batchId || input.resumeState?.batchId || `dep_${Date.now().toString(36)}`;
+
+  let aiHandover: AiHandoverExecutionState | undefined = input.resumeState?.aiHandover;
+  if (allPassed && input.executeAiHandover) {
+    try {
+      aiHandover = await input.executeAiHandover({
+        batchId: resolvedBatchId,
+        departingUid: input.departingUid,
+        replacementUid: input.replacementUid,
+      });
+    } catch (err) {
+      aiHandover = {
+        status: 'failed',
+        operationId: resolvedBatchId,
+        transferredCredits: 0,
+        error: err instanceof Error ? err.message : 'AI credit handover failed.',
+      };
+    }
+  }
+
+  const aiHandoverPassedOrSkipped =
+    !input.executeAiHandover ||
+    aiHandover?.status === 'transferred' ||
+    aiHandover?.status === 'not_applicable';
 
   return {
     state: {
-      batchId: input.batchId || input.resumeState?.batchId || `dep_${Date.now().toString(36)}`,
+      batchId: resolvedBatchId,
       workspaceId: input.workspaceId,
       departingUid: input.departingUid,
       replacementUid: input.replacementUid,
@@ -294,11 +334,12 @@ export async function executeDepartureReassignmentBatch(
         allPassed,
         failedChecks,
       },
+      aiHandover,
       createdAtIso: input.resumeState?.createdAtIso || nowIso,
       updatedAtIso: nowIso,
     },
     manifest,
     updatedCounts: counts,
-    canSafelyDeactivate: allPassed,
+    canSafelyDeactivate: allPassed && aiHandoverPassedOrSkipped,
   };
 }

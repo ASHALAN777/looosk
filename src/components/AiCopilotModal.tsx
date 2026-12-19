@@ -685,15 +685,24 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
 
           <div className="flex items-center gap-2">
             {!isDemoMode && (
-              <button
-                type="button"
-                data-testid="ai-balance-btn"
-                onClick={() => setShowTopUp(true)}
-                className="px-2.5 py-1 text-[11px] font-mono tabular-nums font-medium rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-slate-800 dark:text-[#93C5FD] hover:border-[#2563EB]/40 cursor-pointer inline-flex items-center gap-1.5"
-              >
-                <span>{formatAiTaskBalanceText(aiStatus)}</span>
-                {resolvedIsAdmin && <Plus className="w-3 h-3" />}
-              </button>
+              resolvedIsAdmin ? (
+                <button
+                  type="button"
+                  data-testid="ai-balance-btn"
+                  onClick={() => setShowTopUp(true)}
+                  className="px-2.5 py-1 text-[11px] font-mono tabular-nums font-medium rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-slate-800 dark:text-[#93C5FD] hover:border-[#2563EB]/40 cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <span>{formatAiTaskBalanceText(aiStatus)}</span>
+                  <Plus className="w-3 h-3" />
+                </button>
+              ) : (
+                <span
+                  data-testid="ai-balance-btn"
+                  className="px-2.5 py-1 text-[11px] font-mono tabular-nums font-medium rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-slate-800 dark:text-[#93C5FD] inline-flex items-center gap-1.5"
+                >
+                  <span>{formatAiTaskBalanceText(aiStatus)}</span>
+                </span>
+              )
             )}
             <button
               type="button"
@@ -828,6 +837,24 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                 />
               )}
 
+              {!isDemoMode && aiStatus?.aiRefundHold && (
+                <div
+                  data-testid="ai-refund-hold-banner"
+                  className="p-3 rounded-[8px] border border-[#E11D48]/30 dark:border-[#FB7185]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185]"
+                >
+                  AI usage on your wallet is temporarily paused due to a refund or payment dispute shortfall ({aiStatus.shortfallCredits || 0} credits).
+                </div>
+              )}
+
+              {!isDemoMode && !resolvedIsAdmin && aiStatus && aiStatus.availableRequests === 0 && !aiStatus.aiRefundHold && (
+                <div
+                  data-testid="staff-zero-credits-banner"
+                  className="p-3 rounded-[8px] border border-amber-200 dark:border-[#FCD34D]/30 bg-amber-50 dark:bg-[#451A03]/40 text-xs text-amber-950 dark:text-[#FCD34D]"
+                >
+                  You have 0 AI requests in your personal wallet. Ask your Company Admin to purchase or assign AI requests.
+                </div>
+              )}
+
               {error && (
                 <div
                   data-testid="veylo-ai-error"
@@ -835,13 +862,19 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
                 >
                   <span>{error}</span>
                   {needsTopUp && (
-                    <button
-                      type="button"
-                      onClick={() => setShowTopUp(true)}
-                      className="px-2.5 py-1 rounded-[6px] bg-[#2563EB] text-white font-medium cursor-pointer"
-                    >
-                      {resolvedIsAdmin ? 'Buy AI Requests' : 'View Balance Info'}
-                    </button>
+                    resolvedIsAdmin ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowTopUp(true)}
+                        className="px-2.5 py-1 rounded-[6px] bg-[#2563EB] text-white font-medium cursor-pointer"
+                      >
+                        Buy AI Requests
+                      </button>
+                    ) : (
+                      <span className="text-[11px] font-medium">
+                        Ask your Company Admin to purchase or assign AI requests.
+                      </span>
+                    )
                   )}
                 </div>
               )}
@@ -1223,7 +1256,10 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
           currentUid={currentUid}
           members={workspaceMembers}
           packs={aiStatus?.packs}
-          onClose={() => setShowTopUp(false)}
+          onClose={() => {
+            setShowTopUp(false);
+            void refreshStatus();
+          }}
         />
       )}
     </div>
