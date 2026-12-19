@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
-import { getFirebaseAdminFirestore } from './firebaseAdmin.ts';
+import { getFirebaseAdminAuth, getFirebaseAdminFirestore } from './firebaseAdmin.ts';
 import {
   billingCategoryToSeatCycle,
   BillingTierId,
@@ -682,7 +682,12 @@ export function resolvePackUsdCents(
     const rawPack = String(metadata.aiPackId || '').trim().toLowerCase() as AiPackId;
     const pack = AI_CREDIT_PACKS[rawPack];
     if (pack) {
-      const priceNum = Number(pack.defaultPriceUsd);
+      const envOverride = (process.env[pack.priceEnvKey] || '').trim();
+      const envNum = Number(envOverride);
+      const priceNum =
+        envOverride && Number.isFinite(envNum) && envNum > 0
+          ? envNum
+          : Number(pack.defaultPriceUsd);
       if (Number.isFinite(priceNum) && priceNum > 0) return Math.round(priceNum * 100);
     }
     const parsed = Math.round(Number(rawTotalAmount) || 0);
@@ -863,8 +868,30 @@ export function syncEntitlementsInTransaction(params: {
     initialWorkspaceFields,
   } = params;
   const recalc = recalculateEntitlementsPure(rawEntitlements, now);
+  const existingById = new Map<string, RawEntitlementInput>();
+  for (const raw of rawEntitlements) {
+    const rid = String(raw.entitlementId || raw.id || '').trim();
+    if (rid) existingById.set(rid, raw);
+  }
 
   for (const ent of recalc.entitlements) {
+    const prev = existingById.get(ent.entitlementId);
+    const prevExpMs = prev ? coerceDateOrNull(prev.expiresAt)?.getTime() ?? null : null;
+    const nextExpMs = ent.expiresAt ? ent.expiresAt.getTime() : null;
+    const prevGraceMs = prev ? coerceDateOrNull(prev.graceEndsAt)?.getTime() ?? null : null;
+    const nextGraceMs = ent.graceEndsAt ? ent.graceEndsAt.getTime() : null;
+    const unchanged =
+      prev &&
+      Boolean(prev.id) &&
+      prev.status === ent.status &&
+      prev.seats === ent.seats &&
+      prev.planKey === ent.planKey &&
+      prevExpMs === nextExpMs &&
+      prevGraceMs === nextGraceMs &&
+      Boolean(prev.refundSuperseded) === Boolean(ent.refundSuperseded) &&
+      (prev.refundId ?? null) === (ent.refundId ?? null) &&
+      (prev.overriddenByEntitlementId ?? null) === (ent.overriddenByEntitlementId ?? null);
+    if (unchanged) continue;
     tx.set(
       wsRef.collection('entitlements').doc(ent.entitlementId),
       serializeEntitlementForFirestore(ent)
@@ -1076,11 +1103,15 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             }
           }
 
+          const WEBHOOK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+          const webhookTtlTimestamp = Timestamp.fromMillis(now.getTime() + WEBHOOK_TTL_MS);
+
           tx.set(webhookRef, {
             webhookId,
             eventType,
             workspaceId: workspaceId || '',
             processedAt: Timestamp.fromDate(now),
+            expireAt: webhookTtlTimestamp,
           });
 
           if (!wsRef || !wsSnap || !wsSnap.exists || !entitlementsSnap) {
@@ -1092,6 +1123,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           const companyId = String(wsData.companyId || workspaceId);
           const addonType = String(metadata.addonType || 'plan').trim().toLowerCase();
           const paymentIdStr = String(payload.data?.payment_id || webhookId).slice(0, 160);
+          const cleanPayIdForDoc = paymentIdStr.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
           const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
 
           if (normalizedEvent === 'payment.succeeded' || normalizedEvent === 'subscription.active') {
@@ -1111,35 +1143,36 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 Number(payload.data?.total_amount) || 0
               );
 
-              const targetWalletRef = wsRef.collection('ai_wallets').doc(targetUid);
-              const targetWalletSnap = await tx.get(targetWalletRef);
-              const prevWal = targetWalletSnap.exists ? targetWalletSnap.data() || {} : {};
+              // Permanent post-TTL idempotency check on immutable ledger reference
+              const ledgerId = `led_buy_${cleanPayIdForDoc}`;
+              const ledgerDocRef = wsRef.collection('ai_credit_ledger').doc(ledgerId);
+              const existingLedgerSnap = await tx.get(ledgerDocRef);
+              if (existingLedgerSnap.exists) {
+                return { duplicate: true, workspaceId };
+              }
+
               const nextRemaining =
-                Math.max(0, Math.floor(Number(prevWal.purchasedRemaining) || 0)) + totalReq;
+                Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0)) + totalReq;
               const nextTotalPurchased =
-                Math.max(0, Math.floor(Number(prevWal.totalPurchased) || 0)) + totalReq;
+                Math.max(0, Math.floor(Number(wsData.aiTotalPurchased) || 0)) + totalReq;
 
               tx.set(
-                targetWalletRef,
+                wsRef,
                 {
-                  workspaceId,
-                  uid: targetUid,
-                  purchasedRemaining: nextRemaining,
-                  totalPurchased: nextTotalPurchased,
-                  totalUsed: Math.max(0, Math.floor(Number(prevWal.totalUsed) || 0)),
-                  aiAccessEnabled: prevWal.aiAccessEnabled !== false,
+                  aiPurchasedRemaining: nextRemaining,
+                  aiTotalPurchased: nextTotalPurchased,
+                  aiTotalUsed: Math.max(0, Math.floor(Number(wsData.aiTotalUsed) || 0)),
                   updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
               );
 
-              const ledgerId = `led_buy_${webhookId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)}`;
-              tx.set(wsRef.collection('ai_credit_ledger').doc(ledgerId), {
+              tx.set(ledgerDocRef, {
                 id: ledgerId,
                 workspaceId,
                 uid: targetUid,
                 type: 'purchase',
-                bucket: 'user_wallet',
+                bucket: 'workspace_purchased',
                 delta: totalReq,
                 balanceAfter: nextRemaining,
                 referenceId: paymentIdStr,
@@ -1521,55 +1554,178 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               });
             }
           } else if (
-            normalizedEvent === 'refund.succeeded' ||
-            normalizedEvent === 'subscription.cancelled'
+            normalizedEvent === 'payment.failed' ||
+            normalizedEvent === 'subscription.on_hold'
           ) {
+            // Confirmed policy: keep 5-day grace period active on payment failure or on-hold
+            const graceEndsAt = new Date(now.getTime() + PASS_GRACE_PERIOD_MS);
+            tx.set(
+              wsRef,
+              {
+                pastDueSince: Timestamp.fromDate(now),
+                graceEndsAt: Timestamp.fromDate(graceEndsAt),
+                licenseGraceEndsAt: Timestamp.fromDate(graceEndsAt),
+                billingGraceStatus: normalizedEvent === 'subscription.on_hold' ? 'on_hold_grace' : 'past_due_grace',
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+            tx.set(db.collection('master_audit_logs').doc(), {
+              actorUid: 'dodo-webhook',
+              actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
+              action: normalizedEvent === 'subscription.on_hold' ? 'SUBSCRIPTION_ON_HOLD' : 'PAYMENT_FAILED',
+              targetType: 'billing',
+              targetId: workspaceId,
+              workspaceId,
+              summary: `5-day grace period active after ${normalizedEvent}`,
+              metadata: sanitizeAuditMetadata({
+                paymentId: paymentIdStr,
+                eventType: normalizedEvent,
+                graceEndsAt: graceEndsAt.toISOString(),
+              }),
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          } else if (normalizedEvent === 'subscription.renewed') {
+            tx.set(
+              wsRef,
+              {
+                pastDueSince: null,
+                billingGraceStatus: 'clear',
+                cancellationRequestedAt: null,
+                cancelledAt: null,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+            syncEntitlementsInTransaction({
+              tx,
+              db,
+              wsRef,
+              wsData: { ...wsData, suspended: wsData.disputeStatus === 'lost' },
+              rawEntitlements,
+              membersSnap,
+              now,
+            });
+            tx.set(db.collection('master_audit_logs').doc(), {
+              actorUid: 'dodo-webhook',
+              actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
+              action: 'SUBSCRIPTION_RENEWED',
+              targetType: 'billing',
+              targetId: workspaceId,
+              workspaceId,
+              summary: 'Subscription renewed and grace period cleared',
+              metadata: sanitizeAuditMetadata({ paymentId: paymentIdStr }),
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          } else if (normalizedEvent === 'subscription.expired') {
+            const recalcExp = syncEntitlementsInTransaction({
+              tx,
+              db,
+              wsRef,
+              wsData,
+              rawEntitlements,
+              membersSnap,
+              now,
+            });
+            if (!recalcExp.activePass) {
+              tx.set(
+                wsRef,
+                {
+                  licenseStatus: 'expired',
+                  billingGraceStatus: 'expired',
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
+          } else if (
+            normalizedEvent === 'dispute.opened' ||
+            normalizedEvent === 'dispute.won' ||
+            normalizedEvent === 'dispute.lost'
+          ) {
+            if (normalizedEvent === 'dispute.opened') {
+              tx.set(
+                wsRef,
+                {
+                  disputeStatus: 'open',
+                  disputeOpenedAt: Timestamp.fromDate(now),
+                  disputePaymentId: paymentIdStr,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            } else if (normalizedEvent === 'dispute.won') {
+              tx.set(
+                wsRef,
+                {
+                  disputeStatus: 'won',
+                  disputeResolvedAt: Timestamp.fromDate(now),
+                  suspended: false,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+              syncEntitlementsInTransaction({
+                tx,
+                db,
+                wsRef,
+                wsData: { ...wsData, suspended: false },
+                rawEntitlements,
+                membersSnap,
+                now,
+              });
+            } else {
+              // Confirmed policy: suspend workspace on dispute loss
+              tx.set(
+                wsRef,
+                {
+                  disputeStatus: 'lost',
+                  disputeResolvedAt: Timestamp.fromDate(now),
+                  suspended: true,
+                  licenseStatus: 'suspended',
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+            }
+            tx.set(db.collection('master_audit_logs').doc(), {
+              actorUid: 'dodo-webhook',
+              actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
+              action: normalizedEvent.toUpperCase().replace('.', '_'),
+              targetType: 'billing',
+              targetId: workspaceId,
+              workspaceId,
+              summary: `Dispute transition: ${normalizedEvent}`,
+              metadata: sanitizeAuditMetadata({ paymentId: paymentIdStr, disputeStatus: normalizedEvent }),
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          } else if (normalizedEvent === 'subscription.cancelled') {
+            // Keep cancellation tracking strictly separate from refunds & never overwrite succeeded payments
+            tx.set(
+              wsRef,
+              {
+                cancellationRequestedAt: wsData.cancellationRequestedAt ?? Timestamp.fromDate(now),
+                cancelledAt: Timestamp.fromDate(now),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
             const explicitPaymentId =
               typeof payload.data?.payment_id === 'string' && payload.data.payment_id.trim()
                 ? payload.data.payment_id.trim().slice(0, 160)
                 : '';
-            const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
-            const targetPaymentId = explicitPaymentId || stateBefore.lastPaymentId || '';
-            const targetStatus =
-              normalizedEvent === 'refund.succeeded' ? 'refunded' : 'expired';
-
-            let matchedPassTier: WorkspacePlanId = normalizeLegacyOrTierPlan(wsData.plan);
-            let matchedPassExpiresAt: Date | null = coerceDateOrNull(wsData.licenseExpiresAt);
-
-            let anyMatched = false;
-            for (const item of rawEntitlements) {
-              // Extra seats are non-refundable and strictly independent of individual pass refunds
-              if (item.kind === 'extra_seats') continue;
-              const itemPaymentId = String(item.paymentId || '').trim();
-              if (explicitPaymentId && itemPaymentId === explicitPaymentId) {
-                item.status = targetStatus;
-                item.refundedAt = now;
-                anyMatched = true;
-                if (item.kind === 'pass') {
-                  matchedPassTier = normalizeLegacyOrTierPlan(item.planKey);
-                  matchedPassExpiresAt = coerceDateOrNull(item.expiresAt);
+            let matchedCancelled = false;
+            if (explicitPaymentId) {
+              for (const item of rawEntitlements) {
+                if (item.kind === 'extra_seats') continue;
+                if (String(item.paymentId || '').trim() === explicitPaymentId) {
+                  item.status = 'expired';
+                  matchedCancelled = true;
                 }
-              } else if (
-                !explicitPaymentId &&
-                stateBefore.activePass &&
-                (item.entitlementId || item.id) === stateBefore.activePass.entitlementId
-              ) {
-                item.status = targetStatus;
-                item.refundedAt = now;
-                anyMatched = true;
-                matchedPassTier = stateBefore.activePass.planKey;
-                matchedPassExpiresAt = stateBefore.activePass.expiresAt;
               }
             }
-
-            if (normalizedEvent === 'subscription.cancelled' && !explicitPaymentId && !anyMatched) {
-              tx.update(wsRef, {
-                licenseStatus: 'suspended',
-                extraSeats: 0,
-                updatedAt: FieldValue.serverTimestamp(),
-              });
-            } else {
-              const recalcAfter = syncEntitlementsInTransaction({
+            if (matchedCancelled) {
+              syncEntitlementsInTransaction({
                 tx,
                 db,
                 wsRef,
@@ -1577,59 +1733,183 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
                 rawEntitlements,
                 membersSnap,
                 now,
-                explicitLicenseStatus:
-                  normalizedEvent === 'subscription.cancelled' && !recalculateEntitlementsPure(rawEntitlements, now).activePass
-                    ? 'suspended'
-                    : undefined,
               });
-              if (normalizedEvent === 'subscription.cancelled' && !recalcAfter.activePass) {
-                tx.update(wsRef, { licenseStatus: 'suspended', extraSeats: 0 });
-              }
             }
+            tx.set(db.collection('master_audit_logs').doc(), {
+              actorUid: 'dodo-webhook',
+              actorEmail: String(wsData.ownerEmail || 'billing@veylocrm.com').slice(0, 200),
+              action: 'SUBSCRIPTION_CANCELLED',
+              targetType: 'billing',
+              targetId: workspaceId,
+              workspaceId,
+              summary: matchedCancelled
+                ? 'Subscription cancelled for matched payment period'
+                : 'Subscription cancellation recorded; existing paid access preserved',
+              metadata: sanitizeAuditMetadata({
+                paymentId: explicitPaymentId || 'none',
+                matchedEntitlement: matchedCancelled,
+              }),
+              createdAt: FieldValue.serverTimestamp(),
+            });
+          } else if (normalizedEvent === 'refund.succeeded') {
+            const explicitPaymentId =
+              typeof payload.data?.payment_id === 'string' && payload.data.payment_id.trim()
+                ? payload.data.payment_id.trim().slice(0, 160)
+                : '';
+            const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
+            const targetPaymentId = explicitPaymentId || stateBefore.lastPaymentId || '';
 
-            let resolvedRefundCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
-            let updatedOriginalPayment = false;
-            if (targetPaymentId && preloadedPaysSnap) {
-              for (const pDoc of preloadedPaysSnap.docs) {
-                const pData = pDoc.data() || {};
-                if (pData.kind !== 'refund' && pData.status === 'succeeded') {
-                  const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
-                  if (amt > 0 && resolvedRefundCents === 0) {
-                    resolvedRefundCents = amt;
-                  }
-                  tx.update(pDoc.ref, {
-                    status: 'refunded',
-                    refundedAt: Timestamp.fromDate(now),
-                  });
-                  updatedOriginalPayment = true;
-                }
+            const matchedAiCreditPayment = preloadedPaysSnap?.docs.find((d) => {
+              const pd = d.data() || {};
+              return pd.kind === 'ai_credits' || pd.addonType === 'ai_credits';
+            });
+            const isAiCreditRefund = addonType === 'ai_credits' || Boolean(matchedAiCreditPayment);
+
+            if (isAiCreditRefund) {
+              const cleanRefKey = (targetPaymentId || webhookId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+              const reversalLedgerId = `led_ai_ref_${cleanRefKey}`;
+              const revRef = wsRef.collection('ai_credit_ledger').doc(reversalLedgerId);
+              const revSnap = await tx.get(revRef);
+              if (revSnap.exists) {
+                return { duplicate: true, workspaceId };
               }
-            }
+              const grantedCount = Math.max(
+                0,
+                Math.floor(
+                  Number(matchedAiCreditPayment?.data()?.requestsGranted) ||
+                    Number(metadata.requestsGranted) ||
+                    0
+                )
+              );
+              const currentSharedBal = Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0));
+              const reversedCredits = grantedCount > 0 ? Math.min(currentSharedBal, grantedCount) : 0;
+              const alreadyUsedCredits = Math.max(0, grantedCount - reversedCredits);
+              const nextSharedBal = currentSharedBal - reversedCredits;
 
-            if (!updatedOriginalPayment) {
-              const refundedPlanCfg =
-                matchedPassTier !== 'unactivated' ? getServerPlanConfig(matchedPassTier) : null;
-              const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-              tx.set(wsRef.collection('payments').doc(paymentDocId), {
-                id: paymentDocId,
+              tx.set(
+                wsRef,
+                {
+                  aiPurchasedRemaining: nextSharedBal,
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+              tx.set(revRef, {
+                id: reversalLedgerId,
+                workspaceId,
+                uid: String(metadata.targetUserId || ownerId),
+                type: 'refund_reversal',
+                bucket: 'workspace_purchased',
+                delta: -reversedCredits,
+                balanceAfter: nextSharedBal,
+                referenceId: targetPaymentId || webhookId,
+                reason: `AI credit pack refund reversal${alreadyUsedCredits > 0 ? ` (${alreadyUsedCredits} already used)` : ''}`.slice(0, 200),
+                createdAtMs: now.getTime(),
+                createdAt: FieldValue.serverTimestamp(),
+              });
+              const refPayId = `pay_ref_ai_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+              tx.set(wsRef.collection('payments').doc(refPayId), {
+                id: refPayId,
                 workspaceId,
                 companyId,
                 paymentId: targetPaymentId || webhookId,
                 webhookId,
                 kind: 'refund',
-                addonType: 'plan',
-                tier: matchedPassTier,
-                planName: `${refundedPlanCfg?.name || matchedPassTier} (Refunded)`,
-                amountCents: resolvedRefundCents,
+                addonType: 'ai_credits',
+                tier: normalizeLegacyOrTierPlan(wsData.plan),
+                planName: 'AI Request Pack (Refunded)',
+                amountCents: Math.max(0, Math.round(Number(payload.data?.total_amount) || 0)),
                 currency: String(payload.data?.currency || 'USD').slice(0, 10),
-                status: normalizedEvent === 'refund.succeeded' ? 'refunded' : 'cancelled',
+                status: 'refunded',
                 seatsGranted: 0,
                 extraSeatsGranted: 0,
+                requestsReversed: reversedCredits,
+                requestsAlreadyUsed: alreadyUsedCredits,
                 daysGranted: 0,
-                expiresAt: matchedPassExpiresAt ? Timestamp.fromDate(matchedPassExpiresAt) : null,
                 refundedAt: Timestamp.fromDate(now),
                 createdAt: FieldValue.serverTimestamp(),
               });
+            } else {
+              let matchedPassTier: WorkspacePlanId = normalizeLegacyOrTierPlan(wsData.plan);
+              let matchedPassExpiresAt: Date | null = coerceDateOrNull(wsData.licenseExpiresAt);
+
+              for (const item of rawEntitlements) {
+                if (item.kind === 'extra_seats') continue;
+                const itemPaymentId = String(item.paymentId || '').trim();
+                if (explicitPaymentId && itemPaymentId === explicitPaymentId) {
+                  item.status = 'refunded';
+                  item.refundedAt = now;
+                  if (item.kind === 'pass') {
+                    matchedPassTier = normalizeLegacyOrTierPlan(item.planKey);
+                    matchedPassExpiresAt = coerceDateOrNull(item.expiresAt);
+                  }
+                } else if (
+                  !explicitPaymentId &&
+                  stateBefore.activePass &&
+                  (item.entitlementId || item.id) === stateBefore.activePass.entitlementId
+                ) {
+                  item.status = 'refunded';
+                  item.refundedAt = now;
+                  matchedPassTier = stateBefore.activePass.planKey;
+                  matchedPassExpiresAt = stateBefore.activePass.expiresAt;
+                }
+              }
+
+              syncEntitlementsInTransaction({
+                tx,
+                db,
+                wsRef,
+                wsData,
+                rawEntitlements,
+                membersSnap,
+                now,
+              });
+
+              let resolvedRefundCents = Math.max(0, Math.round(Number(payload.data?.total_amount) || 0));
+              let updatedOriginalPayment = false;
+              if (targetPaymentId && preloadedPaysSnap) {
+                for (const pDoc of preloadedPaysSnap.docs) {
+                  const pData = pDoc.data() || {};
+                  if (pData.kind !== 'refund' && pData.status === 'succeeded') {
+                    const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
+                    if (amt > 0 && resolvedRefundCents === 0) {
+                      resolvedRefundCents = amt;
+                    }
+                    tx.update(pDoc.ref, {
+                      status: 'refunded',
+                      refundStatus: 'refunded',
+                      refundedAt: Timestamp.fromDate(now),
+                    });
+                    updatedOriginalPayment = true;
+                  }
+                }
+              }
+
+              if (!updatedOriginalPayment) {
+                const refundedPlanCfg =
+                  matchedPassTier !== 'unactivated' ? getServerPlanConfig(matchedPassTier) : null;
+                const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+                tx.set(wsRef.collection('payments').doc(paymentDocId), {
+                  id: paymentDocId,
+                  workspaceId,
+                  companyId,
+                  paymentId: targetPaymentId || webhookId,
+                  webhookId,
+                  kind: 'refund',
+                  addonType: 'plan',
+                  tier: matchedPassTier,
+                  planName: `${refundedPlanCfg?.name || matchedPassTier} (Refunded)`,
+                  amountCents: resolvedRefundCents,
+                  currency: String(payload.data?.currency || 'USD').slice(0, 10),
+                  status: 'refunded',
+                  seatsGranted: 0,
+                  extraSeatsGranted: 0,
+                  daysGranted: 0,
+                  expiresAt: matchedPassExpiresAt ? Timestamp.fromDate(matchedPassExpiresAt) : null,
+                  refundedAt: Timestamp.fromDate(now),
+                  createdAt: FieldValue.serverTimestamp(),
+                });
+              }
             }
           }
 
@@ -1768,18 +2048,65 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
 
         const targetPaymentId = targetEnt.paymentId;
         const targetEntitlementId = targetEnt.entitlementId;
+        const refundOperationId = `refop_${targetEntitlementId}_${targetPaymentId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+        const entDocRef = wsRef.collection('entitlements').doc(targetEntitlementId);
 
-        const resp = await dodoFetch(`${dodoBaseUrl}/refunds`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${dodoApiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            payment_id: targetPaymentId,
-            reason: '14-day customer self-serve refund',
-          }),
+        // Atomic TOCTOU lock: reserve refund_pending BEFORE calling Dodo's refund API
+        await db.runTransaction(async (tx) => {
+          const entSnap = await tx.get(entDocRef);
+          const cur = entSnap.exists ? entSnap.data() || {} : {};
+          if (cur.status === 'refunded' || cur.refundStatus === 'refunded') {
+            throw new BillingHttpError(409, 'This pass purchase has already been refunded.');
+          }
+          if (cur.refundStatus === 'refund_pending' || cur.refundStatus === 'unknown') {
+            throw new BillingHttpError(
+              409,
+              'A refund for this purchase is already being processed or reconciled. Please wait before trying again.'
+            );
+          }
+          tx.set(
+            entDocRef,
+            {
+              refundStatus: 'refund_pending',
+              refundOperationId,
+              refundRequestedAt: Timestamp.fromDate(now),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
         });
+
+        let resp: Response;
+        try {
+          resp = await dodoFetch(`${dodoBaseUrl}/refunds`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${dodoApiKey}`,
+              'Content-Type': 'application/json',
+              'Idempotency-Key': refundOperationId,
+            },
+            body: JSON.stringify({
+              payment_id: targetPaymentId,
+              reason: '14-day customer self-serve refund',
+            }),
+          });
+        } catch (fetchErr) {
+          // Network timeout or ambiguous failure: mark 'unknown' so we never double-refund
+          await entDocRef
+            .set(
+              {
+                refundStatus: 'unknown',
+                refundLastError: redactSecretsForLog(fetchErr instanceof Error ? fetchErr.message : String(fetchErr)).slice(0, 200),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            )
+            .catch(() => undefined);
+          throw new BillingHttpError(
+            502,
+            'Your refund request is still being verified with our payment provider. Please wait before trying again so you are not refunded twice.'
+          );
+        }
 
         const refundJson = (await resp.json().catch(() => ({}))) as {
           refund_id?: string;
@@ -1798,10 +2125,23 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           dodoRefundStatus === 'cancelled';
 
         if (!resp.ok || dodoRefundRejected) {
+          const isAmbiguous5xx = resp.status >= 500 && !dodoRefundRejected;
+          await entDocRef
+            .set(
+              {
+                refundStatus: isAmbiguous5xx ? 'unknown' : 'failed',
+                refundLastError: `HTTP ${resp.status}`.slice(0, 120),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            )
+            .catch(() => undefined);
           const fallbackMsg =
             resp.status === 429
               ? 'Dodo Payments rate limit reached (429). Please wait a moment and try again.'
-              : `Dodo Payments declined the refund request (HTTP ${resp.status}).`;
+              : isAmbiguous5xx
+                ? 'Your refund status is still being verified with our payment provider. Please check back shortly.'
+                : `Dodo Payments declined the refund request (HTTP ${resp.status}).`;
           const msg =
             refundJson.message || refundJson.error || refundJson.detail || fallbackMsg;
           throw new BillingHttpError(resp.status === 429 ? 429 : 502, String(msg).slice(0, 240));
@@ -1846,6 +2186,15 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             membersSnap: txMembersSnap,
             now,
           });
+          tx.set(
+            entDocRef,
+            {
+              refundStatus: 'refunded',
+              refundId: refundId || '',
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
 
           let refundedAmountCents = targetEnt.amountCents || 0;
           let updatedOriginalPayment = false;
@@ -2859,7 +3208,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
         const db = getAdminFirestore();
         const wsRef = db.collection('workspaces').doc(workspaceId);
 
-        return await db.runTransaction(async (tx) => {
+        const txResult = await db.runTransaction(async (tx) => {
           const wsSnap = await tx.get(wsRef);
           if (!wsSnap.exists) {
             throw new BillingHttpError(404, 'Workspace not found.');
@@ -2971,7 +3320,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
               companyId: workspaceId,
               role: 'company_staff',
               status: 'active',
-              createdAt: FieldValue.serverTimestamp(),
+              ...(callerMemberSnap.exists ? {} : { createdAt: FieldValue.serverTimestamp() }),
               updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
@@ -2994,7 +3343,7 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
           });
 
           return {
-            ok: true,
+            ok: true as const,
             workspaceId,
             previousOwnerUid: callerUid,
             newOwnerUid,
@@ -3002,6 +3351,48 @@ export function createFirebaseBillingStore(): BillingPersistenceStore {
             newOwnerName,
           };
         });
+
+        // Reconcile Auth custom claims & revoke refresh tokens so stale admin/staff privileges expire immediately
+        try {
+          const adminAuth = getFirebaseAdminAuth();
+          const [newUserRec, oldUserRec] = await Promise.all([
+            adminAuth.getUser(newOwnerUid).catch(() => null),
+            adminAuth.getUser(callerUid).catch(() => null),
+          ]);
+          const tasks: Promise<unknown>[] = [];
+          if (newUserRec) {
+            const prevClaims = (newUserRec.customClaims || {}) as Record<string, unknown>;
+            tasks.push(
+              adminAuth.setCustomUserClaims(newOwnerUid, {
+                ...prevClaims,
+                role: 'company_admin',
+                companyId: workspaceId,
+                status: 'active',
+              })
+            );
+            tasks.push(adminAuth.revokeRefreshTokens(newOwnerUid));
+          }
+          if (oldUserRec) {
+            const prevClaims = (oldUserRec.customClaims || {}) as Record<string, unknown>;
+            tasks.push(
+              adminAuth.setCustomUserClaims(callerUid, {
+                ...prevClaims,
+                role: 'company_staff',
+                companyId: workspaceId,
+                status: 'active',
+              })
+            );
+            tasks.push(adminAuth.revokeRefreshTokens(callerUid));
+          }
+          await Promise.allSettled(tasks);
+        } catch (claimErr) {
+          console.warn(
+            '[transferOwnership] Failed to reconcile Auth custom claims:',
+            redactSecretsForLog(claimErr instanceof Error ? claimErr.message : String(claimErr))
+          );
+        }
+
+        return txResult;
       } catch (err) {
         mapAdminSdkError(err);
       }

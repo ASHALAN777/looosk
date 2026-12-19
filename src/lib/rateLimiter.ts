@@ -8,7 +8,7 @@ export interface RateCheckResult {
   resetSec: number;
   retryAfterSec: number;
   windowSec: number;
-  backend: 'redis' | 'memory';
+  backend: 'redis' | 'memory' | 'fail-closed';
 }
 
 export interface RateLimiterOptions {
@@ -16,14 +16,51 @@ export interface RateLimiterOptions {
   windowMs: number;
   maxRequests: number;
   maxMemoryBuckets?: number;
+  /**
+   * When true and Redis is configured, reject requests (fail closed) if Redis is unreachable.
+   * For non-security endpoints, defaults to false with a bounded per-process memory fallback.
+   */
+  failClosedOnRedisError?: boolean;
+  /**
+   * Optional tighter per-instance cap applied strictly when falling back to local memory
+   * during a transient Redis outage (defaults to maxRequests).
+   */
+  fallbackMaxRequests?: number;
   redisUrl?: string;
   redisPool?: RedisConnectionPool;
 }
+
+const LUA_SLIDING_WINDOW_CHECK = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local windowStart = tonumber(ARGV[2])
+local maxReq = tonumber(ARGV[3])
+local windowMs = tonumber(ARGV[4])
+local member = ARGV[5]
+
+redis.call('ZREMRANGEBYSCORE', key, '0', windowStart)
+local count = redis.call('ZCARD', key)
+local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+local oldestScore = now
+if oldest and #oldest >= 2 then
+  oldestScore = tonumber(oldest[2]) or now
+end
+
+if count >= maxReq then
+  return {0, count, oldestScore}
+end
+
+redis.call('ZADD', key, now, member)
+redis.call('PEXPIRE', key, windowMs + 1000)
+return {1, count + 1, oldestScore}
+`;
 
 export class SlidingWindowRateLimiter {
   private readonly namespace: string;
   private readonly windowMs: number;
   private readonly maxRequests: number;
+  private readonly fallbackMaxRequests: number;
+  private readonly failClosedOnRedisError: boolean;
   private readonly maxMemoryBuckets: number;
   private readonly memoryBuckets = new Map<string, number[]>();
   private checkCounter = 0;
@@ -34,6 +71,11 @@ export class SlidingWindowRateLimiter {
     this.namespace = options.namespace;
     this.windowMs = options.windowMs;
     this.maxRequests = options.maxRequests;
+    this.fallbackMaxRequests = Math.max(
+      1,
+      Math.min(options.maxRequests, options.fallbackMaxRequests ?? options.maxRequests)
+    );
+    this.failClosedOnRedisError = Boolean(options.failClosedOnRedisError);
     this.maxMemoryBuckets = options.maxMemoryBuckets ?? 10_000;
 
     if (options.redisPool) {
@@ -67,7 +109,11 @@ export class SlidingWindowRateLimiter {
     }
   }
 
-  private checkInMemory(key: string, now = Date.now()): RateCheckResult {
+  private checkInMemory(
+    key: string,
+    now = Date.now(),
+    effectiveLimit = this.maxRequests
+  ): RateCheckResult {
     const windowStart = now - this.windowMs;
     const windowSec = Math.ceil(this.windowMs / 1000);
     const existing = this.memoryBuckets.get(key);
@@ -78,13 +124,13 @@ export class SlidingWindowRateLimiter {
       this.memoryBuckets.delete(key);
     }
 
-    if (recent.length >= this.maxRequests) {
+    if (recent.length >= effectiveLimit) {
       const oldest = recent[0] || now;
       const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
       this.memoryBuckets.set(key, recent);
       return {
         allowed: false,
-        limit: this.maxRequests,
+        limit: effectiveLimit,
         remaining: 0,
         resetSec: retryAfterSec,
         retryAfterSec,
@@ -101,13 +147,11 @@ export class SlidingWindowRateLimiter {
       this.memoryBuckets.size > this.maxMemoryBuckets ||
       (this.checkCounter === 0 && this.memoryBuckets.size > 100)
     ) {
-      // Prune expired buckets to release idle IP entries from RAM
       for (const [bucketKey, timestamps] of this.memoryBuckets.entries()) {
         if (timestamps.every((ts) => ts <= windowStart)) {
           this.memoryBuckets.delete(bucketKey);
         }
       }
-      // If still above cap, evict oldest LRU entries
       while (this.memoryBuckets.size > this.maxMemoryBuckets) {
         const oldestKey = this.memoryBuckets.keys().next().value;
         if (!oldestKey) break;
@@ -119,8 +163,8 @@ export class SlidingWindowRateLimiter {
     const resetSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
     return {
       allowed: true,
-      limit: this.maxRequests,
-      remaining: Math.max(0, this.maxRequests - recent.length),
+      limit: effectiveLimit,
+      remaining: Math.max(0, effectiveLimit - recent.length),
       resetSec,
       retryAfterSec: 0,
       windowSec,
@@ -128,17 +172,21 @@ export class SlidingWindowRateLimiter {
     };
   }
 
-  private isLimitedInMemory(key: string, now = Date.now()): RateCheckResult {
+  private isLimitedInMemory(
+    key: string,
+    now = Date.now(),
+    effectiveLimit = this.maxRequests
+  ): RateCheckResult {
     const windowStart = now - this.windowMs;
     const windowSec = Math.ceil(this.windowMs / 1000);
     const existing = this.memoryBuckets.get(key);
     const recent = existing ? existing.filter((ts) => ts > windowStart) : [];
-    if (recent.length >= this.maxRequests) {
+    if (recent.length >= effectiveLimit) {
       const oldest = recent[0] || now;
       const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
       return {
         allowed: false,
-        limit: this.maxRequests,
+        limit: effectiveLimit,
         remaining: 0,
         resetSec: retryAfterSec,
         retryAfterSec,
@@ -150,12 +198,25 @@ export class SlidingWindowRateLimiter {
     const resetSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
     return {
       allowed: true,
-      limit: this.maxRequests,
-      remaining: Math.max(0, this.maxRequests - recent.length),
+      limit: effectiveLimit,
+      remaining: Math.max(0, effectiveLimit - recent.length),
       resetSec,
       retryAfterSec: 0,
       windowSec,
       backend: 'memory',
+    };
+  }
+
+  private failClosedResult(): RateCheckResult {
+    const windowSec = Math.ceil(this.windowMs / 1000);
+    return {
+      allowed: false,
+      limit: this.maxRequests,
+      remaining: 0,
+      resetSec: Math.min(5, windowSec),
+      retryAfterSec: Math.min(5, windowSec),
+      windowSec,
+      backend: 'fail-closed',
     };
   }
 
@@ -203,10 +264,11 @@ export class SlidingWindowRateLimiter {
           backend: 'redis',
         };
       } catch {
-        return this.isLimitedInMemory(scopedKey, now);
+        if (this.failClosedOnRedisError) return this.failClosedResult();
+        return this.isLimitedInMemory(scopedKey, now, this.fallbackMaxRequests);
       }
     }
-    return this.isLimitedInMemory(scopedKey, now);
+    return this.isLimitedInMemory(scopedKey, now, this.maxRequests);
   }
 
   async recordAttempt(identifier: string, now = Date.now()): Promise<RateCheckResult> {
@@ -221,60 +283,137 @@ export class SlidingWindowRateLimiter {
       try {
         const windowStart = now - this.windowMs;
         const member = `${now}:${crypto.randomUUID()}`;
-        const responses = await this.redisPool.executePipeline([
-          ['MULTI'],
-          ['ZREMRANGEBYSCORE', scopedKey, '0', String(windowStart)],
-          ['ZCARD', scopedKey],
-          ['ZADD', scopedKey, String(now), member],
-          ['PEXPIRE', scopedKey, String(this.windowMs + 1000)],
-          ['ZRANGE', scopedKey, '0', '0', 'WITHSCORES'],
-          ['EXEC'],
+        const luaRes = await this.redisPool.executeCommand([
+          'EVAL',
+          LUA_SLIDING_WINDOW_CHECK,
+          '1',
+          scopedKey,
+          String(now),
+          String(windowStart),
+          String(this.maxRequests),
+          String(this.windowMs),
+          member,
         ]);
 
-        const execResult = responses[responses.length - 1];
-        if (!Array.isArray(execResult) || execResult.length < 5) {
-          throw new Error('Unexpected Redis EXEC response');
+        if (!Array.isArray(luaRes) || luaRes.length < 3) {
+          throw new Error('Unexpected Redis EVAL response');
         }
 
-        const priorCount = Number(execResult[1]) || 0;
-        const oldestPair = execResult[4];
-        const oldestScore =
-          Array.isArray(oldestPair) && oldestPair.length >= 2 ? Number(oldestPair[1]) || now : now;
+        const allowed = Number(luaRes[0]) === 1;
+        const count = Number(luaRes[1]) || 0;
+        const oldestScore = Number(luaRes[2]) || now;
+        const deltaSec = Math.max(1, Math.ceil((oldestScore + this.windowMs - now) / 1000));
 
-        if (priorCount >= this.maxRequests) {
-          await this.redisPool.executeCommand(['ZREM', scopedKey, member]).catch(() => undefined);
-          const retryAfterSec = Math.max(1, Math.ceil((oldestScore + this.windowMs - now) / 1000));
+        if (!allowed) {
           return {
             allowed: false,
             limit: this.maxRequests,
             remaining: 0,
-            resetSec: retryAfterSec,
-            retryAfterSec,
+            resetSec: deltaSec,
+            retryAfterSec: deltaSec,
             windowSec,
             backend: 'redis',
           };
         }
 
-        const resetSec = Math.max(1, Math.ceil((oldestScore + this.windowMs - now) / 1000));
         return {
           allowed: true,
           limit: this.maxRequests,
-          remaining: Math.max(0, this.maxRequests - (priorCount + 1)),
-          resetSec,
+          remaining: Math.max(0, this.maxRequests - count),
+          resetSec: deltaSec,
           retryAfterSec: 0,
           windowSec,
           backend: 'redis',
         };
       } catch {
-        // Fail open to bounded in-memory LRU limiter if Redis is transiently unreachable
-        return this.checkInMemory(scopedKey, now);
+        if (this.failClosedOnRedisError) {
+          return this.failClosedResult();
+        }
+        // Bounded per-process fallback with tighter cap when Redis is transiently unreachable
+        return this.checkInMemory(scopedKey, now, this.fallbackMaxRequests);
       }
     }
 
-    return this.checkInMemory(scopedKey, now);
+    return this.checkInMemory(scopedKey, now, this.maxRequests);
   }
 }
 
 export function createRateLimiter(options: RateLimiterOptions): SlidingWindowRateLimiter {
   return new SlidingWindowRateLimiter(options);
+}
+
+/**
+ * Lightweight express-rate-limit v8 Store adapter backed by the existing RedisConnectionPool
+ * with a bounded per-process LRU fallback during transient Redis outages (zero extra dependencies).
+ */
+export function createRedisExpressRateLimitStore(options: {
+  redisPool: RedisConnectionPool;
+  prefix: string;
+  windowMs: number;
+  maxFallbackBuckets?: number;
+}) {
+  const { redisPool, prefix, windowMs } = options;
+  const maxFallbackBuckets = options.maxFallbackBuckets ?? 10_000;
+  const fallback = new Map<string, { hits: number; resetAt: number }>();
+
+  const incrementMemory = (key: string): { totalHits: number; resetTime: Date } => {
+    const now = Date.now();
+    const existing = fallback.get(key);
+    if (!existing || existing.resetAt <= now) {
+      if (fallback.size >= maxFallbackBuckets) {
+        const oldestKey = fallback.keys().next().value;
+        if (oldestKey) fallback.delete(oldestKey);
+      }
+      const next = { hits: 1, resetAt: now + windowMs };
+      fallback.set(key, next);
+      return { totalHits: next.hits, resetTime: new Date(next.resetAt) };
+    }
+    fallback.delete(key);
+    existing.hits += 1;
+    fallback.set(key, existing);
+    return { totalHits: existing.hits, resetTime: new Date(existing.resetAt) };
+  };
+
+  return {
+    localKeys: false,
+    prefix: `rl:${prefix}:`,
+    async increment(key: string): Promise<{ totalHits: number; resetTime: Date }> {
+      const scoped = `rl:${prefix}:${key}`;
+      if (!redisPool.isConfigured()) {
+        return incrementMemory(scoped);
+      }
+      try {
+        const responses = await redisPool.executePipeline([
+          ['INCR', scoped],
+          ['PEXPIRE', scoped, String(windowMs), 'NX'],
+          ['PTTL', scoped],
+        ]);
+        const hits = Number(responses[0]) || 1;
+        const pttl = Number(responses[2]);
+        const remainingMs = pttl > 0 ? pttl : windowMs;
+        return {
+          totalHits: hits,
+          resetTime: new Date(Date.now() + remainingMs),
+        };
+      } catch {
+        return incrementMemory(scoped);
+      }
+    },
+    async decrement(key: string): Promise<void> {
+      const scoped = `rl:${prefix}:${key}`;
+      if (!redisPool.isConfigured()) {
+        const entry = fallback.get(scoped);
+        if (entry && entry.hits > 0) entry.hits -= 1;
+        return;
+      }
+      await redisPool.executeCommand(['DECR', scoped]).catch(() => undefined);
+    },
+    async resetKey(key: string): Promise<void> {
+      const scoped = `rl:${prefix}:${key}`;
+      fallback.delete(scoped);
+      if (redisPool.isConfigured()) {
+        await redisPool.executeCommand(['DEL', scoped]).catch(() => undefined);
+      }
+    },
+  };
 }

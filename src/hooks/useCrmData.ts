@@ -1040,6 +1040,8 @@ export interface CrmActions {
     linkedEntityType?: CrmFileLinkedEntityType;
     linkedEntityId?: string;
     linkedEntityName?: string;
+    sourceCategory?: CrmFileLink['sourceCategory'];
+    uploadOperationId?: string;
     onProgress?: (percent: number) => void;
   }) => Promise<CrmFileLink>;
   relinkAttachment: (params: {
@@ -2584,7 +2586,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             });
             if (bootstrapRes.status === 503) {
               await setDoc(wsRef, {
-                id: targetWsId,
                 ownerId: currentUser.uid,
                 ownerUid: currentUser.uid,
                 ownerEmail,
@@ -6100,7 +6101,20 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     };
 
     void drainOnce();
-    const timer = window.setInterval(() => void drainOnce(), 30_000);
+    let timer: number | null = null;
+    const scheduleNextPoll = () => {
+      if (cancelled) return;
+      // Add +/- 5s jitter around 30s interval so 1,000 tabs don't poll in lockstep
+      const delayMs = 25_000 + Math.floor(Math.random() * 10_000);
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (!cancelled && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+          void drainOnce();
+        }
+        scheduleNextPoll();
+      }, delayMs);
+    };
+    scheduleNextPoll();
     const onResume = () => {
       if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
         void drainOnce();
@@ -6110,7 +6124,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     document.addEventListener('visibilitychange', onResume);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
       window.removeEventListener('online', onResume);
       document.removeEventListener('visibilitychange', onResume);
     };
@@ -7356,8 +7370,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             if (docEmail === cleanEmail && m.role === 'company_staff') {
               await updateDoc(doc(db, 'workspaces', wsId, 'members', memberDoc.id), {
                 status: 'revoked',
-                active: false,
-                seatAccessState: 'revoked',
                 revokedAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
               });
@@ -10265,6 +10277,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           linkedEntityType: params.linkedEntityType,
           linkedEntityId: params.linkedEntityId,
           linkedEntityName: params.linkedEntityName,
+          sourceCategory: params.sourceCategory,
+          uploadOperationId: params.uploadOperationId,
           uploadedByUid: accessContext.uid || (isDemoMode ? 'demo' : 'local'),
           uploadedByName: ownerName,
           isDemoMode,

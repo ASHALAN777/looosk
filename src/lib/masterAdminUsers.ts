@@ -1,5 +1,5 @@
 import { getAuth } from 'firebase-admin/auth';
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getFirebaseAdminApp } from './firebaseAdmin.ts';
 import {
   BillingTierId,
@@ -814,23 +814,50 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           const page = await adminAuth.listUsers(1000, pageToken);
           allAuthUsers.push(...page.users);
           pageToken = page.pageToken;
-        } while (pageToken && allAuthUsers.length < 10_000);
+        } while (pageToken);
+
+        const fetchAllDocsPaginated = async (
+          queryFactory: () => FirebaseFirestore.Query,
+          pageSize = 1000
+        ): Promise<FirebaseFirestore.QueryDocumentSnapshot[]> => {
+          const docs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+          let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+          while (true) {
+            let q = queryFactory().orderBy(FieldPath.documentId()).limit(pageSize);
+            if (lastDoc) {
+              q = q.startAfter(lastDoc);
+            }
+            const snap = await q.get();
+            if (snap.empty) break;
+            docs.push(...snap.docs);
+            if (snap.docs.length < pageSize) break;
+            lastDoc = snap.docs[snap.docs.length - 1];
+          }
+          return docs;
+        };
 
         const [
-          workspacesSnap,
-          membershipsSnap,
-          membersGroupSnap,
-          invitesGroupSnap,
-          paymentsGroupSnap,
-          entitlementsGroupSnap,
+          workspaceDocs,
+          membershipDocs,
+          membersGroupDocs,
+          invitesGroupDocs,
+          paymentsGroupDocs,
+          entitlementsGroupDocs,
         ] = await Promise.all([
-          db.collection('workspaces').limit(2000).get(),
-          db.collection('user_memberships').limit(3000).get(),
-          db.collectionGroup('members').limit(5000).get(),
-          db.collectionGroup('inviteCodes').limit(3000).get(),
-          db.collectionGroup('payments').limit(5000).get().catch(() => null),
-          db.collectionGroup('entitlements').limit(5000).get().catch(() => null),
+          fetchAllDocsPaginated(() => db.collection('workspaces')),
+          fetchAllDocsPaginated(() => db.collection('user_memberships')),
+          fetchAllDocsPaginated(() => db.collectionGroup('members')),
+          fetchAllDocsPaginated(() => db.collectionGroup('inviteCodes')),
+          fetchAllDocsPaginated(() => db.collectionGroup('payments')).catch(() => null),
+          fetchAllDocsPaginated(() => db.collectionGroup('entitlements')).catch(() => null),
         ]);
+
+        const workspacesSnap = { docs: workspaceDocs };
+        const membershipsSnap = { docs: membershipDocs };
+        const membersGroupSnap = { docs: membersGroupDocs };
+        const invitesGroupSnap = { docs: invitesGroupDocs };
+        const paymentsGroupSnap = paymentsGroupDocs ? { docs: paymentsGroupDocs } : null;
+        const entitlementsGroupSnap = entitlementsGroupDocs ? { docs: entitlementsGroupDocs } : null;
 
         const workspacesById = new Map<string, FirebaseFirestore.DocumentData>();
         const workspaceIdByOwnerUid = new Map<string, string>();

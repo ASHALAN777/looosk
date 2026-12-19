@@ -13,6 +13,10 @@ import {
   SavedCustomView,
   TeamMember,
 } from '../types/crm';
+import {
+  csvMatrixToFile,
+  persistFileToByosBeforeSuccess,
+} from '../lib/byosUniversalPersistence';
 import { convertToBaseCurrency } from '../utils/currency';
 import { downloadCSV, formatCurrency, generateRecordId, todayISO } from '../utils/formatters';
 import { SelectedRecord } from './RecordDetailDrawer';
@@ -180,35 +184,41 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
   }, [companies, contacts, deals, typeFilter, debouncedQuery, currency]);
 
   const handleExport = () => {
-    downloadCSV(
-      `veylo-companies-${todayISO()}.csv`,
-      [
-        'Company Name',
-        'Domain',
-        'Account Type',
-        'Industry',
-        'Size',
-        'Annual Revenue',
-        'Open Pipeline',
-        'Won Revenue',
-        'Contacts',
-        'City',
-        'Country',
-      ],
-      enriched.map((c) => [
-        c.name,
-        c.domain,
-        c.accountType,
-        c.industry,
-        c.size,
-        c.annualRevenue,
-        c.openPipeline,
-        c.wonRevenue,
-        c.contactCount,
-        c.city,
-        c.country,
-      ])
-    );
+    const filename = `veylo-companies-${todayISO()}.csv`;
+    const headers = [
+      'Company Name',
+      'Domain',
+      'Account Type',
+      'Industry',
+      'Size',
+      'Annual Revenue',
+      'Open Pipeline',
+      'Won Revenue',
+      'Contacts',
+      'City',
+      'Country',
+    ];
+    const rows = enriched.map((c) => [
+      c.name,
+      c.domain,
+      c.accountType,
+      c.industry,
+      c.size,
+      c.annualRevenue,
+      c.openPipeline,
+      c.wonRevenue,
+      c.contactCount,
+      c.city,
+      c.country,
+    ]);
+    downloadCSV(filename, headers, rows);
+    if (actions) {
+      void persistFileToByosBeforeSuccess({
+        file: csvMatrixToFile(filename, headers, rows),
+        sourceCategory: 'generated_export',
+        uploadAttachment: actions.uploadAttachment,
+      });
+    }
   };
 
   return (

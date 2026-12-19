@@ -25,6 +25,10 @@ import {
   formatFileSize,
   getProviderDisplayLabel,
 } from '../lib/byosFiles';
+import {
+  getAllFileReferences,
+  getSourceCategoryLabel,
+} from '../lib/byosUniversalPersistence';
 import type {
   AttachmentOrphanRecoveryRecord,
   Company,
@@ -629,11 +633,14 @@ export const FilesView: React.FC<FilesViewProps> = ({
                             >
                               {item.name}
                             </button>
-                            {item.uploadedByName && (
-                              <span className="text-[11px] text-slate-500 dark:text-slate-400 block truncate">
-                                By {item.uploadedByName}
-                              </span>
-                            )}
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 block truncate">
+                              {getSourceCategoryLabel(item.sourceCategory)}
+                              {item.uploadedByName ? ` · By ${item.uploadedByName}` : ''}
+                              {(() => {
+                                const refCount = getAllFileReferences(item).length;
+                                return refCount > 1 ? ` · ${refCount} linked records` : '';
+                              })()}
+                            </span>
                           </div>
                         </div>
                       </td>
@@ -786,12 +793,30 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 Delete File Permanently?
               </h3>
             </div>
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 bg-white dark:bg-slate-900">
+            <div className="flex-1 min-h-0 overflow-y-auto p-5 bg-white dark:bg-slate-900 space-y-2.5">
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                 Remove <strong className="text-slate-900 dark:text-white">{pendingDelete.name}</strong> from{' '}
                 <strong>{getProviderDisplayLabel(pendingDelete.provider)}</strong> and unlink it
                 from your CRM workspace? This action cannot be undone.
               </p>
+              {getAllFileReferences(pendingDelete).length > 0 && (
+                <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg p-2.5">
+                  This file is linked to {getAllFileReferences(pendingDelete).length}{' '}
+                  CRM {getAllFileReferences(pendingDelete).length === 1 ? 'record' : 'records'}. Deleting it removes the stored file itself.
+                </p>
+              )}
+              {(pendingDelete.sourceCategory === 'csv_import' ||
+                pendingDelete.sourceCategory === 'excel_import') && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Imported CRM records created from this spreadsheet will not be deleted.
+                </p>
+              )}
+              {(pendingDelete.sourceCategory === 'audio_recording' ||
+                pendingDelete.sourceCategory === 'audio_upload') && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Saved transcripts and extracted CRM notes will not be deleted.
+                </p>
+              )}
             </div>
             <div className="shrink-0 px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex justify-end gap-2">
               <button

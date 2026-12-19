@@ -2,6 +2,7 @@ import type {
   AttachmentOrphanRecoveryRecord,
   CrmFileLink,
   CrmFileLinkedEntityType,
+  CrmFileSourceCategory,
   StorageProviderId,
 } from '../types/crm';
 import { getAuthRequestHeaders } from './authHeaders';
@@ -281,6 +282,8 @@ export async function uploadCrmAttachment(params: {
   serverBrokerConnected?: boolean | null;
   serverBrokerProvider?: StorageProviderId | null;
   attachmentId?: string;
+  sourceCategory?: CrmFileSourceCategory;
+  uploadOperationId?: string;
   onProgress?: (percent: number) => void;
   commitMetadata?: (link: CrmFileLink) => Promise<void>;
   preferDirectProvider?: boolean;
@@ -324,6 +327,8 @@ export async function uploadCrmAttachment(params: {
       mimeType: validated.canonicalMimeType,
       uploadedByUid: params.uploadedByUid || 'demo',
       uploadedByName: params.uploadedByName || 'Demo User',
+      ...(params.sourceCategory ? { sourceCategory: params.sourceCategory } : {}),
+      ...(params.uploadOperationId ? { uploadOperationId: params.uploadOperationId } : {}),
     };
     if (params.commitMetadata) {
       await params.commitMetadata(link);
@@ -407,8 +412,15 @@ export async function uploadCrmAttachment(params: {
     }
 
     params.onProgress?.(100);
+    const serverLink = res.json.fileLink as CrmFileLink;
     return {
-      link: res.json.fileLink as CrmFileLink,
+      link: {
+        ...serverLink,
+        ...(params.sourceCategory ? { sourceCategory: serverLink.sourceCategory || params.sourceCategory } : {}),
+        ...(params.uploadOperationId
+          ? { uploadOperationId: serverLink.uploadOperationId || params.uploadOperationId }
+          : {}),
+      },
       manifestVersionToken:
         typeof res.json.manifestVersionToken === 'string'
           ? res.json.manifestVersionToken
@@ -448,6 +460,8 @@ export async function uploadCrmAttachment(params: {
     linkedEntityType: entityType,
     linkedEntityId: entityId,
     linkedEntityName: entityName,
+    ...(params.sourceCategory ? { sourceCategory: params.sourceCategory } : {}),
+    ...(params.uploadOperationId ? { uploadOperationId: params.uploadOperationId } : {}),
   };
 
   if (params.commitMetadata) {

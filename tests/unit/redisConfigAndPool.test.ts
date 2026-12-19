@@ -160,6 +160,10 @@ describe('RedisConnectionPool (Pooling, Backpressure & RateLimiter Integration)'
       config: cfg,
       socketFactory: () =>
         new MockRespSocket((payload) => {
+          if (payload.includes('EVAL')) {
+            // Atomic Lua script reply: [allowed=1, count=2, oldestScore=1000000]
+            return '*3\r\n:1\r\n:2\r\n:1000000\r\n';
+          }
           if (payload.includes('MULTI')) {
             // Simulate 7 RESP replies: MULTI (+OK), 5 QUEUED (+QUEUED), EXEC (*5 -> priorCount 1, oldest score 1000000)
             return [

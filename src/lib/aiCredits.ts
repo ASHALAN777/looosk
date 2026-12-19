@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getFirebaseAdminFirestore } from './firebaseAdmin.ts';
 
-export type AiCreditBucket = 'workspace_starter' | 'user_wallet';
+export type AiCreditBucket = 'workspace_starter' | 'workspace_purchased' | 'user_wallet';
+
+export type AiWalletMigrationStatus = 'not_needed' | 'in_progress' | 'completed' | 'quarantined';
+
+export const TERMINAL_AI_RESERVATION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 export type AiReservationStatus =
   | 'reserved'
@@ -141,6 +145,7 @@ export interface AiReservationRecord {
   createdAtMs: number;
   updatedAtMs: number;
   lastErrorSafe: string | null;
+  expireAt?: Timestamp | Date | string | null;
   history: Array<{ event: AiProgressEvent; atMs: number; note?: string }>;
 }
 
@@ -170,7 +175,18 @@ export interface AiCreditLedgerEntry {
   id: string;
   workspaceId: string;
   uid: string;
-  type: 'purchase' | 'starter_grant' | 'reserve' | 'refund' | 'admin_gift' | 'reassign_out' | 'reassign_in';
+  type:
+    | 'purchase'
+    | 'starter_grant'
+    | 'reserve'
+    | 'consume'
+    | 'refund'
+    | 'refund_reversal'
+    | 'admin_gift'
+    | 'admin_adjustment'
+    | 'legacy_consolidation'
+    | 'reassign_out'
+    | 'reassign_in';
   bucket: AiCreditBucket;
   delta: number;
   balanceAfter: number;
@@ -198,7 +214,34 @@ export interface AiCreditStore {
     aiFreeStarterRemaining: number;
     aiFreeStarterTotalGranted: number;
     aiFreeStarterGranted: boolean;
+    aiPurchasedRemaining?: number;
+    aiTotalPurchased?: number;
+    aiTotalUsed?: number;
+    aiWalletMigrationStatus?: AiWalletMigrationStatus;
+    aiWalletMigrationNote?: string | null;
     aiEnabled: boolean;
+  }>;
+  migrateLegacyUserWalletsToShared?(
+    workspaceId: string,
+    options?: { nowMs?: number; actorUid?: string }
+  ): Promise<{
+    status: AiWalletMigrationStatus;
+    migratedCount: number;
+    addedPurchasedCredits: number;
+    quarantinedReason?: string | null;
+    deduplicated: boolean;
+  }>;
+  reversePurchasedCreditsForRefund?(params: {
+    workspaceId: string;
+    referenceId: string;
+    requestedAmount: number;
+    reason: string;
+    nowMs?: number;
+  }): Promise<{
+    reversedAmount: number;
+    unrecoverableUsedAmount: number;
+    remainingAfter: number;
+    deduplicated: boolean;
   }>;
   getMemberWallet(workspaceId: string, uid: string): Promise<AiWalletSnapshot>;
   listWorkspaceWallets(workspaceId: string): Promise<AiWalletSnapshot[]>;
@@ -297,9 +340,11 @@ export interface AiCreditStore {
 }
 
 const TERMINAL_STATUSES = new Set<AiReservationStatus>(['completed', 'refunded', 'cancelled']);
+const GLOBAL_KILL_SWITCH_CACHE_TTL_MS = 30_000;
 
 export function createFirestoreAiCreditStore(): AiCreditStore {
   const getDb = () => getFirebaseAdminFirestore();
+  let killSwitchCache: { value: boolean; expiresAtMs: number } | null = null;
 
   const globalFlagRef = () => getDb().collection('platform_settings').doc('ai_control');
   const wsRef = (workspaceId: string) => getDb().collection('workspaces').doc(workspaceId);
@@ -366,6 +411,22 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
         },
         { merge: true }
       );
+    } else if (rec.bucket === 'workspace_purchased') {
+      const wRef = wsRef(rec.workspaceId);
+      const wSnap = await tx.get(wRef);
+      const wsData = wSnap.data() || {};
+      const current = Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0));
+      const used = Math.max(0, Math.floor(Number(wsData.aiTotalUsed) || 0));
+      balanceAfter = current + rec.amount;
+      tx.set(
+        wRef,
+        {
+          aiPurchasedRemaining: balanceAfter,
+          aiTotalUsed: Math.max(0, used - rec.amount),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
     } else {
       const walRef = walletRef(rec.workspaceId, rec.uid);
       const walSnap = await tx.get(walRef);
@@ -392,6 +453,7 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
       progressEvent: event,
       refundedAtMs: nowMs,
       updatedAtMs: nowMs,
+      expireAt: Timestamp.fromMillis(nowMs + TERMINAL_AI_RESERVATION_TTL_MS),
       lastErrorSafe: reason.slice(0, 200),
       history: appendEvent(rec, event, nowMs, 'refunded'),
     };
@@ -417,8 +479,14 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
 
   return {
     async getGlobalKillSwitch() {
+      const nowMs = Date.now();
+      if (killSwitchCache && killSwitchCache.expiresAtMs > nowMs) {
+        return killSwitchCache.value;
+      }
       const snap = await globalFlagRef().get();
-      return snap.exists && snap.data()?.globalAiDisabled === true;
+      const disabled = snap.exists && snap.data()?.globalAiDisabled === true;
+      killSwitchCache = { value: disabled, expiresAtMs: nowMs + GLOBAL_KILL_SWITCH_CACHE_TTL_MS };
+      return disabled;
     },
 
     async setGlobalKillSwitch(disabled, actorUid, actorEmail) {
@@ -446,6 +514,10 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
           createdAt: FieldValue.serverTimestamp(),
         });
       });
+      killSwitchCache = {
+        value: Boolean(disabled),
+        expiresAtMs: Date.now() + GLOBAL_KILL_SWITCH_CACHE_TTL_MS,
+      };
     },
 
     async getWorkspaceAiSummary(workspaceId) {
@@ -458,8 +530,246 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
           Math.floor(Number(data.aiFreeStarterTotalGranted) || 0)
         ),
         aiFreeStarterGranted: Boolean(data.aiFreeStarterGranted),
+        aiPurchasedRemaining: Math.max(0, Math.floor(Number(data.aiPurchasedRemaining) || 0)),
+        aiTotalPurchased: Math.max(0, Math.floor(Number(data.aiTotalPurchased) || 0)),
+        aiTotalUsed: Math.max(0, Math.floor(Number(data.aiTotalUsed) || 0)),
+        aiWalletMigrationStatus: (data.aiWalletMigrationStatus as AiWalletMigrationStatus) || 'not_needed',
+        aiWalletMigrationNote:
+          typeof data.aiWalletMigrationNote === 'string' ? data.aiWalletMigrationNote : null,
         aiEnabled: data.aiEnabled !== false,
       };
+    },
+
+    async migrateLegacyUserWalletsToShared(workspaceId, options = {}) {
+      const db = getDb();
+      const nowMs = options.nowMs ?? Date.now();
+      const actorUid = options.actorUid || 'system_migration';
+      const wRef = wsRef(workspaceId);
+
+      // Step 1: Atomically lock workspace migration state to prevent concurrent AI spend drift
+      const preCheck = await db.runTransaction(async (tx) => {
+        const wSnap = await tx.get(wRef);
+        if (!wSnap.exists) {
+          throw new AiCreditError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+        }
+        const wsData = wSnap.data() || {};
+        if (wsData.aiWalletMigrationStatus === 'completed') {
+          return { state: 'completed' as const };
+        }
+        if (wsData.aiWalletMigrationStatus === 'quarantined') {
+          return {
+            state: 'quarantined' as const,
+            reason: String(wsData.aiWalletMigrationNote || 'Workspace wallet migration quarantined.'),
+          };
+        }
+        tx.set(
+          wRef,
+          {
+            aiWalletMigrationStatus: 'in_progress',
+            aiWalletMigrationStartedAtMs: nowMs,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        return { state: 'locked' as const };
+      });
+
+      if (preCheck.state === 'completed') {
+        return { status: 'completed', migratedCount: 0, addedPurchasedCredits: 0, deduplicated: true };
+      }
+      if (preCheck.state === 'quarantined') {
+        return {
+          status: 'quarantined',
+          migratedCount: 0,
+          addedPurchasedCredits: 0,
+          quarantinedReason: preCheck.reason,
+          deduplicated: true,
+        };
+      }
+
+      // Step 2: Inspect legacy per-user wallets & migrate idempotently inside a transaction
+      return db.runTransaction(async (tx) => {
+        const [wSnap, walletsSnap] = await Promise.all([
+          tx.get(wRef),
+          tx.get(wRef.collection('ai_wallets')),
+        ]);
+        const wsData = wSnap.data() || {};
+        if (wsData.aiWalletMigrationStatus === 'completed') {
+          return { status: 'completed', migratedCount: 0, addedPurchasedCredits: 0, deduplicated: true };
+        }
+
+        // Pre-read all idempotent migration ledger docs before any writes
+        const migrationLedgerRefs = walletsSnap.docs.map((d) =>
+          ledgerCol(workspaceId).doc(`led_mig_v1_${workspaceId}_${d.id}`)
+        );
+        const ledgerSnaps =
+          migrationLedgerRefs.length > 0 ? await Promise.all(migrationLedgerRefs.map((r) => tx.get(r))) : [];
+
+        // Validate every legacy wallet first — quarantine ambiguous or corrupted states
+        for (const d of walletsSnap.docs) {
+          const data = d.data() || {};
+          const rawRem = data.purchasedRemaining;
+          const rawTotal = data.totalPurchased;
+          const rawUsed = data.totalUsed;
+          const invalidRemaining =
+            rawRem !== undefined && (!Number.isFinite(Number(rawRem)) || Number(rawRem) < 0);
+          const invalidTotal =
+            rawTotal !== undefined && (!Number.isFinite(Number(rawTotal)) || Number(rawTotal) < 0);
+          const invalidUsed =
+            rawUsed !== undefined && (!Number.isFinite(Number(rawUsed)) || Number(rawUsed) < 0);
+          if (invalidRemaining || invalidTotal || invalidUsed) {
+            const reason = `Legacy wallet for member ${d.id} has invalid balance metadata and requires manual review.`;
+            tx.set(
+              wRef,
+              {
+                aiWalletMigrationStatus: 'quarantined',
+                aiWalletMigrationNote: reason,
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true }
+            );
+            return {
+              status: 'quarantined',
+              migratedCount: 0,
+              addedPurchasedCredits: 0,
+              quarantinedReason: reason,
+              deduplicated: false,
+            };
+          }
+        }
+
+        let sharedRemaining = Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0));
+        let sharedTotalPurchased = Math.max(0, Math.floor(Number(wsData.aiTotalPurchased) || 0));
+        let sharedTotalUsed = Math.max(0, Math.floor(Number(wsData.aiTotalUsed) || 0));
+        let migratedCount = 0;
+        let addedPurchasedCredits = 0;
+
+        for (let i = 0; i < walletsSnap.docs.length; i++) {
+          const d = walletsSnap.docs[i];
+          const lSnap = ledgerSnaps[i];
+          const data = d.data() || {};
+          if (lSnap.exists || data.migratedToSharedAtMs) {
+            continue;
+          }
+          const rem = Math.max(0, Math.floor(Number(data.purchasedRemaining) || 0));
+          const tot = Math.max(0, Math.floor(Number(data.totalPurchased) || 0));
+          const used = Math.max(0, Math.floor(Number(data.totalUsed) || 0));
+
+          sharedRemaining += rem;
+          sharedTotalPurchased += tot;
+          sharedTotalUsed += used;
+          addedPurchasedCredits += rem;
+          migratedCount += 1;
+
+          tx.set(
+            d.ref,
+            {
+              migratedToSharedAtMs: nowMs,
+              migratedBalanceSnapshot: rem,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+
+          tx.set(migrationLedgerRefs[i], {
+            id: migrationLedgerRefs[i].id,
+            workspaceId,
+            uid: d.id,
+            type: 'legacy_consolidation',
+            bucket: 'workspace_purchased',
+            delta: rem,
+            balanceAfter: sharedRemaining,
+            referenceId: `mig_v1_${d.id}`,
+            actorUid,
+            reason: `Consolidated ${rem} unused AI requests from legacy member wallet into shared workspace wallet`,
+            createdAtMs: nowMs,
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        tx.set(
+          wRef,
+          {
+            aiPurchasedRemaining: sharedRemaining,
+            aiTotalPurchased: sharedTotalPurchased,
+            aiTotalUsed: sharedTotalUsed,
+            aiWalletMigrationStatus: 'completed',
+            aiWalletMigrationVersion: 1,
+            aiWalletMigrationNote: null,
+            aiWalletMigrationCompletedAtMs: nowMs,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        return {
+          status: 'completed',
+          migratedCount,
+          addedPurchasedCredits,
+          deduplicated: false,
+        };
+      });
+    },
+
+    async reversePurchasedCreditsForRefund({
+      workspaceId,
+      referenceId,
+      requestedAmount,
+      reason,
+      nowMs = Date.now(),
+    }) {
+      const db = getDb();
+      const safeReq = Math.max(0, Math.floor(requestedAmount));
+      const cleanRef = referenceId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+      const ledgerId = `led_ai_ref_${cleanRef}`;
+      return db.runTransaction(async (tx) => {
+        const wRef = wsRef(workspaceId);
+        const lRef = ledgerCol(workspaceId).doc(ledgerId);
+        const [wSnap, lSnap] = await Promise.all([tx.get(wRef), tx.get(lRef)]);
+        if (lSnap.exists) {
+          const prev = lSnap.data() || {};
+          const wsData = wSnap.exists ? wSnap.data() || {} : {};
+          return {
+            reversedAmount: Math.abs(Math.floor(Number(prev.delta) || 0)),
+            unrecoverableUsedAmount: Math.max(0, safeReq - Math.abs(Math.floor(Number(prev.delta) || 0))),
+            remainingAfter: Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0)),
+            deduplicated: true,
+          };
+        }
+        const wsData = wSnap.exists ? wSnap.data() || {} : {};
+        const currentRemaining = Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0));
+        const reversedAmount = Math.min(currentRemaining, safeReq);
+        const unrecoverableUsedAmount = Math.max(0, safeReq - reversedAmount);
+        const remainingAfter = currentRemaining - reversedAmount;
+
+        tx.set(
+          wRef,
+          {
+            aiPurchasedRemaining: remainingAfter,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        tx.set(lRef, {
+          id: ledgerId,
+          workspaceId,
+          uid: String(wsData.ownerId || workspaceId),
+          type: 'refund_reversal',
+          bucket: 'workspace_purchased',
+          delta: -reversedAmount,
+          balanceAfter: remainingAfter,
+          referenceId,
+          reason: `${reason}${unrecoverableUsedAmount > 0 ? ` (${unrecoverableUsedAmount} already used)` : ''}`.slice(0, 200),
+          createdAtMs: nowMs,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+        return {
+          reversedAmount,
+          unrecoverableUsedAmount,
+          remainingAfter,
+          deduplicated: false,
+        };
+      });
     },
 
     async getMemberWallet(workspaceId, uid) {
@@ -549,22 +859,39 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
           );
         }
 
+        if (wsData.aiWalletMigrationStatus === 'in_progress') {
+          throw new AiCreditError(
+            409,
+            'AI_WALLET_MIGRATING',
+            'Your workspace AI balance is being updated. Please retry in a few seconds.'
+          );
+        }
+        if (wsData.aiWalletMigrationStatus === 'quarantined') {
+          throw new AiCreditError(
+            409,
+            'AI_WALLET_QUARANTINED',
+            'Your workspace AI balance is under review. No credits have been deducted.'
+          );
+        }
+
         const starterRemaining = Math.max(
           0,
           Math.floor(Number(wsData.aiFreeStarterRemaining) || 0)
         );
-        const walletRemaining = Math.max(
+        const sharedPurchasedRemaining = Math.max(
           0,
-          Math.floor(Number(walData.purchasedRemaining) || 0)
+          Math.floor(Number(wsData.aiPurchasedRemaining) || 0)
         );
-        const walletUsed = Math.max(0, Math.floor(Number(walData.totalUsed) || 0));
+        const sharedTotalUsed = Math.max(0, Math.floor(Number(wsData.aiTotalUsed) || 0));
 
         let bucket: AiCreditBucket;
         let nextStarter = starterRemaining;
-        let nextWallet = walletRemaining;
+        let nextSharedPurchased = sharedPurchasedRemaining;
         let balanceAfter = 0;
 
-        if (input.role === 'company_admin' && starterRemaining > 0) {
+        // Mandatory policy: shared workspace wallet for BOTH Company Admin and Company Staff;
+        // consume 5 lifetime starter requests FIRST, then non-expiring purchased credits.
+        if (starterRemaining > 0) {
           bucket = 'workspace_starter';
           nextStarter = starterRemaining - 1;
           balanceAfter = nextStarter;
@@ -576,35 +903,26 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
             },
             { merge: true }
           );
-        } else if (walletRemaining > 0) {
-          bucket = 'user_wallet';
-          nextWallet = walletRemaining - 1;
-          balanceAfter = nextWallet;
+        } else if (sharedPurchasedRemaining > 0) {
+          bucket = 'workspace_purchased';
+          nextSharedPurchased = sharedPurchasedRemaining - 1;
+          balanceAfter = nextSharedPurchased;
           tx.set(
-            walRef,
+            wRef,
             {
-              workspaceId: input.workspaceId,
-              uid: input.uid,
-              purchasedRemaining: nextWallet,
-              totalPurchased: Math.max(0, Math.floor(Number(walData.totalPurchased) || 0)),
-              totalUsed: walletUsed + 1,
-              aiAccessEnabled: walData.aiAccessEnabled !== false,
+              aiPurchasedRemaining: nextSharedPurchased,
+              aiTotalUsed: sharedTotalUsed + 1,
               updatedAt: FieldValue.serverTimestamp(),
             },
             { merge: true }
           );
         } else {
-          if (input.role === 'company_admin') {
-            throw new AiCreditError(
-              402,
-              'INSUFFICIENT_AI_CREDITS',
-              "You've used all available Veylo AI requests. Top up with an AI Request Pack ($5 / $10 / $15) to continue."
-            );
-          }
           throw new AiCreditError(
             402,
             'INSUFFICIENT_AI_CREDITS',
-            'Your account has 0 Veylo AI requests remaining. Please ask your Company Admin to allocate AI requests.'
+            input.role === 'company_admin'
+              ? "Your workspace has used all available Veylo AI requests. Top up with an AI Request Pack ($5 / $10 / $15) to continue."
+              : 'Your workspace has 0 Veylo AI requests remaining. Please ask your Company Admin to top up an AI Request Pack.'
           );
         }
 
@@ -662,8 +980,8 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
           deduplicated: false,
           reservation: record,
           bucket,
-          remainingStarterForAdmin: input.role === 'company_admin' ? nextStarter : null,
-          remainingWalletPurchased: nextWallet,
+          remainingStarterForAdmin: nextStarter,
+          remainingWalletPurchased: nextSharedPurchased,
         };
       });
     },
@@ -845,6 +1163,7 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
           completedAtMs: nowMs,
           leaseExpiresAtMs: null,
           updatedAtMs: nowMs,
+          expireAt: Timestamp.fromMillis(nowMs + TERMINAL_AI_RESERVATION_TTL_MS),
           history: withCompleted,
         };
         tx.set(ref, updated);
@@ -961,6 +1280,7 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
             completedAtMs: rec.completedAtMs ?? nowMs,
             leaseExpiresAtMs: null,
             updatedAtMs: nowMs,
+            expireAt: Timestamp.fromMillis(nowMs + TERMINAL_AI_RESERVATION_TTL_MS),
             history: appendEvent(rec, 'completed', nowMs, 'reconciled'),
           };
           tx.set(ref, updated);
@@ -1010,33 +1330,42 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
       const ledgerId = `led_${type}_${referenceId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)}`;
       return db.runTransaction(async (tx) => {
         const lRef = ledgerCol(workspaceId).doc(ledgerId);
-        const walRef = walletRef(workspaceId, targetUid);
-        const [lSnap, walSnap] = await Promise.all([tx.get(lRef), tx.get(walRef)]);
+        const wRef = wsRef(workspaceId);
+        const [lSnap, wSnap] = await Promise.all([tx.get(lRef), tx.get(wRef)]);
         if (lSnap.exists) {
+          const wsData = wSnap.exists ? wSnap.data() || {} : {};
           return {
-            wallet: toWalletSnapshot(workspaceId, targetUid, walSnap.exists ? walSnap.data() : undefined),
+            wallet: {
+              workspaceId,
+              uid: targetUid,
+              purchasedRemaining: Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0)),
+              totalPurchased: Math.max(0, Math.floor(Number(wsData.aiTotalPurchased) || 0)),
+              totalUsed: Math.max(0, Math.floor(Number(wsData.aiTotalUsed) || 0)),
+              aiAccessEnabled: true,
+            },
             deduplicated: true,
           };
         }
-        const prev = walSnap.exists ? walSnap.data() || {} : {};
-        const nextRemaining = Math.max(0, Math.floor(Number(prev.purchasedRemaining) || 0)) + safeAmount;
-        const nextTotal = Math.max(0, Math.floor(Number(prev.totalPurchased) || 0)) + safeAmount;
-        const nextWalletData = {
-          workspaceId,
-          uid: targetUid,
-          purchasedRemaining: nextRemaining,
-          totalPurchased: nextTotal,
-          totalUsed: Math.max(0, Math.floor(Number(prev.totalUsed) || 0)),
-          aiAccessEnabled: prev.aiAccessEnabled !== false,
-          updatedAt: FieldValue.serverTimestamp(),
-        };
-        tx.set(walRef, nextWalletData, { merge: true });
+        const wsData = wSnap.exists ? wSnap.data() || {} : {};
+        const nextRemaining = Math.max(0, Math.floor(Number(wsData.aiPurchasedRemaining) || 0)) + safeAmount;
+        const nextTotal = Math.max(0, Math.floor(Number(wsData.aiTotalPurchased) || 0)) + safeAmount;
+        const nextUsed = Math.max(0, Math.floor(Number(wsData.aiTotalUsed) || 0));
+        tx.set(
+          wRef,
+          {
+            aiPurchasedRemaining: nextRemaining,
+            aiTotalPurchased: nextTotal,
+            aiTotalUsed: nextUsed,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
         tx.set(lRef, {
           id: ledgerId,
           workspaceId,
           uid: targetUid,
           type,
-          bucket: 'user_wallet',
+          bucket: 'workspace_purchased',
           delta: safeAmount,
           balanceAfter: nextRemaining,
           referenceId,
@@ -1046,7 +1375,14 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
           createdAt: FieldValue.serverTimestamp(),
         });
         return {
-          wallet: toWalletSnapshot(workspaceId, targetUid, nextWalletData),
+          wallet: {
+            workspaceId,
+            uid: targetUid,
+            purchasedRemaining: nextRemaining,
+            totalPurchased: nextTotal,
+            totalUsed: nextUsed,
+            aiAccessEnabled: true,
+          },
           deduplicated: false,
         };
       });
@@ -1193,6 +1529,11 @@ export function createInMemoryAiCreditStoreForTests(options?: {
   starterCredits?: number;
 }): AiCreditStore & {
   seedWorkspace(workspaceId: string, starterCredits?: number, aiEnabled?: boolean): void;
+  seedLegacyUserWallet(
+    workspaceId: string,
+    uid: string,
+    snapshot: { purchasedRemaining: number; totalPurchased?: number; totalUsed?: number; aiAccessEnabled?: boolean }
+  ): void;
 } {
   let globalKillSwitch = false;
   const workspaces = new Map<
@@ -1201,17 +1542,22 @@ export function createInMemoryAiCreditStoreForTests(options?: {
       aiFreeStarterRemaining: number;
       aiFreeStarterTotalGranted: number;
       aiFreeStarterGranted: boolean;
+      aiPurchasedRemaining: number;
+      aiTotalPurchased: number;
+      aiTotalUsed: number;
+      aiWalletMigrationStatus: AiWalletMigrationStatus;
+      aiWalletMigrationNote: string | null;
       aiEnabled: boolean;
     }
   >();
-  const wallets = new Map<string, AiWalletSnapshot>();
+  const wallets = new Map<string, AiWalletSnapshot & { migratedToSharedAtMs?: number }>();
   const reservations = new Map<string, AiReservationRecord>();
   const ledgers = new Map<string, AiCreditLedgerEntry>();
 
   const wKey = (ws: string, uid: string) => `${ws}::${uid}`;
   const rKey = (ws: string, id: string) => `${ws}::${id}`;
 
-  const getOrInitWallet = (ws: string, uid: string): AiWalletSnapshot => {
+  const getOrInitWallet = (ws: string, uid: string): AiWalletSnapshot & { migratedToSharedAtMs?: number } => {
     const k = wKey(ws, uid);
     let w = wallets.get(k);
     if (!w) {
@@ -1247,6 +1593,13 @@ export function createInMemoryAiCreditStoreForTests(options?: {
         ws.aiFreeStarterRemaining += rec.amount;
         balanceAfter = ws.aiFreeStarterRemaining;
       }
+    } else if (rec.bucket === 'workspace_purchased') {
+      const ws = workspaces.get(rec.workspaceId);
+      if (ws) {
+        ws.aiPurchasedRemaining += rec.amount;
+        ws.aiTotalUsed = Math.max(0, ws.aiTotalUsed - rec.amount);
+        balanceAfter = ws.aiPurchasedRemaining;
+      }
     } else {
       const wal = getOrInitWallet(rec.workspaceId, rec.uid);
       wal.purchasedRemaining += rec.amount;
@@ -1258,6 +1611,7 @@ export function createInMemoryAiCreditStoreForTests(options?: {
     rec.progressEvent = ev;
     rec.refundedAtMs = nowMs;
     rec.updatedAtMs = nowMs;
+    rec.expireAt = new Date(nowMs + TERMINAL_AI_RESERVATION_TTL_MS).toISOString();
     rec.lastErrorSafe = reason.slice(0, 200);
     rec.history.push({ event: ev, atMs: nowMs, note: 'refunded' });
     ledgers.set(`ref_${rec.reservationId}`, {
@@ -1282,9 +1636,25 @@ export function createInMemoryAiCreditStoreForTests(options?: {
           aiFreeStarterRemaining: Math.max(0, Math.floor(starterCredits)),
           aiFreeStarterTotalGranted: Math.max(0, Math.floor(starterCredits)),
           aiFreeStarterGranted: true,
+          aiPurchasedRemaining: 0,
+          aiTotalPurchased: 0,
+          aiTotalUsed: 0,
+          aiWalletMigrationStatus: 'not_needed',
+          aiWalletMigrationNote: null,
           aiEnabled,
         });
       }
+    },
+    seedLegacyUserWallet(workspaceId, uid, snapshot) {
+      const k = wKey(workspaceId, uid);
+      wallets.set(k, {
+        workspaceId,
+        uid,
+        purchasedRemaining: snapshot.purchasedRemaining,
+        totalPurchased: snapshot.totalPurchased ?? snapshot.purchasedRemaining,
+        totalUsed: snapshot.totalUsed ?? 0,
+        aiAccessEnabled: snapshot.aiAccessEnabled !== false,
+      });
     },
     async getGlobalKillSwitch() {
       return globalKillSwitch;
@@ -1300,8 +1670,118 @@ export function createInMemoryAiCreditStoreForTests(options?: {
             aiFreeStarterRemaining: 0,
             aiFreeStarterTotalGranted: 0,
             aiFreeStarterGranted: false,
+            aiPurchasedRemaining: 0,
+            aiTotalPurchased: 0,
+            aiTotalUsed: 0,
+            aiWalletMigrationStatus: 'not_needed',
+            aiWalletMigrationNote: null,
             aiEnabled: true,
           };
+    },
+    async migrateLegacyUserWalletsToShared(workspaceId, opts = {}) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new AiCreditError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+      if (ws.aiWalletMigrationStatus === 'completed') {
+        return { status: 'completed', migratedCount: 0, addedPurchasedCredits: 0, deduplicated: true };
+      }
+      if (ws.aiWalletMigrationStatus === 'quarantined') {
+        return {
+          status: 'quarantined',
+          migratedCount: 0,
+          addedPurchasedCredits: 0,
+          quarantinedReason: ws.aiWalletMigrationNote,
+          deduplicated: true,
+        };
+      }
+      const wsWallets = Array.from(wallets.values()).filter((w) => w.workspaceId === workspaceId);
+      for (const w of wsWallets) {
+        if (
+          !Number.isFinite(w.purchasedRemaining) ||
+          w.purchasedRemaining < 0 ||
+          !Number.isFinite(w.totalPurchased) ||
+          w.totalPurchased < 0 ||
+          !Number.isFinite(w.totalUsed) ||
+          w.totalUsed < 0
+        ) {
+          const reason = `Legacy wallet for member ${w.uid} has invalid balance metadata and requires manual review.`;
+          ws.aiWalletMigrationStatus = 'quarantined';
+          ws.aiWalletMigrationNote = reason;
+          return {
+            status: 'quarantined',
+            migratedCount: 0,
+            addedPurchasedCredits: 0,
+            quarantinedReason: reason,
+            deduplicated: false,
+          };
+        }
+      }
+      const nowMs = opts.nowMs ?? Date.now();
+      let migratedCount = 0;
+      let addedPurchasedCredits = 0;
+      for (const w of wsWallets) {
+        const lid = `led_mig_v1_${workspaceId}_${w.uid}`;
+        if (ledgers.has(lid) || w.migratedToSharedAtMs) continue;
+        const rem = Math.max(0, Math.floor(w.purchasedRemaining));
+        ws.aiPurchasedRemaining += rem;
+        ws.aiTotalPurchased += Math.max(0, Math.floor(w.totalPurchased));
+        ws.aiTotalUsed += Math.max(0, Math.floor(w.totalUsed));
+        addedPurchasedCredits += rem;
+        migratedCount += 1;
+        w.migratedToSharedAtMs = nowMs;
+        ledgers.set(lid, {
+          id: lid,
+          workspaceId,
+          uid: w.uid,
+          type: 'legacy_consolidation',
+          bucket: 'workspace_purchased',
+          delta: rem,
+          balanceAfter: ws.aiPurchasedRemaining,
+          referenceId: `mig_v1_${w.uid}`,
+          actorUid: opts.actorUid || 'system_migration',
+          reason: `Consolidated ${rem} unused AI requests from legacy member wallet into shared workspace wallet`,
+          createdAtMs: nowMs,
+        });
+      }
+      ws.aiWalletMigrationStatus = 'completed';
+      ws.aiWalletMigrationNote = null;
+      return { status: 'completed', migratedCount, addedPurchasedCredits, deduplicated: false };
+    },
+    async reversePurchasedCreditsForRefund({ workspaceId, referenceId, requestedAmount, reason, nowMs = Date.now() }) {
+      const ws = workspaces.get(workspaceId);
+      if (!ws) throw new AiCreditError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
+      const lid = `led_ai_ref_${referenceId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96)}`;
+      const existing = ledgers.get(lid);
+      const safeReq = Math.max(0, Math.floor(requestedAmount));
+      if (existing) {
+        const prevRev = Math.abs(existing.delta);
+        return {
+          reversedAmount: prevRev,
+          unrecoverableUsedAmount: Math.max(0, safeReq - prevRev),
+          remainingAfter: ws.aiPurchasedRemaining,
+          deduplicated: true,
+        };
+      }
+      const reversedAmount = Math.min(ws.aiPurchasedRemaining, safeReq);
+      const unrecoverableUsedAmount = Math.max(0, safeReq - reversedAmount);
+      ws.aiPurchasedRemaining -= reversedAmount;
+      ledgers.set(lid, {
+        id: lid,
+        workspaceId,
+        uid: workspaceId,
+        type: 'refund_reversal',
+        bucket: 'workspace_purchased',
+        delta: -reversedAmount,
+        balanceAfter: ws.aiPurchasedRemaining,
+        referenceId,
+        reason,
+        createdAtMs: nowMs,
+      });
+      return {
+        reversedAmount,
+        unrecoverableUsedAmount,
+        remainingAfter: ws.aiPurchasedRemaining,
+        deduplicated: false,
+      };
     },
     async getMemberWallet(workspaceId, uid) {
       return { ...getOrInitWallet(workspaceId, uid) };
@@ -1327,9 +1807,8 @@ export function createInMemoryAiCreditStoreForTests(options?: {
           deduplicated: true,
           reservation: { ...existing, history: [...existing.history] },
           bucket: existing.bucket,
-          remainingStarterForAdmin:
-            input.role === 'company_admin' ? ws?.aiFreeStarterRemaining ?? 0 : null,
-          remainingWalletPurchased: wal.purchasedRemaining,
+          remainingStarterForAdmin: ws?.aiFreeStarterRemaining ?? 0,
+          remainingWalletPurchased: ws?.aiPurchasedRemaining ?? 0,
         };
       }
       if (!ws) throw new AiCreditError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
@@ -1339,24 +1818,38 @@ export function createInMemoryAiCreditStoreForTests(options?: {
       if (input.role === 'company_staff' && !wal.aiAccessEnabled) {
         throw new AiCreditError(403, 'MEMBER_AI_DISABLED', 'Veylo AI access disabled by Admin.');
       }
+      if (ws.aiWalletMigrationStatus === 'in_progress') {
+        throw new AiCreditError(
+          409,
+          'AI_WALLET_MIGRATING',
+          'Your workspace AI balance is being updated. Please retry in a few seconds.'
+        );
+      }
+      if (ws.aiWalletMigrationStatus === 'quarantined') {
+        throw new AiCreditError(
+          409,
+          'AI_WALLET_QUARANTINED',
+          'Your workspace AI balance is under review. No credits have been deducted.'
+        );
+      }
       let bucket: AiCreditBucket;
       let balanceAfter = 0;
-      if (input.role === 'company_admin' && ws.aiFreeStarterRemaining > 0) {
+      if (ws.aiFreeStarterRemaining > 0) {
         bucket = 'workspace_starter';
         ws.aiFreeStarterRemaining -= 1;
         balanceAfter = ws.aiFreeStarterRemaining;
-      } else if (wal.purchasedRemaining > 0) {
-        bucket = 'user_wallet';
-        wal.purchasedRemaining -= 1;
-        wal.totalUsed += 1;
-        balanceAfter = wal.purchasedRemaining;
+      } else if (ws.aiPurchasedRemaining > 0) {
+        bucket = 'workspace_purchased';
+        ws.aiPurchasedRemaining -= 1;
+        ws.aiTotalUsed += 1;
+        balanceAfter = ws.aiPurchasedRemaining;
       } else {
         throw new AiCreditError(
           402,
           'INSUFFICIENT_AI_CREDITS',
           input.role === 'company_admin'
-            ? "You've used all available Veylo AI requests. Top up with an AI Request Pack ($5 / $10 / $15) to continue."
-            : 'Your account has 0 Veylo AI requests remaining. Please ask your Company Admin to allocate AI requests.'
+            ? "Your workspace has used all available Veylo AI requests. Top up with an AI Request Pack ($5 / $10 / $15) to continue."
+            : 'Your workspace has 0 Veylo AI requests remaining. Please ask your Company Admin to top up an AI Request Pack.'
         );
       }
       const rec: AiReservationRecord = {
@@ -1409,8 +1902,8 @@ export function createInMemoryAiCreditStoreForTests(options?: {
         deduplicated: false,
         reservation: { ...rec, history: [...rec.history] },
         bucket,
-        remainingStarterForAdmin: input.role === 'company_admin' ? ws.aiFreeStarterRemaining : null,
-        remainingWalletPurchased: wal.purchasedRemaining,
+        remainingStarterForAdmin: ws.aiFreeStarterRemaining,
+        remainingWalletPurchased: ws.aiPurchasedRemaining,
       };
     },
     async getReservation(workspaceId, reservationId) {
@@ -1503,6 +1996,7 @@ export function createInMemoryAiCreditStoreForTests(options?: {
       r.completedAtMs = nowMs;
       r.leaseExpiresAtMs = null;
       r.updatedAtMs = nowMs;
+      r.expireAt = new Date(nowMs + TERMINAL_AI_RESERVATION_TTL_MS).toISOString();
       r.history.push({ event: 'result_persisted', atMs: nowMs });
       r.history.push({ event: 'completed', atMs: nowMs });
       return { reservation: { ...r, history: [...r.history] }, alreadyFinalized: false };
@@ -1552,6 +2046,7 @@ export function createInMemoryAiCreditStoreForTests(options?: {
         r.completedAtMs = r.completedAtMs ?? nowMs;
         r.leaseExpiresAtMs = null;
         r.updatedAtMs = nowMs;
+        r.expireAt = new Date(nowMs + TERMINAL_AI_RESERVATION_TTL_MS).toISOString();
         r.history.push({ event: 'completed', atMs: nowMs, note: 'reconciled' });
         return { action: 'completed_from_output', reservation: { ...r, history: [...r.history] } };
       }
@@ -1573,28 +2068,49 @@ export function createInMemoryAiCreditStoreForTests(options?: {
       return { action: 'marked_outcome_unknown', reservation: { ...r, history: [...r.history] } };
     },
     async grantPurchasedCredits(params) {
+      const ws = workspaces.get(params.workspaceId);
+      if (!ws) throw new AiCreditError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
       const id = `led_${params.type || 'purchase'}_${params.referenceId}`;
-      const wal = getOrInitWallet(params.workspaceId, params.targetUid);
       if (ledgers.has(id)) {
-        return { wallet: { ...wal }, deduplicated: true };
+        return {
+          wallet: {
+            workspaceId: params.workspaceId,
+            uid: params.targetUid,
+            purchasedRemaining: ws.aiPurchasedRemaining,
+            totalPurchased: ws.aiTotalPurchased,
+            totalUsed: ws.aiTotalUsed,
+            aiAccessEnabled: true,
+          },
+          deduplicated: true,
+        };
       }
       const amt = Math.max(1, Math.floor(params.amount));
-      wal.purchasedRemaining += amt;
-      wal.totalPurchased += amt;
+      ws.aiPurchasedRemaining += amt;
+      ws.aiTotalPurchased += amt;
       ledgers.set(id, {
         id,
         workspaceId: params.workspaceId,
         uid: params.targetUid,
         type: params.type || 'purchase',
-        bucket: 'user_wallet',
+        bucket: 'workspace_purchased',
         delta: amt,
-        balanceAfter: wal.purchasedRemaining,
+        balanceAfter: ws.aiPurchasedRemaining,
         referenceId: params.referenceId,
         actorUid: params.actorUid,
         reason: params.reason,
         createdAtMs: params.nowMs ?? Date.now(),
       });
-      return { wallet: { ...wal }, deduplicated: false };
+      return {
+        wallet: {
+          workspaceId: params.workspaceId,
+          uid: params.targetUid,
+          purchasedRemaining: ws.aiPurchasedRemaining,
+          totalPurchased: ws.aiTotalPurchased,
+          totalUsed: ws.aiTotalUsed,
+          aiAccessEnabled: true,
+        },
+        deduplicated: false,
+      };
     },
     async reassignWalletCredits(params) {
       if (params.sourceUid === params.recipientUid) {

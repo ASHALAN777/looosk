@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ShieldAlert, Sparkles, Upload, X } from 'lucide-react';
 import type { CrmActions } from '../hooks/useCrmData';
 import { submitAndPollAiJob } from '../lib/aiJobClient';
+import { persistFileToByosBeforeSuccess } from '../lib/byosUniversalPersistence';
 import { Company, CurrencyCode, CustomFieldDefinition } from '../types/crm';
 import {
   CsvColumnMapping,
@@ -46,6 +47,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [aiMappingLoading, setAiMappingLoading] = useState(false);
   const [aiMappingError, setAiMappingError] = useState<string | null>(null);
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
   const handleClose = () => {
@@ -125,6 +127,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
 
   const handleCsvFileUpload = (file: File | undefined) => {
     if (!file) return;
+    setUploadedFile(file);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
@@ -161,6 +164,17 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
     setImportProgress({ processed: 0, total: candidates.length });
     setImportStatus(`Preparing ${candidates.length} companies in browser memory...`);
     try {
+      const sourceCsvFile =
+        uploadedFile ||
+        new File([csvText], `companies-import-${new Date().toISOString().slice(0, 10)}.csv`, {
+          type: 'text/csv',
+        });
+      const persistResult = await persistFileToByosBeforeSuccess({
+        file: sourceCsvFile,
+        sourceCategory: 'csv_import',
+        uploadAttachment: actions.uploadAttachment,
+      });
+
       const payloadRows = candidates.map((r) => ({
         name: r.name,
         domain: r.domain,
@@ -182,21 +196,24 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
         totalCommitted += committed;
         const processed = Math.min(payloadRows.length, i + chunk.length);
         setImportProgress({ processed, total: payloadRows.length });
-        setImportStatus(`Saved ${processed} of ${payloadRows.length} companies locally...`);
+        setImportStatus(`Saved ${processed} of ${payloadRows.length} companies...`);
         if (processed < payloadRows.length) {
           await yieldToBrowserFrame();
         }
       }
 
       const skipped = mappedPreviewRows.length - candidates.length;
-      setImportStatus(
+      const baseSummary =
         skipped > 0
           ? `Imported ${totalCommitted} companies (${skipped} existing duplicates skipped).`
-          : `Imported ${totalCommitted} companies cleanly.`
-      );
+          : `Imported ${totalCommitted} companies cleanly.`;
+      const fileNote = persistResult.persisted
+        ? ' Original CSV saved to Files (deleting the file later will not delete imported companies).'
+        : ' Note: original CSV was not saved to cloud storage because no storage provider is connected.';
+      setImportStatus(`${baseSummary}${fileNote}`);
       closeTimerRef.current = window.setTimeout(() => {
         handleClose();
-      }, 900);
+      }, 1200);
     } catch (err) {
       setImportStatus(err instanceof Error ? err.message : 'Company import failed.');
     } finally {

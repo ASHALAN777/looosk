@@ -86,25 +86,38 @@ export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBa
     // Callers handle command failures cleanly (HTTP 503 before credit reservation)
   });
 
+  let connectPromise: Promise<void> | null = null;
+  const ensureConnected = async (): Promise<void> => {
+    if (client.status === 'ready' || client.status === 'connect') {
+      return;
+    }
+    if (client.status === 'wait') {
+      if (!connectPromise) {
+        connectPromise = client.connect().finally(() => {
+          connectPromise = null;
+        });
+      }
+      await connectPromise;
+      return;
+    }
+    if (client.status === 'connecting' && connectPromise) {
+      await connectPromise;
+    }
+  };
+
   return {
     async setNxPx(key: string, token: string, ttlMs: number): Promise<boolean> {
-      if (client.status === 'wait') {
-        await client.connect();
-      }
+      await ensureConnected();
       const res = await client.set(key, token, 'PX', Math.max(1000, Math.floor(ttlMs)), 'NX');
       return res === 'OK';
     },
     async compareAndDelete(key: string, token: string): Promise<boolean> {
-      if (client.status === 'wait') {
-        await client.connect();
-      }
+      await ensureConnected();
       const res = await client.eval(LUA_RELEASE_IF_OWNER, 1, key, token);
       return Number(res) === 1;
     },
     async compareAndExtend(key: string, token: string, ttlMs: number): Promise<boolean> {
-      if (client.status === 'wait') {
-        await client.connect();
-      }
+      await ensureConnected();
       const res = await client.eval(
         LUA_EXTEND_IF_OWNER,
         1,
@@ -116,9 +129,7 @@ export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBa
     },
     async ping(): Promise<boolean> {
       try {
-        if (client.status === 'wait') {
-          await client.connect();
-        }
+        await ensureConnected();
         const pong = await client.ping();
         return pong === 'PONG';
       } catch {
@@ -126,6 +137,7 @@ export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBa
       }
     },
     async close(): Promise<void> {
+      connectPromise = null;
       try {
         await client.quit();
       } catch {

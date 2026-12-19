@@ -1,7 +1,7 @@
 import express from 'express';
 import compression from 'compression';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -19,6 +19,7 @@ import { getFirebaseServerConfig } from './src/lib/firebaseServerConfig.ts';
 import { getFirebaseAdminAuth, getFirebaseAdminFirestore } from './src/lib/firebaseAdmin.ts';
 import {
   createRateLimiter,
+  createRedisExpressRateLimitStore,
   RateCheckResult,
   SlidingWindowRateLimiter,
 } from './src/lib/rateLimiter.ts';
@@ -28,7 +29,8 @@ import {
   FirestoreTokenVerifier,
   isValidFirestoreId,
   VerifiedCaller,
-  verifyFirebaseIdTokenViaIdentityToolkit,
+  verifyFirebaseIdTokenRevoked,
+  verifyFirebaseIdTokenSmart,
 } from './src/lib/firestoreApi.ts';
 import {
   loadRedisConfigFromEnv,
@@ -1097,63 +1099,96 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     return (process.env[key] || '').trim();
   };
 
-  // Dedicated express-rate-limit middlewares for high-risk billing, webhook, auth/invite, and contact endpoints
-  const checkoutRouteLimiter = rateLimit({
-    windowMs: 60_000,
-    max: 30,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many checkout requests. Please wait a minute and try again.' },
-  });
-  const webhookRouteLimiter = rateLimit({
-    windowMs: 60_000,
-    max: 120,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many webhook requests.' },
-  });
-  const authInviteRouteLimiter = rateLimit({
-    windowMs: 60_000,
-    max: 45,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many authentication or invite requests. Please wait a moment.' },
-  });
-  const billingSyncRouteLimiter = rateLimit({
-    windowMs: 60_000,
-    max: 120,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many entitlement sync requests. Please wait a moment.' },
-  });
-  const readEndpointLimiter = rateLimit({
-    windowMs: 60_000,
-    max: 300,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many status read requests. Please wait a moment.' },
-  });
-  const contactRouteLimiter = rateLimit({
-    windowMs: 15 * 60_000,
-    max: 15,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many support inquiries sent. Please try again later.' },
-  });
-  const publicLeadRouteLimiter = rateLimit({
-    windowMs: 60_000,
-    max: 20,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many form submissions. Please wait a minute and try again.' },
-  });
-  const webhookDispatchLimiter = rateLimit({
-    windowMs: 60_000,
-    max: 45,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many outbound webhook dispatches. Please slow down.' },
-  });
+  // Dedicated express-rate-limit middlewares backed by the existing Redis pool
+  // (with bounded per-process LRU fallback during transient Redis blips).
+  // Signed-in routes hash the Bearer token tail or workspace ID so NAT/corporate offices share fairly.
+  const rateLimitKeyByCallerOrIp = (req: express.Request): string => {
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (bearer && bearer.length >= 24) {
+      return `tok:${crypto.createHash('sha256').update(bearer).digest('hex').slice(0, 20)}`;
+    }
+    const rawIp = req.ip || req.socket.remoteAddress || 'unknown';
+    return `ip:${ipKeyGenerator(rawIp)}`;
+  };
+  const makeLimiter = (
+    prefix: string,
+    windowMs: number,
+    max: number,
+    errorMsg: string,
+    useCallerKey = false
+  ) =>
+    rateLimit({
+      windowMs,
+      max,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      keyGenerator: useCallerKey ? rateLimitKeyByCallerOrIp : undefined,
+      store: createRedisExpressRateLimitStore({
+        redisPool,
+        prefix,
+        windowMs,
+        maxFallbackBuckets: 10_000,
+      }),
+      message: { error: errorMsg },
+    });
+
+  const checkoutRouteLimiter = makeLimiter(
+    'checkout',
+    60_000,
+    30,
+    'Too many checkout requests. Please wait a minute and try again.',
+    true
+  );
+  const webhookRouteLimiter = makeLimiter(
+    'webhook-dodo',
+    60_000,
+    120,
+    'Too many webhook requests.',
+    false
+  );
+  const authInviteRouteLimiter = makeLimiter(
+    'auth-invite',
+    60_000,
+    45,
+    'Too many authentication or invite requests. Please wait a moment.',
+    false
+  );
+  const billingSyncRouteLimiter = makeLimiter(
+    'billing-sync',
+    60_000,
+    120,
+    'Too many entitlement sync requests. Please wait a moment.',
+    true
+  );
+  const readEndpointLimiter = makeLimiter(
+    'read-status',
+    60_000,
+    300,
+    'Too many status read requests. Please wait a moment.',
+    true
+  );
+  const contactRouteLimiter = makeLimiter(
+    'contact',
+    15 * 60_000,
+    15,
+    'Too many support inquiries sent. Please try again later.',
+    false
+  );
+  const publicLeadRouteLimiter = makeLimiter(
+    'public-lead',
+    60_000,
+    20,
+    'Too many form submissions. Please wait a minute and try again.',
+    false
+  );
+  const webhookDispatchLimiter = makeLimiter(
+    'webhook-dispatch',
+    60_000,
+    45,
+    'Too many outbound webhook dispatches. Please slow down.',
+    true
+  );
 
   const SERVER_READ_CACHE_TTL_MS = 60_000;
   type MasterDirectoryPayload = Awaited<ReturnType<MasterAdminDirectoryService['listUsers']>>;
@@ -1163,6 +1198,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const invalidateMasterDirectoryCache = () => {
     masterDirectoryCache = null;
+  };
+  const invalidateMasterDirectoryWorkspace = (workspaceId?: string) => {
+    if (!masterDirectoryCache) return;
+    if (!workspaceId) {
+      masterDirectoryCache = null;
+      return;
+    }
+    // Mark cache stale gently instead of triggering immediate thundering-herd flush on unrelated webhooks
+    const shortGraceMs = 5_000;
+    const nextExp = Math.min(masterDirectoryCache.expiresAt, Date.now() + shortGraceMs);
+    const hasWorkspace = masterDirectoryCache.data.users.some((u) => u.workspaceId === workspaceId);
+    if (hasWorkspace) {
+      masterDirectoryCache = { ...masterDirectoryCache, expiresAt: nextExp };
+    } else {
+      masterDirectoryCache = null;
+    }
   };
   const invalidateAnnouncementsCache = () => {
     announcementsCache = null;
@@ -1218,7 +1269,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           eventType,
           payload,
         });
-        invalidateMasterDirectoryCache();
+        if (!result.duplicate) {
+          invalidateMasterDirectoryWorkspace(result.workspaceId);
+        }
         res.status(200).json({
           ok: true,
           webhookId,
@@ -1272,16 +1325,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   });
 
+  app.locals.isDraining = false;
+
   app.get('/api/ready', async (_req, res) => {
+    const isDraining = Boolean(app.locals.isDraining);
     const redisConfigured = apiLimiter.hasRedisConfigured();
     const redisHealthy = redisConfigured ? await apiLimiter.isRedisHealthy() : null;
     const poolStats = redisPool.getStats();
     const aiConfigured = Boolean(
       options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || '').trim()
     );
-    res.json({
-      ok: true,
-      status: 'ready',
+    const ready = !isDraining && (!redisConfigured || redisHealthy === true);
+    res.status(ready ? 200 : 503).json({
+      ok: ready,
+      status: isDraining ? 'draining' : ready ? 'ready' : 'degraded',
       aiConfigured,
       rateLimiterBackend: redisConfigured ? (redisHealthy ? 'redis' : 'memory-fallback') : 'memory-lru',
       redisEnvPresent,
@@ -1457,7 +1514,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const masterTokenVerifier =
     options.verifyMasterToken ||
     options.firestoreApi?.verifyToken ||
-    verifyFirebaseIdTokenViaIdentityToolkit;
+    verifyFirebaseIdTokenSmart;
+  const criticalTokenVerifier =
+    options.verifyMasterToken ||
+    options.firestoreApi?.verifyTokenCritical ||
+    options.firestoreApi?.verifyToken ||
+    verifyFirebaseIdTokenRevoked;
 
   const resolveWorkspaceAccessState = async (
     workspaceId: string,
@@ -1694,6 +1756,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     '/api/jobs',
     createJobsRouter({
       processor: jobProcessor,
+      redisPool,
       guestTokenSecret: options.guestTokenSecret,
       verifyToken: options.firestoreApi?.verifyToken || masterTokenVerifier,
       canAccessWorkspace: verifyWorkspaceMemberAccess,
@@ -1842,22 +1905,40 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         aiCreditStore.getWorkspaceAiSummary(ctx.workspaceId),
         aiCreditStore.getMemberWallet(ctx.workspaceId, ctx.caller.uid),
       ]);
-      const starterRemaining = ctx.isAdmin ? wsSummary.aiFreeStarterRemaining : 0;
-      const starterTotalGranted = ctx.isAdmin ? wsSummary.aiFreeStarterTotalGranted : 0;
-      const purchasedRemaining = wallet.purchasedRemaining;
+      // Mandatory policy: shared workspace balance for BOTH Company Admin and Company Staff
+      const starterRemaining = wsSummary.aiFreeStarterRemaining;
+      const starterTotalGranted = wsSummary.aiFreeStarterTotalGranted;
+      const purchasedRemaining =
+        typeof wsSummary.aiPurchasedRemaining === 'number'
+          ? wsSummary.aiPurchasedRemaining
+          : wallet.purchasedRemaining;
+      const totalPurchased =
+        typeof wsSummary.aiTotalPurchased === 'number'
+          ? wsSummary.aiTotalPurchased
+          : wallet.totalPurchased;
+      const totalUsed =
+        typeof wsSummary.aiTotalUsed === 'number'
+          ? wsSummary.aiTotalUsed
+          : wallet.totalUsed;
       const availableRequests = starterRemaining + purchasedRemaining;
       res.json({
         brand: VEYLO_AI_BRAND_NAME,
-        available: !globalDisabled && wsSummary.aiEnabled && wallet.aiAccessEnabled,
+        available:
+          !globalDisabled &&
+          wsSummary.aiEnabled &&
+          (ctx.isAdmin || wallet.aiAccessEnabled) &&
+          wsSummary.aiWalletMigrationStatus !== 'quarantined',
         globalPaused: globalDisabled,
         workspaceAiEnabled: wsSummary.aiEnabled,
-        memberAiAccessEnabled: wallet.aiAccessEnabled,
+        memberAiAccessEnabled: ctx.isAdmin ? true : wallet.aiAccessEnabled,
+        sharedWorkspaceWallet: true,
+        walletMigrationStatus: wsSummary.aiWalletMigrationStatus || 'not_needed',
         role: ctx.role,
         starterRemaining,
         starterTotalGranted,
         purchasedRemaining,
-        totalPurchased: wallet.totalPurchased,
-        totalUsed: wallet.totalUsed,
+        totalPurchased,
+        totalUsed,
         availableRequests,
         packs: ctx.isAdmin ? getPublicAiCreditPacks({ ...process.env, ...(options.dodoEnvConfig || {}) }) : [],
         tasks: Object.values(VEYLO_AI_TASKS),
@@ -2484,14 +2565,53 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       ]);
       res.json({
         workspaceId,
+        sharedWorkspaceWallet: true,
         starterRemaining: wsSummary.aiFreeStarterRemaining,
         starterTotalGranted: wsSummary.aiFreeStarterTotalGranted,
+        purchasedRemaining: wsSummary.aiPurchasedRemaining ?? 0,
+        totalPurchased: wsSummary.aiTotalPurchased ?? 0,
+        totalUsed: wsSummary.aiTotalUsed ?? 0,
+        walletMigrationStatus: wsSummary.aiWalletMigrationStatus || 'not_needed',
+        walletMigrationNote: wsSummary.aiWalletMigrationNote || null,
         aiEnabled: wsSummary.aiEnabled,
         wallets,
         recentLedger: ledger,
       });
     } catch {
       res.status(500).json({ error: 'Unable to load workspace AI wallets.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/ai/migrate-legacy-wallets', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const ctx = await authenticateAiCaller(
+      { ...req, headers: { ...req.headers, 'x-workspace-id': workspaceId } } as unknown as express.Request,
+      res
+    );
+    if (!ctx) return;
+    if (!ctx.isAdmin) {
+      res.status(403).json({ error: 'Forbidden: only Company Admins can consolidate workspace AI balances.' });
+      return;
+    }
+    if (!aiCreditStore.migrateLegacyUserWalletsToShared) {
+      res.status(501).json({ error: 'Legacy AI wallet migration is not supported by this store.' });
+      return;
+    }
+    try {
+      const result = await aiCreditStore.migrateLegacyUserWalletsToShared(workspaceId, {
+        actorUid: ctx.caller.uid,
+      });
+      res.status(result.status === 'quarantined' ? 409 : 200).json({ ok: result.status === 'completed', ...result });
+    } catch (err) {
+      if (err instanceof AiCreditError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to consolidate workspace AI balances right now.' });
     }
   });
 
@@ -3458,7 +3578,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
       return;
     }
-    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
@@ -3526,7 +3646,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
       return;
     }
-    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
@@ -3908,7 +4028,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
@@ -7405,7 +7525,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const idToken = bearerMatch[1].trim();
-    const caller = await masterTokenVerifier(idToken);
+    const caller = await criticalTokenVerifier(idToken);
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
@@ -7458,11 +7578,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           return;
         }
         await wsRef.collection('members').doc(caller.uid).delete().catch(() => undefined);
+        await wsRef.collection('ai_wallets').doc(caller.uid).delete().catch(() => undefined);
         await adminDb.collection('users').doc(caller.uid).delete().catch(() => undefined);
         await adminDb.collection('user_memberships').doc(caller.uid).delete().catch(() => undefined);
         await feedbackService
           .deleteReportsForDeletion({ userId: caller.uid })
           .catch(() => undefined);
+
+        // Always revoke refresh tokens on self-deletion so active sessions stop immediately
+        await getFirebaseAdminAuth().revokeRefreshTokens(caller.uid).catch(() => undefined);
 
         let deletedAuthAccount = false;
         if (deleteAuthAccount) {
@@ -7515,6 +7639,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const affectedMemberUids = new Set<string>([caller.uid]);
       let deletedWorkspace = false;
       if (wsSnap?.exists) {
+        // Confirmed policy: RETAIN payments and ai_credit_ledger permanently for accounting/audit.
+        // Purge operational metadata subcollections including ai_wallets, ai_reservations, departure_batches, and nested migration_jobs.
         const subcollections = [
           'members',
           'customRoles',
@@ -7522,7 +7648,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           'inviteCodes',
           'auditLogs',
           'entitlements',
-          'payments',
+          'ai_wallets',
+          'ai_reservations',
+          'departure_batches',
+          'migration_jobs',
           'companies',
           'contacts',
           'deals',
@@ -7556,11 +7685,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             hasMore = snap.docs.length === 400;
           }
         }
-        await wsRef.delete().catch(() => undefined);
+        await wsRef
+          .set(
+            {
+              deletedAt: FieldValue.serverTimestamp(),
+              status: 'deleted',
+              suspended: true,
+              licenseStatus: 'expired',
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          )
+          .catch(() => undefined);
         deletedWorkspace = true;
       }
 
-      // Paginated cleanup of invite_directory, user_memberships, and migration_jobs for this workspace
+      // Paginated cleanup of invite_directory, user_memberships, and legacy top-level migration_jobs for this workspace
       let hasMoreInvites = true;
       while (hasMoreInvites) {
         const inviteSnap = await adminDb
@@ -7790,14 +7930,28 @@ async function startServer() {
   });
 
   let shuttingDown = false;
+  const parsedDrainMs = Number(process.env.SHUTDOWN_DRAIN_TIMEOUT_MS);
+  const shutdownDrainTimeoutMs =
+    Number.isFinite(parsedDrainMs) && parsedDrainMs >= 1_000 && parsedDrainMs <= 120_000
+      ? Math.floor(parsedDrainMs)
+      : 20_000;
+
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    app.locals.isDraining = true;
 
     const forceExit = setTimeout(() => {
+      server.closeAllConnections?.();
       process.exit(0);
-    }, 3000);
+    }, shutdownDrainTimeoutMs);
     forceExit.unref();
+
+    // Stop accepting new HTTP connections first while allowing in-flight requests/streams to finish
+    const serverClosed = new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    server.closeIdleConnections?.();
 
     const viteP = app.locals.vitePromise as Promise<{ close: () => Promise<void> }> | null | undefined;
     if (viteP) {
@@ -7806,19 +7960,19 @@ async function startServer() {
         await vite.close().catch(() => undefined);
       }
     }
+
+    await serverClosed;
+
     const jobs = app.locals.jobProcessor as BackgroundJobProcessor | undefined;
     if (jobs) {
-      await jobs.drain().catch(() => undefined);
+      await jobs.drain(Math.max(1_000, Math.floor(shutdownDrainTimeoutMs * 0.5))).catch(() => undefined);
     }
     const pool = app.locals.redisPool as RedisConnectionPool | undefined;
     if (pool) {
       await pool.drain().catch(() => undefined);
     }
-    server.closeAllConnections?.();
-    server.close(() => {
-      clearTimeout(forceExit);
-      process.exit(0);
-    });
+    clearTimeout(forceExit);
+    process.exit(0);
   };
   process.once('SIGTERM', () => void shutdown());
   process.once('SIGINT', () => void shutdown());

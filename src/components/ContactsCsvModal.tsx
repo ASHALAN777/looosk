@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ShieldAlert, Sparkles, Upload, X } from 'lucide-react';
 import type { CrmActions } from '../hooks/useCrmData';
 import { submitAndPollAiJob } from '../lib/aiJobClient';
+import { persistFileToByosBeforeSuccess } from '../lib/byosUniversalPersistence';
 import { Company, Contact, CustomFieldDefinition } from '../types/crm';
 import {
   CsvColumnMapping,
@@ -68,6 +69,7 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [aiMappingLoading, setAiMappingLoading] = useState(false);
   const [aiMappingError, setAiMappingError] = useState<string | null>(null);
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
   const handleClose = () => {
@@ -159,6 +161,7 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
 
   const handleCsvFileUpload = (file: File | undefined) => {
     if (!file) return;
+    setUploadedFile(file);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
@@ -195,6 +198,17 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
     setImportProgress({ processed: 0, total: candidates.length });
     setImportStatus(`Preparing ${candidates.length} contacts in browser memory...`);
     try {
+      const sourceCsvFile =
+        uploadedFile ||
+        new File([csvText], `contacts-import-${todayISO()}.csv`, {
+          type: 'text/csv',
+        });
+      const persistResult = await persistFileToByosBeforeSuccess({
+        file: sourceCsvFile,
+        sourceCategory: 'csv_import',
+        uploadAttachment: actions.uploadAttachment,
+      });
+
       const companyIdByName = new Map<string, string>();
       companies.forEach((c) => companyIdByName.set(c.name.toLowerCase(), c.id));
 
@@ -269,14 +283,17 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
       }
 
       const skipped = mappedPreviewRows.length - candidates.length;
-      setImportStatus(
+      const baseSummary =
         skipped > 0
           ? `Imported ${totalCommitted} contacts (${skipped} existing duplicates skipped).`
-          : `Imported ${totalCommitted} contacts cleanly.`
-      );
+          : `Imported ${totalCommitted} contacts cleanly.`;
+      const fileNote = persistResult.persisted
+        ? ' Original CSV saved to Files (deleting the file later will not delete imported contacts).'
+        : ' Note: original CSV was not saved to cloud storage because no storage provider is connected.';
+      setImportStatus(`${baseSummary}${fileNote}`);
       closeTimerRef.current = window.setTimeout(() => {
         handleClose();
-      }, 900);
+      }, 1200);
     } catch (err) {
       setImportStatus(err instanceof Error ? err.message : 'Import failed.');
     } finally {

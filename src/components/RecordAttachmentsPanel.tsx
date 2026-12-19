@@ -513,6 +513,7 @@ export const RecordAttachmentsPanel: React.FC<RecordAttachmentsPanelProps> = ({
                               setError(err instanceof Error ? err.message : 'Unable to unlink file.');
                             })
                         }
+                        title="Remove link from this record without deleting the file from storage"
                         className="px-2 py-1 text-[11px] font-medium text-[#334155] dark:text-slate-200 dark:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-slate-700 hover:bg-[#F1F5F9] dark:hover:bg-slate-700 rounded cursor-pointer studio-press"
                       >
                         Unlink

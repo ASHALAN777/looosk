@@ -2091,7 +2091,10 @@ export function createAutoSyncController(params: {
   const scheduleBackoffRetry = () => {
     if (destroyed || paused || !checkOnline() || retryCount >= MAX_SYNC_RETRIES) return;
     clearRetryTimer();
-    const delayMs = Math.min(30_000, 1500 * Math.pow(2, retryCount));
+    const baseDelayMs = Math.min(30_000, 1500 * Math.pow(2, retryCount));
+    // Add decorrelated jitter (70%–100% of capped exponential delay) to prevent lockstep retry storms
+    const jitterFactor = 0.7 + Math.random() * 0.3;
+    const delayMs = Math.max(500, Math.round(baseDelayMs * jitterFactor));
     retryCount += 1;
     retryTimer = setTimeout(() => {
       retryTimer = null;

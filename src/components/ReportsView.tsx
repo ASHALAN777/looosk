@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Download, Printer } from 'lucide-react';
+import { csvMatrixToFile } from '../lib/byosUniversalPersistence';
 import {
   Activity,
   Company,
@@ -33,6 +34,7 @@ interface ReportsViewProps {
   activities: Activity[];
   teamMembers: TeamMember[];
   currency: CurrencyCode;
+  onPersistExport?: (file: File) => void;
 }
 
 type ReportType = 'executive' | 'pipeline' | 'winloss' | 'sources' | 'team';
@@ -46,6 +48,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   activities,
   teamMembers,
   currency,
+  onPersistExport,
 }) => {
   const [report, setReport] = useState<ReportType>('executive');
   const [hoveredStage, setHoveredStage] = useState<string | null>(null);
@@ -99,6 +102,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     return { won, lost, open, wonVal, lostVal, openWeightedVal, winRate, avgDealSize };
   }, [deals, currency]);
 
+  const emitReportCsv = (filename: string, headers: string[], rows: (string | number)[][]) => {
+    downloadCSV(filename, headers, rows);
+    onPersistExport?.(csvMatrixToFile(filename, headers, rows));
+  };
+
   const handleDownloadReport = () => {
     if (report === 'executive') {
       const rows: (string | number)[][] = [
@@ -121,13 +129,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           rep.avgDaysToClose !== null ? `${rep.avgDaysToClose}d avg close` : '—',
         ]),
       ];
-      downloadCSV(
+      emitReportCsv(
         `report-executive-summary-${todayISO()}.csv`,
         ['Section', 'Name', 'Detail', 'Count', `Primary Value (${currency})`, 'Secondary Metric', 'Conversion / Cycle'],
         rows
       );
     } else if (report === 'pipeline') {
-      downloadCSV(
+      emitReportCsv(
         `report-pipeline-forecast-${todayISO()}.csv`,
         [
           'Stage',
@@ -149,7 +157,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         ])
       );
     } else if (report === 'sources') {
-      downloadCSV(
+      emitReportCsv(
         `report-lead-sources-${todayISO()}.csv`,
         [
           'Source',
@@ -162,7 +170,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         sourceRows.map((r) => [r.source, r.contacts, r.avgScore, r.deals, r.openVal, r.wonVal])
       );
     } else if (report === 'winloss') {
-      downloadCSV(
+      emitReportCsv(
         `report-win-loss-${todayISO()}.csv`,
         [
           'Deal Title',
@@ -196,7 +204,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           })
       );
     } else {
-      downloadCSV(
+      emitReportCsv(
         `report-rep-leaderboard-${todayISO()}.csv`,
         [
           'Rep Name',

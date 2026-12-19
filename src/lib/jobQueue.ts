@@ -230,9 +230,11 @@ export class BackgroundJobProcessor {
   private readonly memoryWorkspaceIndex = new Map<string, string[]>();
   private readonly pendingQueue: InternalQueuedEntry[] = [];
   private readonly cancelledIds = new Set<string>();
+  private readonly lastPersistByJob = new Map<string, { atMs: number; percent: number }>();
   private activeWorkers = 0;
   private totalProcessedJobs = 0;
   private drained = false;
+  private readonly PROGRESS_PERSIST_INTERVAL_MS = 250;
 
   constructor(options: BackgroundJobProcessorOptions = {}) {
     this.redisPool = options.redisPool?.isConfigured() ? options.redisPool : null;
@@ -257,16 +259,61 @@ export class BackgroundJobProcessor {
     return `kestrel:job:${jobId}`;
   }
 
+  private jobCancelRedisKey(jobId: string): string {
+    return `kestrel:job:cancel:${jobId}`;
+  }
+
   private workspaceListKey(workspaceId: string): string {
     return `kestrel:jobs:ws:${workspaceId}`;
+  }
+
+  private workspaceActiveKey(workspaceId: string): string {
+    return `kestrel:jobs:active:${workspaceId}`;
   }
 
   private pendingRedisQueueKey(): string {
     return 'kestrel:jobs:pending';
   }
 
-  private async persistJobState(job: BackgroundJobRecord): Promise<void> {
+  private async isCancelledAnywhere(jobId: string): Promise<boolean> {
+    if (this.cancelledIds.has(jobId)) return true;
+    if (!this.redisPool?.isConfigured()) return false;
+    try {
+      const flag = await this.redisPool.executeCommand(['GET', this.jobCancelRedisKey(jobId)]);
+      if (flag === '1') {
+        this.cancelledIds.add(jobId);
+        return true;
+      }
+    } catch {
+      // Rely on local cancellation set during transient Redis blip
+    }
+    return false;
+  }
+
+  private async persistJobState(
+    job: BackgroundJobRecord,
+    options?: { force?: boolean }
+  ): Promise<void> {
+    const isTerminal =
+      job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled';
+    const nowMs = Date.now();
+    const prev = this.lastPersistByJob.get(job.id);
+    const shouldWrite =
+      Boolean(options?.force) ||
+      isTerminal ||
+      !prev ||
+      nowMs - prev.atMs >= this.PROGRESS_PERSIST_INTERVAL_MS ||
+      job.progress.percent - prev.percent >= 10;
+
     this.memoryJobs.set(job.id, structuredClone(job));
+
+    if (!shouldWrite) {
+      return;
+    }
+    this.lastPersistByJob.set(job.id, { atMs: nowMs, percent: job.progress.percent });
+    if (isTerminal) {
+      this.lastPersistByJob.delete(job.id);
+    }
 
     const existingList = this.memoryWorkspaceIndex.get(job.workspaceId) || [];
     if (!existingList.includes(job.id)) {
@@ -320,10 +367,59 @@ export class BackgroundJobProcessor {
     }
   }
 
-  private async popPendingFromRedis(): Promise<void> {
+  private async removePendingJobFromRedis(jobId?: string): Promise<void> {
     if (!this.redisPool?.isConfigured()) return;
     try {
-      await this.redisPool.executeCommand(['LPOP', this.pendingRedisQueueKey()]);
+      if (jobId) {
+        await this.redisPool.executeCommand(['LREM', this.pendingRedisQueueKey(), '1', jobId]);
+      } else {
+        await this.redisPool.executeCommand(['LPOP', this.pendingRedisQueueKey()]);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private async countActiveJobsForWorkspace(workspaceId: string): Promise<number> {
+    const localCount = Array.from(this.memoryJobs.values()).filter(
+      (j) =>
+        j.workspaceId === workspaceId &&
+        (j.status === 'queued' || j.status === 'processing')
+    ).length;
+
+    if (!this.redisPool?.isConfigured()) return localCount;
+    try {
+      const remoteCount = await this.redisPool.executeCommand([
+        'SCARD',
+        this.workspaceActiveKey(workspaceId),
+      ]);
+      const parsed = Number(remoteCount);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.max(localCount, parsed);
+      }
+    } catch {
+      // Fallback to local count on transient Redis read failure
+    }
+    return localCount;
+  }
+
+  private async markJobActiveInRedis(workspaceId: string, jobId: string): Promise<void> {
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      const key = this.workspaceActiveKey(workspaceId);
+      await this.redisPool.executePipeline([
+        ['SADD', key, jobId],
+        ['EXPIRE', key, String(JOB_TTL_SECONDS)],
+      ]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private async unmarkJobActiveInRedis(workspaceId: string, jobId: string): Promise<void> {
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand(['SREM', this.workspaceActiveKey(workspaceId), jobId]);
     } catch {
       // Non-fatal
     }
@@ -334,11 +430,7 @@ export class BackgroundJobProcessor {
       throw new Error('Background job processor is shutting down.');
     }
 
-    const activeOrQueuedForWorkspace = Array.from(this.memoryJobs.values()).filter(
-      (j) =>
-        j.workspaceId === input.workspaceId &&
-        (j.status === 'queued' || j.status === 'processing')
-    ).length;
+    const activeOrQueuedForWorkspace = await this.countActiveJobsForWorkspace(input.workspaceId);
 
     if (activeOrQueuedForWorkspace >= 20) {
       throw new Error('Workspace background job queue limit reached (max 20 active jobs).');
@@ -433,8 +525,9 @@ export class BackgroundJobProcessor {
       result: null,
     };
 
-    await this.persistJobState(job);
+    await this.persistJobState(job, { force: true });
     await this.registerWorkspaceJobInRedis(input.workspaceId, job.id);
+    await this.markJobActiveInRedis(input.workspaceId, job.id);
 
     this.pendingQueue.push({ job, payload: input.payload });
     this.scheduleNextWorkers();
@@ -549,16 +642,24 @@ export class BackgroundJobProcessor {
       const oldest = this.cancelledIds.values().next().value;
       if (oldest) this.cancelledIds.delete(oldest);
     }
+    if (this.redisPool?.isConfigured()) {
+      await this.redisPool
+        .executeCommand(['SET', this.jobCancelRedisKey(jobId), '1', 'EX', String(JOB_TTL_SECONDS)])
+        .catch(() => undefined);
+    }
     const queueIdx = this.pendingQueue.findIndex((entry) => entry.job.id === jobId);
     if (queueIdx !== -1) {
       this.pendingQueue.splice(queueIdx, 1);
-      await this.popPendingFromRedis();
+      await this.removePendingJobFromRedis(jobId);
+    } else {
+      await this.removePendingJobFromRedis(jobId);
     }
+    await this.unmarkJobActiveInRedis(workspaceId, jobId);
 
     job.status = 'cancelled';
     job.completedAt = new Date().toISOString();
     job.progress.message = 'Cancelled by user';
-    await this.persistJobState(job);
+    await this.persistJobState(job, { force: true });
     return structuredClone(job);
   }
 
@@ -581,16 +682,17 @@ export class BackgroundJobProcessor {
 
   private async runEntry(entry: InternalQueuedEntry): Promise<void> {
     const { job, payload } = entry;
-    await this.popPendingFromRedis();
+    await this.removePendingJobFromRedis();
 
-    if (this.cancelledIds.has(job.id) || this.drained) {
+    if ((await this.isCancelledAnywhere(job.id)) || this.drained) {
+      await this.unmarkJobActiveInRedis(job.workspaceId, job.id);
       return;
     }
 
     job.status = 'processing';
     job.startedAt = new Date().toISOString();
     job.progress.message = 'Worker started';
-    await this.persistJobState(job);
+    await this.persistJobState(job, { force: true });
 
     try {
       if (job.type === 'bulk_csv_contacts_import') {
@@ -601,13 +703,15 @@ export class BackgroundJobProcessor {
         await this.processOutreachBatchJob(job, payload as OutreachBatchJobPayload);
       }
     } catch (err) {
-      if (!this.cancelledIds.has(job.id)) {
+      if (!(await this.isCancelledAnywhere(job.id))) {
         job.status = 'failed';
         job.completedAt = new Date().toISOString();
         job.error = err instanceof Error ? err.message : 'Background job execution failed.';
         job.progress.message = job.error;
-        await this.persistJobState(job);
+        await this.persistJobState(job, { force: true });
       }
+    } finally {
+      await this.unmarkJobActiveInRedis(job.workspaceId, job.id);
     }
   }
 
@@ -647,7 +751,7 @@ export class BackgroundJobProcessor {
     const today = todayISO();
 
     for (let i = 0; i < rows.length; i += CSV_CHUNK_SIZE) {
-      if (this.cancelledIds.has(job.id) || this.drained) {
+      if ((await this.isCancelledAnywhere(job.id)) || this.drained) {
         return;
       }
 
@@ -753,7 +857,7 @@ export class BackgroundJobProcessor {
     const rows = validation.parsedRows;
 
     for (let i = 0; i < rows.length; i += CSV_CHUNK_SIZE) {
-      if (this.cancelledIds.has(job.id) || this.drained) {
+      if ((await this.isCancelledAnywhere(job.id)) || this.drained) {
         return;
       }
 
@@ -825,7 +929,7 @@ export class BackgroundJobProcessor {
     const recipients = payload.recipients;
 
     for (let i = 0; i < recipients.length; i += OUTREACH_CHUNK_SIZE) {
-      if (this.cancelledIds.has(job.id) || this.drained) {
+      if ((await this.isCancelledAnywhere(job.id)) || this.drained) {
         return;
       }
 
@@ -876,9 +980,13 @@ export class BackgroundJobProcessor {
     await this.persistJobState(job);
   }
 
-  async drain(): Promise<void> {
+  async drain(timeoutMs = 10_000): Promise<void> {
     this.drained = true;
     this.pendingQueue.length = 0;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.activeWorkers > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
   }
 }
 

@@ -1,5 +1,6 @@
 import express from 'express';
 import { getFirebaseServerConfig } from './firebaseServerConfig.ts';
+import { getFirebaseAdminAuth, hasFirebaseAdminCredentials } from './firebaseAdmin.ts';
 
 export interface VerifiedCaller {
   uid: string;
@@ -33,6 +34,7 @@ export type FirestoreTransport = (
 
 export interface FirestoreRouterOptions {
   verifyToken?: FirestoreTokenVerifier;
+  verifyTokenCritical?: FirestoreTokenVerifier;
   transport?: FirestoreTransport;
   projectId?: string;
   databaseId?: string;
@@ -546,6 +548,99 @@ export async function verifyFirebaseIdTokenViaIdentityToolkit(idToken: string): 
   }
 }
 
+export interface VerifyFirebaseTokenOptions {
+  checkRevoked?: boolean;
+  adminAuthOverride?: {
+    verifyIdToken: (token: string, checkRevoked?: boolean) => Promise<Record<string, unknown>>;
+  };
+  allowIdentityToolkitFallbackWhenUnconfigured?: boolean;
+}
+
+const ADMIN_CREDENTIAL_ERROR_CODES = new Set([
+  'app/no-app',
+  'app/invalid-credential',
+  'auth/insufficient-permission',
+  'auth/internal-error',
+]);
+
+function mapDecodedClaimsToCaller(decoded: Record<string, unknown>): VerifiedCaller | null {
+  const uid = typeof decoded.uid === 'string' && decoded.uid.trim() ? decoded.uid.trim() : '';
+  const email = typeof decoded.email === 'string' && decoded.email.trim() ? decoded.email.trim() : '';
+  if (!uid || !email) return null;
+  const rawRole = decoded.role;
+  const claimRole =
+    rawRole === 'master_admin' ||
+    rawRole === 'admin_staff' ||
+    rawRole === 'company_admin' ||
+    rawRole === 'company_staff'
+      ? rawRole
+      : undefined;
+  return {
+    uid,
+    email,
+    ...(typeof decoded.name === 'string' && decoded.name.trim()
+      ? { displayName: decoded.name.trim() }
+      : {}),
+    emailVerified: Boolean(decoded.email_verified),
+    admin: decoded.admin === true,
+    role: decoded.admin === true ? 'master_admin' : claimRole,
+    companyId: typeof decoded.companyId === 'string' ? decoded.companyId : undefined,
+    status: typeof decoded.status === 'string' ? decoded.status : undefined,
+  };
+}
+
+export async function verifyFirebaseIdTokenWithAdmin(
+  idToken: string,
+  options: VerifyFirebaseTokenOptions = {}
+): Promise<VerifiedCaller | null> {
+  if (!idToken || typeof idToken !== 'string') return null;
+  const checkRevoked = Boolean(options.checkRevoked);
+  const canTryAdmin = Boolean(options.adminAuthOverride) || hasFirebaseAdminCredentials();
+  const allowFallback = options.allowIdentityToolkitFallbackWhenUnconfigured !== false;
+
+  if (canTryAdmin) {
+    try {
+      const auth = options.adminAuthOverride ?? getFirebaseAdminAuth();
+      const decoded = (await auth.verifyIdToken(idToken, checkRevoked)) as Record<string, unknown>;
+      return mapDecodedClaimsToCaller(decoded);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+      // Token expiry, revocation, disabled user, or malformed token MUST fail closed.
+      if (
+        code === 'auth/id-token-revoked' ||
+        code === 'auth/user-disabled' ||
+        code === 'auth/id-token-expired' ||
+        code === 'auth/argument-error' ||
+        code === 'auth/invalid-id-token'
+      ) {
+        return null;
+      }
+      if (!ADMIN_CREDENTIAL_ERROR_CODES.has(code)) {
+        return null;
+      }
+      // Fall through strictly on Admin credential initialization failures when fallback allowed
+      if (!allowFallback || checkRevoked) {
+        return null;
+      }
+    }
+  }
+
+  // Fallback ONLY for local environments lacking Admin SDK service account credentials
+  if (allowFallback) {
+    return verifyFirebaseIdTokenViaIdentityToolkit(idToken);
+  }
+  return null;
+}
+
+export async function verifyFirebaseIdTokenSmart(idToken: string): Promise<VerifiedCaller | null> {
+  return verifyFirebaseIdTokenWithAdmin(idToken, { checkRevoked: false });
+}
+
+export async function verifyFirebaseIdTokenRevoked(idToken: string): Promise<VerifiedCaller | null> {
+  return verifyFirebaseIdTokenWithAdmin(idToken, { checkRevoked: true });
+}
+
 async function defaultFirestoreTransport(
   req: FirestoreTransportRequest
 ): Promise<FirestoreTransportResponse> {
@@ -612,13 +707,15 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
   const firebaseConfig = getFirebaseServerConfig();
   const projectId = options.projectId || firebaseConfig.projectId || 'kestrel-unconfigured-project';
   const databaseId = options.databaseId || firebaseConfig.firestoreDatabaseId;
-  const verifyToken = options.verifyToken || verifyFirebaseIdTokenViaIdentityToolkit;
+  const verifyToken = options.verifyToken || verifyFirebaseIdTokenSmart;
+  const verifyTokenCritical = options.verifyTokenCritical || options.verifyToken || verifyFirebaseIdTokenRevoked;
   const transport = options.transport || defaultFirestoreTransport;
   const baseDocsUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
 
   const requireVerifiedCaller = async (
     req: express.Request,
-    res: express.Response
+    res: express.Response,
+    critical = false
   ): Promise<{ caller: VerifiedCaller; idToken: string } | null> => {
     const authHeader = req.headers.authorization || '';
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -627,7 +724,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
       return null;
     }
     const idToken = match[1].trim();
-    const caller = await verifyToken(idToken);
+    const caller = await (critical ? verifyTokenCritical(idToken) : verifyToken(idToken));
     if (!caller) {
       res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return null;
@@ -699,7 +796,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
 
   // Master Admin & Admin Staff platform audit log oversight endpoint (reads master_audit_logs only)
   router.get('/admin/audit-logs', async (req, res) => {
-    const auth = await requireVerifiedCaller(req, res);
+    const auth = await requireVerifiedCaller(req, res, true);
     if (!auth) return;
     if (!isCallerPlatformOperator(auth.caller)) {
       res.status(403).json({
@@ -839,7 +936,7 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
   });
 
   router.delete('/workspaces/:workspaceId', async (req, res) => {
-    const auth = await requireVerifiedCaller(req, res);
+    const auth = await requireVerifiedCaller(req, res, true);
     if (!auth) return;
     const { workspaceId } = req.params;
     if (!isValidFirestoreId(workspaceId)) {
@@ -1151,7 +1248,8 @@ export function createFirestoreApiRouter(options: FirestoreRouterOptions = {}): 
 
   // Subcollection DELETE
   router.delete('/workspaces/:workspaceId/:collection/:docId', async (req, res) => {
-    const auth = await requireVerifiedCaller(req, res);
+    const isCriticalDelete = req.params.collection === 'members';
+    const auth = await requireVerifiedCaller(req, res, isCriticalDelete);
     if (!auth) return;
     const { workspaceId, collection, docId } = req.params;
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(docId)) {

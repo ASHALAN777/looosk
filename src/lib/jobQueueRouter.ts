@@ -5,13 +5,15 @@ import {
   FirestoreTokenVerifier,
   isValidFirestoreId,
   VerifiedCaller,
-  verifyFirebaseIdTokenViaIdentityToolkit,
+  verifyFirebaseIdTokenSmart,
 } from './firestoreApi';
 import {
   BackgroundJobProcessor,
   BackgroundJobType,
   EnqueueJobInput,
 } from './jobQueue';
+import { createRateLimiter } from './rateLimiter';
+import type { RedisConnectionPool } from './redisPool';
 
 export type GuestJobScope = 'jobs:enqueue' | 'jobs:read' | 'jobs:cancel';
 
@@ -40,6 +42,7 @@ const EPHEMERAL_DEV_HMAC_KEY = crypto.randomBytes(32).toString('hex');
 
 export interface JobsRouterOptions {
   processor: BackgroundJobProcessor;
+  redisPool?: RedisConnectionPool;
   verifyToken?: FirestoreTokenVerifier;
   guestTokenSecret?: string;
   guestTokenTtlMs?: number;
@@ -192,55 +195,38 @@ function parseRequestedScopes(rawScope?: string | string[]): GuestJobScope[] | n
   return deduped;
 }
 
-class SlidingBucketLimiter {
-  private readonly buckets = new Map<string, number[]>();
-
-  constructor(
-    private readonly windowMs: number,
-    private readonly maxRequests: number,
-    private readonly maxBuckets = 5000
-  ) {}
-
-  consume(key: string, nowMs = Date.now()): { allowed: boolean; retryAfterSec: number } {
-    const cutoff = nowMs - this.windowMs;
-    const prev = this.buckets.get(key) || [];
-    const active = prev.filter((ts) => ts > cutoff);
-    if (active.length >= this.maxRequests) {
-      this.buckets.set(key, active);
-      const oldest = active[0] ?? nowMs;
-      return {
-        allowed: false,
-        retryAfterSec: Math.max(1, Math.ceil((oldest + this.windowMs - nowMs) / 1000)),
-      };
-    }
-    active.push(nowMs);
-    this.buckets.set(key, active);
-    if (this.buckets.size > this.maxBuckets) {
-      const oldestKey = this.buckets.keys().next().value;
-      if (oldestKey) this.buckets.delete(oldestKey);
-    }
-    return { allowed: true, retryAfterSec: 0 };
-  }
-}
-
 export function createJobsRouter(options: JobsRouterOptions): express.Router {
   const router = express.Router();
-  const verifyToken = options.verifyToken || verifyFirebaseIdTokenViaIdentityToolkit;
+  const verifyToken = options.verifyToken || verifyFirebaseIdTokenSmart;
   const processor = options.processor;
   const guestTokenTtlMs = Math.max(10_000, Math.min(15 * 60_000, options.guestTokenTtlMs ?? DEFAULT_GUEST_TOKEN_TTL_MS));
   const maxEnqueuePayloadBytes = options.maxEnqueuePayloadBytes ?? DEFAULT_MAX_ENQUEUE_PAYLOAD_BYTES;
   const maxGuestEnqueueBytes = options.maxGuestEnqueueBytes ?? DEFAULT_MAX_GUEST_ENQUEUE_BYTES;
 
-  // Replay protection store for single-use guest token JTIs (jti -> expMs)
+  const redisPool = options.redisPool?.isConfigured() ? options.redisPool : null;
+  const guestWindowMs = options.guestRateLimitWindowMs ?? 60_000;
+
+  // Replay protection store for single-use guest token JTIs.
+  // When Redis is configured, replay checks run atomically in Redis and FAIL CLOSED (503) on outage.
+  // Local bounded map is used strictly when Redis is not configured (single-node dev/unit tests).
   const consumedJtis = new Map<string, number>();
-  const guestTokenIssueLimiter = new SlidingBucketLimiter(
-    options.guestRateLimitWindowMs ?? 60_000,
-    options.guestTokenIssueMaxPerMin ?? 60
-  );
-  const guestEnqueueLimiter = new SlidingBucketLimiter(
-    options.guestRateLimitWindowMs ?? 60_000,
-    options.guestRateLimitMaxEnqueues ?? 15
-  );
+  const guestTokenIssueLimiter = createRateLimiter({
+    namespace: 'jobs-guest-issue',
+    windowMs: guestWindowMs,
+    maxRequests: options.guestTokenIssueMaxPerMin ?? 60,
+    fallbackMaxRequests: Math.min(20, options.guestTokenIssueMaxPerMin ?? 60),
+    maxMemoryBuckets: 5_000,
+    redisPool: redisPool ?? undefined,
+  });
+  const guestEnqueueLimiter = createRateLimiter({
+    namespace: 'jobs-guest-enqueue',
+    windowMs: guestWindowMs,
+    maxRequests: options.guestRateLimitMaxEnqueues ?? 15,
+    fallbackMaxRequests: Math.min(5, options.guestRateLimitMaxEnqueues ?? 15),
+    failClosedOnRedisError: Boolean(redisPool),
+    maxMemoryBuckets: 5_000,
+    redisPool: redisPool ?? undefined,
+  });
 
   const pruneConsumedJtis = (nowMs: number) => {
     for (const [jti, expMs] of consumedJtis.entries()) {
@@ -255,7 +241,37 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
     }
   };
 
-  router.post('/guest-token', (req, res) => {
+  /**
+   * Atomically claims a guest token JTI.
+   * Returns:
+   *  - 'claimed': first use, accepted
+   *  - 'replayed': already consumed
+   *  - 'unavailable': Redis configured but unreachable -> MUST FAIL CLOSED (HTTP 503)
+   */
+  const claimGuestJti = async (
+    jti: string,
+    expMs: number,
+    nowMs: number
+  ): Promise<'claimed' | 'replayed' | 'unavailable'> => {
+    if (redisPool) {
+      const ttlMs = Math.max(1000, Math.ceil(expMs - nowMs));
+      const key = `veylo:jobs:jti:${jti}`;
+      try {
+        const res = await redisPool.executeCommand(['SET', key, '1', 'PX', String(ttlMs), 'NX']);
+        return res === 'OK' ? 'claimed' : 'replayed';
+      } catch {
+        return 'unavailable';
+      }
+    }
+    pruneConsumedJtis(nowMs);
+    if (consumedJtis.has(jti)) {
+      return 'replayed';
+    }
+    consumedJtis.set(jti, expMs);
+    return 'claimed';
+  };
+
+  router.post('/guest-token', async (req, res) => {
     const hmacKey = resolveHmacKey(options.guestTokenSecret);
     if (!hmacKey) {
       res.status(503).json({ error: 'Job token signing secret is not configured.' });
@@ -263,7 +279,7 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
     }
 
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const rate = guestTokenIssueLimiter.consume(`issue:${clientIp}`);
+    const rate = await guestTokenIssueLimiter.check(`issue:${clientIp}`);
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));
       res.status(429).json({ error: 'Too many guest token requests. Please wait a moment.' });
@@ -464,18 +480,27 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
       return null;
     }
 
-    if (consumedJtis.has(verified.jti)) {
+    const claimResult = await claimGuestJti(verified.jti, verified.exp, nowMs);
+    if (claimResult === 'unavailable') {
+      res.status(503).json({
+        error: 'Guest token replay protection is temporarily unavailable. Please retry shortly.',
+      });
+      return null;
+    }
+    if (claimResult === 'replayed') {
       res.status(401).json({
         error: 'Guest job token has already been used.',
       });
       return null;
     }
 
-    consumedJtis.set(verified.jti, verified.exp);
-
     if (requiredScope === 'jobs:enqueue') {
-      const rate = guestEnqueueLimiter.consume(`enq:${verified.sub}`, nowMs);
+      const rate = await guestEnqueueLimiter.check(`enq:${verified.sub}`, nowMs);
       if (!rate.allowed) {
+        if (rate.backend === 'fail-closed') {
+          res.status(503).json({ error: 'Guest background job rate protection is temporarily unavailable.' });
+          return null;
+        }
         res.setHeader('Retry-After', String(rate.retryAfterSec));
         res.status(429).json({ error: 'Guest background job rate limit exceeded. Please slow down.' });
         return null;
@@ -489,9 +514,18 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
     const callerCtx = await resolveCallerWorkspace(req, res, 'jobs:enqueue');
     if (!callerCtx) return;
 
-    const payloadBytes = Buffer.byteLength(JSON.stringify(req.body ?? {}), 'utf8');
     const maxBytes = callerCtx.isGuest ? maxGuestEnqueueBytes : maxEnqueuePayloadBytes;
-    if (payloadBytes > maxBytes) {
+    const rawContentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(rawContentLength) && rawContentLength > maxBytes + 256) {
+      res.status(413).json({
+        error: `Background job payload exceeds maximum allowed size (${maxBytes} bytes).`,
+      });
+      return;
+    }
+    if (
+      !Number.isFinite(rawContentLength) &&
+      Buffer.byteLength(JSON.stringify(req.body ?? {}), 'utf8') > maxBytes
+    ) {
       res.status(413).json({
         error: `Background job payload exceeds maximum allowed size (${maxBytes} bytes).`,
       });

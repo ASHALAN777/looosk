@@ -93,6 +93,22 @@ export type CrmFileLinkedEntityType =
   | 'invoice'
   | 'workspace';
 
+export type CrmFileSourceCategory =
+  | 'attachment'
+  | 'csv_import'
+  | 'excel_import'
+  | 'audio_recording'
+  | 'audio_upload'
+  | 'ai_input'
+  | 'generated_export'
+  | 'generated_report';
+
+export interface CrmFileReference {
+  entityType: CrmFileLinkedEntityType;
+  entityId: string;
+  entityName?: string;
+}
+
 export interface CrmFileLink {
   id: string;
   name: string;
@@ -107,6 +123,9 @@ export interface CrmFileLink {
   linkedEntityType?: CrmFileLinkedEntityType;
   linkedEntityId?: string;
   linkedEntityName?: string;
+  sourceCategory?: CrmFileSourceCategory;
+  uploadOperationId?: string;
+  linkedReferences?: CrmFileReference[];
 }
 
 export interface AttachmentOrphanRecoveryRecord {

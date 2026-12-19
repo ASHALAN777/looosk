@@ -93,3 +93,13 @@ export function getFirebaseAdminFirestore(
   }
   return getFirestore(app, firestoreDatabaseId);
 }
+
+export function hasFirebaseAdminCredentials(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  if ((env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim()) return true;
+  if ((env.FIREBASE_CLIENT_EMAIL || '').trim() && (env.FIREBASE_PRIVATE_KEY || '').trim()) return true;
+  if ((env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()) return true;
+  return false;
+}
+

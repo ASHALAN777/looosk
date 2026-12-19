@@ -10,7 +10,6 @@ import {
   Timestamp,
   addDoc,
   collection,
-  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -710,17 +709,55 @@ export const AdminConsole: React.FC = () => {
       orderBy('createdAt', 'desc'),
       limit(50)
     );
-    const auditGroupQuery = query(collectionGroup(db, 'auditLogs'), limit(500));
     const adminsQuery = query(collection(db, 'platform_admins'), limit(100));
     const invitesQuery = isMasterAdmin
       ? query(collection(db, 'platform_admin_invites'), limit(100))
       : null;
 
+    const fetchMasterAuditLogs = async (): Promise<
+      Array<{ id: string; data: Record<string, unknown> }>
+    > => {
+      const currentUser = auth.currentUser;
+      const idToken = currentUser ? await currentUser.getIdToken() : '';
+      if (!idToken) return [];
+      const resp = await fetch('/api/firestore/admin/audit-logs', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!resp.ok) {
+        throw new Error(`Audit log endpoint returned HTTP ${resp.status}`);
+      }
+      const rows = (await resp.json().catch(() => [])) as Array<{
+        document?: { name?: string; fields?: Record<string, Record<string, unknown>> };
+      }>;
+      if (!Array.isArray(rows)) return [];
+      return rows
+        .filter((r) => Boolean(r?.document?.name))
+        .map((r) => {
+          const name = String(r.document!.name || '');
+          const id = name.split('/').pop() || name;
+          const fields = r.document!.fields || {};
+          const unwrap = (v: Record<string, unknown> | undefined): unknown => {
+            if (!v) return undefined;
+            if ('stringValue' in v) return v.stringValue;
+            if ('integerValue' in v) return Number(v.integerValue);
+            if ('doubleValue' in v) return Number(v.doubleValue);
+            if ('booleanValue' in v) return Boolean(v.booleanValue);
+            if ('timestampValue' in v) return v.timestampValue;
+            return undefined;
+          };
+          const mapped: Record<string, unknown> = {};
+          for (const [k, fv] of Object.entries(fields)) {
+            mapped[k] = unwrap(fv);
+          }
+          return { id, data: mapped };
+        });
+    };
+
     const results = await Promise.allSettled([
       getDocs(wsQuery),
       getDocs(licensesQuery),
       getDocs(annQuery),
-      getDocs(auditGroupQuery),
+      fetchMasterAuditLogs(),
       getDocs(adminsQuery),
       invitesQuery ? getDocs(invitesQuery) : Promise.resolve(null),
     ]);
@@ -851,15 +888,15 @@ export const AdminConsole: React.FC = () => {
 
     const eventsResult = results[3];
     if (eventsResult.status === 'fulfilled') {
-      const list: AuditLogEntry[] = eventsResult.value.docs.map((docSnap) => {
-        const d = docSnap.data();
+      const list: AuditLogEntry[] = eventsResult.value.map((docSnap) => {
+        const d = docSnap.data;
         return {
           id: docSnap.id,
           ownerId: String(d.ownerId || ''),
           actorEmail: String(d.actorEmail || ''),
           actorName: String(d.actorName || 'User'),
-          action: d.action,
-          entityType: d.entityType,
+          action: d.action as AuditLogEntry['action'],
+          entityType: d.entityType as AuditLogEntry['entityType'],
           entityId: String(d.entityId || ''),
           entityName: String(d.entityName || ''),
           metadata:
@@ -872,7 +909,7 @@ export const AdminConsole: React.FC = () => {
       list.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
       setEvents(list);
     } else {
-      handleFirestoreError(eventsResult.reason, OperationType.LIST, 'collectionGroup/auditLogs');
+      handleFirestoreError(eventsResult.reason, OperationType.LIST, 'admin/audit-logs');
     }
     setLoadingEvents(false);
 

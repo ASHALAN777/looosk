@@ -154,20 +154,266 @@ export class ByosAttachmentCommitError extends ByosBrokerError {
   }
 }
 
+const BYOS_DEFAULT_MAX_RETRIES = 3;
+const BYOS_DEFAULT_ATTEMPT_TIMEOUT_MS = 15_000;
+const BYOS_DEFAULT_TOTAL_DEADLINE_MS = 30_000;
+const BYOS_DEFAULT_MAX_RETRY_WAIT_MS = 8_000;
+const BYOS_PROVIDER_CONCURRENCY = Math.max(
+  4,
+  Math.min(128, Number(process.env.BYOS_PROVIDER_MAX_CONCURRENCY) || 32)
+);
+const BYOS_PROVIDER_MAX_WAIT_QUEUE = Math.max(
+  16,
+  Math.min(1024, Number(process.env.BYOS_PROVIDER_MAX_WAIT_QUEUE) || 256)
+);
+const BYOS_PROVIDER_QUEUE_TIMEOUT_MS = 5_000;
+const BYOS_FOLDER_CACHE_MAX_ENTRIES = 512;
+const BYOS_FOLDER_CACHE_TTL_MS = 5 * 60_000;
+
+export function parseByosRetryAfterMs(
+  headerVal: string | null,
+  attempt: number,
+  maxWaitMs = BYOS_DEFAULT_MAX_RETRY_WAIT_MS
+): number {
+  const jitter = Math.floor(Math.random() * 200);
+  if (headerVal) {
+    const secs = Number(headerVal);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(maxWaitMs, Math.max(50, secs * 1000)) + jitter;
+    }
+    const parsedDate = Date.parse(headerVal);
+    if (!Number.isNaN(parsedDate)) {
+      return Math.min(maxWaitMs, Math.max(50, parsedDate - Date.now())) + jitter;
+    }
+  }
+  const exp = Math.min(maxWaitMs, 250 * Math.pow(2, attempt));
+  return Math.max(50, Math.round(exp * (0.6 + Math.random() * 0.4)));
+}
+
+class BoundedLruTtlCache<V> {
+  private readonly store = new Map<string, { value: V; expiresAtMs: number }>();
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly ttlMs: number
+  ) {}
+
+  get(key: string, nowMs = Date.now()): V | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAtMs <= nowMs) {
+      this.store.delete(key);
+      return undefined;
+    }
+    // Touch for LRU ordering
+    this.store.delete(key);
+    this.store.set(key, entry);
+    return entry.value;
+  }
+
+  set(key: string, value: V, nowMs = Date.now()): void {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    }
+    while (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.store.delete(oldestKey);
+    }
+    this.store.set(key, { value, expiresAtMs: nowMs + this.ttlMs });
+  }
+}
+
+class ProviderConcurrencySemaphore {
+  private active = 0;
+  private readonly waiters: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+
+  constructor(
+    private readonly provider: CloudByosProviderId,
+    private readonly maxConcurrent: number,
+    private readonly maxWaitQueue: number,
+    private readonly acquireTimeoutMs: number
+  ) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.maxConcurrent) {
+      if (this.waiters.length >= this.maxWaitQueue) {
+        throw new ByosBrokerError(
+          429,
+          'BYOS_PROVIDER_BUSY',
+          `${this.provider} storage broker is temporarily busy. Please retry shortly.`
+        );
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const idx = this.waiters.findIndex((w) => w.timer === timer);
+          if (idx !== -1) this.waiters.splice(idx, 1);
+          reject(
+            new ByosBrokerError(
+              429,
+              'BYOS_PROVIDER_BUSY',
+              `Timed out waiting for ${this.provider} storage slot.`
+            )
+          );
+        }, this.acquireTimeoutMs);
+        timer.unref?.();
+        this.waiters.push({ resolve, reject, timer });
+      });
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active = Math.max(0, this.active - 1);
+      const next = this.waiters.shift();
+      if (next) {
+        clearTimeout(next.timer);
+        next.resolve();
+      }
+    }
+  }
+}
+
+const providerSemaphores: Record<CloudByosProviderId, ProviderConcurrencySemaphore> = {
+  'google-drive': new ProviderConcurrencySemaphore(
+    'google-drive',
+    BYOS_PROVIDER_CONCURRENCY,
+    BYOS_PROVIDER_MAX_WAIT_QUEUE,
+    BYOS_PROVIDER_QUEUE_TIMEOUT_MS
+  ),
+  onedrive: new ProviderConcurrencySemaphore(
+    'onedrive',
+    BYOS_PROVIDER_CONCURRENCY,
+    BYOS_PROVIDER_MAX_WAIT_QUEUE,
+    BYOS_PROVIDER_QUEUE_TIMEOUT_MS
+  ),
+  dropbox: new ProviderConcurrencySemaphore(
+    'dropbox',
+    BYOS_PROVIDER_CONCURRENCY,
+    BYOS_PROVIDER_MAX_WAIT_QUEUE,
+    BYOS_PROVIDER_QUEUE_TIMEOUT_MS
+  ),
+};
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+export async function serverFetchWithByosRetry(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  options?: {
+    provider?: CloudByosProviderId;
+    maxRetries?: number;
+    perAttemptTimeoutMs?: number;
+    totalDeadlineMs?: number;
+    /** Set false for non-idempotent or single-use streaming uploads. */
+    retryable?: boolean;
+  }
+): Promise<Response> {
+  const maxRetries = options?.retryable === false ? 0 : (options?.maxRetries ?? BYOS_DEFAULT_MAX_RETRIES);
+  const perAttemptTimeoutMs = options?.perAttemptTimeoutMs ?? BYOS_DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const totalDeadlineMs = options?.totalDeadlineMs ?? BYOS_DEFAULT_TOTAL_DEADLINE_MS;
+  const deadlineAt = Date.now() + totalDeadlineMs;
+  const semaphore = options?.provider ? providerSemaphores[options.provider] : null;
+
+  const execAttempt = async (): Promise<Response> => {
+    let attempt = 0;
+    while (true) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        throw new ByosBrokerError(
+          504,
+          'BYOS_TIMEOUT',
+          'Cloud storage request exceeded total retry deadline.'
+        );
+      }
+      const attemptTimeout = Math.min(perAttemptTimeoutMs, Math.max(50, remainingMs));
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), attemptTimeout);
+      timeoutId.unref?.();
+      try {
+        const resp = await fetchImpl(url, {
+          ...init,
+          signal: init.signal ?? controller.signal,
+        });
+        if (isRetryableStatus(resp.status) && attempt < maxRetries) {
+          const waitMs = parseByosRetryAfterMs(resp.headers.get('Retry-After'), attempt);
+          const timeLeft = deadlineAt - Date.now();
+          if (waitMs < timeLeft) {
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+        }
+        if (resp.status === 429) {
+          const retryAfterMs = parseByosRetryAfterMs(resp.headers.get('Retry-After'), attempt);
+          throw new ByosTransportError(
+            'rate_limited',
+            'Cloud storage provider rate limit reached. Please retry shortly.',
+            { status: 429, retryAfterMs }
+          );
+        }
+        return resp;
+      } catch (err) {
+        if (err instanceof ByosTransportError || err instanceof ByosBrokerError) throw err;
+        const isAbort =
+          err instanceof Error && (err.name === 'AbortError' || /abort|timeout/i.test(err.message));
+        if (attempt < maxRetries && Date.now() < deadlineAt - 100) {
+          const waitMs = parseByosRetryAfterMs(null, attempt);
+          if (waitMs < deadlineAt - Date.now()) {
+            attempt += 1;
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+        }
+        if (isAbort) {
+          throw new ByosBrokerError(
+            504,
+            'BYOS_TIMEOUT',
+            'Cloud storage request timed out before completion.'
+          );
+        }
+        throw err;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+  };
+
+  return semaphore ? semaphore.run(execAttempt) : execAttempt();
+}
+
 export function createFullServerCloudByosTransport(params: {
   workspaceId: string;
   provider: CloudByosProviderId;
   accessToken: string;
   fetchImpl?: typeof fetch;
 }): ServerCloudByosTransport {
-  const fetchImpl = params.fetchImpl ?? fetch;
+  const rawFetchImpl = params.fetchImpl ?? fetch;
   const slug = sanitizeWorkspaceFolderSlug(params.workspaceId);
+  const fetchImpl = (url: string, init: RequestInit = {}, retryable = true) =>
+    serverFetchWithByosRetry(rawFetchImpl, url, init, {
+      provider: params.provider,
+      retryable,
+      perAttemptTimeoutMs: retryable ? BYOS_DEFAULT_ATTEMPT_TIMEOUT_MS : 60_000,
+      totalDeadlineMs: retryable ? BYOS_DEFAULT_TOTAL_DEADLINE_MS : 65_000,
+    });
 
   if (params.provider === 'google-drive') {
-    const folderIdCache = new Map<string, string>();
+    const folderIdCache = new BoundedLruTtlCache<string>(
+      BYOS_FOLDER_CACHE_MAX_ENTRIES,
+      BYOS_FOLDER_CACHE_TTL_MS
+    );
     const findOrCreateFolder = async (name: string, parentId?: string): Promise<string> => {
       const key = `${parentId || 'root'}/${name}`;
-      if (folderIdCache.has(key)) return folderIdCache.get(key)!;
+      const cached = folderIdCache.get(key);
+      if (cached) return cached;
       const parts = [
         `name='${name.replace(/'/g, "\\'")}'`,
         `mimeType='application/vnd.google-apps.folder'`,
@@ -387,15 +633,19 @@ export function createFullServerCloudByosTransport(params: {
         const uploadUri = initResp.headers.get('Location');
         let meta: { id?: string; size?: string | number; modifiedTime?: string } = {};
         if (uploadUri) {
-          const putResp = await fetchImpl(uploadUri, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': upload.mimeType,
-              'Content-Length': String(upload.sizeBytes),
-            },
-            body: upload.bodyStream as unknown as BodyInit,
-            duplex: 'half',
-          } as RequestInit);
+          const putResp = await fetchImpl(
+            uploadUri,
+            {
+              method: 'PUT',
+              headers: {
+                'Content-Type': upload.mimeType,
+                'Content-Length': String(upload.sizeBytes),
+              },
+              body: upload.bodyStream as unknown as BodyInit,
+              duplex: 'half',
+            } as RequestInit,
+            false
+          );
           if (putResp.status === 401) {
             throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
           }
@@ -465,6 +715,10 @@ export function createFullServerCloudByosTransport(params: {
 
   if (params.provider === 'onedrive') {
     const basePath = slug ? `${DRIVE_FOLDER_NAME}/${slug}` : DRIVE_FOLDER_NAME;
+    const verifiedFolderPaths = new BoundedLruTtlCache<true>(
+      BYOS_FOLDER_CACHE_MAX_ENTRIES,
+      BYOS_FOLDER_CACHE_TTL_MS
+    );
     return {
       providerId: 'onedrive',
       async listFiles(prefix?: string) {
@@ -533,40 +787,45 @@ export function createFullServerCloudByosTransport(params: {
           upload.relativePath,
           upload.relativePath
         );
-        // Ensure nested folder path under AppFolder
+        // Ensure nested folder path under AppFolder (cached per transport instance)
         let curPath = '';
         const ensureSegs = [DRIVE_FOLDER_NAME, ...(slug ? [slug] : []), ...dirParts];
         for (const seg of ensureSegs) {
           const nextPath = curPath ? `${curPath}/${seg}` : seg;
-          const checkResp = await fetchImpl(
-            `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${nextPath
-              .split('/')
-              .map(encodeURIComponent)
-              .join('/')}`,
-            { headers: { Authorization: `Bearer ${params.accessToken}` } }
-          );
-          if (checkResp.status === 401) {
-            throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-          }
-          if (checkResp.status === 404) {
-            const parentEndpoint = curPath
-              ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${curPath
-                  .split('/')
-                  .map(encodeURIComponent)
-                  .join('/')}:/children`
-              : 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children';
-            await fetchImpl(parentEndpoint, {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${params.accessToken}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                name: seg,
-                folder: {},
-                '@microsoft.graph.conflictBehavior': 'fail',
-              }),
-            });
+          if (!verifiedFolderPaths.get(nextPath)) {
+            const checkResp = await fetchImpl(
+              `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${nextPath
+                .split('/')
+                .map(encodeURIComponent)
+                .join('/')}`,
+              { headers: { Authorization: `Bearer ${params.accessToken}` } }
+            );
+            if (checkResp.status === 401) {
+              throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
+            }
+            if (checkResp.status === 404) {
+              const parentEndpoint = curPath
+                ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${curPath
+                    .split('/')
+                    .map(encodeURIComponent)
+                    .join('/')}:/children`
+                : 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children';
+              await fetchImpl(parentEndpoint, {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${params.accessToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  name: seg,
+                  folder: {},
+                  '@microsoft.graph.conflictBehavior': 'fail',
+                }),
+              });
+            }
+            if (checkResp.ok || checkResp.status === 404) {
+              verifiedFolderPaths.set(nextPath, true);
+            }
           }
           curPath = nextPath;
         }
@@ -582,7 +841,8 @@ export function createFullServerCloudByosTransport(params: {
             },
             body: upload.bodyStream as unknown as BodyInit,
             duplex: 'half',
-          } as RequestInit
+          } as RequestInit,
+          false
         );
         if (resp.status === 401) {
           throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
@@ -750,21 +1010,25 @@ export function createFullServerCloudByosTransport(params: {
         upload.relativePath
       );
       const targetPath = `${dbxBase}/${cleanRelativePath}`;
-      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/upload', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Dropbox-API-Arg': JSON.stringify({
-            path: targetPath,
-            mode: 'overwrite',
-            mute: true,
-          }),
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': String(upload.sizeBytes),
-        },
-        body: upload.bodyStream as unknown as BodyInit,
-        duplex: 'half',
-      } as RequestInit);
+      const resp = await fetchImpl(
+        'https://content.dropboxapi.com/2/files/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            'Dropbox-API-Arg': JSON.stringify({
+              path: targetPath,
+              mode: 'overwrite',
+              mute: true,
+            }),
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(upload.sizeBytes),
+          },
+          body: upload.bodyStream as unknown as BodyInit,
+          duplex: 'half',
+        } as RequestInit,
+        false
+      );
       if (resp.status === 401) {
         throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
       }
@@ -929,6 +1193,8 @@ const TEAM_SETTINGS_PATH = 'meta/teamSettings.json';
 export function createServerByosBroker(options: ServerByosBrokerOptions) {
   const fetchImpl = options.oauthFetch ?? fetch;
 
+  const refreshInFlight = new Map<string, Promise<string | null>>();
+
   const refreshCloudAccessToken = async (
     stored: import('./googleByosTokens.ts').StoredGoogleByosToken
   ): Promise<string | null> => {
@@ -939,96 +1205,123 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       return stored.accessToken;
     }
 
-    const creds = options.getOAuthCreds?.() || {};
-    let refreshedToken: string | null = null;
-    let refreshedExpiresIn = 3500;
-
-    if (stored.provider === 'google-drive' && creds.googleClientId && creds.googleClientSecret && stored.refreshToken) {
-      const resp = await fetchImpl('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          client_id: creds.googleClientId,
-          client_secret: creds.googleClientSecret,
-          refresh_token: stored.refreshToken,
-          grant_type: 'refresh_token',
-        }).toString(),
-      });
-      if (resp.ok) {
-        const data = (await resp.json().catch(() => ({}))) as {
-          access_token?: string;
-          expires_in?: number;
-        };
-        if (data.access_token) {
-          refreshedToken = data.access_token;
-          refreshedExpiresIn = Number(data.expires_in) || 3500;
-        }
-      }
-    } else if (stored.provider === 'onedrive' && creds.microsoftClientId && stored.refreshToken) {
-      const tenant = creds.microsoftTenantId || 'common';
-      const resp = await fetchImpl(
-        `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            client_id: creds.microsoftClientId,
-            ...(creds.microsoftClientSecret ? { client_secret: creds.microsoftClientSecret } : {}),
-            refresh_token: stored.refreshToken,
-            grant_type: 'refresh_token',
-          }).toString(),
-        }
-      );
-      if (resp.ok) {
-        const data = (await resp.json().catch(() => ({}))) as {
-          access_token?: string;
-          expires_in?: number;
-        };
-        if (data.access_token) {
-          refreshedToken = data.access_token;
-          refreshedExpiresIn = Number(data.expires_in) || 3500;
-        }
-      }
-    } else if (stored.provider === 'dropbox' && creds.dropboxClientId && creds.dropboxClientSecret && stored.refreshToken) {
-      const resp = await fetchImpl('https://api.dropboxapi.com/oauth2/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          client_id: creds.dropboxClientId,
-          client_secret: creds.dropboxClientSecret,
-          refresh_token: stored.refreshToken,
-          grant_type: 'refresh_token',
-        }).toString(),
-      });
-      if (resp.ok) {
-        const data = (await resp.json().catch(() => ({}))) as {
-          access_token?: string;
-          expires_in?: number;
-        };
-        if (data.access_token) {
-          refreshedToken = data.access_token;
-          refreshedExpiresIn = Number(data.expires_in) || 3500;
-        }
-      }
+    const dedupKey = `${stored.workspaceId}:${stored.provider}`;
+    const existingRefresh = refreshInFlight.get(dedupKey);
+    if (existingRefresh) {
+      return existingRefresh;
     }
 
-    if (refreshedToken) {
-      await options.tokenStore
-        .saveToken({
-          workspaceId: stored.workspaceId,
-          uid: stored.uid,
-          email: stored.email,
-          refreshToken: stored.refreshToken,
-          provider: stored.provider,
-          credentialScope: stored.credentialScope,
-          accessToken: refreshedToken,
-          accessTokenExpiresAtIso: new Date(Date.now() + refreshedExpiresIn * 1000).toISOString(),
-        })
-        .catch(() => undefined);
-      return refreshedToken;
-    }
+    const runRefresh = (async (): Promise<string | null> => {
+      const creds = options.getOAuthCreds?.() || {};
+      let refreshedToken: string | null = null;
+      let refreshedExpiresIn = 3500;
 
-    return stored.accessToken || null;
+      if (stored.provider === 'google-drive' && creds.googleClientId && creds.googleClientSecret && stored.refreshToken) {
+        const resp = await serverFetchWithByosRetry(
+          fetchImpl,
+          'https://oauth2.googleapis.com/token',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: creds.googleClientId,
+              client_secret: creds.googleClientSecret,
+              refresh_token: stored.refreshToken,
+              grant_type: 'refresh_token',
+            }).toString(),
+          },
+          { provider: 'google-drive', maxRetries: 2, perAttemptTimeoutMs: 10_000, totalDeadlineMs: 18_000 }
+        );
+        if (resp.ok) {
+          const data = (await resp.json().catch(() => ({}))) as {
+            access_token?: string;
+            expires_in?: number;
+          };
+          if (data.access_token) {
+            refreshedToken = data.access_token;
+            refreshedExpiresIn = Number(data.expires_in) || 3500;
+          }
+        }
+      } else if (stored.provider === 'onedrive' && creds.microsoftClientId && stored.refreshToken) {
+        const tenant = creds.microsoftTenantId || 'common';
+        const resp = await serverFetchWithByosRetry(
+          fetchImpl,
+          `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: creds.microsoftClientId,
+              ...(creds.microsoftClientSecret ? { client_secret: creds.microsoftClientSecret } : {}),
+              refresh_token: stored.refreshToken,
+              grant_type: 'refresh_token',
+            }).toString(),
+          },
+          { provider: 'onedrive', maxRetries: 2, perAttemptTimeoutMs: 10_000, totalDeadlineMs: 18_000 }
+        );
+        if (resp.ok) {
+          const data = (await resp.json().catch(() => ({}))) as {
+            access_token?: string;
+            expires_in?: number;
+          };
+          if (data.access_token) {
+            refreshedToken = data.access_token;
+            refreshedExpiresIn = Number(data.expires_in) || 3500;
+          }
+        }
+      } else if (stored.provider === 'dropbox' && creds.dropboxClientId && creds.dropboxClientSecret && stored.refreshToken) {
+        const resp = await serverFetchWithByosRetry(
+          fetchImpl,
+          'https://api.dropboxapi.com/oauth2/token',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: creds.dropboxClientId,
+              client_secret: creds.dropboxClientSecret,
+              refresh_token: stored.refreshToken,
+              grant_type: 'refresh_token',
+            }).toString(),
+          },
+          { provider: 'dropbox', maxRetries: 2, perAttemptTimeoutMs: 10_000, totalDeadlineMs: 18_000 }
+        );
+        if (resp.ok) {
+          const data = (await resp.json().catch(() => ({}))) as {
+            access_token?: string;
+            expires_in?: number;
+          };
+          if (data.access_token) {
+            refreshedToken = data.access_token;
+            refreshedExpiresIn = Number(data.expires_in) || 3500;
+          }
+        }
+      }
+
+      if (refreshedToken) {
+        await options.tokenStore
+          .saveToken({
+            workspaceId: stored.workspaceId,
+            uid: stored.uid,
+            email: stored.email,
+            refreshToken: stored.refreshToken,
+            provider: stored.provider,
+            credentialScope: stored.credentialScope,
+            accessToken: refreshedToken,
+            accessTokenExpiresAtIso: new Date(Date.now() + refreshedExpiresIn * 1000).toISOString(),
+          })
+          .catch(() => undefined);
+        return refreshedToken;
+      }
+
+      return stored.accessToken || null;
+    })();
+
+    refreshInFlight.set(dedupKey, runRefresh);
+    try {
+      return await runRefresh;
+    } finally {
+      refreshInFlight.delete(dedupKey);
+    }
   };
 
   const resolveActiveCloudConnection = async (

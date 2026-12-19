@@ -17,6 +17,10 @@ import {
   AiJobStatusResponse,
   submitAndPollAiJob,
 } from '../lib/aiJobClient';
+import {
+  csvMatrixToFile,
+  persistFileToByosBeforeSuccess,
+} from '../lib/byosUniversalPersistence';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { AiProgressPanel } from './AiProgressPanel';
 import {
@@ -395,35 +399,39 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   };
 
   const handleExportCSV = () => {
-    downloadCSV(
-      `veylo-contacts-${todayISO()}.csv`,
-      [
-        'First Name',
-        'Last Name',
-        'Email',
-        'Phone',
-        'Job Title',
-        'Company',
-        'Lifecycle Stage',
-        'Lead Status',
-        'Lead Score',
-        'Source',
-        'Last Contacted',
-      ],
-      filtered.map((c) => [
-        c.firstName,
-        c.lastName,
-        c.email,
-        c.phone,
-        c.jobTitle,
-        c.companyName,
-        c.lifecycleStage,
-        c.leadStatus,
-        c.leadScore,
-        c.source,
-        c.lastContactedAt,
-      ])
-    );
+    const filename = `veylo-contacts-${todayISO()}.csv`;
+    const headers = [
+      'First Name',
+      'Last Name',
+      'Email',
+      'Phone',
+      'Job Title',
+      'Company',
+      'Lifecycle Stage',
+      'Lead Status',
+      'Lead Score',
+      'Source',
+      'Last Contacted',
+    ];
+    const rows = filtered.map((c) => [
+      c.firstName,
+      c.lastName,
+      c.email,
+      c.phone,
+      c.jobTitle,
+      c.companyName,
+      c.lifecycleStage,
+      c.leadStatus,
+      c.leadScore,
+      c.source,
+      c.lastContactedAt,
+    ]);
+    downloadCSV(filename, headers, rows);
+    void persistFileToByosBeforeSuccess({
+      file: csvMatrixToFile(filename, headers, rows),
+      sourceCategory: 'generated_export',
+      uploadAttachment: actions.uploadAttachment,
+    });
 
     void actions.recordAuditLog({
       action: 'CONTACTS_EXPORTED',

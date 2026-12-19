@@ -112,6 +112,8 @@ export interface EncryptedTtlSpoolOptions {
   maxAiPayloadBytes?: number;
   maxWorkspaceQueueDepth?: number;
   maxGlobalEntries?: number;
+  maxGlobalBytes?: number;
+  minPurgeIntervalMs?: number;
   maxRetries?: number;
 }
 
@@ -135,7 +137,15 @@ export const DEFAULT_MAX_LEAD_BYTES = 64 * 1024; // 64 KB
 export const DEFAULT_MAX_TRANSFER_BYTES = 512 * 1024; // 512 KB
 export const DEFAULT_MAX_AI_BYTES = 10 * 1024 * 1024; // 10 MB (validated media/audio/prompts)
 export const DEFAULT_MAX_WORKSPACE_DEPTH = 500;
-export const DEFAULT_MAX_GLOBAL_ENTRIES = 100_000;
+export const DEFAULT_MAX_GLOBAL_ENTRIES = Math.max(
+  100,
+  Number(process.env.VEYLO_SPOOL_MAX_ENTRIES) || 10_000
+);
+export const DEFAULT_MAX_GLOBAL_BYTES = Math.max(
+  1024 * 1024,
+  Number(process.env.VEYLO_SPOOL_MAX_BYTES) || 256 * 1024 * 1024
+);
+export const DEFAULT_MIN_PURGE_INTERVAL_MS = 5_000;
 export const DEFAULT_MAX_RETRIES = 5;
 
 function isSpoolTestRuntime(): boolean {
@@ -195,9 +205,13 @@ export class EncryptedTtlSpool {
   private readonly maxAiPayloadBytes: number;
   private readonly maxWorkspaceQueueDepth: number;
   private readonly maxGlobalEntries: number;
+  private readonly maxGlobalBytes: number;
+  private readonly minPurgeIntervalMs: number;
   private readonly maxRetries: number;
 
   private readonly envelopes = new Map<string, EncryptedEnvelope>();
+  private totalBufferedBytes = 0;
+  private lastPurgeAtMs = 0;
   private readonly idempotencyIndex = new Map<string, { id: string; expiresAtMs: number }>();
   private readonly formsIndex = new Map<string, EncryptedEnvelope>();
   private dirReady = false;
@@ -220,7 +234,53 @@ export class EncryptedTtlSpool {
     this.maxAiPayloadBytes = options.maxAiPayloadBytes ?? DEFAULT_MAX_AI_BYTES;
     this.maxWorkspaceQueueDepth = options.maxWorkspaceQueueDepth ?? DEFAULT_MAX_WORKSPACE_DEPTH;
     this.maxGlobalEntries = options.maxGlobalEntries ?? DEFAULT_MAX_GLOBAL_ENTRIES;
+    this.maxGlobalBytes = options.maxGlobalBytes ?? DEFAULT_MAX_GLOBAL_BYTES;
+    this.minPurgeIntervalMs = options.minPurgeIntervalMs ?? DEFAULT_MIN_PURGE_INTERVAL_MS;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  }
+
+  private setEnvelope(key: string, env: EncryptedEnvelope): void {
+    const prev = this.envelopes.get(key);
+    if (prev) {
+      this.totalBufferedBytes = Math.max(0, this.totalBufferedBytes - (prev.meta.byteSize || 0));
+    }
+    this.envelopes.set(key, env);
+    this.totalBufferedBytes += env.meta.byteSize || 0;
+  }
+
+  private deleteEnvelope(key: string): boolean {
+    const prev = this.envelopes.get(key);
+    if (!prev) return false;
+    this.totalBufferedBytes = Math.max(0, this.totalBufferedBytes - (prev.meta.byteSize || 0));
+    return this.envelopes.delete(key);
+  }
+
+  private async maybePurgeExpired(nowMs: number): Promise<void> {
+    if (nowMs - this.lastPurgeAtMs < this.minPurgeIntervalMs) {
+      return;
+    }
+    await this.purgeExpired(nowMs);
+  }
+
+  private async enforceGlobalCapacity(additionalBytes: number, nowMs: number): Promise<void> {
+    const overEntries = this.envelopes.size >= this.maxGlobalEntries;
+    const overBytes = this.totalBufferedBytes + additionalBytes > this.maxGlobalBytes;
+    if (!overEntries && !overBytes) return;
+    await this.purgeExpired(nowMs);
+    if (this.envelopes.size >= this.maxGlobalEntries) {
+      throw new SpoolError(
+        503,
+        'SPOOL_GLOBAL_CAPACITY',
+        'Temporary encrypted staging queue is currently at capacity. Please try again shortly.'
+      );
+    }
+    if (this.totalBufferedBytes + additionalBytes > this.maxGlobalBytes) {
+      throw new SpoolError(
+        503,
+        'SPOOL_MEMORY_LIMIT',
+        'Temporary encrypted staging memory budget is currently full. Please retry shortly.'
+      );
+    }
   }
 
   private async ensureDirs(): Promise<void> {
@@ -253,7 +313,7 @@ export class EncryptedTtlSpool {
             continue;
           }
           const key = this.composeKey(env.meta.workspaceId, env.meta.id);
-          this.envelopes.set(key, env);
+          this.setEnvelope(key, env);
           if (env.meta.idempotencyKey) {
             this.idempotencyIndex.set(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`, {
               id: env.meta.id,
@@ -390,7 +450,7 @@ export class EncryptedTtlSpool {
     const cached = this.envelopes.get(key);
     if (cached) {
       if (cached.meta.expiresAtMs <= nowMs) {
-        this.envelopes.delete(key);
+        this.deleteEnvelope(key);
         await this.removeEnvelopeFile(workspaceId, id);
         return null;
       }
@@ -405,7 +465,7 @@ export class EncryptedTtlSpool {
         await fs.unlink(fullPath).catch(() => undefined);
         return null;
       }
-      this.envelopes.set(key, env);
+      this.setEnvelope(key, env);
       return env;
     } catch {
       return null;
@@ -420,10 +480,11 @@ export class EncryptedTtlSpool {
   }
 
   public async purgeExpired(nowMs = Date.now()): Promise<{ purgedCount: number }> {
+    this.lastPurgeAtMs = nowMs;
     let purgedCount = 0;
     for (const [key, env] of this.envelopes.entries()) {
       if (env.meta.expiresAtMs <= nowMs) {
-        this.envelopes.delete(key);
+        this.deleteEnvelope(key);
         if (env.meta.idempotencyKey) {
           this.idempotencyIndex.delete(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`);
         }
@@ -476,7 +537,7 @@ export class EncryptedTtlSpool {
   ): Promise<StrippedPublicFormDefinition> {
     await this.ensureDirs();
     const nowMs = options.nowMs ?? Date.now();
-    await this.purgeExpired(nowMs);
+    await this.maybePurgeExpired(nowMs);
     const cleanWorkspaceId = sanitizePathSegment(workspaceId);
     const cleanFormId = sanitizePathSegment(formId);
     const cleanDef: StrippedPublicFormDefinition = {
@@ -587,7 +648,7 @@ export class EncryptedTtlSpool {
   ): Promise<{ id: string; deduplicated: boolean; meta: SpoolEntryMeta }> {
     await this.ensureDirs();
     const nowMs = options.nowMs ?? Date.now();
-    await this.purgeExpired(nowMs);
+    await this.maybePurgeExpired(nowMs);
 
     const workspaceId = sanitizePathSegment(payload.workspaceId);
     const cleanIdem = options.idempotencyKey
@@ -618,13 +679,7 @@ export class EncryptedTtlSpool {
       );
     }
 
-    if (this.envelopes.size >= this.maxGlobalEntries) {
-      throw new SpoolError(
-        503,
-        'SPOOL_GLOBAL_CAPACITY',
-        'Temporary lead ingress relay is currently at capacity. Please try again shortly.'
-      );
-    }
+    await this.enforceGlobalCapacity(byteSize, nowMs);
 
     const wsDepth = this.countWorkspaceActiveEntries(workspaceId, 'inbound_lead', nowMs);
     if (wsDepth >= this.maxWorkspaceQueueDepth) {
@@ -653,7 +708,7 @@ export class EncryptedTtlSpool {
     };
 
     const envelope = this.encryptPayload(payload, meta);
-    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    this.setEnvelope(this.composeKey(workspaceId, id), envelope);
     if (cleanIdem) {
       this.idempotencyIndex.set(`${workspaceId}:${cleanIdem}`, {
         id,
@@ -719,7 +774,7 @@ export class EncryptedTtlSpool {
         'BYOS verification checksum mismatch; keeping staged payload.'
       );
     }
-    this.envelopes.delete(key);
+    this.deleteEnvelope(key);
     if (env.meta.idempotencyKey) {
       this.idempotencyIndex.delete(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`);
     }
@@ -777,7 +832,7 @@ export class EncryptedTtlSpool {
 
     for (const [key, env] of this.envelopes.entries()) {
       if (env.meta.workspaceId === cleanWsId) {
-        this.envelopes.delete(key);
+        this.deleteEnvelope(key);
         if (env.meta.idempotencyKey) {
           this.idempotencyIndex.delete(`${env.meta.workspaceId}:${env.meta.idempotencyKey}`);
         }
@@ -848,7 +903,7 @@ export class EncryptedTtlSpool {
     };
 
     const envelope = this.encryptPayload(normalizedPayload, meta);
-    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    this.setEnvelope(this.composeKey(workspaceId, id), envelope);
     await this.persistEnvelope(envelope);
     return { id, payloadSha256, meta };
   }
@@ -899,7 +954,7 @@ export class EncryptedTtlSpool {
         );
       }
     }
-    this.envelopes.delete(key);
+    this.deleteEnvelope(key);
     await this.removeEnvelopeFile(env.meta.workspaceId, env.meta.id);
     return { deleted: true };
   }
@@ -915,7 +970,7 @@ export class EncryptedTtlSpool {
   ): Promise<{ id: string; payloadSha256: string; meta: SpoolEntryMeta }> {
     await this.ensureDirs();
     const nowMs = options.nowMs ?? Date.now();
-    await this.purgeExpired(nowMs);
+    await this.maybePurgeExpired(nowMs);
 
     const workspaceId = sanitizePathSegment(payload.workspaceId);
     const ownerUid = sanitizePathSegment(payload.ownerUid);
@@ -953,11 +1008,12 @@ export class EncryptedTtlSpool {
       expiresAtMs: nowMs + (options.ttlMs ?? this.aiInputTtlMs),
     };
 
+    await this.enforceGlobalCapacity(byteSize, nowMs);
     const envelope = this.encryptPayload(
       { ...payload, workspaceId, ownerUid },
       meta
     );
-    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    this.setEnvelope(this.composeKey(workspaceId, id), envelope);
     await this.persistEnvelope(envelope);
     return { id, payloadSha256, meta: { ...meta } };
   }
@@ -991,7 +1047,7 @@ export class EncryptedTtlSpool {
   public async deleteAiJobInput(workspaceId: string, spoolId: string): Promise<{ deleted: boolean }> {
     await this.ensureDirs();
     const key = this.composeKey(workspaceId, spoolId);
-    const existed = this.envelopes.delete(key);
+    const existed = this.deleteEnvelope(key);
     await this.removeEnvelopeFile(workspaceId, spoolId);
     return { deleted: existed };
   }
@@ -1002,7 +1058,7 @@ export class EncryptedTtlSpool {
   ): Promise<{ id: string; payloadSha256: string; meta: SpoolEntryMeta }> {
     await this.ensureDirs();
     const nowMs = options.nowMs ?? Date.now();
-    await this.purgeExpired(nowMs);
+    await this.maybePurgeExpired(nowMs);
 
     const workspaceId = sanitizePathSegment(payload.workspaceId);
     const ownerUid = sanitizePathSegment(payload.ownerUid);
@@ -1035,11 +1091,12 @@ export class EncryptedTtlSpool {
       expiresAtMs: nowMs + (options.ttlMs ?? this.aiResultTtlMs),
     };
 
+    await this.enforceGlobalCapacity(byteSize, nowMs);
     const envelope = this.encryptPayload(
       { ...payload, workspaceId, ownerUid },
       meta
     );
-    this.envelopes.set(this.composeKey(workspaceId, id), envelope);
+    this.setEnvelope(this.composeKey(workspaceId, id), envelope);
     await this.persistEnvelope(envelope);
     return { id, payloadSha256, meta: { ...meta } };
   }
@@ -1091,7 +1148,7 @@ export class EncryptedTtlSpool {
         'Forbidden: you can only acknowledge your own Veylo AI results.'
       );
     }
-    this.envelopes.delete(this.composeKey(cleanWs, spoolId));
+    this.deleteEnvelope(this.composeKey(cleanWs, spoolId));
     await this.removeEnvelopeFile(cleanWs, spoolId);
     return { deleted: true };
   }
@@ -1136,6 +1193,7 @@ export class EncryptedTtlSpool {
 
   public reset(): void {
     this.envelopes.clear();
+    this.totalBufferedBytes = 0;
     this.idempotencyIndex.clear();
     this.formsIndex.clear();
   }

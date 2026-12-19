@@ -1870,6 +1870,15 @@ export function CrmWorkspace() {
                         activities={activities}
                         teamMembers={teamMembers}
                         currency={currency}
+                        onPersistExport={(file) => {
+                          void workspaceActions
+                            .uploadAttachment({
+                              file,
+                              linkedEntityType: 'workspace',
+                              sourceCategory: 'generated_report',
+                            })
+                            .catch(() => undefined);
+                        }}
                       />
                     )}
 

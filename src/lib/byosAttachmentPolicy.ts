@@ -20,15 +20,21 @@ export const SUPPORTED_ATTACHMENT_EXTENSIONS = [
   'ppt',
   'pptx',
   'txt',
+  'webm',
+  'mp3',
+  'wav',
+  'm4a',
+  'ogg',
+  'aac',
 ] as const;
 
 export type SupportedAttachmentExtension = (typeof SUPPORTED_ATTACHMENT_EXTENSIONS)[number];
 
 export const ATTACHMENT_FILE_INPUT_ACCEPT =
-  '.pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt';
+  '.pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.webm,.mp3,.wav,.m4a,.ogg,.aac';
 
 export const SUPPORTED_ATTACHMENT_FORMAT_LABEL =
-  'PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX, XLS, XLSX, CSV, PPT, PPTX, TXT';
+  'PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX, XLS, XLSX, CSV, PPT, PPTX, TXT, WEBM, MP3, WAV, M4A, OGG, AAC';
 
 export const ALLOWED_ATTACHMENT_MIMES_BY_EXT: Record<SupportedAttachmentExtension, readonly string[]> = {
   pdf: ['application/pdf'],
@@ -44,6 +50,12 @@ export const ALLOWED_ATTACHMENT_MIMES_BY_EXT: Record<SupportedAttachmentExtensio
   ppt: ['application/vnd.ms-powerpoint'],
   pptx: ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
   txt: ['text/plain'],
+  webm: ['audio/webm', 'video/webm'],
+  mp3: ['audio/mpeg', 'audio/mp3'],
+  wav: ['audio/wav', 'audio/x-wav', 'audio/wave'],
+  m4a: ['audio/mp4', 'audio/m4a', 'audio/x-m4a', 'audio/aac'],
+  ogg: ['audio/ogg', 'application/ogg'],
+  aac: ['audio/aac', 'audio/mp4'],
 };
 
 const CANONICAL_MIME_BY_EXT: Record<SupportedAttachmentExtension, string> = {
@@ -60,6 +72,12 @@ const CANONICAL_MIME_BY_EXT: Record<SupportedAttachmentExtension, string> = {
   ppt: 'application/vnd.ms-powerpoint',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   txt: 'text/plain',
+  webm: 'audio/webm',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  aac: 'audio/aac',
 };
 
 const ALL_ALLOWED_MIMES = new Set<string>(

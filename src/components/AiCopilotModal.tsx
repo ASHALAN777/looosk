@@ -22,6 +22,11 @@ import {
   submitAndPollAiJob,
 } from '../lib/aiJobClient';
 import { ChatTurnMessage, VEYLO_AI_BRAND_NAME } from '../lib/aiModels';
+import {
+  blobToTypedFile,
+  inferAudioExtensionFromMime,
+  persistFileToByosBeforeSuccess,
+} from '../lib/byosUniversalPersistence';
 import { Company, PipelineDefinition, PriorityLevel, WorkspaceMember } from '../types/crm';
 import { offsetDaysISO, todayISO } from '../utils/formatters';
 import { AiProgressPanel } from './AiProgressPanel';
@@ -486,9 +491,26 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
       let mediaBase64 = '';
       let mediaMimeType = '';
       if (captureMode === 'voice' && audioBlob) {
+        const safeMime = (audioMime || audioBlob.type || 'audio/webm').split(';')[0].trim().toLowerCase();
+        const ext = inferAudioExtensionFromMime(safeMime);
+        const audioFile = blobToTypedFile(
+          audioBlob,
+          `voice-note-${todayISO()}-${Date.now().toString(36)}.${ext}`,
+          safeMime
+        );
+        await persistFileToByosBeforeSuccess({
+          file: audioFile,
+          sourceCategory: 'audio_recording',
+          uploadAttachment: actions.uploadAttachment,
+        });
         mediaBase64 = await blobToBase64(audioBlob);
-        mediaMimeType = audioMime || 'audio/webm';
+        mediaMimeType = safeMime;
       } else if (captureMode === 'photo' && imageFile) {
+        await persistFileToByosBeforeSuccess({
+          file: imageFile,
+          sourceCategory: 'ai_input',
+          uploadAttachment: actions.uploadAttachment,
+        });
         mediaBase64 = await blobToBase64(imageFile);
         mediaMimeType = imageFile.type || 'image/jpeg';
       }
