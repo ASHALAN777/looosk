@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import {
   BillingTierId,
   EntitlementBillingCategory,
@@ -62,6 +63,13 @@ export function UpgradeModal({
   const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [checkoutMessage, setCheckoutMessage] = useState<string | null>(null);
   const checkoutInFlightRef = useRef(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useAccessibleDialog({
+    open,
+    containerRef: dialogRef,
+    onClose,
+  });
 
   useEffect(() => {
     if (open) {
@@ -73,15 +81,6 @@ export function UpgradeModal({
       checkoutInFlightRef.current = false;
     }
   }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -241,7 +240,11 @@ export function UpgradeModal({
         onClick={onClose}
         aria-hidden="true"
       />
-      <div className="relative z-10 studio-modal studio-animate-in w-full max-w-5xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl max-h-[90vh] flex flex-col overflow-hidden">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="relative z-10 studio-modal studio-animate-in w-full max-w-5xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl max-h-[90vh] flex flex-col overflow-hidden focus:outline-none"
+      >
         <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-[#1E293B] flex items-center justify-between gap-4 bg-white dark:bg-[#0F1623]">
           <div className="min-w-0">
             <h2 id="upgrade-modal-title" className="text-lg font-semibold text-slate-900 dark:text-[#F8FAFC] font-display tracking-[-0.02em] truncate">
@@ -268,6 +271,7 @@ export function UpgradeModal({
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-5">
           {checkoutMessage && (
             <div
+              role="alert"
               data-testid="upgrade-checkout-notice"
               className="p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-start justify-between gap-3"
             >
@@ -564,8 +568,8 @@ export function UpgradeModal({
                       onClick={() => setSelectedSeatCategory('multi_year')}
                       className={`h-7 px-2.5 font-semibold rounded-[6px] whitespace-nowrap shrink-0 cursor-pointer studio-press ${
                         effectiveSeatCategory === 'multi_year'
-                          ? 'bg-[#0B1120] text-white'
-                          : 'text-[#64748B] hover:text-[#0F172A]'
+                          ? 'bg-[#0B1120] dark:bg-blue-600 text-white'
+                          : 'text-[#64748B] dark:text-slate-400 hover:text-[#0F172A] dark:hover:text-slate-100'
                       }`}
                     >
                       Multi-Year Pass

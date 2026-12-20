@@ -2,6 +2,7 @@ import React, { Suspense, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Download, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
+import { AccessibleDialog } from './AccessibleDialog';
 import {
   ACCOUNT_TYPES,
   AccountType,
@@ -656,13 +657,12 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
       </Suspense>
 
       {actions && confirmBulkTrashOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setConfirmBulkTrashOpen(false)}
-            aria-hidden="true"
-          />
-          <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
+        <AccessibleDialog
+          onClose={() => setConfirmBulkTrashOpen(false)}
+          closeOnEscape={!bulkBusy}
+          ariaLabel="Confirm move selected companies to trash"
+          panelClassName="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md overflow-hidden flex flex-col max-h-[90vh] studio-animate-in"
+        >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-[#DC2626] dark:text-rose-400 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
@@ -700,8 +700,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                 Move to Trash
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );

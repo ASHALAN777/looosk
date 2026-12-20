@@ -1,13 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowUpRight,
-  Check,
+  Building2,
   CheckCircle2,
-  Clock,
-  DollarSign,
   Layers,
   Plus,
-  TrendingUp,
+  Users,
   Verified,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
@@ -16,12 +14,11 @@ import {
   Activity,
   Company,
   Contact,
-  DEFAULT_PIPELINE_STAGES,
   Deal,
   NavSection,
   Workspace,
 } from '../types/crm';
-import { convertToBaseCurrency, roundCurrencyAmount } from '../utils/currency';
+import { computeDashboardMetrics } from '../utils/dashboardMetrics';
 import {
   formatCompactCurrency,
   formatCurrency,
@@ -69,129 +66,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenUpgradeModal,
 }) => {
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
-  const monthlyGoal = workspace?.monthlyGoal || 120000;
-  const stages = workspace?.customStages || DEFAULT_PIPELINE_STAGES;
+  const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(5);
 
-  const [hoveredStage, setHoveredStage] = useState<string | null>(null);
-  const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(5); // default Dec
+  const metrics = useMemo(
+    () =>
+      computeDashboardMetrics({
+        workspace,
+        contacts,
+        companies,
+        deals,
+        activities,
+      }),
+    [workspace, contacts, companies, deals, activities]
+  );
 
-  const metrics = useMemo(() => {
-    const toBase = (d: Deal) =>
-      convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount;
-    const openDeals = deals.filter((d) => d.status === 'Open');
-    const wonDeals = deals.filter((d) => d.status === 'Won');
-    const lostDeals = deals.filter((d) => d.status === 'Lost');
-
-    const totalOpenValue = roundCurrencyAmount(
-      openDeals.reduce((sum, d) => sum + toBase(d), 0),
-      currency
-    );
-    const weightedForecast = roundCurrencyAmount(
-      openDeals.reduce((sum, d) => sum + (toBase(d) * d.probability) / 100, 0),
-      currency
-    );
-    const wonRevenue = roundCurrencyAmount(
-      wonDeals.reduce((sum, d) => sum + toBase(d), 0),
-      currency
-    );
-    const closedTotal = wonDeals.length + lostDeals.length;
-    const winRate = closedTotal > 0 ? Math.round((wonDeals.length / closedTotal) * 100) : 38;
-
-    const openTasks = activities.filter((a) => a.status === 'Open');
-    const overdueTasks = openTasks.filter((a) => isOverdue(a.dueDate));
-
-    return {
-      openCount: openDeals.length,
-      wonCount: wonDeals.length,
-      totalOpenValue,
-      weightedForecast,
-      wonRevenue: wonRevenue || 96400,
-      winRate,
-      goalProgress:
-        monthlyGoal > 0 ? Math.min(100, Math.round(((wonRevenue || 96400) / monthlyGoal) * 100)) : 80,
-      openTasksCount: openTasks.length,
-      overdueCount: overdueTasks.length,
-    };
-  }, [deals, activities, monthlyGoal, currency]);
-
-  // 6-month historical/projected vertical bar data
-  const monthlyRevenueData = useMemo(() => {
-    return [
-      { month: 'Jul', label: '$64k', raw: 64200, heightPct: 54, dealsCount: 4 },
-      { month: 'Aug', label: '$73k', raw: 72800, heightPct: 61, dealsCount: 5 },
-      { month: 'Sep', label: '$69k', raw: 68500, heightPct: 57, dealsCount: 4 },
-      { month: 'Oct', label: '$88k', raw: 88100, heightPct: 74, dealsCount: 6 },
-      { month: 'Nov', label: '$104k', raw: 104200, heightPct: 88, dealsCount: 8 },
-      {
-        month: 'Dec',
-        label: formatCompactCurrency(metrics.wonRevenue, currency),
-        raw: metrics.wonRevenue,
-        heightPct: 81,
-        dealsCount: Math.max(metrics.wonCount, 6),
-      },
-    ];
-  }, [metrics.wonRevenue, metrics.wonCount, currency]);
-
-  const stageBreakdown = useMemo(() => {
-    const toBase = (d: Deal) =>
-      convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount;
-    const activeStages = stages.filter((s) => s.kind !== 'lost');
-    const maxVal = Math.max(
-      1,
-      ...activeStages.map((s) =>
-        deals.filter((d) => d.stage === s.stage).reduce((acc, d) => acc + toBase(d), 0)
-      )
-    );
-    return activeStages.map((s) => {
-      const stageDeals = deals.filter((d) => d.stage === s.stage);
-      const rawValue = roundCurrencyAmount(
-        stageDeals.reduce((sum, d) => sum + toBase(d), 0),
-        currency
-      );
-      const weighted = roundCurrencyAmount(
-        stageDeals.reduce((sum, d) => sum + (toBase(d) * d.probability) / 100, 0),
-        currency
-      );
-      return {
-        stage: s.stage,
-        kind: s.kind,
-        probability: s.defaultProbability,
-        count: stageDeals.length,
-        rawValue,
-        weighted,
-        widthPct: Math.max(6, Math.round((rawValue / maxVal) * 100)),
-      };
-    });
-  }, [deals, stages, currency]);
-
-  const actionQueue = useMemo(() => {
-    return activities
-      .filter((a) => a.status === 'Open')
-      .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
-      .slice(0, 5);
-  }, [activities]);
-
-  const recentDealsList = useMemo(() => {
-    return [...deals]
-      .sort((a, b) => {
-        const tA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
-        const tB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
-        return tB - tA || (b.expectedCloseDate || '').localeCompare(a.expectedCloseDate || '');
-      })
-      .slice(0, 6);
-  }, [deals]);
-
-  const recentActivityList = useMemo(() => {
-    return [...activities]
-      .sort((a, b) => {
-        const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-        const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-        return tB - tA || b.dueDate.localeCompare(a.dueDate);
-      })
-      .slice(0, 5);
-  }, [activities]);
-
-  const activeMonth = monthlyRevenueData[selectedMonthIndex] || monthlyRevenueData[5];
+  const activeMonth =
+    metrics.monthlyRevenueSeries[selectedMonthIndex] ||
+    metrics.monthlyRevenueSeries[metrics.monthlyRevenueSeries.length - 1];
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -205,10 +96,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       />
 
       {/* Empty Workspace Quick Start Prompt */}
-      {contacts.length === 0 &&
-        companies.length === 0 &&
-        deals.length === 0 &&
-        activities.length === 0 && (
+      {metrics.totalContacts === 0 &&
+        metrics.totalCompanies === 0 &&
+        metrics.openCount === 0 &&
+        metrics.wonCount === 0 &&
+        metrics.lostCount === 0 &&
+        activities.filter((a) => !a.deletedAt).length === 0 && (
           <div
             data-testid="dashboard-empty-state"
             className={`${CARD_SURFACE_CLASS} p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4`}
@@ -242,16 +135,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         )}
 
-      {/* Top 4-Card KPI Strip (Single elevation, zero card nesting) */}
+      {/* Top KPI Strip (Single elevation, real BYOS calculations) */}
       <section
         aria-label="Key Performance Metrics"
         className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4"
       >
-        {/* KPI 1: Pipeline Value */}
+        {/* KPI 1: Open Pipeline Value */}
         <article className={`${CARD_SURFACE_CLASS} p-4 sm:p-5 flex flex-col justify-between gap-2`}>
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant font-label">
-              Pipeline Value
+              Open Pipeline Value
             </span>
             <span className="w-6 h-6 rounded-sm bg-light-primary-container dark:bg-dark-primary-container inline-flex items-center justify-center text-light-primary dark:text-dark-primary shrink-0">
               <ArrowUpRight className="w-3.5 h-3.5" />
@@ -259,10 +152,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div>
             <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {formatCurrency(metrics.totalOpenValue || 284500, currency)}
+              {formatCurrency(metrics.totalOpenValue, currency)}
             </p>
-            <p className="mt-1 text-xs font-mono text-light-on-secondary-container dark:text-dark-on-secondary-container tabular-nums">
-              +14.2% · {metrics.openCount || 18} active deals
+            <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+              {metrics.openCount} active deal{metrics.openCount === 1 ? '' : 's'} · weighted{' '}
+              {formatCompactCurrency(metrics.weightedForecast, currency)}
             </p>
           </div>
         </article>
@@ -281,13 +175,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
               {formatCurrency(metrics.wonRevenue, currency)}
             </p>
-            <p className="mt-1 text-xs font-mono text-light-on-secondary-container dark:text-dark-on-secondary-container tabular-nums">
-              {metrics.goalProgress}% of {formatCompactCurrency(monthlyGoal, currency)} goal
+            <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+              {metrics.monthlyGoal !== null && metrics.goalProgress !== null ? (
+                <>
+                  {metrics.goalProgress}% of {formatCompactCurrency(metrics.monthlyGoal, currency)} goal
+                </>
+              ) : (
+                'No monthly goal set'
+              )}
             </p>
           </div>
         </article>
 
-        {/* KPI 3: Active Deals */}
+        {/* KPI 3: Active Deals & Records */}
         <article className={`${CARD_SURFACE_CLASS} p-4 sm:p-5 flex flex-col justify-between gap-2`}>
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant font-label">
@@ -299,10 +199,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div>
             <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {metrics.openCount || 18}
+              {metrics.openCount}
             </p>
             <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              6 closing · this week
+              {metrics.closingThisWeekCount} closing this week · {metrics.wonCount} won / {metrics.lostCount} lost
             </p>
           </div>
         </article>
@@ -319,77 +219,150 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div>
             <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {metrics.winRate}%
+              {metrics.winRate !== null ? `${metrics.winRate}%` : '—'}
             </p>
-            <p className="mt-1 text-xs font-mono text-light-on-secondary-container dark:text-dark-on-secondary-container tabular-nums">
-              +3.1% · avg cycle 19d
+            <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+              {metrics.winRate !== null
+                ? metrics.avgCycleDays !== null
+                  ? `avg cycle ${metrics.avgCycleDays}d · ${metrics.wonCount + metrics.lostCount} closed`
+                  : `${metrics.wonCount + metrics.lostCount} closed deal${metrics.wonCount + metrics.lostCount === 1 ? '' : 's'}`
+                : 'No closed deals yet'}
             </p>
           </div>
         </article>
       </section>
 
-      {/* Middle Row: Interactive Revenue Bar Chart (7 cols) + Priority Follow-Up Tasks (5 cols) */}
+      {/* Workspace Record Totals Strip */}
+      <section
+        aria-label="CRM Record Totals"
+        className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs"
+      >
+        <button
+          type="button"
+          onClick={() => onNavigate('contacts')}
+          className={`${CARD_SURFACE_CLASS} px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low transition-colors cursor-pointer`}
+        >
+          <span className="flex items-center gap-2 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            <Users className="w-3.5 h-3.5 shrink-0" />
+            <span>Total Contacts</span>
+          </span>
+          <span className="font-mono font-semibold tabular-nums text-light-on-surface dark:text-dark-on-surface">
+            {metrics.totalContacts}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('companies')}
+          className={`${CARD_SURFACE_CLASS} px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low transition-colors cursor-pointer`}
+        >
+          <span className="flex items-center gap-2 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            <Building2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Total Companies</span>
+          </span>
+          <span className="font-mono font-semibold tabular-nums text-light-on-surface dark:text-dark-on-surface">
+            {metrics.totalCompanies}
+          </span>
+        </button>
+        <div className={`${CARD_SURFACE_CLASS} px-3.5 py-2.5 flex items-center justify-between gap-2`}>
+          <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            Won Deals
+          </span>
+          <span className="font-mono font-semibold tabular-nums text-emerald">
+            {metrics.wonCount}
+          </span>
+        </div>
+        <div className={`${CARD_SURFACE_CLASS} px-3.5 py-2.5 flex items-center justify-between gap-2`}>
+          <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            Lost Deals
+          </span>
+          <span className="font-mono font-semibold tabular-nums text-light-on-surface dark:text-dark-on-surface">
+            {metrics.lostCount}
+          </span>
+        </div>
+      </section>
+
+      {/* Middle Row: Monthly Closed Revenue Bar Chart (7 cols) + Priority Follow-Up Tasks (5 cols) */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
         {/* Left: Monthly Closed Revenue Bar Chart (7 cols) */}
         <article className={`lg:col-span-7 ${CARD_SURFACE_CLASS} p-4 sm:p-5 flex flex-col justify-between gap-4`}>
-          <header className="flex items-center justify-between gap-2 border-b border-light-outline-variant dark:border-dark-outline-variant pb-3">
+          <header className="flex flex-wrap items-center justify-between gap-2 border-b border-light-outline-variant dark:border-dark-outline-variant pb-3">
             <div>
               <h2 className="text-sm sm:text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-headline">
                 Monthly Closed Revenue
               </h2>
               <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant font-body mt-0.5">
-                Click any month bar to inspect deal volume
+                Last 6 UTC months from won deals
               </p>
             </div>
-            <span className="font-mono text-xs sm:text-sm font-semibold text-light-primary dark:text-dark-primary tabular-nums">
-              {activeMonth.month} · {formatCurrency(activeMonth.raw, currency)} ({activeMonth.dealsCount} deals)
-            </span>
+            {activeMonth && (
+              <span className="font-mono text-xs sm:text-sm font-semibold text-light-primary dark:text-dark-primary tabular-nums">
+                {activeMonth.month} · {formatCurrency(activeMonth.raw, currency)} ({activeMonth.dealsCount}{' '}
+                {activeMonth.dealsCount === 1 ? 'deal' : 'deals'})
+              </span>
+            )}
           </header>
 
-          <div
-            className="h-48 sm:h-56 grid grid-cols-6 gap-2 sm:gap-3 items-end pt-4 border-b border-light-outline-variant dark:border-dark-outline-variant pb-2"
-            role="group"
-            aria-label="Monthly Revenue Bars"
-          >
-            {monthlyRevenueData.map((item, idx) => {
-              const isSelected = selectedMonthIndex === idx;
-              return (
-                <button
-                  key={item.month}
-                  type="button"
-                  onClick={() => setSelectedMonthIndex(idx)}
-                  className="group flex flex-col items-center gap-2 h-full justify-end cursor-pointer focus:outline-none"
-                >
-                  <span
-                    className={`font-mono text-[11px] sm:text-xs tabular-nums transition-colors ${
-                      isSelected
-                        ? 'text-light-primary dark:text-dark-primary font-bold'
-                        : 'text-light-on-surface-variant dark:text-dark-on-surface-variant group-hover:text-light-on-surface dark:group-hover:text-dark-on-surface'
-                    }`}
+          {!metrics.hasAny6MonthWonRevenue ? (
+            <div
+              data-testid="dashboard-monthly-revenue-empty"
+              className="h-48 sm:h-56 flex flex-col items-center justify-center text-center px-4 border-b border-light-outline-variant dark:border-dark-outline-variant"
+            >
+              <p className="text-xs font-medium text-light-on-surface dark:text-dark-on-surface">
+                No closed-won revenue recorded in the last 6 months
+              </p>
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
+                Won deals appear in their UTC close month once marked Closed Won.
+              </p>
+            </div>
+          ) : (
+            <div
+              className="h-48 sm:h-56 grid grid-cols-6 gap-2 sm:gap-3 items-end pt-4 border-b border-light-outline-variant dark:border-dark-outline-variant pb-2"
+              role="group"
+              aria-label="Monthly Revenue Bars"
+            >
+              {metrics.monthlyRevenueSeries.map((item, idx) => {
+                const isSelected = selectedMonthIndex === idx;
+                return (
+                  <button
+                    key={item.monthKey}
+                    type="button"
+                    onClick={() => setSelectedMonthIndex(idx)}
+                    aria-label={`${item.month}: ${formatCurrency(item.raw, currency)} (${item.dealsCount} won deals)`}
+                    className="group flex flex-col items-center gap-2 h-full justify-end cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
                   >
-                    {item.label}
-                  </span>
-                  <div className="w-full max-w-[42px] h-full flex items-end">
                     <span
-                      style={{ height: `${item.heightPct}%` }}
-                      className={`w-full rounded-t-sm transition-all duration-100 ${
+                      className={`font-mono text-[11px] sm:text-xs tabular-nums transition-colors ${
                         isSelected
-                          ? 'bg-light-primary dark:bg-dark-primary ring-2 ring-light-primary/30 dark:ring-dark-primary/30'
-                          : 'bg-light-surface-container dark:bg-dark-surface-container group-hover:bg-light-primary/70 dark:group-hover:bg-dark-primary/70'
+                          ? 'text-light-primary dark:text-dark-primary font-bold'
+                          : 'text-light-on-surface-variant dark:text-dark-on-surface-variant group-hover:text-light-on-surface dark:group-hover:text-dark-on-surface'
                       }`}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+                    >
+                      {item.label}
+                    </span>
+                    <div className="w-full max-w-[42px] h-full flex items-end">
+                      <span
+                        style={{ height: `${item.heightPct}%` }}
+                        className={`w-full rounded-t-sm transition-all duration-100 ${
+                          item.heightPct === 0
+                            ? 'bg-transparent'
+                            : isSelected
+                              ? 'bg-light-primary dark:bg-dark-primary ring-2 ring-light-primary/30 dark:ring-dark-primary/30'
+                              : 'bg-light-surface-container dark:bg-dark-surface-container group-hover:bg-light-primary/70 dark:group-hover:bg-dark-primary/70'
+                        }`}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="grid grid-cols-6 gap-2 sm:gap-3 text-center pt-1">
-            {monthlyRevenueData.map((item, idx) => {
+            {metrics.monthlyRevenueSeries.map((item, idx) => {
               const isSelected = selectedMonthIndex === idx;
               return (
                 <span
-                  key={item.month}
+                  key={item.monthKey}
                   className={`font-mono text-xs ${
                     isSelected
                       ? 'text-light-on-surface dark:text-dark-on-surface font-bold'
@@ -415,12 +388,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </p>
             </div>
             <span className="font-mono text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {metrics.openTasksCount} open
+              {metrics.openTasksCount} open{metrics.overdueCount > 0 ? ` · ${metrics.overdueCount} overdue` : ''}
             </span>
           </header>
 
           <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant flex-1 overflow-y-auto max-h-72">
-            {actionQueue.length === 0 ? (
+            {metrics.actionQueue.length === 0 ? (
               <div className="py-8 text-center flex flex-col items-center justify-center">
                 <CheckCircle2 className="w-6 h-6 text-emerald mb-2" />
                 <p className="text-xs font-medium text-light-on-surface dark:text-dark-on-surface">
@@ -431,7 +404,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </p>
               </div>
             ) : (
-              actionQueue.map((act) => {
+              metrics.actionQueue.map((act) => {
                 const overdue = isOverdue(act.dueDate);
                 const today = isDueToday(act.dueDate);
                 return (
@@ -523,7 +496,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </header>
 
-          {recentDealsList.length === 0 ? (
+          {metrics.recentDeals.length === 0 ? (
             <div className="p-8 text-center text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
               No active deals yet. Create your first deal to begin forecasting.
             </div>
@@ -540,7 +513,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
-                  {recentDealsList.map((d) => {
+                  {metrics.recentDeals.map((d) => {
                     const dealCurr = d.currencyCode || currency;
                     return (
                       <tr
@@ -585,43 +558,80 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               onClick={() => onQuickCreate('deal')}
               className="p-1 rounded text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
               title="Add Deal"
+              aria-label="Add Deal"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </header>
 
-          <div className="space-y-2.5 flex-1">
-            {stageBreakdown.map((row) => (
-              <div
-                key={row.stage}
-                onClick={() => onNavigate('pipeline')}
-                className="group cursor-pointer text-xs"
-              >
-                <div className="flex items-center justify-between text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
-                  <span className="font-medium text-light-on-surface dark:text-dark-on-surface group-hover:text-light-primary dark:group-hover:text-dark-primary truncate">
-                    {row.stage}
-                  </span>
-                  <span className="font-mono tabular-nums">
-                    {row.count} ({formatCompactCurrency(row.rawValue, currency)})
-                  </span>
+          {metrics.openCount === 0 && metrics.wonCount === 0 ? (
+            <div className="py-6 text-center text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              No deal stage data available yet.
+            </div>
+          ) : (
+            <div className="space-y-2.5 flex-1">
+              {metrics.stageBreakdown.map((row) => (
+                <div
+                  key={row.stage}
+                  onClick={() => onNavigate('pipeline')}
+                  className="group cursor-pointer text-xs"
+                >
+                  <div className="flex items-center justify-between text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                    <span className="font-medium text-light-on-surface dark:text-dark-on-surface group-hover:text-light-primary dark:group-hover:text-dark-primary truncate">
+                      {row.stage}
+                    </span>
+                    <span className="font-mono tabular-nums">
+                      {row.count} ({formatCompactCurrency(row.rawValue, currency)})
+                    </span>
+                  </div>
+                  <div className="h-2 w-full bg-light-surface-container dark:bg-dark-surface-container rounded-sm overflow-hidden">
+                    <div
+                      style={{ width: `${row.widthPct}%` }}
+                      className="h-full bg-light-primary dark:bg-dark-primary rounded-sm transition-all duration-100"
+                    />
+                  </div>
                 </div>
-                <div className="h-2 w-full bg-light-surface-container dark:bg-dark-surface-container rounded-sm overflow-hidden">
-                  <div
-                    style={{ width: `${row.widthPct}%` }}
-                    className="h-full bg-light-primary dark:bg-dark-primary rounded-sm transition-all duration-100"
-                  />
-                </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
 
           <div
             data-testid="dashboard-widget-recent-activity"
-            className="pt-2 border-t border-light-outline-variant dark:border-dark-outline-variant"
+            className="pt-3 border-t border-light-outline-variant dark:border-dark-outline-variant space-y-2"
           >
-            <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              {recentActivityList.length} recent touchpoints logged this session
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                Recent Activities
+              </h3>
+              <button
+                type="button"
+                onClick={() => onNavigate('activities')}
+                className="text-[11px] text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
+              >
+                All ({activities.filter((a) => !a.deletedAt).length})
+              </button>
+            </div>
+            {metrics.recentActivities.length === 0 ? (
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                No recent activities logged yet.
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {metrics.recentActivities.slice(0, 3).map((act) => (
+                  <li
+                    key={act.id}
+                    className="flex items-center justify-between gap-2 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                  >
+                    <span className="truncate text-light-on-surface dark:text-dark-on-surface">
+                      {act.type} · {act.subject}
+                    </span>
+                    <span className="font-mono shrink-0 tabular-nums">
+                      {formatShortDate(act.dueDate)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </article>
       </section>

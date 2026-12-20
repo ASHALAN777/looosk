@@ -261,6 +261,21 @@ html.dark .studio-drawer,
   border-color: #2563EB;
 }
 
+.studio-input:focus-visible {
+  outline: 2px solid rgba(37, 99, 235, 0.35);
+  outline-offset: 1px;
+}
+
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible,
+[role="tab"]:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 2px;
+}
+
 html.dark .studio-input,
 [data-theme="dark"] .studio-input {
   background-color: #161F30;
@@ -276,6 +291,26 @@ html.dark .studio-input::placeholder,
 html.dark .studio-input:focus,
 [data-theme="dark"] .studio-input:focus {
   border-color: #3B82F6;
+}
+
+html.dark .studio-input:focus-visible,
+[data-theme="dark"] .studio-input:focus-visible {
+  outline-color: rgba(59, 130, 246, 0.45);
+}
+
+html.dark button:focus-visible,
+html.dark a:focus-visible,
+html.dark select:focus-visible,
+html.dark textarea:focus-visible,
+html.dark [role="button"]:focus-visible,
+html.dark [role="tab"]:focus-visible,
+[data-theme="dark"] button:focus-visible,
+[data-theme="dark"] a:focus-visible,
+[data-theme="dark"] select:focus-visible,
+[data-theme="dark"] textarea:focus-visible,
+[data-theme="dark"] [role="button"]:focus-visible,
+[data-theme="dark"] [role="tab"]:focus-visible {
+  outline-color: #60A5FA;
 }
 
 html.dark select,

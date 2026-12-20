@@ -3,7 +3,6 @@ import compression from 'compression';
 import helmet from 'helmet';
 import { rateLimit, ipKeyGenerator } from 'express-rate-limit';
 import { z } from 'zod';
-import { createServer as createViteServer } from 'vite';
 import { FieldValue } from 'firebase-admin/firestore';
 import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
@@ -17,6 +16,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { getFirebaseServerConfig } from './src/lib/firebaseServerConfig.ts';
 import { getFirebaseAdminAuth, getFirebaseAdminFirestore } from './src/lib/firebaseAdmin.ts';
+import { validateDodoCheckoutUrl } from './src/lib/checkoutUrlSecurity.ts';
 import {
   createRateLimiter,
   createRedisExpressRateLimitStore,
@@ -108,6 +108,11 @@ import {
   TeamCallerContext,
   TeamHubService,
 } from './src/lib/teamHubService.ts';
+import {
+  createFirestoreHandoverStore,
+  HandoverPersistenceError,
+  type HandoverPersistenceStore,
+} from './src/lib/handoverPersistence.ts';
 import {
   BillingTierId,
   calculateExtraSeatsBreakdown,
@@ -328,6 +333,7 @@ export interface CreateAppOptions {
   aiCreditStore?: AiCreditStore;
   aiLockManager?: AiUserLockManager;
   aiQueueManager?: AiQueueManager;
+  handoverPersistenceStore?: HandoverPersistenceStore;
 }
 
 const workspaceBootstrapSchema = z
@@ -474,6 +480,16 @@ const departureAiTransferSchema = z
     crmIntegrityPassed: z.boolean(),
     emergencyOverride: z.boolean().optional(),
     reason: z.string().trim().max(240).optional(),
+  })
+  .strict();
+
+const departureCrmVerifiedSchema = z
+  .object({
+    operationId: z.string().trim().min(4).max(128),
+    departingUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    replacementUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+    manifestHash: z.string().trim().min(8).max(128),
+    crmIntegrityPassed: z.literal(true),
   })
   .strict();
 
@@ -1661,6 +1677,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       spool: encryptedSpool,
       byosPersistence: serverByosBroker.teamHubAdapter,
     });
+  const handoverPersistenceStore: HandoverPersistenceStore =
+    options.handoverPersistenceStore ?? createFirestoreHandoverStore();
   const masterTokenVerifier =
     options.verifyMasterToken ||
     options.firestoreApi?.verifyToken ||
@@ -1767,6 +1785,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const cachedStatus = teamHubService.getMemberLiveStatus(workspaceId, caller.uid);
     if (cachedStatus === 'suspended' || cachedStatus === 'revoked') {
       return false;
+    }
+
+    if (handoverPersistenceStore.isConfigured()) {
+      try {
+        const persistedMember = await handoverPersistenceStore.getMember(workspaceId, caller.uid);
+        if (
+          persistedMember &&
+          (persistedMember.status === 'suspended' || persistedMember.status === 'revoked')
+        ) {
+          teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
+          return false;
+        }
+      } catch {
+        // Fall through to workspace member check if read temporarily fails
+      }
     }
 
     if (options.checkWorkspaceMember) {
@@ -3108,6 +3141,55 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  app.post('/api/workspaces/:workspaceId/departure-batches/crm-verified', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const parsed = departureCrmVerifiedSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid CRM verification checkpoint payload.',
+      });
+      return;
+    }
+    if (parsed.data.departingUid === parsed.data.replacementUid) {
+      res.status(400).json({ error: 'Departing employee and replacement employee must be different.' });
+      return;
+    }
+    try {
+      const persisted = await handoverPersistenceStore.recordCrmVerified({
+        workspaceId,
+        departingUid: parsed.data.departingUid,
+        replacementUid: parsed.data.replacementUid,
+        operationId: parsed.data.operationId,
+        actorUid: auth.teamCaller.uid,
+        manifestHash: parsed.data.manifestHash,
+      });
+      if (persisted.member) {
+        teamHubService.applyAuthoritativeHandoverMemberState(
+          workspaceId,
+          persisted.member,
+          persisted.operation
+        );
+      }
+      res.json({
+        ok: true,
+        deduplicated: persisted.deduplicated,
+        operation: persisted.operation,
+        member: persisted.member,
+      });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to persist verified CRM handover checkpoint.');
+    }
+  });
+
   app.post('/api/workspaces/:workspaceId/departure-batches/ai-transfer', async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
@@ -3132,12 +3214,32 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Departing employee and replacement employee must be different.' });
       return;
     }
-    if (!parsed.data.crmIntegrityPassed && !parsed.data.emergencyOverride) {
+    if (!parsed.data.crmIntegrityPassed) {
       res.status(409).json({
         code: 'CRM_HANDOVER_REQUIRED',
-        error: 'BYOS CRM record handover verification must complete before AI credit transfer unless emergency override is enabled.',
+        error:
+          'BYOS CRM record handover verification must pass completely before AI credit transfer. Emergency access suspension cannot bypass CRM or AI financial integrity.',
       });
       return;
+    }
+    if (handoverPersistenceStore.isConfigured()) {
+      try {
+        const existingOp = await handoverPersistenceStore.getOperation(
+          workspaceId,
+          parsed.data.operationId
+        );
+        if (existingOp && !existingOp.crmIntegrityPassed) {
+          res.status(409).json({
+            code: 'CRM_HANDOVER_REQUIRED',
+            error:
+              'Emergency suspension handover has not passed server-persisted CRM integrity verification. Complete BYOS verification before transferring AI credits.',
+          });
+          return;
+        }
+      } catch (err) {
+        handleTeamRouteError(res, err, 'Unable to verify departure handover stage.');
+        return;
+      }
     }
     if (options.checkWorkspaceMember) {
       const [srcStatus, dstStatus] = await Promise.all([
@@ -3175,14 +3277,30 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         recipientUid: parsed.data.recipientUid,
         actorUid: ctx.caller.uid,
         operationId: parsed.data.operationId,
-        reason:
-          parsed.data.reason ||
-          (parsed.data.emergencyOverride
-            ? 'Emergency override resignation AI credit handover'
-            : 'Employee resignation AI credit handover'),
+        reason: parsed.data.reason || 'Employee resignation AI credit handover',
       });
-      res.json({ ok: true, ...outcome });
+      let persistedOperation = null;
+      if (handoverPersistenceStore.isConfigured()) {
+        const aiCheckpoint = await handoverPersistenceStore.recordAiTransferred({
+          workspaceId,
+          sourceUid: parsed.data.sourceUid,
+          recipientUid: parsed.data.recipientUid,
+          operationId: parsed.data.operationId,
+          actorUid: ctx.caller.uid,
+          status: outcome.status,
+          transferredCredits: outcome.transferredCredits,
+        });
+        persistedOperation = aiCheckpoint.operation;
+      }
+      res.json({ ok: true, ...outcome, ...(persistedOperation ? { operation: persistedOperation } : {}) });
     } catch (err) {
+      if (
+        err instanceof HandoverPersistenceError ||
+        (err instanceof Error && err.name === 'HandoverPersistenceError')
+      ) {
+        handleTeamRouteError(res, err, 'Unable to persist AI transfer handover stage.');
+        return;
+      }
       if (err instanceof AiCreditError) {
         res.status(err.status).json({ error: err.message, code: err.code });
         return;
@@ -4022,6 +4140,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
+      let safeCheckoutUrl: string;
+      try {
+        safeCheckoutUrl = validateDodoCheckoutUrl(dodoData.checkout_url);
+      } catch {
+        console.warn(
+          'Dodo checkout returned untrusted checkout_url host:',
+          redactSecretsForLog(String(dodoData.checkout_url).slice(0, 120))
+        );
+        res.status(502).json({
+          error: 'Payment gateway returned an untrusted checkout URL. Please try again or contact support.',
+        });
+        return;
+      }
+
       if (dodoData.session_id && aiCreditStore.recordCheckoutIntent) {
         await aiCreditStore
           .recordCheckoutIntent({
@@ -4048,13 +4180,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       if (isCreateCheckout) {
         res.status(200).json({
-          checkout_url: dodoData.checkout_url,
-          checkoutUrl: dodoData.checkout_url,
+          checkout_url: safeCheckoutUrl,
+          checkoutUrl: safeCheckoutUrl,
           sessionId: dodoData.session_id || null,
         });
       } else {
         res.status(200).json({
-          checkoutUrl: dodoData.checkout_url,
+          checkoutUrl: safeCheckoutUrl,
           sessionId: dodoData.session_id || null,
         });
       }
@@ -5300,7 +5432,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const resolvedTargetOrigin =
       targetOrigin && targetOrigin !== '*' ? targetOrigin : '';
     const safeOriginJson = JSON.stringify(resolvedTargetOrigin).replace(/</g, '\\u003c');
-    const isSuccess = payload.type === 'KESTREL_OAUTH_SUCCESS';
+    const isSuccess =
+      payload.type === 'VEYLO_OAUTH_SUCCESS' || payload.type === 'VEYLO_OAUTH_SUCCESS';
     const statusText = isSuccess
       ? 'Connection verified. Returning to Veylo CRM...'
       : sanitizeExternalText(String(payload.error || 'Authentication was not completed.'), 240);
@@ -5511,7 +5644,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: providerRaw,
               error: sanitizeExternalText(desc, 300) || 'Authorization was declined.',
             },
@@ -5674,7 +5807,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_SUCCESS',
+              type: 'VEYLO_OAUTH_SUCCESS',
               provider: providerRaw,
               accessToken: tokenData.access_token,
               expiresIn: Number(tokenData.expires_in) || 3500,
@@ -5994,7 +6127,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_SUCCESS',
+              type: 'VEYLO_OAUTH_SUCCESS',
               provider: 'google-drive',
               accessToken: tokenData.access_token,
               expiresIn: Number(tokenData.expires_in) || 3500,
@@ -6462,11 +6595,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const attachmentRelinkBodySchema = z
     .object({
-      linkedEntityType: z.enum(['contact', 'company', 'deal', 'quote', 'invoice', 'workspace']),
+      linkedEntityType: z
+        .enum(['contact', 'company', 'deal', 'quote', 'invoice', 'workspace'])
+        .optional(),
       linkedEntityId: z.string().trim().max(128).optional(),
       linkedEntityName: z.string().trim().max(240).optional(),
+      ownerId: z.string().trim().min(1).max(128).optional(),
+      ownerName: z.string().trim().min(1).max(160).optional(),
     })
-    .strict();
+    .strict()
+    .refine(
+      (data) =>
+        data.linkedEntityType !== undefined ||
+        data.ownerId !== undefined ||
+        data.ownerName !== undefined,
+      { message: 'Provide a linked entity or ownership reassignment target.' }
+    );
 
   app.get('/api/workspaces/:workspaceId/byos/files', readEndpointLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
@@ -6775,6 +6919,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         linkedEntityType: parsed.data.linkedEntityType,
         linkedEntityId: parsed.data.linkedEntityId,
         linkedEntityName: parsed.data.linkedEntityName,
+        ownerId: parsed.data.ownerId,
+        ownerName: parsed.data.ownerName,
       });
       res.json({
         ok: true,
@@ -7305,9 +7451,31 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   // 10B. Complete 6-Section Team Hub APIs (Coordination Metadata + Encrypted Staging; zero CRM records in Firestore)
   const handleTeamRouteError = (res: express.Response, err: unknown, fallback: string) => {
+    if (
+      err instanceof HandoverPersistenceError ||
+      (err instanceof Error && err.name === 'HandoverPersistenceError')
+    ) {
+      const typed = err as HandoverPersistenceError;
+      res.status(typed.status || 503).json({
+        error: typed.message,
+        code: typed.code || 'FIRESTORE_PERSISTENCE_FAILED',
+        recoverable: typed.recoverable ?? true,
+      });
+      return;
+    }
     if (err instanceof BillingHttpError || err instanceof SpoolError) {
       res.status(err.status).json({ error: err.message });
       return;
+    }
+    if (
+      err instanceof Error &&
+      (err.name === 'BillingHttpError' || err.name === 'SpoolError')
+    ) {
+      const status = (err as unknown as { status?: unknown }).status;
+      if (typeof status === 'number') {
+        res.status(status).json({ error: err.message });
+        return;
+      }
     }
     console.error('Team Hub API error:', redactSecretsForLog(err));
     res.status(500).json({ error: fallback });
@@ -7340,6 +7508,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!auth) return;
     try {
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      if (handoverPersistenceStore.isConfigured()) {
+        const fsHandoverState = await handoverPersistenceStore.listWorkspaceHandoverState(workspaceId);
+        teamHubService.applyAuthoritativeHandoverSnapshot(workspaceId, fsHandoverState);
+      }
       const data = teamHubService.listMembersAndInvites(workspaceId, auth.teamCaller);
       const customRoles = teamHubService.listCustomRoles(workspaceId, auth.teamCaller);
       res.json({
@@ -7481,6 +7653,265 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       handleTeamRouteError(res, err, 'Unable to update team member.');
     }
   });
+
+  app.post(
+    '/api/workspaces/:workspaceId/team/members/:memberUid/emergency-suspend',
+    authInviteRouteLimiter,
+    async (req, res) => {
+      const workspaceId = String(req.params.workspaceId || '').trim();
+      const memberUid = String(req.params.memberUid || '').trim();
+      if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(memberUid)) {
+        res.status(400).json({ error: 'Invalid identifier format.' });
+        return;
+      }
+      const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+        requireCompanyAdmin: true,
+        requireActivePass: false,
+      });
+      if (!auth) return;
+      const schema = z
+        .object({
+          operationId: z.string().trim().min(4).max(128),
+          reason: z.string().trim().min(3).max(500),
+          replacementUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).nullable().optional(),
+        })
+        .strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid emergency suspension payload.' });
+        return;
+      }
+      if (parsed.data.replacementUid && parsed.data.replacementUid === memberUid) {
+        res.status(400).json({ error: 'Departing employee and replacement owner must be different.' });
+        return;
+      }
+      try {
+        await teamHubService.hydrateWorkspace(workspaceId);
+        const wsState = teamHubService.getOrSeedWorkspace(workspaceId);
+        let targetMember = wsState.members.get(memberUid);
+        if (!targetMember && handoverPersistenceStore.isConfigured()) {
+          const fsMember = await handoverPersistenceStore.getMember(workspaceId, memberUid);
+          if (fsMember) {
+            targetMember = teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, fsMember);
+          }
+        }
+        if (!targetMember) {
+          res.status(404).json({ error: 'Team member not found in this workspace.' });
+          return;
+        }
+        if (memberUid === wsState.workspace.ownerId) {
+          res.status(400).json({ error: 'Cannot suspend the Company Owner.' });
+          return;
+        }
+
+        const now = new Date();
+        // Fail-closed authoritative Firestore persistence + mandatory read-back BEFORE mutating BYOS/in-memory state
+        const persistedFs = await handoverPersistenceStore.emergencySuspend({
+          workspaceId,
+          memberUid,
+          memberEmail: targetMember.email,
+          memberDisplayName: targetMember.displayName,
+          memberRole: targetMember.systemRole,
+          actorUid: auth.teamCaller.uid,
+          operationId: parsed.data.operationId,
+          reason: parsed.data.reason,
+          replacementUid: parsed.data.replacementUid ?? null,
+          now,
+        });
+
+        const syncedMember = teamHubService.applyAuthoritativeHandoverMemberState(
+          workspaceId,
+          persistedFs.member,
+          persistedFs.operation
+        );
+        const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+
+        res.json({
+          ok: true,
+          member: syncedMember,
+          operation: persistedFs.operation,
+          handoverPending: true,
+          stage: persistedFs.operation.stage,
+          aiTransferred: false,
+          deduplicated: persistedFs.deduplicated,
+          auditRecorded: persistedFs.auditRecorded,
+          preservedExistingOperationId: persistedFs.preservedExistingOperationId,
+          audit: persistedFs.auditRecorded
+            ? {
+                auditEventId: persistedFs.operation.suspendAuditEventId,
+                action: 'MEMBER_EMERGENCY_SUSPENDED',
+                actorUid: auth.teamCaller.uid,
+                operationId: syncedMember.handoverOperationId,
+                reason: syncedMember.handoverReason,
+                timestampIso: persistedFs.operation.suspendedAt || now.toISOString(),
+              }
+            : null,
+          persistenceMode: persistedByos.mode,
+        });
+      } catch (err) {
+        handleTeamRouteError(res, err, 'Unable to perform emergency access suspension.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/workspaces/:workspaceId/team/members/:memberUid/complete-handover',
+    authInviteRouteLimiter,
+    async (req, res) => {
+      const workspaceId = String(req.params.workspaceId || '').trim();
+      const memberUid = String(req.params.memberUid || '').trim();
+      if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(memberUid)) {
+        res.status(400).json({ error: 'Invalid identifier format.' });
+        return;
+      }
+      const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+        requireCompanyAdmin: true,
+        requireActivePass: false,
+      });
+      if (!auth) return;
+      const schema = z
+        .object({
+          operationId: z.string().trim().min(4).max(128),
+          crmIntegrityPassed: z.literal(true),
+          aiHandoverStatus: z.enum(['transferred', 'not_applicable']),
+          replacementUid: z.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).nullable().optional(),
+        })
+        .strict();
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(409).json({
+          code: 'HANDOVER_INCOMPLETE',
+          error: 'Verified CRM integrity and completed AI credit handover are required before finalizing departure.',
+        });
+        return;
+      }
+      try {
+        await teamHubService.hydrateWorkspace(workspaceId);
+        const wsState = teamHubService.getOrSeedWorkspace(workspaceId);
+        let targetMember = wsState.members.get(memberUid);
+        if (!targetMember && handoverPersistenceStore.isConfigured()) {
+          const fsMember = await handoverPersistenceStore.getMember(workspaceId, memberUid);
+          if (fsMember) {
+            targetMember = teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, fsMember);
+          }
+        }
+        if (!targetMember) {
+          res.status(404).json({ error: 'Team member not found in this workspace.' });
+          return;
+        }
+        if (memberUid === wsState.workspace.ownerId) {
+          res.status(400).json({ error: 'Cannot revoke the Company Owner.' });
+          return;
+        }
+
+        if (!handoverPersistenceStore.isConfigured()) {
+          throw new HandoverPersistenceError(
+            503,
+            'FIRESTORE_UNAVAILABLE',
+            'Authoritative Firestore handover persistence is unavailable. Cannot finalize departure.',
+            true
+          );
+        }
+
+        const existingOp = await handoverPersistenceStore.getOperation(
+          workspaceId,
+          parsed.data.operationId
+        );
+        if (
+          !existingOp ||
+          !existingOp.crmIntegrityPassed ||
+          existingOp.stage === 'access_suspended'
+        ) {
+          res.status(409).json({
+            code: 'HANDOVER_INCOMPLETE',
+            error:
+              'Verified CRM handover stage has not been recorded in authoritative Firestore yet.',
+          });
+          return;
+        }
+
+        if (existingOp.stage !== 'completed') {
+          let aiPreview: Awaited<ReturnType<AiCreditStore['previewHandoverCredits']>>;
+          try {
+            aiPreview = await aiCreditStore.previewHandoverCredits({
+              workspaceId,
+              sourceUid: memberUid,
+              recipientUid: parsed.data.replacementUid ?? targetMember.handoverReplacementUid ?? undefined,
+            });
+          } catch {
+            throw new HandoverPersistenceError(
+              503,
+              'FIRESTORE_UNAVAILABLE',
+              'Authoritative Firestore AI wallet state is unavailable. Cannot verify AI handover completion.',
+              true
+            );
+          }
+          if (aiPreview.blocked) {
+            res.status(409).json({
+              code: 'HANDOVER_INCOMPLETE',
+              error:
+                aiPreview.blockReason ||
+                'Active AI reservations or holds must settle before finalizing departure.',
+            });
+            return;
+          }
+          if (aiPreview.eligibleCredits > 0) {
+            res.status(409).json({
+              code: 'HANDOVER_INCOMPLETE',
+              error: `Departing member still holds ${aiPreview.eligibleCredits} eligible AI credits. Complete AI credit transfer before finalizing departure.`,
+            });
+            return;
+          }
+        }
+
+        const now = new Date();
+        // Fail-closed authoritative Firestore persistence + mandatory read-back BEFORE revoking in BYOS/memory
+        const persistedFs = await handoverPersistenceStore.completeHandover({
+          workspaceId,
+          memberUid,
+          memberEmail: targetMember.email,
+          memberDisplayName: targetMember.displayName,
+          memberRole: targetMember.systemRole,
+          actorUid: auth.teamCaller.uid,
+          operationId: parsed.data.operationId,
+          crmIntegrityPassed: parsed.data.crmIntegrityPassed,
+          aiHandoverStatus: parsed.data.aiHandoverStatus,
+          replacementUid: parsed.data.replacementUid ?? null,
+          now,
+        });
+
+        const syncedMember = teamHubService.applyAuthoritativeHandoverMemberState(
+          workspaceId,
+          persistedFs.member,
+          persistedFs.operation
+        );
+        const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+
+        res.json({
+          ok: true,
+          member: syncedMember,
+          operation: persistedFs.operation,
+          handoverPending: false,
+          stage: persistedFs.operation.stage,
+          deduplicated: persistedFs.deduplicated,
+          auditRecorded: persistedFs.auditRecorded,
+          audit: persistedFs.auditRecorded
+            ? {
+                auditEventId: persistedFs.operation.completeAuditEventId,
+                action: 'DEPARTURE_HANDOVER_COMPLETED',
+                actorUid: auth.teamCaller.uid,
+                operationId: syncedMember.handoverOperationId,
+                aiHandoverStatus: parsed.data.aiHandoverStatus,
+                timestampIso: persistedFs.operation.completedAt || now.toISOString(),
+              }
+            : null,
+          persistenceMode: persistedByos.mode,
+        });
+      } catch (err) {
+        handleTeamRouteError(res, err, 'Unable to finalize departure handover.');
+      }
+    }
+  );
 
   app.get('/api/workspaces/:workspaceId/team/custom-roles', authInviteRouteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
@@ -8332,10 +8763,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const shouldMountVite = options.enableVite ?? process.env.NODE_ENV !== 'test';
   const vitePromise =
     process.env.NODE_ENV !== 'production' && shouldMountVite
-      ? createViteServer({
-          server: { middlewareMode: true },
-          appType: 'spa',
-        })
+      ? import('vite').then(({ createServer: createViteServer }) =>
+          createViteServer({
+            server: { middlewareMode: true },
+            appType: 'spa',
+          })
+        )
       : null;
   app.locals.vitePromise = vitePromise;
 

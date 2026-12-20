@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ShieldAlert, Sparkles, Upload, X } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import type { CrmActions } from '../hooks/useCrmData';
 import { submitAndPollAiJob } from '../lib/aiJobClient';
 import { persistFileToByosBeforeSuccess } from '../lib/byosUniversalPersistence';
@@ -49,6 +50,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
   const [aiMappingError, setAiMappingError] = useState<string | null>(null);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLFormElement | null>(null);
 
   const handleClose = () => {
     if (closeTimerRef.current) {
@@ -57,6 +59,13 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
     }
     onClose();
   };
+
+  useAccessibleDialog({
+    open: true,
+    containerRef: dialogRef,
+    onClose: handleClose,
+    closeOnEscape: !importing,
+  });
 
   useEffect(() => {
     return () => {
@@ -229,12 +238,17 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
         aria-hidden="true"
       />
       <form
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="company-csv-modal-title"
+        tabIndex={-1}
         onSubmit={handleImportSubmit}
-        className="studio-modal studio-animate-in relative z-10 w-full max-w-4xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="studio-modal studio-animate-in relative z-10 w-full max-w-4xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] focus:outline-none"
       >
         <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
+            <h3 id="company-csv-modal-title" className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
               Company CSV Schema Validator &amp; Importer
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -275,6 +289,7 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
 
           <textarea
             rows={4}
+            aria-label="Company CSV text"
             value={csvText}
             onChange={(e) => setCsvText(e.target.value)}
             data-testid="company-csv-textarea"
@@ -503,7 +518,9 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
           )}
 
           {importStatus && (
-            <p className="text-xs font-medium text-[#2563EB] dark:text-blue-400">{importStatus}</p>
+            <p role="status" aria-live="polite" className="text-xs font-medium text-[#2563EB] dark:text-blue-400">
+              {importStatus}
+            </p>
           )}
         </div>
 

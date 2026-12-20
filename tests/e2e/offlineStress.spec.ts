@@ -69,7 +69,7 @@ test.describe('Veylo CRM Real-Browser Offline Sync, Persistence & Security Stres
       const idbDbs = typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
       return {
         lsKeys,
-        hasLocalCrmKey: lsKeys.includes('kestrel_crm_local_v1'),
+        hasLocalCrmKey: lsKeys.includes('veylo_crm_local_v1'),
         idbNames: idbDbs.map((d) => d.name),
         hasByokInLocalStorage: JSON.stringify(window.localStorage).includes('sk-'),
       };

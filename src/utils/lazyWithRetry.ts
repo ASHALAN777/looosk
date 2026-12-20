@@ -1,6 +1,14 @@
 import { ComponentType, LazyExoticComponent, lazy } from 'react';
+import {
+  LEGACY_KESTREL_STORAGE_KEYS,
+  readStorageWithLegacyFallback,
+  removeStorageKeys,
+  VEYLO_STORAGE_KEYS,
+  writeStorageKey,
+} from '../lib/browserStorage';
 
-const CHUNK_RELOAD_GUARD_KEY = 'kestrel_chunk_reload_guard';
+const CHUNK_RELOAD_GUARD_KEY = VEYLO_STORAGE_KEYS.chunkReloadGuard;
+const LEGACY_CHUNK_RELOAD_GUARD_KEY = LEGACY_KESTREL_STORAGE_KEYS.chunkReloadGuard;
 
 function isChunkLoadError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err || '');
@@ -19,11 +27,7 @@ export function lazyWithRetry<T extends ComponentType<any>>(
       try {
         const mod = await importer();
         if (typeof window !== 'undefined') {
-          try {
-            window.sessionStorage.removeItem(CHUNK_RELOAD_GUARD_KEY);
-          } catch {
-            // ignore storage errors
-          }
+          removeStorageKeys('session', CHUNK_RELOAD_GUARD_KEY, LEGACY_CHUNK_RELOAD_GUARD_KEY);
         }
         return mod;
       } catch (err) {
@@ -35,9 +39,14 @@ export function lazyWithRetry<T extends ComponentType<any>>(
 
     if (isChunkLoadError(lastError) && typeof window !== 'undefined') {
       try {
-        const hasReloaded = window.sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) === '1';
+        const hasReloaded =
+          readStorageWithLegacyFallback(
+            'session',
+            CHUNK_RELOAD_GUARD_KEY,
+            LEGACY_CHUNK_RELOAD_GUARD_KEY
+          ) === '1';
         if (!hasReloaded) {
-          window.sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, '1');
+          writeStorageKey('session', CHUNK_RELOAD_GUARD_KEY, '1');
           window.location.reload();
           return new Promise<never>(() => undefined);
         }

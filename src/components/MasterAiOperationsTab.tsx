@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { User } from 'firebase/auth';
 import { AlertTriangle, Gift, PauseCircle, PlayCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { MasterUserDirectoryRow } from '../lib/masterAdminUsers';
+import { AccessibleDialog } from './AccessibleDialog';
 
 interface AiOverviewPayload {
   ok: boolean;
@@ -385,18 +386,13 @@ export const MasterAiOperationsTab: React.FC<MasterAiOperationsTabProps> = ({
 
       {/* Confirmation Modal */}
       {confirmGiftRow && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-slate-900/50"
-            onClick={() => setConfirmGiftRow(null)}
-            aria-hidden="true"
-          />
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Confirm AI Credit Gift"
-            className="relative z-10 w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-xl p-5 space-y-4"
-          >
+        <AccessibleDialog
+          onClose={() => setConfirmGiftRow(null)}
+          closeOnEscape={!giftingWorkspaceId}
+          ariaLabel="Confirm AI Credit Gift"
+          backdropClassName="bg-slate-900/50"
+          panelClassName="relative z-10 w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-xl p-5 space-y-4"
+        >
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
               <div>
@@ -448,8 +444,7 @@ export const MasterAiOperationsTab: React.FC<MasterAiOperationsTabProps> = ({
                 {giftingWorkspaceId ? 'Granting...' : `Confirm +${Math.max(1, Math.min(5000, Math.floor(Number(giftAmount) || 100)))}`}
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );

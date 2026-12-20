@@ -42,12 +42,24 @@ import {
   normalizeLegacyOrTierPlan,
 } from '../lib/billingPlans';
 import { requestDodoCheckoutSession } from '../lib/clientCheckout';
+import { recordDepartureCrmVerified as recordDepartureCrmVerifiedApi } from '../lib/aiJobClient';
+import {
+  LEGACY_KESTREL_STORAGE_KEYS,
+  readStorageWithLegacyFallback,
+  removeStorageKeys,
+  VEYLO_STORAGE_KEYS,
+  writeStorageKey,
+} from '../lib/browserStorage';
 import { IndustryBlueprint } from '../lib/blueprints';
 import { getAuthRequestHeaders, setClientAuthContext } from '../lib/authHeaders';
 import {
   canCallerDeleteAttachment,
   mergeFileLinksConcurrent,
 } from '../lib/byosAttachmentPolicy';
+import type {
+  DepartureEntityKind,
+  DeparturePersistedSnapshot,
+} from '../lib/teamDepartureBatch';
 import {
   canReopenDeal,
   isClosedDealStatus,
@@ -196,6 +208,7 @@ import {
   DealStage,
   EmailProviderId,
   FIELD_LIMITS,
+  HandoverSagaStage,
   InterfaceMode,
   LEAD_SOURCES,
   LEAD_STATUSES,
@@ -336,7 +349,8 @@ export function isTransientOfflineError(err: unknown): boolean {
   );
 }
 
-const ONBOARDING_CACHE_PREFIX = 'kestrel_onboarding_state_';
+const ONBOARDING_CACHE_PREFIX = VEYLO_STORAGE_KEYS.onboardingCachePrefix;
+const LEGACY_ONBOARDING_CACHE_PREFIX = LEGACY_KESTREL_STORAGE_KEYS.onboardingCachePrefix;
 
 export interface CachedOnboardingState {
   workspaceId: string;
@@ -350,7 +364,11 @@ export function readCachedOnboardingState(
 ): CachedOnboardingState | null {
   if (!uid || !workspaceId || typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(`${ONBOARDING_CACHE_PREFIX}${uid}`);
+    const raw = readStorageWithLegacyFallback(
+      'local',
+      `${ONBOARDING_CACHE_PREFIX}${uid}`,
+      `${LEGACY_ONBOARDING_CACHE_PREFIX}${uid}`
+    );
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CachedOnboardingState>;
     if (parsed.workspaceId !== workspaceId) return null;
@@ -379,7 +397,7 @@ export function writeCachedOnboardingState(
       onboardingSetupCompleted:
         Boolean(prev?.onboardingSetupCompleted) || Boolean(partial.onboardingSetupCompleted),
     };
-    window.localStorage.setItem(`${ONBOARDING_CACHE_PREFIX}${uid}`, JSON.stringify(next));
+    writeStorageKey('local', `${ONBOARDING_CACHE_PREFIX}${uid}`, JSON.stringify(next));
   } catch {
     // Ignore storage quota / privacy mode errors
   }
@@ -387,11 +405,11 @@ export function writeCachedOnboardingState(
 
 export function clearCachedOnboardingState(uid: string | undefined | null): void {
   if (!uid || typeof window === 'undefined') return;
-  try {
-    window.localStorage.removeItem(`${ONBOARDING_CACHE_PREFIX}${uid}`);
-  } catch {
-    // Ignore storage errors
-  }
+  removeStorageKeys(
+    'local',
+    `${ONBOARDING_CACHE_PREFIX}${uid}`,
+    `${LEGACY_ONBOARDING_CACHE_PREFIX}${uid}`
+  );
 }
 
 function toDate(val: unknown): Date {
@@ -535,6 +553,19 @@ function sanitizeFileLinks(
     ...(typeof link.uploadedByName === 'string' && link.uploadedByName.trim()
       ? { uploadedByName: clampString(link.uploadedByName.trim(), 160) }
       : {}),
+    ...(typeof link.ownerId === 'string' && link.ownerId.trim()
+      ? { ownerId: clampString(link.ownerId.trim(), 128) }
+      : {}),
+    ...(typeof link.ownerName === 'string' && link.ownerName.trim()
+      ? { ownerName: clampString(link.ownerName.trim(), 160) }
+      : {}),
+    ...(link.sourceCategory ? { sourceCategory: link.sourceCategory } : {}),
+    ...(typeof link.uploadOperationId === 'string' && link.uploadOperationId.trim()
+      ? { uploadOperationId: clampString(link.uploadOperationId.trim(), 128) }
+      : {}),
+    ...(Array.isArray(link.linkedReferences) && link.linkedReferences.length > 0
+      ? { linkedReferences: link.linkedReferences }
+      : {}),
     uploadedAt: clampString(link.uploadedAt || new Date().toISOString(), 40) || new Date().toISOString(),
     linkedEntityType:
       link.linkedEntityType === 'contact' ||
@@ -553,7 +584,8 @@ function sanitizeDeletedAt(val: unknown): string | null {
   return typeof val === 'string' && val.trim() ? clampString(val.trim(), 40) : null;
 }
 
-const DEMO_DASHBOARD_LAYOUT_KEY = 'kestrel_demo_dashboard_layout';
+const DEMO_DASHBOARD_LAYOUT_KEY = VEYLO_STORAGE_KEYS.demoDashboardLayout;
+const LEGACY_DEMO_DASHBOARD_LAYOUT_KEY = LEGACY_KESTREL_STORAGE_KEYS.demoDashboardLayout;
 
 function sanitizeDashboardLayout(
   layout: DashboardWidgetId[] | undefined | null
@@ -575,7 +607,11 @@ function sanitizeDashboardLayout(
 function loadDemoDashboardLayout(): DashboardWidgetId[] {
   if (typeof window === 'undefined') return DEFAULT_DASHBOARD_LAYOUT;
   try {
-    const raw = window.sessionStorage.getItem(DEMO_DASHBOARD_LAYOUT_KEY);
+    const raw = readStorageWithLegacyFallback(
+      'session',
+      DEMO_DASHBOARD_LAYOUT_KEY,
+      LEGACY_DEMO_DASHBOARD_LAYOUT_KEY
+    );
     if (!raw) return DEFAULT_DASHBOARD_LAYOUT;
     return sanitizeDashboardLayout(JSON.parse(raw));
   } catch {
@@ -616,29 +652,29 @@ function sanitizeExchangeRateSnapshot(raw: unknown) {
   };
 }
 
-export const PENDING_INVITE_STORAGE_KEY = 'kestrel_pending_invite_code';
-export const PENDING_PLATFORM_INVITE_STORAGE_KEY = 'kestrel_pending_platform_invite_code';
-export const OAUTH_REDIRECT_PENDING_KEY = 'kestrel_oauth_redirect_pending';
+export const PENDING_INVITE_STORAGE_KEY = VEYLO_STORAGE_KEYS.pendingInviteCode;
+export const LEGACY_PENDING_INVITE_STORAGE_KEY = LEGACY_KESTREL_STORAGE_KEYS.pendingInviteCode;
+export const PENDING_PLATFORM_INVITE_STORAGE_KEY = VEYLO_STORAGE_KEYS.pendingPlatformInviteCode;
+export const LEGACY_PENDING_PLATFORM_INVITE_STORAGE_KEY =
+  LEGACY_KESTREL_STORAGE_KEYS.pendingPlatformInviteCode;
+export const OAUTH_REDIRECT_PENDING_KEY = VEYLO_STORAGE_KEYS.oauthRedirectPending;
+export const LEGACY_OAUTH_REDIRECT_PENDING_KEY = LEGACY_KESTREL_STORAGE_KEYS.oauthRedirectPending;
 
 export function hasPendingOAuthRedirect(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.sessionStorage.getItem(OAUTH_REDIRECT_PENDING_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return (
+    readStorageWithLegacyFallback(
+      'session',
+      OAUTH_REDIRECT_PENDING_KEY,
+      LEGACY_OAUTH_REDIRECT_PENDING_KEY
+    ) === '1'
+  );
 }
 
 function setPendingOAuthRedirect(pending: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (pending) {
-      window.sessionStorage.setItem(OAUTH_REDIRECT_PENDING_KEY, '1');
-    } else {
-      window.sessionStorage.removeItem(OAUTH_REDIRECT_PENDING_KEY);
-    }
-  } catch {
-    // ignore storage errors
+  if (pending) {
+    writeStorageKey('session', OAUTH_REDIRECT_PENDING_KEY, '1');
+  } else {
+    removeStorageKeys('session', OAUTH_REDIRECT_PENDING_KEY, LEGACY_OAUTH_REDIRECT_PENDING_KEY);
   }
 }
 
@@ -663,10 +699,16 @@ function readInitialPendingInviteCode(): string {
     const params = new URLSearchParams(window.location.search);
     const fromUrl = normalizeInviteCode(params.get('invite'));
     if (fromUrl) {
-      window.sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, fromUrl);
+      writeStorageKey('session', PENDING_INVITE_STORAGE_KEY, fromUrl);
       return fromUrl;
     }
-    return normalizeInviteCode(window.sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY));
+    return normalizeInviteCode(
+      readStorageWithLegacyFallback(
+        'session',
+        PENDING_INVITE_STORAGE_KEY,
+        LEGACY_PENDING_INVITE_STORAGE_KEY
+      )
+    );
   } catch {
     return '';
   }
@@ -678,10 +720,16 @@ function readInitialPendingPlatformInviteCode(): string {
     const params = new URLSearchParams(window.location.search);
     const fromUrl = normalizeInviteCode(params.get('platformInvite'));
     if (fromUrl) {
-      window.sessionStorage.setItem(PENDING_PLATFORM_INVITE_STORAGE_KEY, fromUrl);
+      writeStorageKey('session', PENDING_PLATFORM_INVITE_STORAGE_KEY, fromUrl);
       return fromUrl;
     }
-    return normalizeInviteCode(window.sessionStorage.getItem(PENDING_PLATFORM_INVITE_STORAGE_KEY));
+    return normalizeInviteCode(
+      readStorageWithLegacyFallback(
+        'session',
+        PENDING_PLATFORM_INVITE_STORAGE_KEY,
+        LEGACY_PENDING_PLATFORM_INVITE_STORAGE_KEY
+      )
+    );
   } catch {
     return '';
   }
@@ -690,7 +738,7 @@ function readInitialPendingPlatformInviteCode(): string {
 function clearStoredPendingInviteCode(): void {
   if (typeof window === 'undefined') return;
   try {
-    window.sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+    removeStorageKeys('session', PENDING_INVITE_STORAGE_KEY, LEGACY_PENDING_INVITE_STORAGE_KEY);
     const url = new URL(window.location.href);
     if (url.searchParams.has('invite')) {
       url.searchParams.delete('invite');
@@ -709,7 +757,11 @@ function clearStoredPendingInviteCode(): void {
 function clearStoredPendingPlatformInviteCode(): void {
   if (typeof window === 'undefined') return;
   try {
-    window.sessionStorage.removeItem(PENDING_PLATFORM_INVITE_STORAGE_KEY);
+    removeStorageKeys(
+      'session',
+      PENDING_PLATFORM_INVITE_STORAGE_KEY,
+      LEGACY_PENDING_PLATFORM_INVITE_STORAGE_KEY
+    );
     const url = new URL(window.location.href);
     if (url.searchParams.has('platformInvite')) {
       url.searchParams.delete('platformInvite');
@@ -1066,9 +1118,56 @@ export interface CrmActions {
   refreshAttachments: () => Promise<CrmFileLink[]>;
   reconnectLocalFolder: () => Promise<boolean>;
   fetchAttachmentBlob: (link: CrmFileLink, opts?: { skipCache?: boolean }) => Promise<Blob>;
+  reassignRecordForDeparture: (params: {
+    kind: DepartureEntityKind;
+    id: string;
+    departingUid: string;
+    nextOwnerUid: string;
+    nextOwnerName: string;
+  }) => Promise<void>;
+  persistAndVerifyDepartureSnapshot: () => Promise<DeparturePersistedSnapshot | null>;
+  verifyDepartureAttachmentBinary: (fileLink: CrmFileLink) => Promise<boolean>;
+  recordDepartureCrmVerified: (params: {
+    departingUid: string;
+    replacementUid: string;
+    operationId: string;
+    manifestHash: string;
+  }) => Promise<{
+    ok: boolean;
+    deduplicated?: boolean;
+    handoverStage?: HandoverSagaStage | null;
+  }>;
+  emergencySuspendMember: (params: {
+    memberUid: string;
+    operationId: string;
+    reason: string;
+    replacementUid?: string | null;
+  }) => Promise<{
+    ok: true;
+    member?: TeamMemberDirectoryEntry;
+    deduplicated?: boolean;
+    auditRecorded?: boolean;
+    operationId?: string;
+    handoverStage?: HandoverSagaStage | null;
+  }>;
+  completeDepartureHandover: (params: {
+    memberUid: string;
+    operationId: string;
+    crmIntegrityPassed: true;
+    aiHandoverStatus: 'transferred' | 'not_applicable';
+    replacementUid?: string | null;
+  }) => Promise<{
+    ok: true;
+    member?: TeamMemberDirectoryEntry;
+    deduplicated?: boolean;
+    auditRecorded?: boolean;
+    operationId?: string;
+    handoverStage?: HandoverSagaStage | null;
+  }>;
 }
 
-const LOCAL_STORAGE_KEY = 'kestrel_crm_local_v1';
+const LOCAL_STORAGE_KEY = VEYLO_STORAGE_KEYS.crmLocalState;
+const LEGACY_LOCAL_STORAGE_KEY = LEGACY_KESTREL_STORAGE_KEYS.crmLocalState;
 
 function createEmptyWorkspaceState(): {
   workspace: Workspace;
@@ -1092,7 +1191,7 @@ function createEmptyWorkspaceState(): {
       industry: 'B2B & Local Services',
       currency: 'USD',
       baseCurrency: 'USD',
-      monthlyGoal: 35000,
+      monthlyGoal: 0,
       interfaceMode: 'complete',
       customStages: DEFAULT_PIPELINE_STAGES,
       pipelines: DEFAULT_PIPELINES,
@@ -1257,17 +1356,17 @@ function createDefaultDemoState() {
 }
 
 function saveLocalState(state: ReturnType<typeof createDefaultLocalState>) {
-  try {
-    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // ignore storage quota errors
-  }
+  writeStorageKey('local', LOCAL_STORAGE_KEY, JSON.stringify(state));
 }
 
 function loadLocalState(): ReturnType<typeof createEmptyWorkspaceState> | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+    const raw = readStorageWithLegacyFallback(
+      'local',
+      LOCAL_STORAGE_KEY,
+      LEGACY_LOCAL_STORAGE_KEY
+    );
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || !parsed.workspace) {
@@ -1695,16 +1794,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     const cleaned = normalizeInviteCode(rawCode);
     setPendingInviteCodeState(cleaned);
     setInviteError(null);
-    if (typeof window !== 'undefined') {
-      try {
-        if (cleaned) {
-          window.sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, cleaned);
-        } else {
-          window.sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
-        }
-      } catch {
-        // ignore storage errors
-      }
+    if (cleaned) {
+      writeStorageKey('session', PENDING_INVITE_STORAGE_KEY, cleaned);
+    } else {
+      removeStorageKeys('session', PENDING_INVITE_STORAGE_KEY, LEGACY_PENDING_INVITE_STORAGE_KEY);
     }
   }, []);
 
@@ -1712,16 +1805,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     const cleaned = normalizeInviteCode(rawCode);
     setPendingPlatformInviteCodeState(cleaned);
     setInviteError(null);
-    if (typeof window !== 'undefined') {
-      try {
-        if (cleaned) {
-          window.sessionStorage.setItem(PENDING_PLATFORM_INVITE_STORAGE_KEY, cleaned);
-        } else {
-          window.sessionStorage.removeItem(PENDING_PLATFORM_INVITE_STORAGE_KEY);
-        }
-      } catch {
-        // ignore storage errors
-      }
+    if (cleaned) {
+      writeStorageKey('session', PENDING_PLATFORM_INVITE_STORAGE_KEY, cleaned);
+    } else {
+      removeStorageKeys(
+        'session',
+        PENDING_PLATFORM_INVITE_STORAGE_KEY,
+        LEGACY_PENDING_PLATFORM_INVITE_STORAGE_KEY
+      );
     }
   }, []);
 
@@ -2555,7 +2646,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             industry: 'B2B & Local Services',
             currency: 'USD' as CurrencyCode,
             baseCurrency: 'USD' as CurrencyCode,
-            monthlyGoal: 35000,
+            monthlyGoal: 0,
             interfaceMode: 'complete' as InterfaceMode,
             customStages: DEFAULT_PIPELINE_STAGES,
             pipelines: DEFAULT_PIPELINES,
@@ -2693,12 +2784,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               }
               await batch.commit();
             }
-            try {
-              window.sessionStorage.setItem(`kestrel_login_logged_${currentUser.uid}`, '1');
-              window.sessionStorage.removeItem(`kestrel_pending_signup_${currentUser.uid}`);
-            } catch {
-              // ignore storage errors
-            }
+            writeStorageKey(
+              'session',
+              `${VEYLO_STORAGE_KEYS.loginLoggedPrefix}${currentUser.uid}`,
+              '1'
+            );
+            removeStorageKeys(
+              'session',
+              `${VEYLO_STORAGE_KEYS.pendingSignupPrefix}${currentUser.uid}`,
+              `${LEGACY_KESTREL_STORAGE_KEYS.pendingSignupPrefix}${currentUser.uid}`
+            );
             bootstrappedUidRef.current = currentUser.uid;
             setReadyWorkspaceId(targetWsId);
           } catch (err) {
@@ -2735,23 +2830,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           bootstrappedUidRef.current = currentUser.uid;
           setReadyWorkspaceId(targetWsId);
 
-          let alreadyLoggedThisSession = false;
-          let pendingSignup = false;
-          try {
-            alreadyLoggedThisSession =
-              window.sessionStorage.getItem(`kestrel_login_logged_${currentUser.uid}`) === '1';
-            pendingSignup =
-              window.sessionStorage.getItem(`kestrel_pending_signup_${currentUser.uid}`) === '1';
-          } catch {
-            alreadyLoggedThisSession = false;
-          }
+          const alreadyLoggedThisSession =
+            readStorageWithLegacyFallback(
+              'session',
+              `${VEYLO_STORAGE_KEYS.loginLoggedPrefix}${currentUser.uid}`,
+              `${LEGACY_KESTREL_STORAGE_KEYS.loginLoggedPrefix}${currentUser.uid}`
+            ) === '1';
+          const pendingSignup =
+            readStorageWithLegacyFallback(
+              'session',
+              `${VEYLO_STORAGE_KEYS.pendingSignupPrefix}${currentUser.uid}`,
+              `${LEGACY_KESTREL_STORAGE_KEYS.pendingSignupPrefix}${currentUser.uid}`
+            ) === '1';
           if (!alreadyLoggedThisSession) {
-            try {
-              window.sessionStorage.setItem(`kestrel_login_logged_${currentUser.uid}`, '1');
-              window.sessionStorage.removeItem(`kestrel_pending_signup_${currentUser.uid}`);
-            } catch {
-              // ignore storage errors
-            }
+            writeStorageKey(
+              'session',
+              `${VEYLO_STORAGE_KEYS.loginLoggedPrefix}${currentUser.uid}`,
+              '1'
+            );
+            removeStorageKeys(
+              'session',
+              `${VEYLO_STORAGE_KEYS.pendingSignupPrefix}${currentUser.uid}`,
+              `${LEGACY_KESTREL_STORAGE_KEYS.pendingSignupPrefix}${currentUser.uid}`
+            );
             const logId = generateRecordId('log');
             const authProviderId = currentUser.providerData?.[0]?.providerId || 'password';
             setAuditLogs((prev) =>
@@ -3001,6 +3102,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           if (memberDoc.id === user.uid && status === 'active') {
             setMembershipRole(role);
           }
+          const stageVal =
+            m.handoverStage === 'access_suspended' ||
+            m.handoverStage === 'crm_verified' ||
+            m.handoverStage === 'ai_transferred' ||
+            m.handoverStage === 'completed'
+              ? (m.handoverStage as HandoverSagaStage)
+              : null;
           memberRows.push({
             id: memberDoc.id,
             uid: String(m.uid || memberDoc.id),
@@ -3012,6 +3120,27 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             status,
             seatAccessState:
               m.seatAccessState === 'seat_locked' ? 'seat_locked' : 'active',
+            handoverPending: m.handoverPending === true,
+            handoverOperationId:
+              typeof m.handoverOperationId === 'string' ? m.handoverOperationId : null,
+            handoverStage: stageVal,
+            handoverCrmVerified:
+              stageVal === 'crm_verified' ||
+              stageVal === 'ai_transferred' ||
+              stageVal === 'completed',
+            handoverReason: typeof m.handoverReason === 'string' ? m.handoverReason : null,
+            handoverSuspendedAt: m.handoverSuspendedAt
+              ? toDate(m.handoverSuspendedAt).toISOString()
+              : null,
+            handoverSuspendedByUid:
+              typeof m.handoverSuspendedByUid === 'string' ? m.handoverSuspendedByUid : null,
+            handoverReplacementUid:
+              typeof m.handoverReplacementUid === 'string' ? m.handoverReplacementUid : null,
+            handoverCompletedAt: m.handoverCompletedAt
+              ? toDate(m.handoverCompletedAt).toISOString()
+              : null,
+            handoverCompletedByUid:
+              typeof m.handoverCompletedByUid === 'string' ? m.handoverCompletedByUid : null,
             createdAt: toDate(m.createdAt),
             updatedAt: toDate(m.updatedAt),
           });
@@ -3677,7 +3806,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           industry: s.workspace?.industry || 'B2B & Local Services',
           currency: s.workspace?.baseCurrency || s.workspace?.currency || 'USD',
           baseCurrency: s.workspace?.baseCurrency || s.workspace?.currency || 'USD',
-          monthlyGoal: s.workspace?.monthlyGoal ?? 35000,
+          monthlyGoal: s.workspace?.monthlyGoal ?? 0,
           interfaceMode: s.workspace?.interfaceMode || 'complete',
           aiEnabled: Boolean(s.workspace?.aiEnabled),
           customStages: s.workspace?.customStages || DEFAULT_PIPELINE_STAGES,
@@ -3976,11 +4105,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       try {
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
-        try {
-          window.sessionStorage.setItem(`kestrel_pending_signup_${cred.user.uid}`, '1');
-        } catch {
-          // ignore storage errors
-        }
+        writeStorageKey(
+          'session',
+          `${VEYLO_STORAGE_KEYS.pendingSignupPrefix}${cred.user.uid}`,
+          '1'
+        );
         const cleanName = clampString(fullName.trim(), FIELD_LIMITS.ownerName);
         if (cleanName) {
           await updateProfile(cred.user, { displayName: cleanName });
@@ -4075,12 +4204,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       await fetch('/api/master/session', { method: 'DELETE' }).catch(() => undefined);
       const currentUid = isFirebaseConfigured && auth ? auth.currentUser?.uid : undefined;
       if (currentUid) {
-        try {
-          window.sessionStorage.removeItem(`kestrel_login_logged_${currentUid}`);
-          window.sessionStorage.removeItem(`kestrel_pending_signup_${currentUid}`);
-        } catch {
-          // ignore storage errors
-        }
+        removeStorageKeys(
+          'session',
+          `${VEYLO_STORAGE_KEYS.loginLoggedPrefix}${currentUid}`,
+          `${LEGACY_KESTREL_STORAGE_KEYS.loginLoggedPrefix}${currentUid}`
+        );
+        removeStorageKeys(
+          'session',
+          `${VEYLO_STORAGE_KEYS.pendingSignupPrefix}${currentUid}`,
+          `${LEGACY_KESTREL_STORAGE_KEYS.pendingSignupPrefix}${currentUid}`
+        );
       }
       if (isFirebaseConfigured && auth) {
         await firebaseSignOut(auth);
@@ -4322,14 +4455,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       if (!user || !wsId) {
         if (updatePayload.dashboardLayout && typeof window !== 'undefined') {
-          try {
-            window.sessionStorage.setItem(
-              DEMO_DASHBOARD_LAYOUT_KEY,
-              JSON.stringify(updatePayload.dashboardLayout)
-            );
-          } catch {
-            // Ignore session storage errors
-          }
+          writeStorageKey(
+            'session',
+            DEMO_DASHBOARD_LAYOUT_KEY,
+            JSON.stringify(updatePayload.dashboardLayout)
+          );
         }
         setWorkspace({
           ...workspace,
@@ -8068,7 +8198,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         currency: restoredWsCurrency,
         baseCurrency: restoredWsCurrency,
         monthlyGoal: roundCurrencyAmount(
-          Math.max(0, Math.min(1000000000, Number(snap.workspace.monthlyGoal) || 35000)),
+          Math.max(0, Math.min(1000000000, Number(snap.workspace.monthlyGoal) || 0)),
           restoredWsCurrency
         ),
         interfaceMode: snap.workspace.interfaceMode === 'simple' ? ('simple' as const) : ('complete' as const),
@@ -8994,11 +9124,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       clearAllLocalFolderHandles();
 
       if (!user) {
-        try {
-          window.localStorage.removeItem(LOCAL_STORAGE_KEY);
-        } catch {
-          // ignore storage errors
-        }
+        removeStorageKeys('local', LOCAL_STORAGE_KEY, LEGACY_LOCAL_STORAGE_KEY);
         const fresh = createEmptyWorkspaceState();
         setWorkspace(fresh.workspace);
         setCompanies(fresh.companies);
@@ -9066,11 +9192,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
 
       clearCachedOnboardingState(user.uid);
-      try {
-        window.localStorage.removeItem(LOCAL_STORAGE_KEY);
-      } catch {
-        // ignore storage errors
-      }
+      removeStorageKeys('local', LOCAL_STORAGE_KEY, LEGACY_LOCAL_STORAGE_KEY);
       await firebaseSignOut(auth).catch(() => undefined);
     },
     [accessContext, workspace, workspaceKey, activeWorkspaceId, user]
@@ -9460,7 +9582,59 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setTeamSeats(seatsRes.seats as AuthoritativeSeatBreakdown);
     }
     if (membersRes?.ok && Array.isArray(membersRes.members)) {
-      setTeamDirectoryMembers(membersRes.members as TeamMemberDirectoryEntry[]);
+      const serverMembers = membersRes.members as TeamMemberDirectoryEntry[];
+      setTeamDirectoryMembers(serverMembers);
+      setWorkspaceMembers((prev) => {
+        const byUid = new Map(prev.map((m) => [m.uid, m]));
+        for (const sm of serverMembers) {
+          const existing = byUid.get(sm.uid);
+          if (existing) {
+            byUid.set(sm.uid, {
+              ...existing,
+              status: sm.status,
+              handoverPending: sm.handoverPending ?? existing.handoverPending,
+              handoverOperationId: sm.handoverOperationId ?? existing.handoverOperationId ?? null,
+              handoverStage: sm.handoverStage ?? existing.handoverStage ?? null,
+              handoverCrmVerified: sm.handoverCrmVerified ?? existing.handoverCrmVerified,
+              handoverAiStatus: sm.handoverAiStatus ?? existing.handoverAiStatus ?? null,
+              handoverAiTransferredCredits:
+                sm.handoverAiTransferredCredits ?? existing.handoverAiTransferredCredits,
+              handoverReason: sm.handoverReason ?? existing.handoverReason ?? null,
+              handoverSuspendedAt: sm.handoverSuspendedAt ?? existing.handoverSuspendedAt ?? null,
+              handoverSuspendedByUid: sm.handoverSuspendedByUid ?? existing.handoverSuspendedByUid ?? null,
+              handoverReplacementUid: sm.handoverReplacementUid ?? existing.handoverReplacementUid ?? null,
+              handoverCompletedAt: sm.handoverCompletedAt ?? existing.handoverCompletedAt ?? null,
+              handoverCompletedByUid: sm.handoverCompletedByUid ?? existing.handoverCompletedByUid ?? null,
+            });
+          } else {
+            byUid.set(sm.uid, {
+              id: sm.uid,
+              uid: sm.uid,
+              email: sm.email,
+              displayName: sm.displayName,
+              workspaceId: sm.workspaceId,
+              companyId: sm.companyId,
+              role: sm.systemRole,
+              status: sm.status,
+              handoverPending: sm.handoverPending,
+              handoverOperationId: sm.handoverOperationId ?? null,
+              handoverStage: sm.handoverStage ?? null,
+              handoverCrmVerified: sm.handoverCrmVerified,
+              handoverAiStatus: sm.handoverAiStatus ?? null,
+              handoverAiTransferredCredits: sm.handoverAiTransferredCredits,
+              handoverReason: sm.handoverReason ?? null,
+              handoverSuspendedAt: sm.handoverSuspendedAt ?? null,
+              handoverSuspendedByUid: sm.handoverSuspendedByUid ?? null,
+              handoverReplacementUid: sm.handoverReplacementUid ?? null,
+              handoverCompletedAt: sm.handoverCompletedAt ?? null,
+              handoverCompletedByUid: sm.handoverCompletedByUid ?? null,
+              createdAt: toDate(sm.joinedAt),
+              updatedAt: toDate(sm.updatedAt),
+            });
+          }
+        }
+        return Array.from(byUid.values());
+      });
     }
     if (rolesRes?.ok && Array.isArray(rolesRes.roles)) {
       setTeamCustomRoles(rolesRes.roles as CompanyCustomRole[]);
@@ -10795,6 +10969,771 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [workspaceKey]
   );
 
+  const reassignRecordForDeparture = useCallback<CrmActions['reassignRecordForDeparture']>(
+    async ({ kind, id, departingUid, nextOwnerUid, nextOwnerName }) => {
+      if (!accessContext.isCompanyAdmin && !accessContext.isMasterAdmin && !isDemoMode) {
+        throw new Error('Only Company Admins can reassign records during employee departure.');
+      }
+      if (!departingUid || !nextOwnerUid || departingUid === nextOwnerUid) {
+        throw new Error('Departing and replacement users must be valid and distinct.');
+      }
+      const resolvedOwnerName = nextOwnerName.trim() || nextOwnerUid;
+      const nowDate = new Date();
+      const s = latestCrmStateRef.current;
+
+      if (kind === 'contact') {
+        const target = s.contacts.find((c) => c.id === id);
+        if (!target) throw new Error(`Contact ${id} not found for reassignment.`);
+        if (target.ownerId === nextOwnerUid) return; // idempotent
+        if (target.ownerId !== departingUid) {
+          throw new Error(`Contact ${id} is no longer owned by departing user.`);
+        }
+        const nextContacts = s.contacts.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                ownerId: nextOwnerUid,
+                ownerName: resolvedOwnerName,
+                updatedAt: nowDate,
+              }
+            : c
+        );
+        const prevContacts = s.contacts;
+        latestCrmStateRef.current = { ...s, contacts: nextContacts };
+        setContacts(nextContacts);
+        if (user && !isDemoMode) {
+          await enqueueByosOperation({
+            entityType: 'contact',
+            operation: 'update',
+            recordId: id,
+            payload: { ownerId: nextOwnerUid, ownerName: resolvedOwnerName },
+            snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
+            rollback: () => {
+              latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: prevContacts };
+              setContacts(prevContacts);
+            },
+          });
+        }
+        return;
+      }
+
+      if (kind === 'company') {
+        const target = s.companies.find((c) => c.id === id);
+        if (!target) throw new Error(`Company ${id} not found for reassignment.`);
+        if (target.ownerId === nextOwnerUid) return;
+        if (target.ownerId !== departingUid) {
+          throw new Error(`Company ${id} is no longer owned by departing user.`);
+        }
+        const nextCompanies = s.companies.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                ownerId: nextOwnerUid,
+                ownerName: resolvedOwnerName,
+                updatedAt: nowDate,
+              }
+            : c
+        );
+        const prevCompanies = s.companies;
+        latestCrmStateRef.current = { ...s, companies: nextCompanies };
+        setCompanies(nextCompanies);
+        if (user && !isDemoMode) {
+          await enqueueByosOperation({
+            entityType: 'company',
+            operation: 'update',
+            recordId: id,
+            payload: { ownerId: nextOwnerUid, ownerName: resolvedOwnerName },
+            snapshotOverride: buildSnapshotFromState({ companies: nextCompanies }),
+            rollback: () => {
+              latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: prevCompanies };
+              setCompanies(prevCompanies);
+            },
+          });
+        }
+        return;
+      }
+
+      if (kind === 'deal') {
+        const target = s.deals.find((d) => d.id === id);
+        if (!target) throw new Error(`Deal ${id} not found for reassignment.`);
+        if (target.ownerId === nextOwnerUid) return;
+        if (target.ownerId !== departingUid) {
+          throw new Error(`Deal ${id} is no longer owned by departing user.`);
+        }
+        // Reassigns Open, Won, AND Lost deals verbatim — never modifies status, stage, value, or outcomeHistory
+        const nextDeals = s.deals.map((d) =>
+          d.id === id
+            ? {
+                ...d,
+                ownerId: nextOwnerUid,
+                ownerName: resolvedOwnerName,
+                updatedAt: nowDate,
+              }
+            : d
+        );
+        const prevDeals = s.deals;
+        latestCrmStateRef.current = { ...s, deals: nextDeals };
+        setDeals(nextDeals);
+        if (user && !isDemoMode) {
+          await enqueueByosOperation({
+            entityType: 'deal',
+            operation: 'update',
+            recordId: id,
+            payload: { ownerId: nextOwnerUid, ownerName: resolvedOwnerName },
+            snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+            rollback: () => {
+              latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
+              setDeals(prevDeals);
+            },
+          });
+        }
+        return;
+      }
+
+      if (kind === 'activity') {
+        const target = s.activities.find((a) => a.id === id);
+        if (!target) throw new Error(`Activity ${id} not found for reassignment.`);
+        if (target.ownerId === nextOwnerUid) return;
+        if (target.ownerId !== departingUid) {
+          throw new Error(`Activity ${id} is no longer owned by departing user.`);
+        }
+        // Reassigns Open AND Completed activities verbatim
+        const nextActivities = s.activities.map((a) =>
+          a.id === id
+            ? {
+                ...a,
+                ownerId: nextOwnerUid,
+                ownerName: resolvedOwnerName,
+                updatedAt: nowDate,
+              }
+            : a
+        );
+        const prevActivities = s.activities;
+        latestCrmStateRef.current = { ...s, activities: nextActivities };
+        setActivities(nextActivities);
+        if (user && !isDemoMode) {
+          await enqueueByosOperation({
+            entityType: 'activity',
+            operation: 'update',
+            recordId: id,
+            payload: { ownerId: nextOwnerUid, ownerName: resolvedOwnerName },
+            snapshotOverride: buildSnapshotFromState({ activities: nextActivities }),
+            rollback: () => {
+              latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: prevActivities };
+              setActivities(prevActivities);
+            },
+          });
+        }
+        return;
+      }
+
+      if (kind === 'assigned_activity') {
+        const target = s.activities.find((a) => a.id === id);
+        if (!target) throw new Error(`Assigned activity ${id} not found for reassignment.`);
+        const ext = target as Activity & { assigneeUid?: string; assigneeName?: string };
+        if (ext.assigneeUid === nextOwnerUid) return;
+        const nextActivities = s.activities.map((a) =>
+          a.id === id
+            ? ({
+                ...a,
+                assigneeUid: nextOwnerUid,
+                assigneeName: resolvedOwnerName,
+                updatedAt: nowDate,
+              } as Activity)
+            : a
+        );
+        const prevActivities = s.activities;
+        latestCrmStateRef.current = { ...s, activities: nextActivities };
+        setActivities(nextActivities);
+        if (user && !isDemoMode) {
+          await enqueueByosOperation({
+            entityType: 'activity',
+            operation: 'update',
+            recordId: id,
+            payload: { assigneeUid: nextOwnerUid, assigneeName: resolvedOwnerName },
+            snapshotOverride: buildSnapshotFromState({ activities: nextActivities }),
+            rollback: () => {
+              latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: prevActivities };
+              setActivities(prevActivities);
+            },
+          });
+        }
+        return;
+      }
+
+      if (kind === 'quote') {
+        const target = s.quotes.find((q) => q.id === id);
+        if (!target) throw new Error(`Quote ${id} not found for reassignment.`);
+        if (target.ownerId === nextOwnerUid) return;
+        if (target.ownerId !== departingUid) {
+          throw new Error(`Quote ${id} is no longer owned by departing user.`);
+        }
+        // Reassigns Draft, Sent, Accepted, Paid, AND Overdue quotes/invoices verbatim
+        const nextQuotes = s.quotes.map((q) =>
+          q.id === id
+            ? {
+                ...q,
+                ownerId: nextOwnerUid,
+                ownerName: resolvedOwnerName,
+                updatedAt: nowDate,
+              }
+            : q
+        );
+        const prevQuotes = s.quotes;
+        latestCrmStateRef.current = { ...s, quotes: nextQuotes };
+        setQuotes(nextQuotes);
+        if (user && !isDemoMode) {
+          await enqueueByosOperation({
+            entityType: 'quote',
+            operation: 'update',
+            recordId: id,
+            payload: { ownerId: nextOwnerUid, ownerName: resolvedOwnerName },
+            snapshotOverride: buildSnapshotFromState({ quotes: nextQuotes }),
+            rollback: () => {
+              latestCrmStateRef.current = { ...latestCrmStateRef.current, quotes: prevQuotes };
+              setQuotes(prevQuotes);
+            },
+          });
+        }
+        return;
+      }
+
+      if (kind === 'attachment') {
+        const existingLinks = s.workspace?.fileLinks || [];
+        const target = existingLinks.find((f) => f.id === id);
+        if (!target) throw new Error(`Attachment ${id} not found for reassignment.`);
+        const currentOwner = target.ownerId || target.uploadedByUid;
+        if (currentOwner === nextOwnerUid && target.ownerId === nextOwnerUid) return;
+        if (currentOwner && currentOwner !== departingUid) {
+          throw new Error(`Attachment ${id} is no longer owned by departing user.`);
+        }
+
+        const remoteRes = await relinkCrmAttachmentRemote({
+          attachmentId: id,
+          workspaceId: workspaceKey,
+          ownerId: nextOwnerUid,
+          ownerName: resolvedOwnerName,
+          isDemoMode,
+          provider: target.provider,
+        });
+
+        const updatedLink: CrmFileLink = remoteRes.fileLink || {
+          ...target,
+          ownerId: nextOwnerUid,
+          ownerName: resolvedOwnerName,
+          // Always preserve original uploader provenance
+          ...(target.uploadedByUid ? { uploadedByUid: target.uploadedByUid } : {}),
+          ...(target.uploadedByName ? { uploadedByName: target.uploadedByName } : {}),
+        };
+        const nextLinks = sanitizeFileLinks(
+          mergeFileLinksConcurrent({
+            existingLinks,
+            upsertLink: updatedLink,
+          })
+        );
+        const prevWs = s.workspace;
+        const nextWs = prevWs ? { ...prevWs, fileLinks: nextLinks } : prevWs;
+        latestCrmStateRef.current = { ...s, workspace: nextWs };
+        if (!isDemoMode && target.provider !== 'local-folder' && target.provider !== 'demo-vault') {
+          commitAttachmentLinksLocally(nextLinks, {
+            suppressAutoSync: true,
+            manifestVersionToken: remoteRes.manifestVersionToken,
+          });
+        } else {
+          commitAttachmentLinksLocally(nextLinks);
+          if (user && !isDemoMode && nextWs) {
+            await enqueueByosOperation({
+              entityType: 'workspace',
+              operation: 'update',
+              recordId: nextWs.id || workspaceKey,
+              payload: { fileLinks: nextLinks },
+              snapshotOverride: buildSnapshotFromState({ workspace: nextWs }),
+              rollback: () => {
+                latestCrmStateRef.current = { ...latestCrmStateRef.current, workspace: prevWs };
+                setWorkspace(prevWs);
+              },
+            });
+          }
+        }
+      }
+    },
+    [
+      accessContext.isCompanyAdmin,
+      accessContext.isMasterAdmin,
+      isDemoMode,
+      user,
+      workspaceKey,
+      enqueueByosOperation,
+      buildSnapshotFromState,
+      commitAttachmentLinksLocally,
+    ]
+  );
+
+  const persistAndVerifyDepartureSnapshot = useCallback<
+    CrmActions['persistAndVerifyDepartureSnapshot']
+  >(async (): Promise<DeparturePersistedSnapshot | null> => {
+    const localSnap = buildSnapshotFromState();
+    const toDepartureSnapshot = (snap: WorkspaceBackupSnapshot): DeparturePersistedSnapshot => ({
+      contacts: (snap.contacts || []) as unknown as Contact[],
+      companies: (snap.companies || []) as unknown as Company[],
+      deals: (snap.deals || []) as unknown as Deal[],
+      activities: (snap.activities || []) as unknown as Activity[],
+      quotes: (snap.quotes || []) as unknown as Quote[],
+      fileLinks: sanitizeFileLinks(snap.workspace?.fileLinks),
+    });
+
+    if (isDemoMode) {
+      return toDepartureSnapshot(localSnap);
+    }
+    if (activeStorageProvider === 'none') {
+      return null;
+    }
+
+    if (activeStorageProvider === 'local-folder') {
+      await hydrateLocalFolderHandleConnection(workspaceKey);
+    }
+    const provider =
+      storageProviderRef.current?.id === activeStorageProvider
+        ? storageProviderRef.current
+        : makePartitionedProvider(activeStorageProvider);
+    storageProviderRef.current = provider;
+    if (!provider.isConnected()) {
+      await provider.connect();
+    }
+
+    // Flush the latest reassigned state to the customer's actual BYOS provider
+    await provider.saveWorkspace(localSnap);
+
+    // Real read-back from the BYOS provider (never trusting optimistic in-memory state)
+    const loaded = await provider.loadWorkspace();
+    if (!loaded?.snapshot) {
+      return null;
+    }
+    return toDepartureSnapshot(loaded.snapshot);
+  }, [
+    buildSnapshotFromState,
+    isDemoMode,
+    activeStorageProvider,
+    workspaceKey,
+    makePartitionedProvider,
+  ]);
+
+  const verifyDepartureAttachmentBinary = useCallback<
+    CrmActions['verifyDepartureAttachmentBinary']
+  >(
+    async (fileLink) => {
+      try {
+        const blob = await fetchCrmFileBlob(fileLink, {
+          workspaceId: workspaceKey,
+          skipCache: true,
+        });
+        return Boolean(blob && blob.size > 0);
+      } catch {
+        return false;
+      }
+    },
+    [workspaceKey]
+  );
+
+  const recordDepartureCrmVerified = useCallback<CrmActions['recordDepartureCrmVerified']>(
+    async ({ departingUid, replacementUid, operationId, manifestHash }) => {
+      if (!canManageTeam(accessContext)) {
+        throw new Error('Only Company Admins can verify departure CRM handover checkpoints.');
+      }
+      if (isDemoMode || !user) {
+        setTeamDirectoryMembers((prev) =>
+          prev.map((m) =>
+            m.uid === departingUid
+              ? {
+                  ...m,
+                  handoverOperationId: m.handoverOperationId || operationId,
+                  handoverStage: 'crm_verified',
+                  handoverCrmVerified: true,
+                  handoverReplacementUid: replacementUid,
+                }
+              : m
+          )
+        );
+        setWorkspaceMembers((prev) =>
+          prev.map((m) =>
+            m.uid === departingUid
+              ? {
+                  ...m,
+                  handoverOperationId: m.handoverOperationId || operationId,
+                  handoverStage: 'crm_verified',
+                  handoverCrmVerified: true,
+                  handoverReplacementUid: replacementUid,
+                }
+              : m
+          )
+        );
+        return { ok: true, deduplicated: false, handoverStage: 'crm_verified' };
+      }
+      const wsId = activeWorkspaceId || workspace?.id || user.uid;
+      const result = await recordDepartureCrmVerifiedApi(wsId, {
+        departingUid,
+        replacementUid,
+        operationId,
+        manifestHash,
+        crmIntegrityPassed: true,
+      });
+      setTeamDirectoryMembers((prev) =>
+        prev.map((m) =>
+          m.uid === departingUid
+            ? {
+                ...m,
+                handoverOperationId: result.operation?.operationId || m.handoverOperationId || operationId,
+                handoverStage: (result.operation?.stage as HandoverSagaStage) || 'crm_verified',
+                handoverCrmVerified: true,
+                handoverReplacementUid: replacementUid,
+              }
+            : m
+        )
+      );
+      setWorkspaceMembers((prev) =>
+        prev.map((m) =>
+          m.uid === departingUid
+            ? {
+                ...m,
+                handoverOperationId: result.operation?.operationId || m.handoverOperationId || operationId,
+                handoverStage: (result.operation?.stage as HandoverSagaStage) || 'crm_verified',
+                handoverCrmVerified: true,
+                handoverReplacementUid: replacementUid,
+              }
+            : m
+        )
+      );
+      return {
+        ok: true,
+        deduplicated: result.deduplicated,
+        handoverStage: (result.operation?.stage as HandoverSagaStage) || 'crm_verified',
+      };
+    },
+    [accessContext, isDemoMode, user, activeWorkspaceId, workspace?.id]
+  );
+
+  const emergencySuspendMember = useCallback<CrmActions['emergencySuspendMember']>(
+    async ({ memberUid, operationId, reason, replacementUid }) => {
+      if (!canManageTeam(accessContext)) {
+        throw new Error('Only Company Admins can perform emergency access suspension.');
+      }
+      const cleanReason = reason.trim();
+      if (cleanReason.length < 3) {
+        throw new Error('A written reason is required for emergency access suspension.');
+      }
+      if (replacementUid && replacementUid === memberUid) {
+        throw new Error('Departing employee and replacement owner must be different.');
+      }
+      const nowIso = new Date().toISOString();
+      if (isDemoMode || !user) {
+        const existingMember =
+          teamDirectoryMembers.find((m) => m.uid === memberUid) ||
+          workspaceMembers.find((m) => m.uid === memberUid);
+        const alreadyPending = Boolean(
+          existingMember?.status === 'suspended' &&
+            existingMember?.handoverPending &&
+            existingMember?.handoverOperationId
+        );
+        const effectiveOpId =
+          alreadyPending && existingMember?.handoverOperationId
+            ? existingMember.handoverOperationId
+            : operationId;
+        setTeamDirectoryMembers((prev) =>
+          prev.map((m) =>
+            m.uid === memberUid
+              ? {
+                  ...m,
+                  status: 'suspended',
+                  handoverPending: true,
+                  handoverOperationId: effectiveOpId,
+                  handoverStage: m.handoverStage || 'access_suspended',
+                  handoverReason: (alreadyPending && m.handoverReason) || cleanReason,
+                  handoverSuspendedAt: m.handoverSuspendedAt || nowIso,
+                  handoverSuspendedByUid: m.handoverSuspendedByUid || accessContext.uid || 'demo_admin',
+                  handoverReplacementUid: replacementUid || m.handoverReplacementUid || null,
+                  updatedAt: nowIso,
+                }
+              : m
+          )
+        );
+        setWorkspaceMembers((prev) =>
+          prev.map((m) =>
+            m.uid === memberUid
+              ? {
+                  ...m,
+                  status: 'suspended',
+                  handoverPending: true,
+                  handoverOperationId: effectiveOpId,
+                  handoverStage: m.handoverStage || 'access_suspended',
+                  handoverReason: (alreadyPending && m.handoverReason) || cleanReason,
+                  handoverSuspendedAt: m.handoverSuspendedAt || nowIso,
+                  handoverSuspendedByUid: m.handoverSuspendedByUid || accessContext.uid || 'demo_admin',
+                  handoverReplacementUid: replacementUid || m.handoverReplacementUid || null,
+                  updatedAt: new Date(),
+                }
+              : m
+          )
+        );
+        if (!alreadyPending) {
+          recordTeamActivity({
+            action: 'MEMBER_EMERGENCY_SUSPENDED',
+            summary: `Emergency suspended ${memberUid} (CRM & AI handover pending)`,
+            entityType: 'team',
+            entityId: memberUid,
+          });
+        }
+        return {
+          ok: true,
+          deduplicated: alreadyPending,
+          auditRecorded: !alreadyPending,
+          operationId: effectiveOpId,
+          handoverStage: existingMember?.handoverStage || 'access_suspended',
+        };
+      }
+      const wsId = activeWorkspaceId || workspace?.id || user.uid;
+      const idToken = await user.getIdToken();
+      const resp = await fetch(
+        `/api/workspaces/${encodeURIComponent(wsId)}/team/members/${encodeURIComponent(memberUid)}/emergency-suspend`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            operationId,
+            reason: cleanReason,
+            replacementUid: replacementUid || null,
+          }),
+        }
+      );
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        member?: TeamMemberDirectoryEntry;
+        deduplicated?: boolean;
+        auditRecorded?: boolean;
+        stage?: HandoverSagaStage;
+      };
+      if (!resp.ok || !data.ok || !data.member) {
+        throw new Error(
+          data.error ||
+            'Unable to persist emergency access suspension to Firestore. Please retry without changing your operation ID.'
+        );
+      }
+      const updatedMember = data.member;
+      setTeamDirectoryMembers((prev) =>
+        prev.some((m) => m.uid === updatedMember.uid)
+          ? prev.map((m) => (m.uid === updatedMember.uid ? updatedMember : m))
+          : [...prev, updatedMember]
+      );
+      setWorkspaceMembers((prev) =>
+        prev.map((m) =>
+          m.uid === updatedMember.uid
+            ? {
+                ...m,
+                status: 'suspended',
+                handoverPending: true,
+                handoverOperationId: updatedMember.handoverOperationId,
+                handoverStage: updatedMember.handoverStage ?? data.stage ?? 'access_suspended',
+                handoverReason: updatedMember.handoverReason,
+                handoverSuspendedAt: updatedMember.handoverSuspendedAt,
+                handoverSuspendedByUid: updatedMember.handoverSuspendedByUid,
+                handoverReplacementUid: updatedMember.handoverReplacementUid,
+                updatedAt: new Date(),
+              }
+            : m
+        )
+      );
+      if (data.auditRecorded !== false) {
+        recordTeamActivity({
+          action: 'MEMBER_EMERGENCY_SUSPENDED',
+          summary: `Emergency suspended ${updatedMember.displayName || updatedMember.email} (handover pending)`,
+          entityType: 'team',
+          entityId: updatedMember.uid,
+        });
+      }
+      return {
+        ok: true,
+        member: updatedMember,
+        deduplicated: data.deduplicated,
+        auditRecorded: data.auditRecorded,
+        operationId: updatedMember.handoverOperationId || operationId,
+        handoverStage: updatedMember.handoverStage ?? data.stage ?? 'access_suspended',
+      };
+    },
+    [
+      accessContext,
+      isDemoMode,
+      user,
+      activeWorkspaceId,
+      workspace?.id,
+      recordTeamActivity,
+      teamDirectoryMembers,
+      workspaceMembers,
+    ]
+  );
+
+  const completeDepartureHandover = useCallback<CrmActions['completeDepartureHandover']>(
+    async ({ memberUid, operationId, crmIntegrityPassed, aiHandoverStatus, replacementUid }) => {
+      if (!canManageTeam(accessContext)) {
+        throw new Error('Only Company Admins can finalize employee departure handover.');
+      }
+      if (!crmIntegrityPassed) {
+        throw new Error('Verified CRM integrity is required before finalizing departure handover.');
+      }
+      const nowIso = new Date().toISOString();
+      if (isDemoMode || !user) {
+        const existingMember =
+          teamDirectoryMembers.find((m) => m.uid === memberUid) ||
+          workspaceMembers.find((m) => m.uid === memberUid);
+        const alreadyCompleted = Boolean(
+          existingMember?.status === 'revoked' &&
+            existingMember?.handoverPending === false &&
+            existingMember?.handoverOperationId === operationId
+        );
+        setTeamDirectoryMembers((prev) =>
+          prev.map((m) =>
+            m.uid === memberUid
+              ? {
+                  ...m,
+                  status: 'revoked',
+                  handoverPending: false,
+                  handoverOperationId: operationId,
+                  handoverStage: 'completed',
+                  handoverCrmVerified: true,
+                  handoverAiStatus: aiHandoverStatus,
+                  handoverReplacementUid: replacementUid || m.handoverReplacementUid || null,
+                  handoverCompletedAt: m.handoverCompletedAt || nowIso,
+                  handoverCompletedByUid: m.handoverCompletedByUid || accessContext.uid || 'demo_admin',
+                  updatedAt: nowIso,
+                }
+              : m
+          )
+        );
+        setWorkspaceMembers((prev) =>
+          prev.map((m) =>
+            m.uid === memberUid
+              ? {
+                  ...m,
+                  status: 'revoked',
+                  handoverPending: false,
+                  handoverOperationId: operationId,
+                  handoverStage: 'completed',
+                  handoverCrmVerified: true,
+                  handoverAiStatus: aiHandoverStatus,
+                  handoverReplacementUid: replacementUid || m.handoverReplacementUid || null,
+                  handoverCompletedAt: m.handoverCompletedAt || nowIso,
+                  handoverCompletedByUid: m.handoverCompletedByUid || accessContext.uid || 'demo_admin',
+                  updatedAt: new Date(),
+                }
+              : m
+          )
+        );
+        if (!alreadyCompleted) {
+          recordTeamActivity({
+            action: 'DEPARTURE_HANDOVER_COMPLETED',
+            summary: `Completed verified departure handover for ${memberUid}`,
+            entityType: 'team',
+            entityId: memberUid,
+          });
+        }
+        return {
+          ok: true,
+          deduplicated: alreadyCompleted,
+          auditRecorded: !alreadyCompleted,
+          operationId,
+          handoverStage: 'completed',
+        };
+      }
+      const wsId = activeWorkspaceId || workspace?.id || user.uid;
+      const idToken = await user.getIdToken();
+      const resp = await fetch(
+        `/api/workspaces/${encodeURIComponent(wsId)}/team/members/${encodeURIComponent(memberUid)}/complete-handover`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            operationId,
+            crmIntegrityPassed,
+            aiHandoverStatus,
+            replacementUid: replacementUid || null,
+          }),
+        }
+      );
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+        member?: TeamMemberDirectoryEntry;
+        deduplicated?: boolean;
+        auditRecorded?: boolean;
+        stage?: HandoverSagaStage;
+      };
+      if (!resp.ok || !data.ok || !data.member) {
+        throw new Error(
+          data.error ||
+            'Unable to persist departure completion to Firestore. Please retry safely with your existing operation ID.'
+        );
+      }
+      const updatedMember = data.member;
+      setTeamDirectoryMembers((prev) =>
+        prev.some((m) => m.uid === updatedMember.uid)
+          ? prev.map((m) => (m.uid === updatedMember.uid ? updatedMember : m))
+          : [...prev, updatedMember]
+      );
+      setWorkspaceMembers((prev) =>
+        prev.map((m) =>
+          m.uid === updatedMember.uid
+            ? {
+                ...m,
+                status: 'revoked',
+                handoverPending: false,
+                handoverOperationId: updatedMember.handoverOperationId,
+                handoverStage: updatedMember.handoverStage ?? data.stage ?? 'completed',
+                handoverCrmVerified: true,
+                handoverAiStatus: updatedMember.handoverAiStatus ?? aiHandoverStatus,
+                handoverReplacementUid: updatedMember.handoverReplacementUid,
+                handoverCompletedAt: updatedMember.handoverCompletedAt,
+                handoverCompletedByUid: updatedMember.handoverCompletedByUid,
+                updatedAt: new Date(),
+              }
+            : m
+        )
+      );
+      if (data.auditRecorded !== false) {
+        recordTeamActivity({
+          action: 'DEPARTURE_HANDOVER_COMPLETED',
+          summary: `Completed verified departure handover for ${updatedMember.displayName || updatedMember.email}`,
+          entityType: 'team',
+          entityId: updatedMember.uid,
+        });
+      }
+      return {
+        ok: true,
+        member: updatedMember,
+        deduplicated: data.deduplicated,
+        auditRecorded: data.auditRecorded,
+        operationId: updatedMember.handoverOperationId || operationId,
+        handoverStage: updatedMember.handoverStage ?? data.stage ?? 'completed',
+      };
+    },
+    [
+      accessContext,
+      isDemoMode,
+      user,
+      activeWorkspaceId,
+      workspace?.id,
+      recordTeamActivity,
+      teamDirectoryMembers,
+      workspaceMembers,
+    ]
+  );
+
   const actions: CrmActions = useMemo(
     () => ({
       signInWithGoogle,
@@ -10910,6 +11849,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       refreshAttachments,
       reconnectLocalFolder,
       fetchAttachmentBlob,
+      reassignRecordForDeparture,
+      persistAndVerifyDepartureSnapshot,
+      verifyDepartureAttachmentBinary,
+      recordDepartureCrmVerified,
+      emergencySuspendMember,
+      completeDepartureHandover,
     }),
     [
       signInWithGoogle,
@@ -11025,6 +11970,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       refreshAttachments,
       reconnectLocalFolder,
       fetchAttachmentBlob,
+      reassignRecordForDeparture,
+      persistAndVerifyDepartureSnapshot,
+      verifyDepartureAttachmentBinary,
+      recordDepartureCrmVerified,
+      emergencySuspendMember,
+      completeDepartureHandover,
     ]
   );
 

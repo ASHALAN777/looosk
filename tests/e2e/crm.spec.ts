@@ -238,7 +238,7 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
     const perfReport = await page.evaluate(() => {
       const api = (
         window as Window & {
-          __KESTREL_PERF__?: {
+          __VEYLO_PERF__?: {
             getReport: () => {
               entries: Array<{
                 componentName: string;
@@ -251,7 +251,7 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
             };
           };
         }
-      ).__KESTREL_PERF__;
+      ).__VEYLO_PERF__;
       return api ? api.getReport() : null;
     });
 

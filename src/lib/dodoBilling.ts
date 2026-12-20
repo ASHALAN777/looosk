@@ -40,7 +40,9 @@ export class BillingHttpError extends Error {
   status: number;
   constructor(status: number, message: string) {
     super(message);
+    this.name = 'BillingHttpError';
     this.status = status;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 

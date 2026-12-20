@@ -159,6 +159,15 @@
         "expiresAt": { "type": ["string", "null"], "format": "date-time" },
         "revokedAt": { "type": ["string", "null"], "format": "date-time" },
         "seatAccessState": { "type": "string", "enum": ["active", "seat_locked"] },
+        "handoverPending": { "type": "boolean" },
+        "handoverOperationId": { "type": ["string", "null"], "maxLength": 128 },
+        "handoverStage": { "type": ["string", "null"], "enum": ["access_suspended", "crm_verified", "ai_transferred", "completed", null] },
+        "handoverReason": { "type": ["string", "null"], "maxLength": 500 },
+        "handoverSuspendedAt": { "type": ["string", "null"], "format": "date-time" },
+        "handoverSuspendedByUid": { "type": ["string", "null"], "maxLength": 128 },
+        "handoverReplacementUid": { "type": ["string", "null"], "maxLength": 128 },
+        "handoverCompletedAt": { "type": ["string", "null"], "format": "date-time" },
+        "handoverCompletedByUid": { "type": ["string", "null"], "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -476,6 +485,33 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "workspaceId", "aiAccessEnabled", "updatedAt"]
+    },
+    "HandoverOperation": {
+      "title": "HandoverOperation",
+      "description": "Server-only resumable saga checkpoint and idempotency ledger for employee departures (contains zero CRM record data).",
+      "type": "object",
+      "properties": {
+        "operationId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "departingUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "replacementUid": { "type": ["string", "null"], "maxLength": 128 },
+        "stage": { "type": "string", "enum": ["access_suspended", "crm_verified", "ai_transferred", "completed"] },
+        "handoverPending": { "type": "boolean" },
+        "reason": { "type": ["string", "null"], "maxLength": 500 },
+        "crmIntegrityPassed": { "type": "boolean" },
+        "crmIntegrityDigest": { "type": ["string", "null"], "maxLength": 128 },
+        "aiHandoverStatus": { "type": "string", "enum": ["pending", "transferred", "not_applicable"] },
+        "aiTransferredCredits": { "type": "number" },
+        "suspendedByUid": { "type": ["string", "null"], "maxLength": 128 },
+        "suspendedAt": { "type": ["string", "null"], "format": "date-time" },
+        "suspendAuditEventId": { "type": ["string", "null"], "maxLength": 160 },
+        "completedByUid": { "type": ["string", "null"], "maxLength": 128 },
+        "completedAt": { "type": ["string", "null"], "format": "date-time" },
+        "completeAuditEventId": { "type": ["string", "null"], "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["operationId", "workspaceId", "departingUid", "stage", "handoverPending", "crmIntegrityPassed", "aiHandoverStatus", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -493,7 +529,11 @@
     },
     "/workspaces/{workspaceId}/members/{memberUid}": {
       "schema": { "$ref": "#/entities/WorkspaceMember" },
-      "description": "Verified active/suspended member records authorizing multi-tenant workspace access."
+      "description": "Verified active/suspended member records and server-only handover status authorizing multi-tenant workspace access."
+    },
+    "/workspaces/{workspaceId}/handover_operations/{operationId}": {
+      "schema": { "$ref": "#/entities/HandoverOperation" },
+      "description": "Server-only resumable saga state and idempotency ledger for employee departures (zero CRM content)."
     },
     "/workspaces/{workspaceId}/inviteCodes/{inviteId}": {
       "schema": { "$ref": "#/entities/StaffInvite" },

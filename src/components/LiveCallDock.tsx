@@ -58,12 +58,26 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
     return () => clearInterval(timer);
   }, [running]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onToggleOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onToggleOpen]);
+
   const selectedContact = useMemo(
-    () => contacts.find((c) => c.id === contactId) || null,
+    () => contacts.find((c) => !c.deletedAt && c.id === contactId) || null,
     [contacts, contactId]
   );
 
-  const openDeals = useMemo(() => deals.filter((d) => d.status === 'Open'), [deals]);
+  const openDeals = useMemo(
+    () => deals.filter((d) => !d.deletedAt && !d.isHistorical && d.status === 'Open'),
+    [deals]
+  );
 
   const handleSelectContact = (nextId: string) => {
     setContactId(nextId);
@@ -137,27 +151,16 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
   };
 
   if (!open) {
-    return (
-      <div className="fixed bottom-4 right-4 z-40">
-        <button
-          type="button"
-          onClick={() => onToggleOpen(true)}
-          className="h-10 px-3.5 bg-[#0B1120] hover:bg-[#111827] text-white border border-white/[0.12] rounded-xl shadow-lg inline-flex items-center gap-2 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer studio-press"
-        >
-          <Phone className="w-3.5 h-3.5 text-emerald-400" />
-          <span>Live Call Log</span>
-          {elapsedSec > 0 && (
-            <span className="font-mono tabular-nums text-emerald-300">
-              {formatTimer(elapsedSec)}
-            </span>
-          )}
-        </button>
-      </div>
-    );
+    return null;
   }
 
   return (
-    <div className="studio-modal fixed bottom-4 right-4 z-40 w-[calc(100vw-2rem)] max-w-sm max-h-[85vh] overflow-hidden flex flex-col studio-animate-in">
+    <div
+      role="dialog"
+      aria-label="Live Call Scratchpad"
+      data-testid="live-call-dock-drawer"
+      className="studio-modal fixed bottom-16 lg:bottom-4 right-3 sm:right-4 z-40 w-[calc(100vw-1.5rem)] sm:w-96 max-w-sm max-h-[calc(100vh-8.5rem)] bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl overflow-hidden flex flex-col studio-animate-in"
+    >
       <div className="shrink-0 px-4 py-2.5 bg-[#0B1120] text-white flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Phone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -262,18 +265,18 @@ export const LiveCallDock: React.FC<LiveCallDockProps> = ({
           className="studio-input w-full p-2.5 text-xs"
         />
 
-        <label className="flex items-center gap-2 text-xs text-[#334155] cursor-pointer">
+        <label className="flex items-center gap-2 text-xs text-[#334155] dark:text-slate-200 cursor-pointer">
           <input
             type="checkbox"
             checked={createFollowUp}
             onChange={(e) => setCreateFollowUp(e.target.checked)}
-            className="rounded border-slate-300"
+            className="rounded border-slate-300 dark:border-slate-600"
           />
           <span>Auto-create follow-up task in 2 days</span>
         </label>
 
         <div className="flex items-center justify-between gap-2 pt-1">
-          <span className="text-xs font-medium text-[#059669] truncate">
+          <span className="text-xs font-medium text-[#059669] dark:text-emerald-400 truncate">
             {savedNotice || ''}
           </span>
           <button

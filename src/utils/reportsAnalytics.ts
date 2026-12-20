@@ -1,12 +1,14 @@
 import {
   Contact,
   CurrencyCode,
+  DEFAULT_PIPELINE_STAGES,
   Deal,
   LEAD_SOURCES,
   PipelineStageConfig,
   TeamMember,
 } from '../types/crm';
 import { convertToBaseCurrency, roundCurrencyAmount } from './currency';
+import { parseUtcDateKey, resolveEffectiveDealStatus } from './dashboardMetrics';
 
 export interface StageConversionRow {
   stage: string;
@@ -21,7 +23,7 @@ export interface StageConversionRow {
 
 export interface MonthlyRevenueBucket {
   monthKey: string; // YYYY-MM
-  label: string;    // e.g. Oct 2026
+  label: string;    // e.g. Oct '26
   wonRevenue: number;
   weightedForecast: number;
   wonCount: number;
@@ -53,13 +55,29 @@ export interface RepLeaderboardRow {
   avgDaysToClose: number | null;
 }
 
+function isDeletedOrArchived(rec: unknown): boolean {
+  if (!rec || typeof rec !== 'object') return true;
+  const typed = rec as {
+    deletedAt?: string | null;
+    archived?: boolean;
+    isArchived?: boolean;
+  };
+  return Boolean(typed.deletedAt) || typed.archived === true || typed.isArchived === true;
+}
+
 function dealBaseAmount(deal: Deal, baseCurrency: CurrencyCode): number {
+  const safeVal = typeof deal.value === 'number' && Number.isFinite(deal.value) && deal.value > 0 ? deal.value : 0;
   return convertToBaseCurrency(
-    deal.value,
+    safeVal,
     deal.currencyCode,
     deal.exchangeRateSnapshot,
     baseCurrency
   ).baseAmount;
+}
+
+function dealProbability(deal: Deal): number {
+  const p = typeof deal.probability === 'number' && Number.isFinite(deal.probability) ? deal.probability : 0;
+  return Math.max(0, Math.min(100, p));
 }
 
 export function computeStageConversionFunnel(
@@ -67,26 +85,35 @@ export function computeStageConversionFunnel(
   stages: PipelineStageConfig[],
   baseCurrency: CurrencyCode
 ): StageConversionRow[] {
+  const liveDeals = deals.filter((d) => !isDeletedOrArchived(d));
   const activeStages = stages.filter((s) => s.kind !== 'lost');
   return activeStages.map((s, idx) => {
-    const subset = deals.filter((d) => d.stage === s.stage);
+    const subset = liveDeals.filter((d) => {
+      if (d.stage !== s.stage) return false;
+      const effStatus = resolveEffectiveDealStatus(d, stages);
+      if (s.kind === 'won') return effStatus === 'Won';
+      return effStatus === 'Open';
+    });
     const total = roundCurrencyAmount(
       subset.reduce((acc, d) => acc + dealBaseAmount(d, baseCurrency), 0),
       baseCurrency
     );
     const weighted = roundCurrencyAmount(
-      subset.reduce((acc, d) => acc + (dealBaseAmount(d, baseCurrency) * d.probability) / 100, 0),
+      subset.reduce((acc, d) => acc + (dealBaseAmount(d, baseCurrency) * dealProbability(d)) / 100, 0),
       baseCurrency
     );
     const avg = subset.length > 0 ? roundCurrencyAmount(total / subset.length, baseCurrency) : 0;
 
-    // Stage-to-stage conversion: deals reaching stage i or later vs stage i-1 or later
     let conversionPct: number | null = null;
     if (idx > 0) {
       const prevStages = new Set(activeStages.slice(idx - 1).map((st) => st.stage));
       const currStages = new Set(activeStages.slice(idx).map((st) => st.stage));
-      const prevReach = deals.filter((d) => prevStages.has(d.stage)).length;
-      const currReach = deals.filter((d) => currStages.has(d.stage)).length;
+      const prevReach = liveDeals.filter(
+        (d) => prevStages.has(d.stage) && resolveEffectiveDealStatus(d, stages) !== 'Historical'
+      ).length;
+      const currReach = liveDeals.filter(
+        (d) => currStages.has(d.stage) && resolveEffectiveDealStatus(d, stages) !== 'Historical'
+      ).length;
       conversionPct = prevReach > 0 ? Math.min(100, Math.round((currReach / prevReach) * 100)) : 0;
     }
 
@@ -107,21 +134,23 @@ export function computeMonthlyRevenueSeries(
   deals: Deal[],
   baseCurrency: CurrencyCode,
   referenceDate: Date = new Date(),
-  monthCount = 6
+  monthCount = 6,
+  stages: PipelineStageConfig[] = DEFAULT_PIPELINE_STAGES
 ): MonthlyRevenueBucket[] {
   const buckets: MonthlyRevenueBucket[] = [];
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-  // Build rolling window centered around recent/upcoming months so both won history & upcoming forecast are visible
-  const startOffset = -(monthCount - 2); // e.g., -4..+1 for 6 months
+  const refYear = referenceDate.getUTCFullYear();
+  const refMonth = referenceDate.getUTCMonth();
+  const startOffset = -(monthCount - 2); // e.g. -4..+1 for 6 months in UTC
   for (let i = 0; i < monthCount; i++) {
-    const d = new Date(referenceDate.getFullYear(), referenceDate.getMonth() + startOffset + i, 1);
-    const year = d.getFullYear();
-    const month = d.getMonth() + 1;
-    const key = `${year}-${String(month).padStart(2, '0')}`;
+    const d = new Date(Date.UTC(refYear, refMonth + startOffset + i, 1));
+    const year = d.getUTCFullYear();
+    const monthIdx = d.getUTCMonth();
+    const key = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
     buckets.push({
       monthKey: key,
-      label: `${monthNames[d.getMonth()]} '${String(year).slice(-2)}`,
+      label: `${monthNames[monthIdx]} '${String(year).slice(-2)}`,
       wonRevenue: 0,
       weightedForecast: 0,
       wonCount: 0,
@@ -130,26 +159,31 @@ export function computeMonthlyRevenueSeries(
   }
 
   const bucketMap = new Map(buckets.map((b) => [b.monthKey, b]));
+  const currentMonthKey = `${refYear}-${String(refMonth + 1).padStart(2, '0')}`;
 
   for (const deal of deals) {
-    if (deal.status === 'Lost') continue;
-    const rawDate =
-      deal.status === 'Won'
-        ? (deal.expectedCloseDate || (deal.updatedAt ? new Date(deal.updatedAt).toISOString().slice(0, 10) : ''))
-        : deal.expectedCloseDate;
-    const monthKey = typeof rawDate === 'string' && rawDate.length >= 7 ? rawDate.slice(0, 7) : '';
+    if (isDeletedOrArchived(deal)) continue;
+    const effStatus = resolveEffectiveDealStatus(deal, stages);
+    if (effStatus === 'Lost' || effStatus === 'Historical') continue;
 
-    // Fallback to current month bucket if date falls outside window or is missing
-    const currentMonthKey = `${referenceDate.getFullYear()}-${String(referenceDate.getMonth() + 1).padStart(2, '0')}`;
-    const target = bucketMap.get(monthKey) || bucketMap.get(currentMonthKey);
+    const rawDateKey =
+      effStatus === 'Won'
+        ? parseUtcDateKey(deal.closedAt) ||
+          parseUtcDateKey(deal.expectedCloseDate) ||
+          parseUtcDateKey(deal.updatedAt)
+        : parseUtcDateKey(deal.expectedCloseDate);
+
+    // Only default to current UTC month if the deal has NO close date at all; never pull historical outside-window dates into current month
+    const monthKey = rawDateKey ? rawDateKey.slice(0, 7) : currentMonthKey;
+    const target = bucketMap.get(monthKey);
     if (!target) continue;
 
     const val = dealBaseAmount(deal, baseCurrency);
-    if (deal.status === 'Won') {
+    if (effStatus === 'Won') {
       target.wonRevenue = roundCurrencyAmount(target.wonRevenue + val, baseCurrency);
       target.wonCount += 1;
-    } else if (deal.status === 'Open') {
-      const wtd = (val * (deal.probability || 0)) / 100;
+    } else if (effStatus === 'Open') {
+      const wtd = (val * dealProbability(deal)) / 100;
       target.weightedForecast = roundCurrencyAmount(target.weightedForecast + wtd, baseCurrency);
       target.openCount += 1;
     }
@@ -161,26 +195,29 @@ export function computeMonthlyRevenueSeries(
 export function computeLeadSourceRows(
   contacts: Contact[],
   deals: Deal[],
-  baseCurrency: CurrencyCode
+  baseCurrency: CurrencyCode,
+  stages: PipelineStageConfig[] = DEFAULT_PIPELINE_STAGES
 ): SourcePerformanceRow[] {
+  const liveContacts = contacts.filter((c) => !isDeletedOrArchived(c));
+  const liveDeals = deals.filter((d) => !isDeletedOrArchived(d));
   return LEAD_SOURCES.map((src) => {
-    const srcContacts = contacts.filter((c) => c.source === src);
-    const srcDeals = deals.filter((d) => d.source === src);
+    const srcContacts = liveContacts.filter((c) => c.source === src);
+    const srcDeals = liveDeals.filter((d) => d.source === src);
     const wonVal = roundCurrencyAmount(
       srcDeals
-        .filter((d) => d.status === 'Won')
+        .filter((d) => resolveEffectiveDealStatus(d, stages) === 'Won')
         .reduce((s, d) => s + dealBaseAmount(d, baseCurrency), 0),
       baseCurrency
     );
     const openVal = roundCurrencyAmount(
       srcDeals
-        .filter((d) => d.status === 'Open')
+        .filter((d) => resolveEffectiveDealStatus(d, stages) === 'Open')
         .reduce((s, d) => s + dealBaseAmount(d, baseCurrency), 0),
       baseCurrency
     );
     const avgScore =
       srcContacts.length > 0
-        ? Math.round(srcContacts.reduce((s, c) => s + c.leadScore, 0) / srcContacts.length)
+        ? Math.round(srcContacts.reduce((s, c) => s + (Number.isFinite(c.leadScore) ? c.leadScore : 0), 0) / srcContacts.length)
         : 0;
 
     return {
@@ -199,8 +236,10 @@ export function computeLeadSourceRows(
 export function computeRepLeaderboard(
   deals: Deal[],
   teamMembers: TeamMember[],
-  baseCurrency: CurrencyCode
+  baseCurrency: CurrencyCode,
+  stages: PipelineStageConfig[] = DEFAULT_PIPELINE_STAGES
 ): RepLeaderboardRow[] {
+  const liveDeals = deals.filter((d) => !isDeletedOrArchived(d));
   const repMap = new Map<
     string,
     {
@@ -225,7 +264,9 @@ export function computeRepLeaderboard(
     });
   }
 
-  for (const deal of deals) {
+  for (const deal of liveDeals) {
+    const effStatus = resolveEffectiveDealStatus(deal, stages);
+    if (effStatus === 'Historical') continue;
     const name = (deal.ownerName || 'Workspace Owner').trim();
     const key = name.toLowerCase();
     const existing = repMap.get(key);
@@ -244,9 +285,9 @@ export function computeRepLeaderboard(
   }
 
   const rows: RepLeaderboardRow[] = Array.from(repMap.values()).map((entry) => {
-    const won = entry.deals.filter((d) => d.status === 'Won');
-    const lost = entry.deals.filter((d) => d.status === 'Lost');
-    const open = entry.deals.filter((d) => d.status === 'Open');
+    const won = entry.deals.filter((d) => resolveEffectiveDealStatus(d, stages) === 'Won');
+    const lost = entry.deals.filter((d) => resolveEffectiveDealStatus(d, stages) === 'Lost');
+    const open = entry.deals.filter((d) => resolveEffectiveDealStatus(d, stages) === 'Open');
 
     const wonRevenue = roundCurrencyAmount(
       won.reduce((sum, d) => sum + dealBaseAmount(d, baseCurrency), 0),
@@ -256,12 +297,12 @@ export function computeRepLeaderboard(
     const winRate = closedCount > 0 ? Math.round((won.length / closedCount) * 100) : 0;
     const avgDealSize = won.length > 0 ? roundCurrencyAmount(wonRevenue / won.length, baseCurrency) : 0;
 
-    // Calculate Avg Days to Close across won deals with valid createdAt & close/updatedAt dates
     const cycleDays: number[] = [];
     for (const w of won) {
       const startMs = w.createdAt ? new Date(w.createdAt).getTime() : NaN;
-      const endDate = w.expectedCloseDate
-        ? new Date(`${w.expectedCloseDate.slice(0, 10)}T12:00:00`).getTime()
+      const closeKey = parseUtcDateKey(w.closedAt) || parseUtcDateKey(w.expectedCloseDate);
+      const endDate = closeKey
+        ? new Date(`${closeKey}T12:00:00.000Z`).getTime()
         : w.updatedAt
           ? new Date(w.updatedAt).getTime()
           : NaN;

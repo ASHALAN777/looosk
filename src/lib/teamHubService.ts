@@ -17,8 +17,9 @@ import type {
   TeamHubByosPersistenceAdapter,
 } from './serverByosBroker.ts';
 import type { CloudByosProviderId } from './googleByosTokens.ts';
-import type { TeamNotificationItem, TeamSettingsDoc } from '../types/crm.ts';
+import type { HandoverSagaStage, TeamNotificationItem, TeamSettingsDoc } from '../types/crm.ts';
 import { getDefaultTeamSettings } from './byosPartitionEngine.ts';
+import type { AuthoritativeMemberRecord, HandoverOperationRecord, WorkspaceHandoverStateSnapshot } from './handoverPersistence.ts';
 
 export type CustomRolePermissionKey =
   | 'view_team_overview'
@@ -86,6 +87,18 @@ export interface TeamMemberDirectoryEntry {
   customRoleId?: string | null;
   customRoleName?: string | null;
   status: 'active' | 'suspended' | 'revoked';
+  handoverPending?: boolean;
+  handoverOperationId?: string | null;
+  handoverStage?: HandoverSagaStage | null;
+  handoverCrmVerified?: boolean;
+  handoverAiStatus?: 'pending' | 'transferred' | 'not_applicable' | null;
+  handoverAiTransferredCredits?: number;
+  handoverReason?: string | null;
+  handoverSuspendedAt?: string | null;
+  handoverSuspendedByUid?: string | null;
+  handoverReplacementUid?: string | null;
+  handoverCompletedAt?: string | null;
+  handoverCompletedByUid?: string | null;
   joinedAt: string;
   updatedAt: string;
 }
@@ -256,6 +269,89 @@ export class TeamHubService {
     uid: string
   ): 'active' | 'suspended' | 'revoked' | null {
     return this.workspaces.get(workspaceId)?.members.get(uid)?.status ?? null;
+  }
+
+  public applyAuthoritativeHandoverMemberState(
+    workspaceId: string,
+    authMember: AuthoritativeMemberRecord,
+    authOp?: HandoverOperationRecord | null
+  ): TeamMemberDirectoryEntry {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    const existing = state.members.get(authMember.uid);
+    const role: 'company_admin' | 'company_staff' =
+      authMember.role || existing?.systemRole || 'company_staff';
+    const merged: TeamMemberDirectoryEntry = {
+      uid: authMember.uid,
+      email: (authMember.email || existing?.email || `${authMember.uid}@veylo-crm.local`).toLowerCase(),
+      displayName: authMember.displayName || existing?.displayName || authMember.email || authMember.uid,
+      workspaceId,
+      companyId: authMember.companyId || existing?.companyId || workspaceId,
+      systemRole: role,
+      customRoleId: existing?.customRoleId ?? null,
+      customRoleName: existing?.customRoleName ?? null,
+      status: authMember.status,
+      handoverPending: authMember.handoverPending,
+      handoverOperationId: authMember.handoverOperationId ?? authOp?.operationId ?? null,
+      handoverStage: authMember.handoverStage ?? authOp?.stage ?? null,
+      handoverCrmVerified: Boolean(
+        authOp?.crmIntegrityPassed ||
+          authMember.handoverStage === 'crm_verified' ||
+          authMember.handoverStage === 'ai_transferred' ||
+          authMember.handoverStage === 'completed'
+      ),
+      handoverAiStatus: authOp?.aiHandoverStatus ?? (authMember.handoverStage === 'completed' ? 'not_applicable' : null),
+      handoverAiTransferredCredits: authOp?.aiTransferredCredits ?? existing?.handoverAiTransferredCredits ?? 0,
+      handoverReason: authMember.handoverReason ?? authOp?.reason ?? null,
+      handoverSuspendedAt: authMember.handoverSuspendedAt ?? authOp?.suspendedAt ?? null,
+      handoverSuspendedByUid: authMember.handoverSuspendedByUid ?? authOp?.suspendedByUid ?? null,
+      handoverReplacementUid: authMember.handoverReplacementUid ?? authOp?.replacementUid ?? null,
+      handoverCompletedAt: authMember.handoverCompletedAt ?? authOp?.completedAt ?? null,
+      handoverCompletedByUid: authMember.handoverCompletedByUid ?? authOp?.completedByUid ?? null,
+      joinedAt: existing?.joinedAt || authMember.updatedAt,
+      updatedAt: authMember.updatedAt,
+    };
+    state.members.set(authMember.uid, merged);
+    return {
+      ...merged,
+      customRoleName: merged.customRoleId
+        ? state.customRoles.get(merged.customRoleId)?.name ?? null
+        : null,
+    };
+  }
+
+  public applyAuthoritativeHandoverSnapshot(
+    workspaceId: string,
+    snapshot: WorkspaceHandoverStateSnapshot
+  ): void {
+    for (const member of snapshot.members.values()) {
+      const op =
+        (member.handoverOperationId && snapshot.operationsById.get(member.handoverOperationId)) ||
+        snapshot.operationsByUid.get(member.uid) ||
+        null;
+      this.applyAuthoritativeHandoverMemberState(workspaceId, member, op);
+    }
+    for (const op of snapshot.operationsByUid.values()) {
+      if (snapshot.members.has(op.departingUid)) continue;
+      const state = this.getOrSeedWorkspace(workspaceId);
+      const existing = state.members.get(op.departingUid);
+      if (existing) {
+        existing.handoverPending = op.handoverPending;
+        existing.handoverOperationId = op.operationId;
+        existing.handoverStage = op.stage;
+        existing.handoverCrmVerified = op.crmIntegrityPassed;
+        existing.handoverAiStatus = op.aiHandoverStatus;
+        existing.handoverAiTransferredCredits = op.aiTransferredCredits;
+        existing.handoverReplacementUid = op.replacementUid ?? existing.handoverReplacementUid ?? null;
+        existing.handoverReason = op.reason ?? existing.handoverReason ?? null;
+        existing.handoverSuspendedAt = op.suspendedAt ?? existing.handoverSuspendedAt ?? null;
+        existing.handoverSuspendedByUid = op.suspendedByUid ?? existing.handoverSuspendedByUid ?? null;
+        existing.handoverCompletedAt = op.completedAt ?? existing.handoverCompletedAt ?? null;
+        existing.handoverCompletedByUid = op.completedByUid ?? existing.handoverCompletedByUid ?? null;
+        if (op.stage === 'completed') {
+          existing.status = 'revoked';
+        }
+      }
+    }
   }
 
   public removeWorkspaceState(workspaceId: string): void {
@@ -760,6 +856,107 @@ export class TeamHubService {
       member.status = patch.status;
     }
     member.updatedAt = now.toISOString();
+    return {
+      ...member,
+      customRoleName: member.customRoleId
+        ? state.customRoles.get(member.customRoleId)?.name ?? null
+        : null,
+    };
+  }
+
+  public emergencySuspendMember(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    memberUid: string,
+    input: {
+      operationId: string;
+      reason: string;
+      replacementUid?: string | null;
+    },
+    now = new Date()
+  ): TeamMemberDirectoryEntry {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+
+    const member = state.members.get(memberUid);
+    if (!member) {
+      throw new BillingHttpError(404, 'Team member not found in this workspace.');
+    }
+    if (memberUid === state.workspace.ownerId) {
+      throw new BillingHttpError(400, 'Cannot suspend the Company Owner.');
+    }
+    const cleanReason = sanitizeExternalText(input.reason, 500);
+    if (cleanReason.length < 3) {
+      throw new BillingHttpError(400, 'A written reason (at least 3 characters) is required for emergency suspension.');
+    }
+    const cleanOpId = sanitizeExternalText(input.operationId, 128);
+    if (cleanOpId.length < 4) {
+      throw new BillingHttpError(400, 'A valid operationId is required for emergency suspension.');
+    }
+    const cleanReplacementUid = input.replacementUid?.trim() || null;
+    if (cleanReplacementUid && cleanReplacementUid === memberUid) {
+      throw new BillingHttpError(400, 'Departing employee and replacement owner must be different.');
+    }
+
+    const alreadyPending = Boolean(
+      member.status === 'suspended' &&
+        member.handoverPending === true &&
+        typeof member.handoverOperationId === 'string' &&
+        member.handoverOperationId.length > 0
+    );
+    const effectiveOpId = alreadyPending && member.handoverOperationId ? member.handoverOperationId : cleanOpId;
+    const nowIso = now.toISOString();
+    member.status = 'suspended';
+    member.handoverPending = true;
+    member.handoverOperationId = effectiveOpId;
+    member.handoverStage = member.handoverStage || 'access_suspended';
+    member.handoverReason = (alreadyPending && member.handoverReason) || cleanReason;
+    member.handoverSuspendedAt = member.handoverSuspendedAt || nowIso;
+    member.handoverSuspendedByUid = member.handoverSuspendedByUid || caller.uid;
+    member.handoverReplacementUid = cleanReplacementUid ?? member.handoverReplacementUid ?? null;
+    member.updatedAt = nowIso;
+
+    return {
+      ...member,
+      customRoleName: member.customRoleId
+        ? state.customRoles.get(member.customRoleId)?.name ?? null
+        : null,
+    };
+  }
+
+  public completeDepartureHandover(
+    workspaceId: string,
+    caller: TeamCallerContext,
+    memberUid: string,
+    input: {
+      operationId: string;
+      replacementUid?: string | null;
+    },
+    now = new Date()
+  ): TeamMemberDirectoryEntry {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCompanyAdmin(state, caller);
+
+    const member = state.members.get(memberUid);
+    if (!member) {
+      throw new BillingHttpError(404, 'Team member not found in this workspace.');
+    }
+    if (memberUid === state.workspace.ownerId) {
+      throw new BillingHttpError(400, 'Cannot revoke the Company Owner.');
+    }
+    const nowIso = now.toISOString();
+    member.status = 'revoked';
+    member.handoverPending = false;
+    member.handoverOperationId = sanitizeExternalText(input.operationId, 128);
+    member.handoverStage = 'completed';
+    member.handoverCrmVerified = true;
+    if (input.replacementUid?.trim()) {
+      member.handoverReplacementUid = input.replacementUid.trim();
+    }
+    member.handoverCompletedAt = member.handoverCompletedAt || nowIso;
+    member.handoverCompletedByUid = member.handoverCompletedByUid || caller.uid;
+    member.updatedAt = nowIso;
+
     return {
       ...member,
       customRoleName: member.customRoleId

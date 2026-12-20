@@ -8,6 +8,7 @@ import {
   isDirectDemoLocation,
   parseAuthRouteFromLocation,
 } from '../lib/authRouting';
+import { AccessibleDialog } from './AccessibleDialog';
 import { BackgroundJobsTray } from './BackgroundJobsTray';
 import { DashboardView } from './DashboardView';
 import { LiveCallDock } from './LiveCallDock';
@@ -33,6 +34,7 @@ import { canManageTeam } from '../lib/rbac';
 import { DRIVE_FOLDER_NAME, DRIVE_WORKSPACE_FILE_NAME } from '../lib/storageProviders';
 import { downloadWorkspaceBackup } from '../utils/backup';
 import { convertToBaseCurrency, roundCurrencyAmount } from '../utils/currency';
+import { resolveEffectiveDealStatus } from '../utils/dashboardMetrics';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 import {
   Company,
@@ -855,6 +857,20 @@ export function CrmWorkspace() {
         throw new Error('Activate a workspace pass to recover attachments.');
       },
       discardAttachmentRecovery: promptUpgradeVoid,
+      reassignRecordForDeparture: async () => {
+        setUpgradeModalOpen(true);
+        throw new Error('Activate a workspace pass to reassign departure records.');
+      },
+      persistAndVerifyDepartureSnapshot: async () => {
+        setUpgradeModalOpen(true);
+        return null;
+      },
+      verifyDepartureAttachmentBinary: async () => false,
+      emergencySuspendMember: actions.emergencySuspendMember,
+      completeDepartureHandover: async () => {
+        setUpgradeModalOpen(true);
+        throw new Error('Activate a workspace pass to finalize departure handover.');
+      },
     };
   }, [actions, isPassLocked]);
 
@@ -1066,11 +1082,13 @@ export function CrmWorkspace() {
         onSelectSection={handleSelectSection}
         workspace={workspace}
         counts={{
-          openDeals: deals.filter((d) => d.status === 'Open').length,
-          contacts: contacts.length,
-          companies: companies.length,
-          openTasks: activities.filter((a) => a.status === 'Open').length,
-          openQuotes: quotes.filter((q) => q.status !== 'Paid').length,
+          openDeals: deals.filter(
+            (d) => !d.deletedAt && resolveEffectiveDealStatus(d, customStages) === 'Open'
+          ).length,
+          contacts: contacts.filter((c) => !c.deletedAt).length,
+          companies: companies.filter((c) => !c.deletedAt).length,
+          openTasks: activities.filter((a) => !a.deletedAt && a.status === 'Open').length,
+          openQuotes: quotes.filter((q) => !q.deletedAt).length,
           filesCount: visibleFileLinks.length,
         }}
         isAuthenticated={Boolean(user)}
@@ -1176,6 +1194,14 @@ export function CrmWorkspace() {
           }}
           isDarkMode={isDarkMode}
           onToggleTheme={() => setIsDarkMode((prev) => !prev)}
+          callDockOpen={!isPassLocked && callDockOpen}
+          onToggleCallDock={() => {
+            if (isPassLocked) {
+              setUpgradeModalOpen(true);
+              return;
+            }
+            setCallDockOpen((prev) => !prev);
+          }}
         />
 
         {billingSuccessBanner && (
@@ -1571,7 +1597,7 @@ export function CrmWorkspace() {
           </div>
         )}
 
-        <main className="flex-1 min-w-0 p-4 sm:p-5 lg:p-6 pb-6 sm:pb-8 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 min-w-0 p-4 sm:p-5 lg:p-6 pb-20 lg:pb-8 max-w-[1600px] w-full mx-auto">
           {loadingData && !workspace ? (
             <ViewSkeleton />
           ) : (
@@ -1932,7 +1958,7 @@ export function CrmWorkspace() {
                         activities={activities}
                         quotes={quotes}
                         pipelines={pipelines}
-                        crmContextSummary={`Workspace: ${workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')} (${currency}). Contacts: ${contacts.length}, Companies: ${companies.length}, Open Deals: ${deals.filter((d) => d.status === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => d.status === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => a.status === 'Open').length}.`}
+                        crmContextSummary={`Workspace: ${workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')} (${currency}). Contacts: ${contacts.filter((c) => !c.deletedAt).length}, Companies: ${companies.filter((c) => !c.deletedAt).length}, Open Deals: ${deals.filter((d) => !d.deletedAt && resolveEffectiveDealStatus(d, customStages) === 'Open').length} totaling ${roundCurrencyAmount(deals.filter((d) => !d.deletedAt && resolveEffectiveDealStatus(d, customStages) === 'Open').reduce((sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount, 0), currency)} ${currency}, Open Tasks: ${activities.filter((a) => !a.deletedAt && a.status === 'Open').length}.`}
                         accessContext={accessContext}
                         staffVisibilityMode={workspace?.staffVisibilityMode}
                         aiEnabled={workspaceAiEnabled}
@@ -2294,18 +2320,12 @@ export function CrmWorkspace() {
       )}
 
       {driveConfirmOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/65"
-            onClick={() => resolveDriveSetupConfirmation(false)}
-            aria-hidden="true"
-          />
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Confirm Google Drive Workspace Setup"
-            className="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-          >
+        <AccessibleDialog
+          onClose={() => resolveDriveSetupConfirmation(false)}
+          ariaLabel="Confirm Google Drive Workspace Setup"
+          backdropClassName="bg-black/65"
+          panelClassName="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
                 Create Dedicated Google Drive Folder?
@@ -2335,23 +2355,16 @@ export function CrmWorkspace() {
                 Confirm &amp; Connect Google Drive
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
       {demoLockFeature && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/65"
-            onClick={() => setDemoLockFeature(null)}
-            aria-hidden="true"
-          />
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Sign up to unlock"
-            data-testid="demo-lock-modal"
-            className="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-          >
+        <AccessibleDialog
+          onClose={() => setDemoLockFeature(null)}
+          ariaLabel="Sign up to unlock"
+          testId="demo-lock-modal"
+          backdropClassName="bg-black/65"
+          panelClassName="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-2.5">
               <span className="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
                 <Lock className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
@@ -2398,29 +2411,19 @@ export function CrmWorkspace() {
                 Create Free Account
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
       {pendingLegacyMigration &&
         (pendingLegacyMigration.status === 'prompt' ||
           pendingLegacyMigration.status === 'migrating') && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-            <div
-              className="fixed inset-0 bg-black/65"
-              onClick={() => {
-                if (pendingLegacyMigration.status !== 'migrating') {
-                  actions.dismissLegacyMigration();
-                }
-              }}
-              aria-hidden="true"
-            />
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-label="Migrate Legacy BYOS File"
-              data-testid="legacy-migration-modal"
-              className="studio-modal studio-animate-in relative z-10 w-full max-w-lg mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-            >
+          <AccessibleDialog
+            onClose={() => actions.dismissLegacyMigration()}
+            closeOnEscape={pendingLegacyMigration.status !== 'migrating'}
+            ariaLabel="Migrate Legacy BYOS File"
+            testId="legacy-migration-modal"
+            backdropClassName="bg-black/65"
+            panelClassName="studio-modal studio-animate-in relative z-10 w-full max-w-lg mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+          >
               <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
                 <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
                   Legacy <span className="font-mono">{pendingLegacyMigration.legacyFileName}</span> Detected
@@ -2446,7 +2449,7 @@ export function CrmWorkspace() {
                   <span>Campaigns: {pendingLegacyMigration.recordCounts.campaigns}</span>
                 </div>
                 {pendingLegacyMigration.error && (
-                  <p className="text-red-600 dark:text-red-400 font-medium">{pendingLegacyMigration.error}</p>
+                  <p role="alert" className="text-red-600 dark:text-red-400 font-medium">{pendingLegacyMigration.error}</p>
                 )}
               </div>
               <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex justify-end gap-2.5">
@@ -2470,26 +2473,18 @@ export function CrmWorkspace() {
                     : 'Migrate to Partitioned JSON'}
                 </button>
               </div>
-            </div>
-          </div>
+          </AccessibleDialog>
         )}
 
       {signOutConfirmOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/65"
-            onClick={() => {
-              if (!signingOutDiscard) setSignOutConfirmOpen(false);
-            }}
-            aria-hidden="true"
-          />
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Unsynchronized local changes"
-            data-testid="signout-unsynced-modal"
-            className="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-          >
+        <AccessibleDialog
+          onClose={() => setSignOutConfirmOpen(false)}
+          closeOnEscape={!signingOutDiscard}
+          ariaLabel="Unsynchronized local changes"
+          testId="signout-unsynced-modal"
+          backdropClassName="bg-black/65"
+          panelClassName="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
@@ -2549,8 +2544,7 @@ export function CrmWorkspace() {
                 Connect &amp; Sync Now
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
 
       {/* Compact Mobile Bottom Navigation */}

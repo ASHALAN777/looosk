@@ -11,7 +11,9 @@ import {
   AiHandoverExecutionState,
   DepartureBatchState,
   buildDepartureManifest,
+  computeManifestSha256,
   executeDepartureReassignmentBatch,
+  reconcileDepartureCheckpoint,
 } from '../lib/teamDepartureBatch';
 import {
   Activity,
@@ -76,12 +78,63 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
   const [retryingAi, setRetryingAi] = useState(false);
   const [deactivating, setDeactivating] = useState(false);
   const [emergencyOverride, setEmergencyOverride] = useState(false);
+  const [suspensionReason, setSuspensionReason] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const getCheckpointStorageKey = useCallback(
+    (memberUid: string) => `veylo_departure_cp:${workspaceId}:${memberUid}`,
+    [workspaceId]
+  );
+
+  const saveSupplementaryCheckpoint = useCallback(
+    (memberUid: string, state: DepartureBatchState | null) => {
+      try {
+        if (!memberUid || !state) return;
+        window.localStorage.setItem(getCheckpointStorageKey(memberUid), JSON.stringify(state));
+      } catch {
+        // Local checkpoint is supplementary only — cross-device recovery reconstructs from BYOS
+      }
+    },
+    [getCheckpointStorageKey]
+  );
+
+  const clearSupplementaryCheckpoint = useCallback(
+    (memberUid: string) => {
+      try {
+        if (!memberUid) return;
+        window.localStorage.removeItem(getCheckpointStorageKey(memberUid));
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    [getCheckpointStorageKey]
+  );
+
+  const readSupplementaryCheckpoint = useCallback(
+    (memberUid: string): DepartureBatchState | null => {
+      try {
+        const raw = window.localStorage.getItem(getCheckpointStorageKey(memberUid));
+        if (!raw) return null;
+        return JSON.parse(raw) as DepartureBatchState;
+      } catch {
+        return null;
+      }
+    },
+    [getCheckpointStorageKey]
+  );
+
   const staffCandidates = useMemo(
-    () => workspaceMembers.filter((m) => m.uid !== currentUid && m.status === 'active'),
+    () =>
+      workspaceMembers.filter(
+        (m) => m.uid !== currentUid && (m.status === 'active' || m.handoverPending === true)
+      ),
     [workspaceMembers, currentUid]
+  );
+
+  const selectedDepartingMember = useMemo(
+    () => workspaceMembers.find((m) => m.uid === departingUid) || null,
+    [workspaceMembers, departingUid]
   );
 
   const replacementCandidates = useMemo(
@@ -140,6 +193,12 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
   }
 
   const getStableOperationId = () => {
+    if (selectedDepartingMember?.handoverOperationId) {
+      if (handoverOpId !== selectedDepartingMember.handoverOperationId) {
+        setHandoverOpId(selectedDepartingMember.handoverOperationId);
+      }
+      return selectedDepartingMember.handoverOperationId;
+    }
     if (handoverOpId) return handoverOpId;
     const generated = `dep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     setHandoverOpId(generated);
@@ -149,14 +208,21 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
   const executeAiTransferStep = async (opts: {
     operationId: string;
     crmIntegrityPassed: boolean;
-    emergencyOverride?: boolean;
+    manifestHash?: string;
   }): Promise<AiHandoverExecutionState> => {
+    if (opts.crmIntegrityPassed && manifest) {
+      await actions.recordDepartureCrmVerified({
+        departingUid,
+        replacementUid,
+        operationId: opts.operationId,
+        manifestHash: opts.manifestHash || computeManifestSha256(manifest),
+      });
+    }
     const res = await executeDepartureAiHandover(workspaceId, {
       sourceUid: departingUid,
       recipientUid: replacementUid,
       operationId: opts.operationId,
       crmIntegrityPassed: opts.crmIntegrityPassed,
-      emergencyOverride: opts.emergencyOverride,
     });
     return {
       status: res.status,
@@ -182,6 +248,10 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
       return;
     }
 
+    const replacementMember = workspaceMembers.find((m) => m.uid === replacementUid);
+    const replacementName =
+      replacementMember?.displayName || replacementMember?.email || replacementUid;
+
     setRunning(true);
     setError(null);
     setNotice(null);
@@ -193,7 +263,9 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
         workspaceId,
         departingUid,
         replacementUid,
+        replacementName,
         byosAvailable: byosConnected,
+        requireReadbackVerification: true,
         resumeState: batchState,
         contacts,
         companies,
@@ -202,41 +274,31 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
         quotes,
         fileLinks,
         persistRecordUpdate: async (kind, id, nextOwnerUid) => {
-          const patch = { ownerId: nextOwnerUid } as Record<string, unknown>;
-          if (kind === 'contact')
-            await actions.updateContact(
-              id,
-              patch as Partial<Omit<Contact, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
-            );
-          else if (kind === 'company')
-            await actions.updateCompany(
-              id,
-              patch as Partial<Omit<Company, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
-            );
-          else if (kind === 'deal')
-            await actions.updateDeal(
-              id,
-              patch as Partial<Omit<Deal, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
-            );
-          else if (kind === 'activity')
-            await actions.updateActivity(
-              id,
-              patch as Partial<Omit<Activity, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
-            );
-          else if (kind === 'quote')
-            await actions.updateQuote(
-              id,
-              patch as Partial<Omit<Quote, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
-            );
+          await actions.reassignRecordForDeparture({
+            kind,
+            id,
+            departingUid,
+            nextOwnerUid,
+            nextOwnerName: replacementName,
+          });
         },
-        executeAiHandover: async ({ batchId }) =>
-          executeAiTransferStep({ operationId: batchId, crmIntegrityPassed: true }),
+        verifyPersistedSnapshot: () => actions.persistAndVerifyDepartureSnapshot(),
+        verifyAttachmentBinary: (fileLink) => actions.verifyDepartureAttachmentBinary(fileLink),
+        executeAiHandover: async ({ batchId, manifestHash }) =>
+          executeAiTransferStep({ operationId: batchId, crmIntegrityPassed: true, manifestHash }),
       });
 
       setBatchState(outcome.state);
+      saveSupplementaryCheckpoint(departingUid, outcome.state);
       if (outcome.state.status === 'paused_byos_unavailable') {
         setError(
           'BYOS storage is currently unavailable. Batch safely paused without modifying CRM ownership, AI credits, or member access.'
+        );
+      } else if (!outcome.state.integrity?.allPassed) {
+        const failed = outcome.state.integrity?.failedChecks || [];
+        setError(
+          outcome.state.lastError ||
+            `CRM persistence verification failed (${failed.join(', ')}). AI credits were NOT transferred and departing member remains active. Resolve the issue and retry safely.`
         );
       } else if (outcome.state.integrity?.allPassed && outcome.state.aiHandover?.status === 'failed') {
         setError(
@@ -248,24 +310,44 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
           outcome.state.aiHandover?.status === 'transferred'
             ? `Transferred ${outcome.state.aiHandover.transferredCredits} unused AI credits to replacement wallet (departing eligible balance = 0).`
             : 'No eligible unused AI credits required transfer.';
-        await appendByosCrmHistoryEventAsync(
-          workspaceId,
-          {
-            entityKind: 'team',
+        await Promise.allSettled([
+          appendByosCrmHistoryEventAsync(
+            workspaceId,
+            {
+              entityKind: 'team',
+              entityId: outcome.state.batchId,
+              entityLabel: `Reassignment & AI Handover Batch (${outcome.manifest.totalToReassign} records)`,
+              action: 'Ownership & AI Credits Reassigned',
+              actorUid: currentUid,
+              timestampIso: new Date().toISOString(),
+              details: `Transferred verified workspace records from ${departingUid} to ${replacementUid}. ${aiSummary} Original creator and purchaser attribution preserved.`,
+            },
+            currentUid
+          ),
+          actions.recordAuditLog({
+            action: 'OWNERSHIP_TRANSFERRED',
+            entityType: 'team',
             entityId: outcome.state.batchId,
-            entityLabel: `Reassignment & AI Handover Batch (${outcome.manifest.totalToReassign} records)`,
-            action: 'Ownership & AI Credits Reassigned',
-            actorUid: currentUid,
-            timestampIso: new Date().toISOString(),
-            details: `Transferred verified workspace records from ${departingUid} to ${replacementUid}. ${aiSummary} Original creator and purchaser attribution preserved.`,
-          },
-          currentUid
-        ).catch(() => undefined);
+            entityName: `Departure Handover (${outcome.manifest.totalToReassign} records)`,
+            metadata: {
+              departingUid,
+              replacementUid,
+              totalRecords: outcome.manifest.totalToReassign,
+              contacts: outcome.updatedCounts.contacts,
+              companies: outcome.updatedCounts.companies,
+              deals: outcome.updatedCounts.deals,
+              activities: outcome.updatedCounts.activities,
+              quotes: outcome.updatedCounts.quotes,
+              attachments: outcome.updatedCounts.attachments,
+              aiTransferred: outcome.state.aiHandover?.transferredCredits ?? 0,
+            },
+          }),
+        ]);
         await loadAiPreview();
         setNotice(
           outcome.state.aiHandover?.status === 'transferred'
-            ? `All 9 CRM integrity checks passed and ${outcome.state.aiHandover.transferredCredits} AI credits transferred cleanly. Ready to deactivate workspace membership.`
-            : 'All 9 CRM integrity checks passed (0 eligible AI credits to transfer). Ready to deactivate workspace membership.'
+            ? `All 9 CRM integrity checks passed (read-back verified) and ${outcome.state.aiHandover.transferredCredits} AI credits transferred cleanly. Ready to deactivate workspace membership.`
+            : 'All 9 CRM integrity checks passed (read-back verified, 0 eligible AI credits to transfer). Ready to deactivate workspace membership.'
         );
         setStep(5);
       }
@@ -304,52 +386,147 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
 
   const handleDeactivateMember = async () => {
     if (!departingUid) return;
+    if (replacementUid && departingUid === replacementUid) {
+      setError('Departing member and replacement owner must be different users.');
+      return;
+    }
     const aiCompleted =
       batchState?.aiHandover?.status === 'transferred' ||
       batchState?.aiHandover?.status === 'not_applicable';
-    if ((!batchState?.integrity?.allPassed || !aiCompleted) && !emergencyOverride) {
+
+    // Strict verified completion path
+    if (batchState?.integrity?.allPassed && aiCompleted) {
+      setDeactivating(true);
+      setError(null);
+      try {
+        const stableOpId = selectedDepartingMember?.handoverOperationId || batchState.batchId || getStableOperationId();
+        const completeResult = await actions.completeDepartureHandover({
+          memberUid: departingUid,
+          operationId: stableOpId,
+          crmIntegrityPassed: true,
+          aiHandoverStatus: batchState.aiHandover!.status as 'transferred' | 'not_applicable',
+          replacementUid: replacementUid || null,
+        });
+        clearSupplementaryCheckpoint(departingUid);
+        if (completeResult?.auditRecorded !== false && !completeResult?.deduplicated) {
+          await actions.recordAuditLog({
+            action: 'DEPARTURE_HANDOVER_COMPLETED',
+            entityType: 'team',
+            entityId: stableOpId,
+            entityName: `Departure completed for ${departingUid}`,
+            metadata: {
+              actorUid: currentUid,
+              departingUid,
+              replacementUid,
+              operationId: stableOpId,
+              aiTransferred: batchState.aiHandover?.transferredCredits ?? 0,
+              timestampIso: new Date().toISOString(),
+            },
+          });
+        }
+        const aiMsg =
+          batchState.aiHandover?.status === 'transferred'
+            ? `${batchState.aiHandover.transferredCredits} unused AI credits were transferred to the replacement employee (departing balance is now 0) with original purchaser provenance preserved.`
+            : 'No eligible unused AI credits remained to transfer (departing balance is 0).';
+
+        setNotice(
+          `Workspace membership deactivated and handover verified complete. ${aiMsg} The user’s Firebase login account was NOT deleted.`
+        );
+        setBatchState((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'completed_deactivated',
+              }
+            : null
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to finalize departure handover.');
+      } finally {
+        setDeactivating(false);
+      }
+      return;
+    }
+
+    // Emergency access suspension path: suspends access ONLY, never transfers AI credits, preserves handover as pending
+    if (!emergencyOverride) {
       setError(
-        'Complete verified BYOS CRM & AI credit handover, or explicitly enable emergency override before deactivating.'
+        'Complete verified BYOS CRM & AI credit handover, or explicitly enable Emergency Access Suspension with a written reason.'
       );
+      return;
+    }
+    const cleanReason = suspensionReason.trim();
+    if (cleanReason.length < 3) {
+      setError('A written reason (at least 3 characters) is required for emergency access suspension.');
       return;
     }
 
     setDeactivating(true);
     setError(null);
     try {
-      let resolvedAi = batchState?.aiHandover;
-      if (emergencyOverride && !aiCompleted && replacementUid && departingUid !== replacementUid) {
-        const stableOpId = batchState?.batchId || getStableOperationId();
-        resolvedAi = await executeAiTransferStep({
-          operationId: stableOpId,
-          crmIntegrityPassed: Boolean(batchState?.integrity?.allPassed),
-          emergencyOverride: true,
+      const stableOpId = selectedDepartingMember?.handoverOperationId || batchState?.batchId || getStableOperationId();
+      const nowIso = new Date().toISOString();
+      const suspendResult = await actions.emergencySuspendMember({
+        memberUid: departingUid,
+        operationId: stableOpId,
+        reason: cleanReason,
+        replacementUid: replacementUid || null,
+      });
+      const authoritativeOpId = suspendResult?.operationId || stableOpId;
+      setHandoverOpId(authoritativeOpId);
+      if (batchState) {
+        saveSupplementaryCheckpoint(departingUid, {
+          ...batchState,
+          batchId: authoritativeOpId,
         });
       }
-
-      await actions.updateTeamMemberAccess(departingUid, { status: 'revoked' });
-
-      const aiMsg =
-        resolvedAi?.status === 'transferred'
-          ? `${resolvedAi.transferredCredits} unused AI credits were transferred to the replacement employee (departing balance is now 0) with original purchaser provenance preserved.`
-          : 'No eligible unused AI credits remained to transfer (departing balance is 0).';
+      if (suspendResult?.auditRecorded !== false && !suspendResult?.deduplicated) {
+        await Promise.allSettled([
+          actions.recordAuditLog({
+            action: 'MEMBER_EMERGENCY_SUSPENDED',
+            entityType: 'team',
+            entityId: authoritativeOpId,
+            entityName: `Emergency suspension (${departingUid})`,
+            metadata: {
+              actorUid: currentUid,
+              departingUid,
+              replacementUid: replacementUid || '',
+              operationId: authoritativeOpId,
+              reason: cleanReason,
+              handoverPending: true,
+              aiTransferred: false,
+              timestampIso: nowIso,
+            },
+          }),
+          appendByosCrmHistoryEventAsync(
+            workspaceId,
+            {
+              entityKind: 'team',
+              entityId: authoritativeOpId,
+              entityLabel: `Emergency Access Suspension (${departingUid})`,
+              action: 'Access Suspended — Handover Pending',
+              actorUid: currentUid,
+              timestampIso: nowIso,
+              details: `Reason: ${cleanReason}. AI credits were NOT transferred. Resume this handover later from Step 1 to reassign and verify remaining BYOS records.`,
+            },
+            currentUid
+          ),
+        ]);
+      }
 
       setNotice(
-        `Workspace membership deactivated. ${aiMsg} The user’s Firebase login account was NOT deleted.`
+        `Access suspended immediately (Operation ID: ${authoritativeOpId}). CRM handover remains PENDING and AI credits were NOT transferred. Any authorized Admin can select this member in Step 1 from any device to complete reassignment and AI handover.`
       );
       setBatchState((prev) =>
         prev
           ? {
               ...prev,
-              aiHandover: resolvedAi || prev.aiHandover,
-              status: prev.integrity?.allPassed
-                ? 'completed_deactivated'
-                : 'completed_emergency_override',
+              status: 'completed_emergency_override',
             }
           : null
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to deactivate member.');
+      setError(err instanceof Error ? err.message : 'Unable to perform emergency access suspension.');
     } finally {
       setDeactivating(false);
     }
@@ -485,11 +662,98 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
           <select
             value={departingUid}
             onChange={(e) => {
-              setDepartingUid(e.target.value);
-              setBatchState(null);
-              setHandoverOpId(`dep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`);
+              const nextUid = e.target.value;
+              setDepartingUid(nextUid);
+              const member = workspaceMembers.find((m) => m.uid === nextUid);
+              const serverOpId = member?.handoverOperationId || '';
+              const nextOpId =
+                serverOpId || `dep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+              setHandoverOpId(nextOpId);
+              const nextRepl = member?.handoverReplacementUid || '';
+              if (nextRepl && nextRepl !== nextUid) {
+                setReplacementUid(nextRepl);
+              }
+              setSuspensionReason(member?.handoverReason || '');
+              setEmergencyOverride(false);
+              const reconciled = nextUid
+                ? reconcileDepartureCheckpoint({
+                    operationId: nextOpId,
+                    workspaceId,
+                    departingUid: nextUid,
+                    replacementUid: nextRepl,
+                    snapshot: { contacts, companies, deals, activities, quotes, fileLinks },
+                    localCheckpoint: readSupplementaryCheckpoint(nextUid),
+                  })
+                : null;
+              let nextBatch = reconciled?.reconciledState || null;
+              if (
+                !nextBatch &&
+                member?.handoverPending &&
+                (member.handoverStage === 'crm_verified' || member.handoverStage === 'ai_transferred' || member.handoverCrmVerified) &&
+                reconciled &&
+                !reconciled.hasRemainingRecords &&
+                nextRepl
+              ) {
+                const nowStr = new Date().toISOString();
+                nextBatch = {
+                  batchId: nextOpId,
+                  workspaceId,
+                  departingUid: nextUid,
+                  replacementUid: nextRepl,
+                  status: 'verified',
+                  processedIds: [],
+                  totalIds: [],
+                  manifestHash: computeManifestSha256(reconciled.remainingManifest),
+                  integrity: {
+                    checks: {
+                      recordCountsMatch: true,
+                      relationshipsPreserved: true,
+                      attachmentsLinked: true,
+                      binaryAccessibilityVerified: true,
+                      creatorHistoryPreserved: true,
+                      duplicateIdempotencyVerified: true,
+                      partialBatchResumable: true,
+                      sourcePreservedUntilVerified: true,
+                      byosAvailabilityConfirmed: byosConnected,
+                    },
+                    allPassed: true,
+                    failedChecks: [],
+                  },
+                  aiHandover:
+                    member.handoverStage === 'ai_transferred'
+                      ? {
+                          status:
+                            member.handoverAiStatus === 'transferred' ||
+                            member.handoverAiStatus === 'not_applicable'
+                              ? member.handoverAiStatus
+                              : 'not_applicable',
+                          operationId: nextOpId,
+                          transferredCredits: member.handoverAiTransferredCredits ?? 0,
+                          error: null,
+                        }
+                      : {
+                          status: 'failed',
+                          operationId: nextOpId,
+                          transferredCredits: 0,
+                          error:
+                            'BYOS CRM records passed verification. Retry AI credit handover before finalizing departure.',
+                        },
+                  createdAtIso:
+                    typeof member.handoverSuspendedAt === 'string' && member.handoverSuspendedAt
+                      ? member.handoverSuspendedAt
+                      : member.handoverSuspendedAt instanceof Date
+                        ? member.handoverSuspendedAt.toISOString()
+                        : nowStr,
+                  updatedAtIso: nowStr,
+                };
+              }
+              setBatchState(nextBatch);
               setAiPreview(null);
-              setNotice(null);
+              setNotice(
+                member?.handoverPending
+                  ? `Pending handover detected (${nextOpId}, stage: ${member.handoverStage || 'access_suspended'}). Remaining eligible records are reconciled directly from BYOS storage—browser-local checkpoints are supplementary only.`
+                  : null
+              );
               setError(null);
             }}
             className="w-full max-w-md h-9 px-3 studio-input rounded-[6px]"
@@ -497,10 +761,19 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
             <option value="">Choose a staff member…</option>
             {staffCandidates.map((m) => (
               <option key={m.uid} value={m.uid}>
-                {m.displayName || m.email} ({m.email})
+                {m.displayName || m.email} ({m.email}){m.handoverPending ? ' — Handover Pending' : ''}
               </option>
             ))}
           </select>
+          {selectedDepartingMember?.handoverPending && (
+            <div className="p-3 rounded-[6px] border border-amber-300 bg-amber-50 dark:bg-[#451A03]/40 text-amber-950 dark:text-[#FCD34D] space-y-1">
+              <p className="font-semibold">Suspended — CRM &amp; AI Handover Pending</p>
+              <p>
+                Operation ID: <strong className="font-mono">{selectedDepartingMember.handoverOperationId || 'pending'}</strong>
+                {selectedDepartingMember.handoverReason ? ` · Reason: ${selectedDepartingMember.handoverReason}` : ''}
+              </p>
+            </div>
+          )}
           <div>
             <button
               type="button"
@@ -563,7 +836,11 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
             onChange={(e) => {
               setReplacementUid(e.target.value);
               setBatchState(null);
-              setHandoverOpId(`dep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`);
+              if (selectedDepartingMember?.handoverOperationId) {
+                setHandoverOpId(selectedDepartingMember.handoverOperationId);
+              } else if (!handoverOpId) {
+                setHandoverOpId(`dep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`);
+              }
             }}
             className="w-full max-w-md h-9 px-3 studio-input rounded-[6px]"
           >
@@ -644,7 +921,11 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
                 data-testid="departure-run-batch-btn"
                 className="h-8 px-4 rounded-[6px] bg-[#2563EB] text-white font-medium cursor-pointer disabled:opacity-50"
               >
-                {running ? 'Verifying & Reassigning…' : 'Execute Verified Reassignment'}
+                {running
+                  ? 'Verifying & Reassigning…'
+                  : batchState && batchState.processedIds.length > 0
+                    ? 'Resume Verified Reassignment'
+                    : 'Execute Verified Reassignment'}
               </button>
             )}
             <button
@@ -682,17 +963,35 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
           )}
 
           {(!batchState?.integrity?.allPassed || !aiReadyOrSkipped) && (
-            <label className="flex items-start gap-2 p-3 rounded-[6px] border border-amber-300 bg-amber-50 dark:bg-[#451A03]/40 text-amber-950 dark:text-[#FCD34D] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={emergencyOverride}
-                onChange={(e) => setEmergencyOverride(e.target.checked)}
-                className="mt-0.5"
-              />
-              <span>
-                <strong>Emergency Security Override:</strong> I understand BYOS reassignment or AI handover checks did not complete normally and I need to immediately transfer eligible AI credits (if possible) and deactivate workspace access.
-              </span>
-            </label>
+            <div className="space-y-2.5 p-3 rounded-[6px] border border-amber-300 bg-amber-50 dark:bg-[#451A03]/40 text-amber-950 dark:text-[#FCD34D]">
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={emergencyOverride}
+                  onChange={(e) => setEmergencyOverride(e.target.checked)}
+                  data-testid="departure-emergency-checkbox"
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong>Emergency Access Suspension (Handover Remains Pending):</strong> Immediately suspend workspace access ONLY. CRM handover will remain marked <strong>incomplete</strong> and <strong>AI credits will NOT be transferred</strong> until an Admin completes verified reassignment later.
+                </span>
+              </label>
+              {emergencyOverride && (
+                <div className="space-y-1 pl-5">
+                  <label className="block font-medium text-[11px]">
+                    Required written reason (recorded in immutable audit history)
+                  </label>
+                  <input
+                    type="text"
+                    value={suspensionReason}
+                    onChange={(e) => setSuspensionReason(e.target.value)}
+                    placeholder="e.g., Immediate security containment — offboarding laptop pending"
+                    data-testid="departure-emergency-reason"
+                    className="w-full h-8 px-2.5 rounded-[6px] studio-input text-slate-900 dark:text-[#F8FAFC] bg-white dark:bg-[#0F1623]"
+                  />
+                </div>
+              )}
+            </div>
           )}
           <div className="flex flex-wrap gap-2">
             <button type="button" onClick={() => setStep(4)} className="h-8 px-3 rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] cursor-pointer">
@@ -702,13 +1001,18 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
               type="button"
               disabled={
                 deactivating ||
-                ((!batchState?.integrity?.allPassed || !aiReadyOrSkipped) && !emergencyOverride)
+                ((!batchState?.integrity?.allPassed || !aiReadyOrSkipped) &&
+                  (!emergencyOverride || suspensionReason.trim().length < 3))
               }
               onClick={() => void handleDeactivateMember()}
               data-testid="departure-deactivate-btn"
               className="h-8 px-4 rounded-[6px] bg-[#E11D48] hover:bg-[#BE123C] text-white font-medium cursor-pointer disabled:opacity-50"
             >
-              {deactivating ? 'Deactivating…' : 'Deactivate Workspace Membership'}
+              {deactivating
+                ? 'Processing…'
+                : batchState?.integrity?.allPassed && aiReadyOrSkipped
+                  ? 'Complete Verified Departure & Deactivate'
+                  : 'Suspend Access Only (Handover Pending)'}
             </button>
           </div>
         </div>

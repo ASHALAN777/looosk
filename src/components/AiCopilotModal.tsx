@@ -11,6 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import { CrmActions } from '../hooks/useCrmData';
 import {
   AiJobError,
@@ -141,6 +142,14 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   const [aiStatus, setAiStatus] = useState<AiStatusResponse | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [showTopUp, setShowTopUp] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useAccessibleDialog({
+    open: true,
+    containerRef: dialogRef,
+    onClose,
+    closeOnEscape: !showTopUp,
+  });
 
   const [chatMessages, setChatMessages] = useState<ChatUiMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
@@ -669,16 +678,19 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
     >
       <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
       <div
+        ref={dialogRef}
         role="dialog"
-        aria-label={VEYLO_AI_BRAND_NAME}
+        aria-modal="true"
+        aria-labelledby="veylo-ai-modal-title"
+        tabIndex={-1}
         data-testid="veylo-ai-modal"
-        className="relative z-10 w-full max-w-2xl mx-2 sm:mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh]"
+        className="relative z-10 w-full max-w-2xl mx-2 sm:mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[90vh] focus:outline-none"
       >
         {/* Header */}
         <div className="shrink-0 px-5 py-3.5 border-b border-[#E2E8F0] dark:border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6] shrink-0" />
-            <h2 className="text-base font-semibold font-display tracking-[-0.02em] truncate">
+            <h2 id="veylo-ai-modal-title" className="text-base font-semibold font-display tracking-[-0.02em] truncate">
               {VEYLO_AI_BRAND_NAME}
             </h2>
           </div>
@@ -857,6 +869,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
 
               {error && (
                 <div
+                  role="alert"
                   data-testid="veylo-ai-error"
                   className="p-3 rounded-[8px] border border-[#E11D48]/30 dark:border-[#FB7185]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185] flex flex-wrap items-center justify-between gap-2"
                 >

@@ -4,6 +4,8 @@ import {
   Download,
   Eye,
   File,
+  FileCode,
+  FileJson,
   FileSpreadsheet,
   FileText,
   FolderOpen,
@@ -15,6 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
+import { AccessibleDialog } from './AccessibleDialog';
 import {
   ATTACHMENT_FILE_INPUT_ACCEPT,
   SUPPORTED_ATTACHMENT_FORMAT_LABEL,
@@ -67,18 +70,28 @@ type EntityFilter = 'all' | 'deal' | 'contact' | 'company' | 'quote' | 'invoice'
 
 function FileIcon({ mime, name }: { mime: string; name: string }) {
   const lower = name.toLowerCase();
-  if (mime.startsWith('image/') || /\.(png|jpg|jpeg|webp)$/.test(lower)) {
+  const cleanMime = String(mime || '').toLowerCase();
+  if (cleanMime.startsWith('image/') || /\.(png|jpg|jpeg|webp)$/.test(lower)) {
     return <ImageIcon className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />;
   }
   if (
     lower.endsWith('.csv') ||
     lower.endsWith('.xls') ||
     lower.endsWith('.xlsx') ||
-    mime.includes('spreadsheet')
+    cleanMime.includes('spreadsheet')
   ) {
     return <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />;
   }
-  if (mime === 'application/pdf' || lower.endsWith('.pdf')) {
+  if (cleanMime === 'application/json' || cleanMime === 'text/json' || lower.endsWith('.json')) {
+    return <FileJson className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />;
+  }
+  if (cleanMime === 'text/markdown' || cleanMime === 'text/x-markdown' || lower.endsWith('.md') || lower.endsWith('.markdown')) {
+    return <FileCode className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />;
+  }
+  if (cleanMime === 'text/plain' || lower.endsWith('.txt')) {
+    return <FileText className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />;
+  }
+  if (cleanMime === 'application/pdf' || lower.endsWith('.pdf')) {
     return <FileText className="w-4 h-4 text-red-600 dark:text-rose-400 shrink-0" />;
   }
   return <File className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />;
@@ -607,12 +620,27 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 </tr>
               ) : (
                 filteredFiles.map((item) => {
-                  const linkValue =
-                    item.linkedEntityType &&
-                    item.linkedEntityType !== 'workspace' &&
-                    item.linkedEntityId
-                      ? `${item.linkedEntityType}::${item.linkedEntityId}`
-                      : 'workspace';
+                  const linkedEntityExists = (() => {
+                    if (!item.linkedEntityType || item.linkedEntityType === 'workspace' || !item.linkedEntityId) {
+                      return false;
+                    }
+                    if (item.linkedEntityType === 'deal') {
+                      return deals.some((d) => !d.deletedAt && d.id === item.linkedEntityId);
+                    }
+                    if (item.linkedEntityType === 'contact') {
+                      return contacts.some((c) => !c.deletedAt && c.id === item.linkedEntityId);
+                    }
+                    if (item.linkedEntityType === 'company') {
+                      return companies.some((co) => !co.deletedAt && co.id === item.linkedEntityId);
+                    }
+                    if (item.linkedEntityType === 'quote' || item.linkedEntityType === 'invoice') {
+                      return quotes.some((q) => !q.deletedAt && q.id === item.linkedEntityId);
+                    }
+                    return false;
+                  })();
+                  const linkValue = linkedEntityExists
+                    ? `${item.linkedEntityType}::${item.linkedEntityId}`
+                    : 'workspace';
                   const canDelete =
                     !readOnly &&
                     (isCompanyAdmin ||
@@ -622,14 +650,15 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
                   return (
                     <tr key={item.id} className="h-[52px] hover:bg-[#F4F7FA] dark:hover:bg-slate-800/60 transition-colors">
-                      <td className="py-3 px-4 min-w-[200px]">
+                      <td className="py-3 px-4 min-w-[220px]">
                         <div className="flex items-center gap-2.5">
                           <FileIcon mime={item.mimeType} name={item.name} />
                           <div className="min-w-0">
                             <button
                               type="button"
+                              title={item.name}
                               onClick={() => (canPreview ? setPreviewFile(item) : void handleDownload(item))}
-                              className="text-sm font-medium text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 text-left truncate max-w-[260px] block cursor-pointer"
+                              className="text-sm font-medium text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 text-left truncate max-w-[220px] sm:max-w-[320px] lg:max-w-[400px] xl:max-w-[520px] block cursor-pointer"
                             >
                               {item.name}
                             </button>
@@ -694,29 +723,27 @@ export const FilesView: React.FC<FilesViewProps> = ({
                               </optgroup>
                             )}
                           </select>
-                          {item.linkedEntityType &&
-                            item.linkedEntityType !== 'workspace' &&
-                            item.linkedEntityId && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (
-                                    item.linkedEntityType === 'quote' ||
-                                    item.linkedEntityType === 'invoice'
-                                  ) {
-                                    onNavigateQuotes?.();
-                                  } else {
-                                    onSelectRecord({
-                                      kind: item.linkedEntityType as 'deal' | 'contact' | 'company',
-                                      id: item.linkedEntityId!,
-                                    });
-                                  }
-                                }}
-                                className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer"
-                              >
-                                Open
-                              </button>
-                            )}
+                          {linkedEntityExists && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (
+                                  item.linkedEntityType === 'quote' ||
+                                  item.linkedEntityType === 'invoice'
+                                ) {
+                                  onNavigateQuotes?.();
+                                } else {
+                                  onSelectRecord({
+                                    kind: item.linkedEntityType as 'deal' | 'contact' | 'company',
+                                    id: item.linkedEntityId!,
+                                  });
+                                }
+                              }}
+                              className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap cursor-pointer"
+                            >
+                              Open
+                            </button>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
@@ -776,18 +803,12 @@ export const FilesView: React.FC<FilesViewProps> = ({
       />
 
       {pendingDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => !deleting && setPendingDelete(null)}
-            aria-hidden="true"
-          />
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Confirm file deletion"
-            className="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-          >
+        <AccessibleDialog
+          onClose={() => setPendingDelete(null)}
+          closeOnEscape={!deleting}
+          ariaLabel="Confirm file deletion"
+          panelClassName="studio-modal studio-animate-in relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display tracking-[-0.02em]">
                 Delete File Permanently?
@@ -836,8 +857,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
                 {deleting ? 'Deleting...' : 'Delete File'}
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );

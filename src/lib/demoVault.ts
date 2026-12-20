@@ -18,7 +18,7 @@ const SEED_DEMO_FILES: SeedDemoFileSpec[] = [
     name: 'Northstar-Annual-Supply-Proposal.txt',
     mimeType: 'text/plain',
     linkedEntityType: 'company',
-    linkedEntityId: 'comp_1',
+    linkedEntityId: 'cmp_northstar_roasters',
     linkedEntityName: 'Northstar Roasters Co.',
     content: [
       'VEYLO BUSINESS CRM — SAMPLE PROPOSAL PREVIEW',
@@ -40,7 +40,7 @@ const SEED_DEMO_FILES: SeedDemoFileSpec[] = [
     name: 'Vanguard-Master-Service-Agreement.md',
     mimeType: 'text/markdown',
     linkedEntityType: 'company',
-    linkedEntityId: 'comp_3',
+    linkedEntityId: 'cmp_vanguard_freight',
     linkedEntityName: 'Vanguard Freight & Logistics',
     content: [
       '# Master Service Agreement (Sample Demo Document)',
@@ -60,7 +60,7 @@ const SEED_DEMO_FILES: SeedDemoFileSpec[] = [
     name: 'Bluebell-Onboarding-Checklist.json',
     mimeType: 'application/json',
     linkedEntityType: 'company',
-    linkedEntityId: 'comp_2',
+    linkedEntityId: 'cmp_bluebell_dental',
     linkedEntityName: 'Bluebell Dental Studio',
     content: JSON.stringify(
       {

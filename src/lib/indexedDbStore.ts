@@ -107,7 +107,9 @@ export interface PartitionCacheEntry {
   cachedAt: string;
 }
 
-const DB_NAME = 'kestrel_crm_byos_v1';
+export const INDEXED_DB_NAME = 'veylo_crm_byos_v1';
+export const LEGACY_INDEXED_DB_NAME = 'kestrel_crm_byos_v1';
+const DB_NAME = INDEXED_DB_NAME;
 const DB_VERSION = 6;
 const STORE_NAME = 'workspaces';
 const FILES_STORE_NAME = 'byos_files';
@@ -119,6 +121,19 @@ const ATTACHMENT_ORPHAN_STORE = 'attachment_orphans';
 const PREVIEW_CACHE_STORE = 'attachment_preview_cache';
 const MIGRATION_STATE_STORE = 'migration_state';
 const CRM_HISTORY_STORE = 'crm_history';
+
+const ALL_OBJECT_STORES = [
+  STORE_NAME,
+  FILES_STORE_NAME,
+  SYNC_QUEUE_STORE,
+  CONFLICTS_STORE,
+  LOCAL_HANDLES_STORE,
+  PARTITION_CACHE_STORE,
+  ATTACHMENT_ORPHAN_STORE,
+  PREVIEW_CACHE_STORE,
+  MIGRATION_STATE_STORE,
+  CRM_HISTORY_STORE,
+] as const;
 
 const MAX_MEMORY_FILE_CACHE_BYTES = 25 * 1024 * 1024;
 const MAX_PREVIEW_CACHE_TOTAL_BYTES = 30 * 1024 * 1024;
@@ -147,6 +162,7 @@ const quotaListeners = new Set<QuotaListener>();
 let lastQuotaStatus: StorageQuotaStatus = { exceeded: false };
 
 let dbOpenPromise: Promise<IDBDatabase> | null = null;
+let legacyMigrationPromise: Promise<{ migratedStores: number; migratedRecords: number }> | null = null;
 
 export interface IndexedDbTestOptions {
   simulateUnavailable?: boolean;
@@ -178,6 +194,7 @@ export function resetIndexedDbTestState(): void {
   inProcessMigrationLocks.clear();
   lastQuotaStatus = { exceeded: false };
   dbOpenPromise = null;
+  legacyMigrationPromise = null;
 }
 
 export function buildPartitionKey(workspaceId: string, uid?: string | null): string {
@@ -464,6 +481,177 @@ function assertWritableBrowserStorage(): void {
   }
 }
 
+function openLegacyReadonlyIfPresent(): Promise<IDBDatabase | null> {
+  if (!hasIndexedDb()) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (db: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(db);
+    };
+
+    const attemptOpen = () => {
+      let abortedNewCreation = false;
+      let req: IDBOpenDBRequest;
+      try {
+        req = window.indexedDB.open(LEGACY_INDEXED_DB_NAME);
+      } catch {
+        done(null);
+        return;
+      }
+      req.onupgradeneeded = (event) => {
+        if ((event as IDBVersionChangeEvent).oldVersion === 0) {
+          abortedNewCreation = true;
+          try {
+            req.transaction?.abort();
+          } catch {
+            // ignore abort error
+          }
+        }
+      };
+      req.onsuccess = () => {
+        if (abortedNewCreation) {
+          try {
+            req.result.close();
+          } catch {
+            // ignore
+          }
+          done(null);
+          return;
+        }
+        done(req.result);
+      };
+      req.onerror = () => done(null);
+      req.onblocked = () => done(null);
+    };
+
+    if (typeof window.indexedDB.databases === 'function') {
+      window.indexedDB
+        .databases()
+        .then((dbs) => {
+          const exists = dbs.some((d) => d.name === LEGACY_INDEXED_DB_NAME);
+          if (!exists) {
+            done(null);
+            return;
+          }
+          attemptOpen();
+        })
+        .catch(() => attemptOpen());
+    } else {
+      attemptOpen();
+    }
+  });
+}
+
+function getRecordKeyForStore(storeName: string, record: unknown): IDBValidKey | null {
+  if (!record || typeof record !== 'object') return null;
+  const rec = record as Record<string, unknown>;
+  if (
+    storeName === STORE_NAME ||
+    storeName === LOCAL_HANDLES_STORE ||
+    storeName === MIGRATION_STATE_STORE
+  ) {
+    return typeof rec.workspaceKey === 'string' ? rec.workspaceKey : null;
+  }
+  if (storeName === PARTITION_CACHE_STORE || storeName === PREVIEW_CACHE_STORE) {
+    return typeof rec.cacheKey === 'string' ? rec.cacheKey : null;
+  }
+  if (storeName === ATTACHMENT_ORPHAN_STORE) {
+    return typeof rec.attachmentId === 'string' ? rec.attachmentId : null;
+  }
+  return typeof rec.id === 'string' ? rec.id : null;
+}
+
+/**
+ * Copies records from the legacy `kestrel_crm_byos_v1` IndexedDB database into
+ * `veylo_crm_byos_v1` strictly when absent in the target database, leaving the
+ * legacy database untouched (non-destructive migration).
+ */
+export async function migrateLegacyIndexedDbNonDestructive(
+  targetDb?: IDBDatabase
+): Promise<{ migratedStores: number; migratedRecords: number }> {
+  if (!hasIndexedDb() || testOptions.simulateUnavailable) {
+    return { migratedStores: 0, migratedRecords: 0 };
+  }
+  let legacyDb: IDBDatabase | null = null;
+  try {
+    legacyDb = await openLegacyReadonlyIfPresent();
+    if (!legacyDb || legacyDb.objectStoreNames.length === 0) {
+      return { migratedStores: 0, migratedRecords: 0 };
+    }
+    const db = targetDb || (await openDatabase());
+    let migratedStores = 0;
+    let migratedRecords = 0;
+
+    for (const storeName of ALL_OBJECT_STORES) {
+      if (
+        !legacyDb.objectStoreNames.contains(storeName) ||
+        !db.objectStoreNames.contains(storeName)
+      ) {
+        continue;
+      }
+      const legacyRecords = await new Promise<unknown[]>((resolve) => {
+        try {
+          const tx = legacyDb!.transaction(storeName, 'readonly');
+          const store = tx.objectStore(storeName);
+          const req = store.getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+        } catch {
+          resolve([]);
+        }
+      });
+      if (legacyRecords.length === 0) continue;
+
+      const copiedForStore = await new Promise<number>((resolve) => {
+        try {
+          const tx = db.transaction(storeName, 'readwrite');
+          const targetStore = tx.objectStore(storeName);
+          let copiedCount = 0;
+          for (const rec of legacyRecords) {
+            const key = getRecordKeyForStore(storeName, rec);
+            if (key === null) continue;
+            const existsReq = targetStore.get(key);
+            existsReq.onsuccess = () => {
+              if (existsReq.result === undefined) {
+                try {
+                  targetStore.put(rec);
+                  copiedCount += 1;
+                } catch {
+                  // Ignore single-record copy failures; keep legacy intact
+                }
+              }
+            };
+          }
+          tx.oncomplete = () => resolve(copiedCount);
+          tx.onerror = () => resolve(0);
+          tx.onabort = () => resolve(0);
+        } catch {
+          resolve(0);
+        }
+      });
+
+      if (copiedForStore > 0) {
+        migratedStores += 1;
+        migratedRecords += copiedForStore;
+      }
+    }
+
+    return { migratedStores, migratedRecords };
+  } catch {
+    return { migratedStores: 0, migratedRecords: 0 };
+  } finally {
+    if (legacyDb) {
+      try {
+        legacyDb.close();
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
 function openDatabase(): Promise<IDBDatabase> {
   if (testOptions.simulateUnavailable) {
     return Promise.reject(new LocalStorageUnavailableError());
@@ -592,7 +780,12 @@ function openDatabase(): Promise<IDBDatabase> {
       db.onclose = () => {
         resetDbPromise();
       };
-      resolve(db);
+      if (!legacyMigrationPromise) {
+        legacyMigrationPromise = migrateLegacyIndexedDbNonDestructive(db);
+      }
+      legacyMigrationPromise
+        .catch(() => ({ migratedStores: 0, migratedRecords: 0 }))
+        .then(() => resolve(db));
     };
 
     req.onerror = () => {

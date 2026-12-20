@@ -5,6 +5,7 @@ import {
   EntitlementBillingCategory,
   ExtraSeatBillingCycle,
 } from './billingPlans';
+import { validateDodoCheckoutUrl } from './checkoutUrlSecurity';
 
 export interface DodoCheckoutClientParams {
   workspaceId: string;
@@ -115,9 +116,11 @@ export async function requestDodoCheckoutSession(
     throw new Error(data.error || 'Online checkout is being activated. Please contact support.');
   }
 
+  const safeCheckoutUrl = validateDodoCheckoutUrl(redirectUrl);
+
   return {
-    checkoutUrl: redirectUrl,
-    checkout_url: redirectUrl,
+    checkoutUrl: safeCheckoutUrl,
+    checkout_url: safeCheckoutUrl,
     sessionId: data.sessionId ?? null,
   };
 }
