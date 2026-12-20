@@ -9373,59 +9373,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   );
 
   const requestSelfServeRefund = useCallback<CrmActions['requestSelfServeRefund']>(
-    async (params) => {
-      if (!user) {
-        throw new Error('Sign in with a verified Company Admin account to request a refund.');
-      }
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins can request a refund.');
-      }
-      const wsId = activeWorkspaceId || workspace?.id || user.uid;
-      const idToken = await user.getIdToken();
-      const requestInit: RequestInit = {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          workspaceId: wsId,
-          ...(params?.paymentId ? { paymentId: params.paymentId } : {}),
-          ...(params?.entitlementId ? { entitlementId: params.entitlementId } : {}),
-        }),
-      };
-      let resp = await fetch('/api/billing/refund', requestInit);
-      if (resp.status === 404) {
-        resp = await fetch('/api/billing/dodo/refund', requestInit);
-      }
-      const body = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        refundId?: string | null;
-        paymentId?: string;
-        entitlementId?: string | null;
-        licenseStatus?: string;
-        planName?: string;
-        restoredPlanName?: string | null;
-        queuedCount?: number;
-        queueRecalculated?: boolean;
-        error?: string;
-      };
-      if (!resp.ok || !body.ok) {
-        throw new Error(body.error || 'Unable to process instant refund right now.');
-      }
-      await refreshWorkspaceBilling();
-      return {
-        refundId: body.refundId ?? null,
-        paymentId: body.paymentId || '',
-        entitlementId: body.entitlementId ?? null,
-        licenseStatus: body.licenseStatus,
-        planName: body.planName,
-        restoredPlanName: body.restoredPlanName ?? null,
-        queuedCount: body.queuedCount ?? 0,
-        queueRecalculated: Boolean(body.queueRecalculated),
-      };
+    async () => {
+      throw new Error(
+        'Self-serve refunds are disabled. For refund requests, please contact support or issue manual refunds directly inside the Dodo Payments dashboard.'
+      );
     },
-    [user, accessContext, activeWorkspaceId, workspace?.id, refreshWorkspaceBilling]
+    []
   );
 
   const overrideScheduledPass = useCallback<CrmActions['overrideScheduledPass']>(

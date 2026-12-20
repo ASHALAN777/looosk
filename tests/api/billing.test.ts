@@ -1326,8 +1326,8 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
     expect(workspaces.get('ws_unactivated')?.activatedAt).toBeInstanceOf(Date);
   });
 
-  it('enforces 14-day self-serve instant refund strictly for eligible Multi-Year plans via POST /api/billing/dodo/refund', async () => {
-    const { store, workspaces, auditLogs } = createInMemoryBillingStore();
+  it('disables self-serve refunds unconditionally on both /api/billing/refund and /api/billing/dodo/refund', async () => {
+    const { store, workspaces } = createInMemoryBillingStore();
     const refundRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
 
     const app = await createApp({
@@ -1350,72 +1350,21 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       },
     });
 
-    // Unauthenticated & staff rejected
-    await request(app)
-      .post('/api/billing/dodo/refund')
-      .send({ workspaceId: 'ws_multiyear_recent' })
-      .expect(401);
+    for (const route of ['/api/billing/dodo/refund', '/api/billing/refund']) {
+      const res = await request(app)
+        .post(route)
+        .set('Authorization', 'Bearer admin-verified')
+        .send({ workspaceId: 'ws_multiyear_recent' })
+        .expect(403);
 
-    await request(app)
-      .post('/api/billing/dodo/refund')
-      .set('Authorization', 'Bearer staff-verified')
-      .send({ workspaceId: 'ws_multiyear_recent' })
-      .expect(403);
-
-    // Reject 30-Day Pass even within 14 days
-    await request(app)
-      .post('/api/billing/dodo/refund')
-      .set('Authorization', 'Bearer admin-verified')
-      .send({ workspaceId: 'ws_monthly_pass' })
-      .expect(403);
-
-    // Reject Multi-Year plan past 14-day window
-    await request(app)
-      .post('/api/billing/dodo/refund')
-      .set('Authorization', 'Bearer admin-verified')
-      .send({ workspaceId: 'ws_multiyear_old' })
-      .expect(403);
+      expect(res.body).toMatchObject({
+        code: 'SELF_SERVE_REFUNDS_DISABLED',
+      });
+      expect(String(res.body.error || '')).toMatch(/self-serve refunds are disabled/i);
+    }
 
     expect(refundRequests).toHaveLength(0);
-
-    // Approve recent Multi-Year plan refund
-    const okRes = await request(app)
-      .post('/api/billing/dodo/refund')
-      .set('Authorization', 'Bearer admin-verified')
-      .send({ workspaceId: 'ws_multiyear_recent' })
-      .expect(200);
-
-    expect(okRes.body).toEqual({
-      ok: true,
-      workspaceId: 'ws_multiyear_recent',
-      refundId: 'rfnd_123',
-      paymentId: 'pay_multi_recent_1',
-      licenseStatus: 'refunded',
-    });
-    expect(refundRequests[0]).toEqual({
-      url: 'https://live.dodopayments.com/refunds',
-      body: {
-        payment_id: 'pay_multi_recent_1',
-        reason: '14-day customer self-serve refund',
-      },
-    });
-    expect(workspaces.get('ws_multiyear_recent')).toMatchObject({
-      licenseStatus: 'refunded',
-      extraSeats: 0,
-    });
-    expect(auditLogs).toContainEqual(
-      expect.objectContaining({
-        workspaceId: 'ws_multiyear_recent',
-        action: 'PLAN_REFUNDED',
-      })
-    );
-
-    // Repeating refund request fails cleanly
-    await request(app)
-      .post('/api/billing/dodo/refund')
-      .set('Authorization', 'Bearer admin-verified')
-      .send({ workspaceId: 'ws_multiyear_recent' })
-      .expect(409);
+    expect(workspaces.get('ws_multiyear_recent')?.licenseStatus).toBe('active');
   });
 
   it('builds optimal multi-pack Dodo product_cart for arbitrary extraSeats (7, 9->10, 15) and credits exact seats in webhook', async () => {
@@ -1893,8 +1842,8 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .send(queueStarterBody)
       .expect(200);
 
-    // Team Pass sits beneath queued Starter Pass -> refund blocked (409) because Starter superseded it
-    const blockedRefundRes = await request(app)
+    // Self-serve refund endpoint is disabled (403) even for active or queued passes
+    const disabledRefundRes = await request(app)
       .post('/api/billing/refund')
       .set('Authorization', 'Bearer admin-verified')
       .send({
@@ -1902,14 +1851,13 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         paymentId: 'pay_queued_team_1',
         entitlementId: String(queuedPass?.entitlementId),
       })
-      .expect(409);
-    expect(blockedRefundRes.body.error).toBe('Refund unavailable — superseded by newer pass');
+      .expect(403);
+    expect(disabledRefundRes.body.code).toBe('SELF_SERVE_REFUNDS_DISABLED');
 
-    // Refunding Top-of-Queue pass (Starter) succeeds cleanly and restores Team Pass as active (preserving +5 extra seats)
     const queuedStarterEnt = entitlementsByWorkspace
       .get('ws_monthly_pass')
       ?.find((e) => e.paymentId === 'pay_queued_starter_2');
-    const refundTopRes = await request(app)
+    const disabledTopRefundRes = await request(app)
       .post('/api/billing/refund')
       .set('Authorization', 'Bearer admin-verified')
       .send({
@@ -1917,28 +1865,8 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         paymentId: 'pay_queued_starter_2',
         entitlementId: String(queuedStarterEnt?.entitlementId),
       })
-      .expect(200);
-    expect(refundTopRes.body).toMatchObject({
-      ok: true,
-      paymentId: 'pay_queued_starter_2',
-      planId: 'team',
-      baseSeats: 10,
-      extraSeats: 5, // Standalone multi_year +5 extra seats preserved across surgical refund!
-      queueRecalculated: true,
-      restoredPlanName: 'Small Team Pass',
-    });
-
-    // Permanent backward refund lock: even after Starter is refunded, Team Pass stays permanently locked against refunds
-    const permLockedRes = await request(app)
-      .post('/api/billing/refund')
-      .set('Authorization', 'Bearer admin-verified')
-      .send({
-        workspaceId: 'ws_monthly_pass',
-        paymentId: 'pay_queued_team_1',
-        entitlementId: String(queuedPass?.entitlementId),
-      })
-      .expect(409);
-    expect(permLockedRes.body.error).toBe('Refund unavailable — superseded by newer pass');
+      .expect(403);
+    expect(disabledTopRefundRes.body.code).toBe('SELF_SERVE_REFUNDS_DISABLED');
 
     // 6) Excess-seat protection: 9 active staff on an 8-seat Starter + 5 pass preserved intact, new invite blocked cleanly
     workspaces.set('ws_excess_starter', {
@@ -2024,8 +1952,9 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
       .expect(403);
   });
 
-  it('POST /api/billing/refund propagates Dodo 429 errors without mutating workspace state', async () => {
+  it('POST /api/billing/refund returns 403 SELF_SERVE_REFUNDS_DISABLED without calling Dodo', async () => {
     const { store, workspaces } = createInMemoryBillingStore();
+    let dodoCalled = false;
     const app = await createApp({
       enableVite: false,
       verifyMasterToken: verifyToken,
@@ -2034,21 +1963,24 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         DODO_ENV: 'live',
         DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
       },
-      dodoFetch: async () =>
-        new Response(JSON.stringify({ message: 'Too many requests to Dodo.' }), {
+      dodoFetch: async () => {
+        dodoCalled = true;
+        return new Response(JSON.stringify({ message: 'Should not be called.' }), {
           status: 429,
           headers: { 'Content-Type': 'application/json' },
-        }),
+        });
+      },
     });
 
     const res = await request(app)
       .post('/api/billing/refund')
       .set('Authorization', 'Bearer admin-verified')
-      .send({ workspaceId: 'ws_multiyear_recent' });
+      .send({ workspaceId: 'ws_multiyear_recent' })
+      .expect(403);
 
-    expect([429, 502]).toContain(res.status);
+    expect(dodoCalled).toBe(false);
+    expect(res.body.code).toBe('SELF_SERVE_REFUNDS_DISABLED');
     expect(res.body.ok).toBeUndefined();
-    expect(res.body.error).toBeTruthy();
     expect(workspaces.get('ws_multiyear_recent')?.licenseStatus).toBe('active');
   });
 
@@ -2280,18 +2212,101 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         paymentId: 'pay_team_bundled_20',
         entitlementId: bundledTeamPass.entitlementId,
       })
-      .expect(200);
+      .expect(403);
 
-    expect(refundTeamBundledRes.body).toMatchObject({
-      ok: true,
-      planId: 'enterprise',
-      extraSeats: 36, // 16 earlier + 20 bundled extra seats survive pass refund intact!
-    });
+    expect(refundTeamBundledRes.body.code).toBe('SELF_SERVE_REFUNDS_DISABLED');
     expect(
       entitlementsByWorkspace
         .get('ws_starter')
         ?.find((e) => e.entitlementId === bundledTeamSeats.entitlementId)?.status
     ).toBe('active');
+  });
+
+  it('validates AI Request Pack checkout (ai_5 / ai_10 / ai_15), emits descriptive 400 errors, and includes required Dodo metadata', async () => {
+    const { store } = createInMemoryBillingStore();
+    const capturedBodies: Array<Record<string, unknown>> = [];
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: verifyToken,
+      billingStore: store,
+      dodoEnvConfig: {
+        DODO_ENV: 'live',
+        DODO_PAYMENTS_API_KEY: 'dodo_live_secret_123',
+        DODO_PRODUCT_AI_5: 'prod_ai_5_test',
+        DODO_PRODUCT_AI_10: 'prod_ai_10_test',
+        DODO_PRODUCT_AI_15: 'prod_ai_15_test',
+      },
+      dodoFetch: async (_url, init) => {
+        capturedBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            session_id: 'cs_ai_pack_1',
+            checkout_url: 'https://checkout.dodopayments.com/session/cs_ai_pack_1',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+    });
+
+    // Missing workspaceId returns descriptive 400 error JSON
+    const missingWsRes = await request(app)
+      .post('/api/billing/create-checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        addonType: 'ai_credits',
+        aiPackId: 'ai_10',
+        targetUserId: 'admin_1',
+      })
+      .expect(400);
+    expect(missingWsRes.body.error).toMatch(/workspace/i);
+
+    // Invalid aiPackId returns descriptive 400 error JSON
+    const badPackRes = await request(app)
+      .post('/api/billing/create-checkout')
+      .set('Authorization', 'Bearer admin-verified')
+      .send({
+        workspaceId: 'ws_starter',
+        addonType: 'ai_credits',
+        aiPackId: 'ai_999',
+        targetUserId: 'admin_1',
+      })
+      .expect(400);
+    expect(badPackRes.body.error).toMatch(/ai_5.*ai_10.*ai_15/i);
+
+    // Valid requests for all three packs send exact product IDs and dual-key metadata
+    const expectedPacks = [
+      { id: 'ai_5', productId: 'prod_ai_5_test', credits: '100' },
+      { id: 'ai_10', productId: 'prod_ai_10_test', credits: '250' },
+      { id: 'ai_15', productId: 'prod_ai_15_test', credits: '400' },
+    ];
+    for (const pack of expectedPacks) {
+      const okRes = await request(app)
+        .post('/api/billing/create-checkout')
+        .set('Authorization', 'Bearer admin-verified')
+        .send({
+          workspaceId: 'ws_starter',
+          addonType: 'ai_credits',
+          aiPackId: pack.id,
+          targetUserId: 'admin_1',
+        })
+        .expect(200);
+      expect(okRes.body.checkoutUrl).toBe('https://checkout.dodopayments.com/session/cs_ai_pack_1');
+    }
+
+    expect(capturedBodies).toHaveLength(3);
+    expectedPacks.forEach((pack, i) => {
+      expect(capturedBodies[i].product_cart).toEqual([{ product_id: pack.productId, quantity: 1 }]);
+      expect(capturedBodies[i].metadata).toMatchObject({
+        workspaceId: 'ws_starter',
+        uid: 'admin_1',
+        aiPackId: pack.id,
+        credits: pack.credits,
+        targetUserId: 'admin_1',
+        requestsGranted: pack.credits,
+        addonType: 'ai_credits',
+      });
+    });
   });
 });
 

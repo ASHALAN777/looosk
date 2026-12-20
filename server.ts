@@ -589,21 +589,6 @@ const dodoCheckoutSchema = z
   })
   .strict();
 
-const dodoRefundSchema = z
-  .object({
-    workspaceId: z
-      .string()
-      .trim()
-      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid workspaceId format.'),
-    paymentId: z.string().trim().min(1).max(160).optional(),
-    entitlementId: z
-      .string()
-      .trim()
-      .regex(/^[a-zA-Z0-9_-]{1,128}$/, 'Invalid entitlementId format.')
-      .optional(),
-  })
-  .strict();
-
 const overridePassSchema = z
   .object({
     workspaceId: z
@@ -1386,17 +1371,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             const amountCents = Number(d.total_amount ?? 0);
             const isTrial = Boolean(d.is_trial);
             if (meta.addonType === 'ai_credits' && meta.aiPackId) {
+              const targetUid = String(meta.uid || meta.targetUserId || meta.purchaserUid || wsId).trim();
+              const creditsVal = Number(meta.credits ?? meta.requestsGranted ?? 0) || undefined;
               await aiCreditStore.grantPurchasedAiPackWithLineage({
                 workspaceId: wsId,
-                purchaserUid: String(meta.purchaserUid || wsId),
-                recipientUid: String(meta.targetUserId || meta.purchaserUid || wsId),
+                purchaserUid: String(meta.purchaserUid || meta.uid || wsId),
+                recipientUid: targetUid,
                 packId: meta.aiPackId,
                 paymentId,
                 checkoutSessionId:
                   String(d.checkout_session_id || meta.checkoutSessionId || '').trim() || null,
                 amountCents,
                 currency: String(d.currency || 'USD'),
-                requestsGranted: Number(meta.requestsGranted || 0) || undefined,
+                requestsGranted: creditsVal,
                 expectedWorkspaceId: wsId,
                 webhookId,
               });
@@ -3831,7 +3818,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     const parsed = dodoCheckoutSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid checkout request.' });
+      const firstIssue = parsed.error.issues[0];
+      let errorMessage = 'Invalid checkout request.';
+      if (firstIssue) {
+        const fieldPath = firstIssue.path.join('.');
+        if (firstIssue.code === 'unrecognized_keys' && 'keys' in firstIssue && Array.isArray(firstIssue.keys)) {
+          errorMessage = `Unrecognized checkout field(s): ${firstIssue.keys.join(', ')}.`;
+        } else if (fieldPath === 'workspaceId') {
+          errorMessage = 'Invalid checkout request: a valid workspaceId is required.';
+        } else if (fieldPath === 'aiPackId') {
+          errorMessage = 'Please select a valid AI Request Pack (ai_5, ai_10, or ai_15).';
+        } else if (fieldPath === 'targetUserId') {
+          errorMessage = 'Invalid targetUserId format for AI Request Pack recipient.';
+        } else if (fieldPath) {
+          errorMessage = `Invalid checkout field "${fieldPath}": ${firstIssue.message}`;
+        } else if (firstIssue.message) {
+          errorMessage = firstIssue.message;
+        }
+      }
+      res.status(400).json({ error: errorMessage });
       return;
     }
 
@@ -3907,7 +3912,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (addonType === 'ai_credits') {
       const packId = parsed.data.aiPackId;
       if (!packId || !AI_CREDIT_PACKS[packId]) {
-        res.status(400).json({ error: 'Please select a valid AI Request Pack.' });
+        res.status(400).json({ error: 'Please select a valid AI Request Pack (ai_5, ai_10, or ai_15).' });
         return;
       }
       const packCfg = AI_CREDIT_PACKS[packId];
@@ -4111,7 +4116,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             ...(targetEntitlementId ? { targetEntitlementId } : {}),
             ...(addonType === 'ai_credits' && resolvedAiPackId
               ? {
+                  uid: resolvedTargetUserId || caller.uid,
                   aiPackId: resolvedAiPackId,
+                  credits: String(resolvedRequestsGranted),
                   targetUserId: resolvedTargetUserId || caller.uid,
                   requestsGranted: String(resolvedRequestsGranted),
                 }
@@ -4236,69 +4243,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   });
 
-  // 14-Day Self-Serve Instant Refund (strictly Multi-Year 1–2 Year passes only, verified company_admin)
-  const handleDodoRefund: express.RequestHandler = async (req, res) => {
-    const authHeader = req.headers.authorization || '';
-    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (!bearerMatch || !bearerMatch[1].trim()) {
-      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
-      return;
-    }
-    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
-    if (!caller) {
-      res.status(401).json({ error: 'Invalid or expired authentication token.' });
-      return;
-    }
-    if (!caller.emailVerified) {
-      res.status(403).json({ error: 'Verify your email address before requesting a refund.' });
-      return;
-    }
-    if (caller.role === 'company_staff') {
-      res.status(403).json({ error: 'Forbidden: only Company Admins can request a refund.' });
-      return;
-    }
-
-    const parsed = dodoRefundSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid refund request.' });
-      return;
-    }
-
-    const dodoApiKey = readDodoEnv('DODO_PAYMENTS_API_KEY');
-    if (!dodoApiKey) {
-      res.status(503).json({
-        error: 'Online refunds are temporarily unavailable because billing API credentials are not configured.',
-      });
-      return;
-    }
-
-    const dodoBaseUrl = resolveDodoBaseUrl(readDodoEnv('DODO_ENV'));
-
-    try {
-      const result = await billingStore.refundWorkspacePlan({
-        workspaceId: parsed.data.workspaceId,
-        callerUid: caller.uid,
-        callerEmail: caller.email,
-        callerName: caller.email.split('@')[0] || 'Company Admin',
-        dodoApiKey,
-        dodoBaseUrl,
-        dodoFetch: billingFetch,
-        ...(parsed.data.paymentId ? { paymentId: parsed.data.paymentId } : {}),
-        ...(parsed.data.entitlementId ? { entitlementId: parsed.data.entitlementId } : {}),
-      });
-      invalidateMasterDirectoryCache();
-      res.status(200).json(result);
-    } catch (err) {
-      if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
-        return;
-      }
-      console.error(
-        'Dodo refund failed:',
-        redactSecretsForLog(err instanceof Error ? err.message : String(err))
-      );
-      res.status(502).json({ error: 'Payment gateway refund request failed.' });
-    }
+  // Self-serve refunds are permanently disabled; manual refunds must be issued inside the Dodo Payments dashboard.
+  const handleDodoRefund: express.RequestHandler = (_req, res) => {
+    res.status(403).json({
+      code: 'SELF_SERVE_REFUNDS_DISABLED',
+      error:
+        'Self-serve refunds are disabled. For refund requests, please contact support or issue manual refunds directly inside the Dodo Payments dashboard.',
+    });
   };
 
   app.post('/api/billing/dodo/refund', checkoutRouteLimiter, handleDodoRefund);

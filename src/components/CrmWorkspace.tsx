@@ -1617,7 +1617,6 @@ export function CrmWorkspace() {
                   onOpenSettingsTab={handleOpenSettingsTab}
                   onOpenTeamHubMembers={() => handleSelectSection('team-members')}
                   onStartCheckout={actions.startDodoCheckout}
-                  onRequestRefund={actions.requestSelfServeRefund}
                   onOverridePass={actions.overrideScheduledPass}
                   onSyncEntitlements={actions.syncEntitlements}
                   onRefreshBilling={actions.refreshWorkspaceBilling}
@@ -2165,6 +2164,7 @@ export function CrmWorkspace() {
             aiLocked={effectiveWorkspaceAiLocked}
             aiEnabled={workspaceAiEnabled}
             isAdmin={effectiveIsAdmin}
+            workspaceId={workspace?.id || ''}
             currentUid={effectiveCurrentUid}
             workspaceMembers={workspaceMembers}
             onOpenAiSettings={() => handleOpenSettingsTab('byok')}

@@ -577,7 +577,7 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
         amountCents: -Math.abs(rawAmount),
         status: 'Refunded',
         referenceId: paymentRefId,
-        detail: reasonStr || '14-day self-serve refund processed',
+        detail: reasonStr || 'Refund processed via Dodo Payments',
       });
       continue;
     }
@@ -653,7 +653,7 @@ export function buildMasterWorkspaceCategoryAndLines(params: {
           amountCents: -Math.abs(rawAmount),
           status: 'Refunded',
           referenceId: paymentRefId,
-          detail: reasonStr || 'Self-serve 14-day refund completed',
+          detail: reasonStr || 'Refund processed via Dodo Payments',
         });
       }
     }

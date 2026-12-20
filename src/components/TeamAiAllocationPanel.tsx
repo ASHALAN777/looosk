@@ -672,6 +672,7 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
 
       {buyForUid && (
         <AiTopUpModal
+          workspaceId={workspaceId}
           isAdmin={isAdmin}
           currentUid={currentUid}
           members={workspaceMembers}

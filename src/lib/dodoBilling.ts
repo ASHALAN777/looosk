@@ -243,7 +243,9 @@ export interface DodoWebhookMetadata {
   overrideCurrentPass?: string | boolean;
   targetEntitlementId?: string;
   aiPackId?: string;
+  uid?: string;
   targetUserId?: string;
+  credits?: string | number;
   requestsGranted?: string | number;
   checkoutSessionId?: string;
 }
@@ -1115,14 +1117,14 @@ export function createFirebaseBillingStore(deps?: {
               ? await aiStore.getCheckoutIntent?.(checkoutSessionId).catch(() => null)
               : null;
             const purchaserUid = String(
-              checkoutIntent?.purchaserUid || metadata.purchaserUid || ownerIdPre
+              checkoutIntent?.purchaserUid || metadata.purchaserUid || metadata.uid || ownerIdPre
             ).trim();
             const recipientUid = String(
-              checkoutIntent?.targetUserId || metadata.targetUserId || purchaserUid
+              checkoutIntent?.targetUserId || metadata.targetUserId || metadata.uid || purchaserUid
             ).trim();
             const baseReq = packCfg
               ? packCfg.requests
-              : Math.max(0, Math.floor(Number(metadata.requestsGranted) || 0));
+              : Math.max(0, Math.floor(Number(metadata.credits ?? metadata.requestsGranted) || 0));
             const bonusReq = packCfg ? packCfg.bonusRequests : 0;
             const totalReq = baseReq + bonusReq;
             const rawPayloadAmount =
@@ -1372,13 +1374,16 @@ export function createFirebaseBillingStore(deps?: {
 
               const rawPackId = String(metadata.aiPackId || '').trim().toLowerCase() as AiPackId;
               const packCfg = AI_CREDIT_PACKS[rawPackId];
-              const purchaserUid = String(metadata.purchaserUid || ownerId).trim();
+              const purchaserUid = String(metadata.purchaserUid || metadata.uid || ownerId).trim();
               const targetUid = String(
                 precomputedAiPackResult?.lot?.intendedRecipientUid ||
                   metadata.targetUserId ||
+                  metadata.uid ||
                   purchaserUid
               ).trim();
-              const baseReq = packCfg ? packCfg.requests : Math.max(1, Math.floor(Number(metadata.requestsGranted) || 0));
+              const baseReq = packCfg
+                ? packCfg.requests
+                : Math.max(1, Math.floor(Number(metadata.credits ?? metadata.requestsGranted) || 0));
               const bonusReq = packCfg ? packCfg.bonusRequests : 0;
               const totalReq = Math.max(1, baseReq + bonusReq);
               const paidCents = resolvePackUsdCents(
@@ -2110,371 +2115,11 @@ export function createFirebaseBillingStore(deps?: {
       }
     },
 
-    async refundWorkspacePlan({
-      workspaceId,
-      callerUid,
-      callerEmail,
-      callerName,
-      dodoApiKey,
-      dodoBaseUrl,
-      dodoFetch,
-      paymentId: requestedPaymentId,
-      entitlementId: requestedEntitlementId,
-      now = new Date(),
-    }) {
-      try {
-        const db = getAdminFirestore();
-        const wsRef = db.collection('workspaces').doc(workspaceId);
-        const [wsSnap, entitlementsSnap] = await Promise.all([
-          wsRef.get(),
-          wsRef.collection('entitlements').get(),
-        ]);
-        if (!wsSnap.exists) {
-          throw new BillingHttpError(404, 'Workspace not found.');
-        }
-        const wsData = wsSnap.data() || {};
-        const ownerId = String(wsData.ownerId || '');
-        const memberSnap = await wsRef.collection('members').doc(callerUid).get();
-        const memberData = memberSnap.exists ? memberSnap.data() : null;
-        if (memberData?.role === 'company_staff') {
-          throw new BillingHttpError(403, 'Forbidden: only Company Admins can request a refund.');
-        }
-        const isAdminMember =
-          memberData?.status === 'active' && memberData?.role === 'company_admin';
-        if (ownerId !== callerUid && !isAdminMember) {
-          throw new BillingHttpError(403, 'Forbidden: only the Company Admin can request a refund.');
-        }
-
-        const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
-        const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
-
-        const cleanEntId = requestedEntitlementId?.trim() || '';
-        const cleanPayId = requestedPaymentId?.trim() || '';
-
-        let targetEnt: NormalizedEntitlement | undefined;
-        if (cleanEntId || cleanPayId) {
-          const matching = stateBefore.entitlements.filter(
-            (e) =>
-              (cleanEntId && e.entitlementId === cleanEntId) ||
-              (cleanPayId && e.paymentId === cleanPayId)
-          );
-          if (matching.length === 0) {
-            throw new BillingHttpError(404, 'Target purchase entitlement was not found.');
-          }
-          targetEnt = matching.find((e) => e.kind === 'pass') || matching[0];
-        } else {
-          if (wsData.licenseStatus !== 'active' || wsData.suspended === true) {
-            throw new BillingHttpError(400, 'Workspace does not have an active refundable plan.');
-          }
-          if (stateBefore.activePass) {
-            targetEnt = stateBefore.entitlements.find(
-              (e) => e.entitlementId === stateBefore.activePass!.entitlementId
-            );
-          }
-        }
-
-        if (!targetEnt) {
-          throw new BillingHttpError(400, 'Workspace does not have an active refundable plan.');
-        }
-        if (targetEnt.kind === 'extra_seats' || targetEnt.kind === 'admin_grant') {
-          throw new BillingHttpError(
-            403,
-            '14-day self-serve refunds are only available for purchased Multi-Year (1–2 Year) passes.'
-          );
-        }
-        if (targetEnt.status === 'refunded') {
-          throw new BillingHttpError(409, 'This pass purchase has already been refunded.');
-        }
-        if (targetEnt.status !== 'active' && targetEnt.status !== 'scheduled') {
-          throw new BillingHttpError(409, 'Only active or queued passes are eligible for a refund.');
-        }
-        if (
-          targetEnt.billingCategory === 'monthly' ||
-          targetEnt.planKey === 'custom' ||
-          targetEnt.planKey === 'unactivated'
-        ) {
-          throw new BillingHttpError(
-            403,
-            '14-day self-serve refunds are only available for Multi-Year (1–2 Year) passes. The 30-Day Pass is non-refundable.'
-          );
-        }
-        if (!targetEnt.paymentId || targetEnt.paymentId.startsWith('legacy_')) {
-          throw new BillingHttpError(
-            400,
-            'No refundable Dodo payment ID is recorded for this pass.'
-          );
-        }
-
-        const purchaseAnchor =
-          targetEnt.createdAt.getTime() > 0 ? targetEnt.createdAt : targetEnt.startsAt;
-        if (now.getTime() - purchaseAnchor.getTime() > SELF_SERVE_REFUND_WINDOW_MS) {
-          throw new BillingHttpError(
-            403,
-            'The 14-day self-serve refund window for this Multi-Year pass has expired.'
-          );
-        }
-
-        if (targetEnt.refundSuperseded) {
-          throw new BillingHttpError(
-            409,
-            'Refund unavailable — superseded by newer pass.'
-          );
-        }
-
-        const liveQueueOrder = [
-          ...(stateBefore.activePass ? [stateBefore.activePass] : []),
-          ...stateBefore.scheduledQueue,
-        ];
-        const topQueuePass =
-          liveQueueOrder.length > 0 ? liveQueueOrder[liveQueueOrder.length - 1] : null;
-        if (topQueuePass && targetEnt.entitlementId !== topQueuePass.entitlementId) {
-          throw new BillingHttpError(
-            409,
-            'Refund unavailable while a newer pass is queued. Refund the newest queued pass first.'
-          );
-        }
-
-        const targetPaymentId = targetEnt.paymentId;
-        const targetEntitlementId = targetEnt.entitlementId;
-        const refundOperationId = `refop_${targetEntitlementId}_${targetPaymentId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
-        const entDocRef = wsRef.collection('entitlements').doc(targetEntitlementId);
-
-        // Atomic TOCTOU lock: reserve refund_pending BEFORE calling Dodo's refund API
-        await db.runTransaction(async (tx) => {
-          const entSnap = await tx.get(entDocRef);
-          const cur = entSnap.exists ? entSnap.data() || {} : {};
-          if (cur.status === 'refunded' || cur.refundStatus === 'refunded') {
-            throw new BillingHttpError(409, 'This pass purchase has already been refunded.');
-          }
-          if (cur.refundStatus === 'refund_pending' || cur.refundStatus === 'unknown') {
-            throw new BillingHttpError(
-              409,
-              'A refund for this purchase is already being processed or reconciled. Please wait before trying again.'
-            );
-          }
-          tx.set(
-            entDocRef,
-            {
-              refundStatus: 'refund_pending',
-              refundOperationId,
-              refundRequestedAt: Timestamp.fromDate(now),
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          );
-        });
-
-        let resp: Response;
-        try {
-          resp = await dodoFetch(`${dodoBaseUrl}/refunds`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${dodoApiKey}`,
-              'Content-Type': 'application/json',
-              'Idempotency-Key': refundOperationId,
-            },
-            body: JSON.stringify({
-              payment_id: targetPaymentId,
-              reason: '14-day customer self-serve refund',
-            }),
-          });
-        } catch (fetchErr) {
-          // Network timeout or ambiguous failure: mark 'unknown' so we never double-refund
-          await entDocRef
-            .set(
-              {
-                refundStatus: 'unknown',
-                refundLastError: redactSecretsForLog(fetchErr instanceof Error ? fetchErr.message : String(fetchErr)).slice(0, 200),
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true }
-            )
-            .catch(() => undefined);
-          throw new BillingHttpError(
-            502,
-            'Your refund request is still being verified with our payment provider. Please wait before trying again so you are not refunded twice.'
-          );
-        }
-
-        const refundJson = (await resp.json().catch(() => ({}))) as {
-          refund_id?: string;
-          id?: string;
-          status?: string;
-          message?: string;
-          error?: string;
-          detail?: string;
-        };
-
-        const dodoRefundStatus =
-          typeof refundJson.status === 'string' ? refundJson.status.trim().toLowerCase() : '';
-        const dodoRefundRejected =
-          dodoRefundStatus === 'failed' ||
-          dodoRefundStatus === 'rejected' ||
-          dodoRefundStatus === 'cancelled';
-
-        if (!resp.ok || dodoRefundRejected) {
-          const isAmbiguous5xx = resp.status >= 500 && !dodoRefundRejected;
-          await entDocRef
-            .set(
-              {
-                refundStatus: isAmbiguous5xx ? 'unknown' : 'failed',
-                refundLastError: `HTTP ${resp.status}`.slice(0, 120),
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true }
-            )
-            .catch(() => undefined);
-          const fallbackMsg =
-            resp.status === 429
-              ? 'Dodo Payments rate limit reached (429). Please wait a moment and try again.'
-              : isAmbiguous5xx
-                ? 'Your refund status is still being verified with our payment provider. Please check back shortly.'
-                : `Dodo Payments declined the refund request (HTTP ${resp.status}).`;
-          const msg =
-            refundJson.message || refundJson.error || refundJson.detail || fallbackMsg;
-          throw new BillingHttpError(resp.status === 429 ? 429 : 502, String(msg).slice(0, 240));
-        }
-
-        const refundId =
-          typeof refundJson.refund_id === 'string'
-            ? refundJson.refund_id
-            : typeof refundJson.id === 'string'
-              ? refundJson.id
-              : null;
-
-        const txResult = await db.runTransaction(async (tx) => {
-          const [txWsSnap, txEntSnap, txMembersSnap, matchedPays] = await Promise.all([
-            tx.get(wsRef),
-            tx.get(wsRef.collection('entitlements')),
-            tx.get(wsRef.collection('members')),
-            tx.get(wsRef.collection('payments').where('paymentId', '==', targetPaymentId).limit(10)),
-          ]);
-
-          const txWsData = txWsSnap.data() || {};
-          const txEntitlements = loadEntitlementInputsFromSnap(txEntSnap, txWsData, now);
-
-          // Surgical reversal: ONLY target pass; extra_seats are independent & pooled by remaining category passes
-          for (const item of txEntitlements) {
-            if (item.kind === 'extra_seats') continue;
-            const id = String(item.entitlementId || item.id || '');
-            const pId = String(item.paymentId || '').trim();
-            if (id === targetEntitlementId || (pId && pId === targetPaymentId)) {
-              item.status = 'refunded';
-              item.refundedAt = now;
-              item.refundId = refundId || '';
-            }
-          }
-
-          const recalcAfter = syncEntitlementsInTransaction({
-            tx,
-            db,
-            wsRef,
-            wsData: txWsData,
-            rawEntitlements: txEntitlements,
-            membersSnap: txMembersSnap,
-            now,
-          });
-          tx.set(
-            entDocRef,
-            {
-              refundStatus: 'refunded',
-              refundId: refundId || '',
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true }
-          );
-
-          let refundedAmountCents = targetEnt.amountCents || 0;
-          let updatedOriginalPayment = false;
-          for (const pDoc of matchedPays.docs) {
-            const pData = pDoc.data() || {};
-            if (pData.kind !== 'refund' && pData.status === 'succeeded') {
-              const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
-              if (amt > 0) refundedAmountCents = amt;
-              tx.update(pDoc.ref, {
-                status: 'refunded',
-                refundedAt: Timestamp.fromDate(now),
-                refundId: refundId || '',
-              });
-              updatedOriginalPayment = true;
-            }
-          }
-          if (!updatedOriginalPayment) {
-            const planCfg =
-              targetEnt.planKey !== 'unactivated'
-                ? getServerPlanConfig(targetEnt.planKey)
-                : null;
-            if (refundedAmountCents === 0 && planCfg?.price) {
-              refundedAmountCents = Math.max(0, Math.round(Number(planCfg.price) * 100));
-            }
-
-            const paymentDocId = `pay_ref_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-            tx.set(wsRef.collection('payments').doc(paymentDocId), {
-              id: paymentDocId,
-              workspaceId,
-              companyId: String(txWsData.companyId || workspaceId),
-              paymentId: targetPaymentId,
-              entitlementId: targetEntitlementId,
-              refundId: refundId || '',
-              kind: 'refund',
-              addonType: 'plan',
-              billingCategory: targetEnt.billingCategory,
-              tier: targetEnt.planKey,
-              planName: `${planCfg?.name || targetEnt.planKey} (Self-Serve Refund)`,
-              amountCents: refundedAmountCents,
-              currency: 'USD',
-              status: 'refunded',
-              seatsGranted: 0,
-              extraSeatsGranted: 0,
-              daysGranted: 0,
-              expiresAt: targetEnt.expiresAt ? Timestamp.fromDate(targetEnt.expiresAt) : null,
-              refundedAt: Timestamp.fromDate(now),
-              createdAt: FieldValue.serverTimestamp(),
-            });
-          }
-
-          const auditRef = db.collection('master_audit_logs').doc();
-          tx.set(auditRef, {
-            actorUid: callerUid,
-            actorEmail: callerEmail.trim().slice(0, 200) || 'admin@veylocrm.com',
-            action: 'PLAN_REFUNDED',
-            targetType: 'billing',
-            targetId: workspaceId,
-            workspaceId,
-            summary: String(txWsData.name || workspaceId).slice(0, 200),
-            metadata: sanitizeAuditMetadata({
-              plan: targetEnt.planKey,
-              entitlementId: targetEntitlementId,
-              paymentId: targetPaymentId,
-              refundId: refundId || '',
-              remainingStatus: recalcAfter.effectiveStatus,
-              restoredPlan: recalcAfter.activePass?.planName || 'none',
-            }),
-            createdAt: FieldValue.serverTimestamp(),
-          });
-
-          return recalcAfter;
-        });
-
-        return {
-          ok: true,
-          workspaceId,
-          refundId,
-          paymentId: targetPaymentId,
-          entitlementId: targetEntitlementId,
-          licenseStatus: txResult.effectiveStatus,
-          planId: txResult.planId,
-          planName: txResult.planName,
-          baseSeats: txResult.baseSeats,
-          extraSeats: txResult.extraSeats,
-          activeEntitlementId: txResult.activeEntitlementId,
-          queueRecalculated: true,
-          restoredPlanName: txResult.activePass?.planName ?? null,
-          queuedCount: txResult.scheduledQueue.length,
-        };
-      } catch (err) {
-        mapAdminSdkError(err);
-      }
+    async refundWorkspacePlan() {
+      throw new BillingHttpError(
+        403,
+        'Self-serve refunds are disabled. Manual refunds can only be issued directly inside the Dodo Payments dashboard.'
+      );
     },
 
     async overrideWorkspacePass({

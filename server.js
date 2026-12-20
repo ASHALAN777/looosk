@@ -9699,9 +9699,14 @@ var SEEDED_BOOKING_SLUGS = /* @__PURE__ */ new Set([
   "proposal-walkthrough-30"
 ]);
 var SEEDED_TEAM_EMAILS = /* @__PURE__ */ new Set([
+  "owner@veylo-crm.local",
+  "claire@veylo-workspace.local",
+  "marcus@veylo-workspace.local",
   "owner@kestrel-crm.local",
   "claire@kestrel-crm.local",
-  "marcus@kestrel-crm.local"
+  "marcus@kestrel-crm.local",
+  "claire@kestrel-workspace.local",
+  "marcus@kestrel-workspace.local"
 ]);
 var DEMO_VAULT_FILE_IDS = /* @__PURE__ */ new Set([
   "vf_msa",
@@ -10430,12 +10435,12 @@ function createFirebaseBillingStore(deps) {
             const packCfg = AI_CREDIT_PACKS[rawPackId];
             const checkoutIntent = checkoutSessionId ? await aiStore.getCheckoutIntent?.(checkoutSessionId).catch(() => null) : null;
             const purchaserUid = String(
-              checkoutIntent?.purchaserUid || metadata.purchaserUid || ownerIdPre
+              checkoutIntent?.purchaserUid || metadata.purchaserUid || metadata.uid || ownerIdPre
             ).trim();
             const recipientUid = String(
-              checkoutIntent?.targetUserId || metadata.targetUserId || purchaserUid
+              checkoutIntent?.targetUserId || metadata.targetUserId || metadata.uid || purchaserUid
             ).trim();
-            const baseReq = packCfg ? packCfg.requests : Math.max(0, Math.floor(Number(metadata.requestsGranted) || 0));
+            const baseReq = packCfg ? packCfg.requests : Math.max(0, Math.floor(Number(metadata.credits ?? metadata.requestsGranted) || 0));
             const bonusReq = packCfg ? packCfg.bonusRequests : 0;
             const totalReq = baseReq + bonusReq;
             const rawPayloadAmount = typeof payload.data?.total_amount === "number" ? payload.data.total_amount : void 0;
@@ -10628,11 +10633,11 @@ function createFirebaseBillingStore(deps) {
               }
               const rawPackId = String(metadata.aiPackId || "").trim().toLowerCase();
               const packCfg = AI_CREDIT_PACKS[rawPackId];
-              const purchaserUid = String(metadata.purchaserUid || ownerId).trim();
+              const purchaserUid = String(metadata.purchaserUid || metadata.uid || ownerId).trim();
               const targetUid = String(
-                precomputedAiPackResult?.lot?.intendedRecipientUid || metadata.targetUserId || purchaserUid
+                precomputedAiPackResult?.lot?.intendedRecipientUid || metadata.targetUserId || metadata.uid || purchaserUid
               ).trim();
-              const baseReq = packCfg ? packCfg.requests : Math.max(1, Math.floor(Number(metadata.requestsGranted) || 0));
+              const baseReq = packCfg ? packCfg.requests : Math.max(1, Math.floor(Number(metadata.credits ?? metadata.requestsGranted) || 0));
               const bonusReq = packCfg ? packCfg.bonusRequests : 0;
               const totalReq = Math.max(1, baseReq + bonusReq);
               const paidCents = resolvePackUsdCents(
@@ -11280,307 +11285,11 @@ function createFirebaseBillingStore(deps) {
         mapAdminSdkError(err);
       }
     },
-    async refundWorkspacePlan({
-      workspaceId,
-      callerUid,
-      callerEmail,
-      callerName,
-      dodoApiKey,
-      dodoBaseUrl,
-      dodoFetch,
-      paymentId: requestedPaymentId,
-      entitlementId: requestedEntitlementId,
-      now = /* @__PURE__ */ new Date()
-    }) {
-      try {
-        const db2 = getAdminFirestore();
-        const wsRef = db2.collection("workspaces").doc(workspaceId);
-        const [wsSnap, entitlementsSnap] = await Promise.all([
-          wsRef.get(),
-          wsRef.collection("entitlements").get()
-        ]);
-        if (!wsSnap.exists) {
-          throw new BillingHttpError(404, "Workspace not found.");
-        }
-        const wsData = wsSnap.data() || {};
-        const ownerId = String(wsData.ownerId || "");
-        const memberSnap = await wsRef.collection("members").doc(callerUid).get();
-        const memberData = memberSnap.exists ? memberSnap.data() : null;
-        if (memberData?.role === "company_staff") {
-          throw new BillingHttpError(403, "Forbidden: only Company Admins can request a refund.");
-        }
-        const isAdminMember = memberData?.status === "active" && memberData?.role === "company_admin";
-        if (ownerId !== callerUid && !isAdminMember) {
-          throw new BillingHttpError(403, "Forbidden: only the Company Admin can request a refund.");
-        }
-        const rawEntitlements = loadEntitlementInputsFromSnap(entitlementsSnap, wsData, now);
-        const stateBefore = recalculateEntitlementsPure(rawEntitlements, now);
-        const cleanEntId = requestedEntitlementId?.trim() || "";
-        const cleanPayId = requestedPaymentId?.trim() || "";
-        let targetEnt;
-        if (cleanEntId || cleanPayId) {
-          const matching = stateBefore.entitlements.filter(
-            (e) => cleanEntId && e.entitlementId === cleanEntId || cleanPayId && e.paymentId === cleanPayId
-          );
-          if (matching.length === 0) {
-            throw new BillingHttpError(404, "Target purchase entitlement was not found.");
-          }
-          targetEnt = matching.find((e) => e.kind === "pass") || matching[0];
-        } else {
-          if (wsData.licenseStatus !== "active" || wsData.suspended === true) {
-            throw new BillingHttpError(400, "Workspace does not have an active refundable plan.");
-          }
-          if (stateBefore.activePass) {
-            targetEnt = stateBefore.entitlements.find(
-              (e) => e.entitlementId === stateBefore.activePass.entitlementId
-            );
-          }
-        }
-        if (!targetEnt) {
-          throw new BillingHttpError(400, "Workspace does not have an active refundable plan.");
-        }
-        if (targetEnt.kind === "extra_seats" || targetEnt.kind === "admin_grant") {
-          throw new BillingHttpError(
-            403,
-            "14-day self-serve refunds are only available for purchased Multi-Year (1\u20132 Year) passes."
-          );
-        }
-        if (targetEnt.status === "refunded") {
-          throw new BillingHttpError(409, "This pass purchase has already been refunded.");
-        }
-        if (targetEnt.status !== "active" && targetEnt.status !== "scheduled") {
-          throw new BillingHttpError(409, "Only active or queued passes are eligible for a refund.");
-        }
-        if (targetEnt.billingCategory === "monthly" || targetEnt.planKey === "custom" || targetEnt.planKey === "unactivated") {
-          throw new BillingHttpError(
-            403,
-            "14-day self-serve refunds are only available for Multi-Year (1\u20132 Year) passes. The 30-Day Pass is non-refundable."
-          );
-        }
-        if (!targetEnt.paymentId || targetEnt.paymentId.startsWith("legacy_")) {
-          throw new BillingHttpError(
-            400,
-            "No refundable Dodo payment ID is recorded for this pass."
-          );
-        }
-        const purchaseAnchor = targetEnt.createdAt.getTime() > 0 ? targetEnt.createdAt : targetEnt.startsAt;
-        if (now.getTime() - purchaseAnchor.getTime() > SELF_SERVE_REFUND_WINDOW_MS) {
-          throw new BillingHttpError(
-            403,
-            "The 14-day self-serve refund window for this Multi-Year pass has expired."
-          );
-        }
-        if (targetEnt.refundSuperseded) {
-          throw new BillingHttpError(
-            409,
-            "Refund unavailable \u2014 superseded by newer pass."
-          );
-        }
-        const liveQueueOrder = [
-          ...stateBefore.activePass ? [stateBefore.activePass] : [],
-          ...stateBefore.scheduledQueue
-        ];
-        const topQueuePass = liveQueueOrder.length > 0 ? liveQueueOrder[liveQueueOrder.length - 1] : null;
-        if (topQueuePass && targetEnt.entitlementId !== topQueuePass.entitlementId) {
-          throw new BillingHttpError(
-            409,
-            "Refund unavailable while a newer pass is queued. Refund the newest queued pass first."
-          );
-        }
-        const targetPaymentId = targetEnt.paymentId;
-        const targetEntitlementId = targetEnt.entitlementId;
-        const refundOperationId = `refop_${targetEntitlementId}_${targetPaymentId}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 128);
-        const entDocRef = wsRef.collection("entitlements").doc(targetEntitlementId);
-        await db2.runTransaction(async (tx) => {
-          const entSnap = await tx.get(entDocRef);
-          const cur = entSnap.exists ? entSnap.data() || {} : {};
-          if (cur.status === "refunded" || cur.refundStatus === "refunded") {
-            throw new BillingHttpError(409, "This pass purchase has already been refunded.");
-          }
-          if (cur.refundStatus === "refund_pending" || cur.refundStatus === "unknown") {
-            throw new BillingHttpError(
-              409,
-              "A refund for this purchase is already being processed or reconciled. Please wait before trying again."
-            );
-          }
-          tx.set(
-            entDocRef,
-            {
-              refundStatus: "refund_pending",
-              refundOperationId,
-              refundRequestedAt: Timestamp2.fromDate(now),
-              updatedAt: FieldValue2.serverTimestamp()
-            },
-            { merge: true }
-          );
-        });
-        let resp;
-        try {
-          resp = await dodoFetch(`${dodoBaseUrl}/refunds`, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${dodoApiKey}`,
-              "Content-Type": "application/json",
-              "Idempotency-Key": refundOperationId
-            },
-            body: JSON.stringify({
-              payment_id: targetPaymentId,
-              reason: "14-day customer self-serve refund"
-            })
-          });
-        } catch (fetchErr) {
-          await entDocRef.set(
-            {
-              refundStatus: "unknown",
-              refundLastError: redactSecretsForLog(fetchErr instanceof Error ? fetchErr.message : String(fetchErr)).slice(0, 200),
-              updatedAt: FieldValue2.serverTimestamp()
-            },
-            { merge: true }
-          ).catch(() => void 0);
-          throw new BillingHttpError(
-            502,
-            "Your refund request is still being verified with our payment provider. Please wait before trying again so you are not refunded twice."
-          );
-        }
-        const refundJson = await resp.json().catch(() => ({}));
-        const dodoRefundStatus = typeof refundJson.status === "string" ? refundJson.status.trim().toLowerCase() : "";
-        const dodoRefundRejected = dodoRefundStatus === "failed" || dodoRefundStatus === "rejected" || dodoRefundStatus === "cancelled";
-        if (!resp.ok || dodoRefundRejected) {
-          const isAmbiguous5xx = resp.status >= 500 && !dodoRefundRejected;
-          await entDocRef.set(
-            {
-              refundStatus: isAmbiguous5xx ? "unknown" : "failed",
-              refundLastError: `HTTP ${resp.status}`.slice(0, 120),
-              updatedAt: FieldValue2.serverTimestamp()
-            },
-            { merge: true }
-          ).catch(() => void 0);
-          const fallbackMsg = resp.status === 429 ? "Dodo Payments rate limit reached (429). Please wait a moment and try again." : isAmbiguous5xx ? "Your refund status is still being verified with our payment provider. Please check back shortly." : `Dodo Payments declined the refund request (HTTP ${resp.status}).`;
-          const msg = refundJson.message || refundJson.error || refundJson.detail || fallbackMsg;
-          throw new BillingHttpError(resp.status === 429 ? 429 : 502, String(msg).slice(0, 240));
-        }
-        const refundId = typeof refundJson.refund_id === "string" ? refundJson.refund_id : typeof refundJson.id === "string" ? refundJson.id : null;
-        const txResult = await db2.runTransaction(async (tx) => {
-          const [txWsSnap, txEntSnap, txMembersSnap, matchedPays] = await Promise.all([
-            tx.get(wsRef),
-            tx.get(wsRef.collection("entitlements")),
-            tx.get(wsRef.collection("members")),
-            tx.get(wsRef.collection("payments").where("paymentId", "==", targetPaymentId).limit(10))
-          ]);
-          const txWsData = txWsSnap.data() || {};
-          const txEntitlements = loadEntitlementInputsFromSnap(txEntSnap, txWsData, now);
-          for (const item of txEntitlements) {
-            if (item.kind === "extra_seats") continue;
-            const id = String(item.entitlementId || item.id || "");
-            const pId = String(item.paymentId || "").trim();
-            if (id === targetEntitlementId || pId && pId === targetPaymentId) {
-              item.status = "refunded";
-              item.refundedAt = now;
-              item.refundId = refundId || "";
-            }
-          }
-          const recalcAfter = syncEntitlementsInTransaction({
-            tx,
-            db: db2,
-            wsRef,
-            wsData: txWsData,
-            rawEntitlements: txEntitlements,
-            membersSnap: txMembersSnap,
-            now
-          });
-          tx.set(
-            entDocRef,
-            {
-              refundStatus: "refunded",
-              refundId: refundId || "",
-              updatedAt: FieldValue2.serverTimestamp()
-            },
-            { merge: true }
-          );
-          let refundedAmountCents = targetEnt.amountCents || 0;
-          let updatedOriginalPayment = false;
-          for (const pDoc of matchedPays.docs) {
-            const pData = pDoc.data() || {};
-            if (pData.kind !== "refund" && pData.status === "succeeded") {
-              const amt = Math.max(0, Math.round(Number(pData.amountCents) || 0));
-              if (amt > 0) refundedAmountCents = amt;
-              tx.update(pDoc.ref, {
-                status: "refunded",
-                refundedAt: Timestamp2.fromDate(now),
-                refundId: refundId || ""
-              });
-              updatedOriginalPayment = true;
-            }
-          }
-          if (!updatedOriginalPayment) {
-            const planCfg = targetEnt.planKey !== "unactivated" ? getServerPlanConfig(targetEnt.planKey) : null;
-            if (refundedAmountCents === 0 && planCfg?.price) {
-              refundedAmountCents = Math.max(0, Math.round(Number(planCfg.price) * 100));
-            }
-            const paymentDocId = `pay_ref_${Date.now()}_${crypto10.randomBytes(3).toString("hex")}`;
-            tx.set(wsRef.collection("payments").doc(paymentDocId), {
-              id: paymentDocId,
-              workspaceId,
-              companyId: String(txWsData.companyId || workspaceId),
-              paymentId: targetPaymentId,
-              entitlementId: targetEntitlementId,
-              refundId: refundId || "",
-              kind: "refund",
-              addonType: "plan",
-              billingCategory: targetEnt.billingCategory,
-              tier: targetEnt.planKey,
-              planName: `${planCfg?.name || targetEnt.planKey} (Self-Serve Refund)`,
-              amountCents: refundedAmountCents,
-              currency: "USD",
-              status: "refunded",
-              seatsGranted: 0,
-              extraSeatsGranted: 0,
-              daysGranted: 0,
-              expiresAt: targetEnt.expiresAt ? Timestamp2.fromDate(targetEnt.expiresAt) : null,
-              refundedAt: Timestamp2.fromDate(now),
-              createdAt: FieldValue2.serverTimestamp()
-            });
-          }
-          const auditRef = db2.collection("master_audit_logs").doc();
-          tx.set(auditRef, {
-            actorUid: callerUid,
-            actorEmail: callerEmail.trim().slice(0, 200) || "admin@veylocrm.com",
-            action: "PLAN_REFUNDED",
-            targetType: "billing",
-            targetId: workspaceId,
-            workspaceId,
-            summary: String(txWsData.name || workspaceId).slice(0, 200),
-            metadata: sanitizeAuditMetadata({
-              plan: targetEnt.planKey,
-              entitlementId: targetEntitlementId,
-              paymentId: targetPaymentId,
-              refundId: refundId || "",
-              remainingStatus: recalcAfter.effectiveStatus,
-              restoredPlan: recalcAfter.activePass?.planName || "none"
-            }),
-            createdAt: FieldValue2.serverTimestamp()
-          });
-          return recalcAfter;
-        });
-        return {
-          ok: true,
-          workspaceId,
-          refundId,
-          paymentId: targetPaymentId,
-          entitlementId: targetEntitlementId,
-          licenseStatus: txResult.effectiveStatus,
-          planId: txResult.planId,
-          planName: txResult.planName,
-          baseSeats: txResult.baseSeats,
-          extraSeats: txResult.extraSeats,
-          activeEntitlementId: txResult.activeEntitlementId,
-          queueRecalculated: true,
-          restoredPlanName: txResult.activePass?.planName ?? null,
-          queuedCount: txResult.scheduledQueue.length
-        };
-      } catch (err) {
-        mapAdminSdkError(err);
-      }
+    async refundWorkspacePlan() {
+      throw new BillingHttpError(
+        403,
+        "Self-serve refunds are disabled. Manual refunds can only be issued directly inside the Dodo Payments dashboard."
+      );
     },
     async overrideWorkspacePass({
       workspaceId,
@@ -15889,7 +15598,7 @@ function buildMasterWorkspaceCategoryAndLines(params) {
         amountCents: -Math.abs(rawAmount),
         status: "Refunded",
         referenceId: paymentRefId,
-        detail: reasonStr || "14-day self-serve refund processed"
+        detail: reasonStr || "Refund processed via Dodo Payments"
       });
       continue;
     }
@@ -15958,7 +15667,7 @@ function buildMasterWorkspaceCategoryAndLines(params) {
           amountCents: -Math.abs(rawAmount),
           status: "Refunded",
           referenceId: paymentRefId,
-          detail: reasonStr || "Self-serve 14-day refund completed"
+          detail: reasonStr || "Refund processed via Dodo Payments"
         });
       }
     }
@@ -19337,6 +19046,8 @@ var SUPPORTED_ATTACHMENT_EXTENSIONS = [
   "ppt",
   "pptx",
   "txt",
+  "md",
+  "json",
   "webm",
   "mp3",
   "wav",
@@ -19344,7 +19055,7 @@ var SUPPORTED_ATTACHMENT_EXTENSIONS = [
   "ogg",
   "aac"
 ];
-var SUPPORTED_ATTACHMENT_FORMAT_LABEL = "PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX, XLS, XLSX, CSV, PPT, PPTX, TXT, WEBM, MP3, WAV, M4A, OGG, AAC";
+var SUPPORTED_ATTACHMENT_FORMAT_LABEL = "PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX, XLS, XLSX, CSV, PPT, PPTX, TXT, MD, JSON, WEBM, MP3, WAV, M4A, OGG, AAC";
 var ALLOWED_ATTACHMENT_MIMES_BY_EXT = {
   pdf: ["application/pdf"],
   png: ["image/png"],
@@ -19359,6 +19070,8 @@ var ALLOWED_ATTACHMENT_MIMES_BY_EXT = {
   ppt: ["application/vnd.ms-powerpoint"],
   pptx: ["application/vnd.openxmlformats-officedocument.presentationml.presentation"],
   txt: ["text/plain"],
+  md: ["text/markdown", "text/x-markdown", "text/plain"],
+  json: ["application/json", "text/json", "text/plain"],
   webm: ["audio/webm", "video/webm"],
   mp3: ["audio/mpeg", "audio/mp3"],
   wav: ["audio/wav", "audio/x-wav", "audio/wave"],
@@ -19380,6 +19093,8 @@ var CANONICAL_MIME_BY_EXT = {
   ppt: "application/vnd.ms-powerpoint",
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   txt: "text/plain",
+  md: "text/markdown",
+  json: "application/json",
   webm: "audio/webm",
   mp3: "audio/mpeg",
   wav: "audio/wav",
@@ -21902,11 +21617,6 @@ var dodoCheckoutSchema = z3.object({
   overrideCurrentPass: z3.boolean().optional(),
   targetEntitlementId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid targetEntitlementId format.").optional()
 }).strict();
-var dodoRefundSchema = z3.object({
-  workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
-  paymentId: z3.string().trim().min(1).max(160).optional(),
-  entitlementId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid entitlementId format.").optional()
-}).strict();
 var overridePassSchema = z3.object({
   workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
   entitlementId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid entitlementId format.")
@@ -22485,16 +22195,18 @@ async function createApp(options = {}) {
             const amountCents = Number(d.total_amount ?? 0);
             const isTrial = Boolean(d.is_trial);
             if (meta.addonType === "ai_credits" && meta.aiPackId) {
+              const targetUid = String(meta.uid || meta.targetUserId || meta.purchaserUid || wsId).trim();
+              const creditsVal = Number(meta.credits ?? meta.requestsGranted ?? 0) || void 0;
               await aiCreditStore.grantPurchasedAiPackWithLineage({
                 workspaceId: wsId,
-                purchaserUid: String(meta.purchaserUid || wsId),
-                recipientUid: String(meta.targetUserId || meta.purchaserUid || wsId),
+                purchaserUid: String(meta.purchaserUid || meta.uid || wsId),
+                recipientUid: targetUid,
                 packId: meta.aiPackId,
                 paymentId,
                 checkoutSessionId: String(d.checkout_session_id || meta.checkoutSessionId || "").trim() || null,
                 amountCents,
                 currency: String(d.currency || "USD"),
-                requestsGranted: Number(meta.requestsGranted || 0) || void 0,
+                requestsGranted: creditsVal,
                 expectedWorkspaceId: wsId,
                 webhookId
               });
@@ -24525,7 +24237,25 @@ async function createApp(options = {}) {
     }
     const parsed = dodoCheckoutSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid checkout request." });
+      const firstIssue = parsed.error.issues[0];
+      let errorMessage = "Invalid checkout request.";
+      if (firstIssue) {
+        const fieldPath = firstIssue.path.join(".");
+        if (firstIssue.code === "unrecognized_keys" && "keys" in firstIssue && Array.isArray(firstIssue.keys)) {
+          errorMessage = `Unrecognized checkout field(s): ${firstIssue.keys.join(", ")}.`;
+        } else if (fieldPath === "workspaceId") {
+          errorMessage = "Invalid checkout request: a valid workspaceId is required.";
+        } else if (fieldPath === "aiPackId") {
+          errorMessage = "Please select a valid AI Request Pack (ai_5, ai_10, or ai_15).";
+        } else if (fieldPath === "targetUserId") {
+          errorMessage = "Invalid targetUserId format for AI Request Pack recipient.";
+        } else if (fieldPath) {
+          errorMessage = `Invalid checkout field "${fieldPath}": ${firstIssue.message}`;
+        } else if (firstIssue.message) {
+          errorMessage = firstIssue.message;
+        }
+      }
+      res.status(400).json({ error: errorMessage });
       return;
     }
     const workspaceId = parsed.data.workspaceId;
@@ -24589,7 +24319,7 @@ async function createApp(options = {}) {
     if (addonType === "ai_credits") {
       const packId = parsed.data.aiPackId;
       if (!packId || !AI_CREDIT_PACKS[packId]) {
-        res.status(400).json({ error: "Please select a valid AI Request Pack." });
+        res.status(400).json({ error: "Please select a valid AI Request Pack (ai_5, ai_10, or ai_15)." });
         return;
       }
       const packCfg = AI_CREDIT_PACKS[packId];
@@ -24765,7 +24495,9 @@ async function createApp(options = {}) {
             } : {},
             ...targetEntitlementId ? { targetEntitlementId } : {},
             ...addonType === "ai_credits" && resolvedAiPackId ? {
+              uid: resolvedTargetUserId || caller.uid,
               aiPackId: resolvedAiPackId,
+              credits: String(resolvedRequestsGranted),
               targetUserId: resolvedTargetUserId || caller.uid,
               requestsGranted: String(resolvedRequestsGranted)
             } : {},
@@ -24864,64 +24596,11 @@ async function createApp(options = {}) {
       receivedAt: (/* @__PURE__ */ new Date()).toISOString()
     });
   });
-  const handleDodoRefund = async (req, res) => {
-    const authHeader = req.headers.authorization || "";
-    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (!bearerMatch || !bearerMatch[1].trim()) {
-      res.status(401).json({ error: "Authentication required (Bearer Firebase ID token)." });
-      return;
-    }
-    const caller = await criticalTokenVerifier(bearerMatch[1].trim());
-    if (!caller) {
-      res.status(401).json({ error: "Invalid or expired authentication token." });
-      return;
-    }
-    if (!caller.emailVerified) {
-      res.status(403).json({ error: "Verify your email address before requesting a refund." });
-      return;
-    }
-    if (caller.role === "company_staff") {
-      res.status(403).json({ error: "Forbidden: only Company Admins can request a refund." });
-      return;
-    }
-    const parsed = dodoRefundSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid refund request." });
-      return;
-    }
-    const dodoApiKey = readDodoEnv("DODO_PAYMENTS_API_KEY");
-    if (!dodoApiKey) {
-      res.status(503).json({
-        error: "Online refunds are temporarily unavailable because billing API credentials are not configured."
-      });
-      return;
-    }
-    const dodoBaseUrl = resolveDodoBaseUrl(readDodoEnv("DODO_ENV"));
-    try {
-      const result = await billingStore.refundWorkspacePlan({
-        workspaceId: parsed.data.workspaceId,
-        callerUid: caller.uid,
-        callerEmail: caller.email,
-        callerName: caller.email.split("@")[0] || "Company Admin",
-        dodoApiKey,
-        dodoBaseUrl,
-        dodoFetch: billingFetch,
-        ...parsed.data.paymentId ? { paymentId: parsed.data.paymentId } : {},
-        ...parsed.data.entitlementId ? { entitlementId: parsed.data.entitlementId } : {}
-      });
-      invalidateMasterDirectoryCache();
-      res.status(200).json(result);
-    } catch (err) {
-      if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
-        return;
-      }
-      console.error(
-        "Dodo refund failed:",
-        redactSecretsForLog(err instanceof Error ? err.message : String(err))
-      );
-      res.status(502).json({ error: "Payment gateway refund request failed." });
-    }
+  const handleDodoRefund = (_req, res) => {
+    res.status(403).json({
+      code: "SELF_SERVE_REFUNDS_DISABLED",
+      error: "Self-serve refunds are disabled. For refund requests, please contact support or issue manual refunds directly inside the Dodo Payments dashboard."
+    });
   };
   app2.post("/api/billing/dodo/refund", checkoutRouteLimiter, handleDodoRefund);
   app2.post("/api/billing/refund", checkoutRouteLimiter, handleDodoRefund);
@@ -25946,7 +25625,7 @@ async function createApp(options = {}) {
     const safePayloadJson = JSON.stringify(payload).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
     const resolvedTargetOrigin = targetOrigin && targetOrigin !== "*" ? targetOrigin : "";
     const safeOriginJson = JSON.stringify(resolvedTargetOrigin).replace(/</g, "\\u003c");
-    const isSuccess = payload.type === "KESTREL_OAUTH_SUCCESS";
+    const isSuccess = payload.type === "VEYLO_OAUTH_SUCCESS" || payload.type === "VEYLO_OAUTH_SUCCESS";
     const statusText = isSuccess ? "Connection verified. Returning to Veylo CRM..." : sanitizeExternalText(String(payload.error || "Authentication was not completed."), 240);
     return `<!doctype html>
 <html lang="en">
@@ -26117,7 +25796,7 @@ async function createApp(options = {}) {
       res.status(200).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_ERROR",
+            type: "VEYLO_OAUTH_ERROR",
             provider: providerRaw,
             error: sanitizeExternalText(desc, 300) || "Authorization was declined."
           },
@@ -26245,7 +25924,7 @@ async function createApp(options = {}) {
       res.status(200).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_SUCCESS",
+            type: "VEYLO_OAUTH_SUCCESS",
             provider: providerRaw,
             accessToken: tokenData.access_token,
             expiresIn: Number(tokenData.expires_in) || 3500,
@@ -26480,7 +26159,7 @@ async function createApp(options = {}) {
       res.status(200).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_SUCCESS",
+            type: "VEYLO_OAUTH_SUCCESS",
             provider: "google-drive",
             accessToken: tokenData.access_token,
             expiresIn: Number(tokenData.expires_in) || 3500,
