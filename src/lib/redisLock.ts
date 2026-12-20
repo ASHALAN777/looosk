@@ -9,6 +9,7 @@ export interface AiLockHandle {
   uid: string;
   ttlMs: number;
   expiresAtMs: number;
+  backendMode?: 'redis' | 'in_memory';
 }
 
 export interface AcquireLockResult {
@@ -53,6 +54,30 @@ export function createLockToken(): string {
 
 export const DEFAULT_AI_LOCK_TTL_MS = 120_000; // 2 minutes (renewed during execution)
 
+/**
+ * Builds Upstash-compatible ioredis options (automatic TLS for rediss://, no ready check).
+ */
+export function buildUpstashRedisOptions(
+  url: string,
+  overrides: { connectTimeoutMs?: number; commandTimeoutMs?: number; tlsRejectUnauthorized?: boolean } = {}
+) {
+  const isTls = /^rediss:\/\//i.test(url.trim());
+  return {
+    maxRetriesPerRequest: null as null,
+    enableReadyCheck: false,
+    lazyConnect: true,
+    ...(overrides.connectTimeoutMs ? { connectTimeout: overrides.connectTimeoutMs } : {}),
+    ...(overrides.commandTimeoutMs ? { commandTimeout: overrides.commandTimeoutMs } : {}),
+    ...(isTls
+      ? {
+          tls: {
+            rejectUnauthorized: overrides.tlsRejectUnauthorized ?? true,
+          },
+        }
+      : {}),
+  };
+}
+
 export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBackend | null {
   const url = (redisUrlOverride ?? process.env.REDIS_URL ?? '').trim();
   if (!url) return null;
@@ -65,13 +90,14 @@ export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBa
     return null;
   }
 
+  const isRediss = cfg.tls || /^rediss:\/\//i.test(url);
   const client = new Redis(url, {
-    maxRetriesPerRequest: 2,
-    enableReadyCheck: true,
+    maxRetriesPerRequest: null, // Upstash + serverless safe
+    enableReadyCheck: false, // Required for Upstash Redis to avoid unnecessary INFO checks
     lazyConnect: true,
     connectTimeout: cfg.pool.connectTimeoutMs,
     commandTimeout: cfg.pool.commandTimeoutMs,
-    ...(cfg.tls
+    ...(isRediss
       ? {
           tls: {
             servername: cfg.host,
@@ -83,7 +109,7 @@ export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBa
 
   // Prevent unhandled error event crashes when Redis temporarily disconnects
   client.on('error', () => {
-    // Callers handle command failures cleanly (HTTP 503 before credit reservation)
+    // Resilient wrapper falls back cleanly to in-memory lock when Redis is unreachable
   });
 
   let connectPromise: Promise<void> | null = null;
@@ -148,95 +174,10 @@ export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBa
 }
 
 /**
- * Workspace-isolated single-flight lock manager.
- * Guarantees same (workspaceId, uid) cannot run parallel AI requests, while
- * the same user operating in different workspaces is never blocked across tenants.
+ * In-memory single-flight lock backend with ownership token verification and TTL expiration.
+ * Used automatically when REDIS_URL is unset or Redis is temporarily unreachable on single-node deployments.
  */
-export class AiUserLockManager {
-  private readonly backend: RedisLockBackend | null;
-
-  constructor(backend: RedisLockBackend | null) {
-    this.backend = backend;
-  }
-
-  public isConfigured(): boolean {
-    return this.backend !== null;
-  }
-
-  public async acquire(params: {
-    workspaceId: string;
-    uid: string;
-    ttlMs?: number;
-    token?: string;
-  }): Promise<AcquireLockResult> {
-    if (!this.backend) {
-      return { acquired: false, error: 'unavailable' };
-    }
-    const key = buildAiUserLockKey(params.workspaceId, params.uid);
-    const token = params.token || createLockToken();
-    const ttlMs = Math.max(1000, Math.floor(params.ttlMs ?? DEFAULT_AI_LOCK_TTL_MS));
-    try {
-      const ok = await this.backend.setNxPx(key, token, ttlMs);
-      if (!ok) {
-        return { acquired: false, error: 'busy' };
-      }
-      return {
-        acquired: true,
-        handle: {
-          key,
-          token,
-          workspaceId: params.workspaceId,
-          uid: params.uid,
-          ttlMs,
-          expiresAtMs: Date.now() + ttlMs,
-        },
-      };
-    } catch {
-      return { acquired: false, error: 'unavailable' };
-    }
-  }
-
-  public async release(handle: Pick<AiLockHandle, 'key' | 'token'>): Promise<boolean> {
-    if (!this.backend || !handle?.key || !handle?.token) {
-      return false;
-    }
-    try {
-      return await this.backend.compareAndDelete(handle.key, handle.token);
-    } catch {
-      return false;
-    }
-  }
-
-  public async renew(
-    handle: Pick<AiLockHandle, 'key' | 'token'>,
-    ttlMs = DEFAULT_AI_LOCK_TTL_MS
-  ): Promise<boolean> {
-    if (!this.backend || !handle?.key || !handle?.token) {
-      return false;
-    }
-    try {
-      return await this.backend.compareAndExtend(handle.key, handle.token, ttlMs);
-    } catch {
-      return false;
-    }
-  }
-
-  public async isHealthy(): Promise<boolean> {
-    if (!this.backend) return false;
-    return this.backend.ping();
-  }
-
-  public async close(): Promise<void> {
-    if (this.backend) {
-      await this.backend.close();
-    }
-  }
-}
-
-/**
- * STRICTLY FOR UNIT/INTEGRATION TESTS — never instantiated as a production fallback.
- */
-export function createTestMemoryLockBackend(nowFn: () => number = Date.now): RedisLockBackend {
+export function createInMemoryLockBackend(nowFn: () => number = Date.now): RedisLockBackend {
   const store = new Map<string, { token: string; expiresAtMs: number }>();
 
   const prune = (key: string) => {
@@ -250,7 +191,7 @@ export function createTestMemoryLockBackend(nowFn: () => number = Date.now): Red
     async setNxPx(key: string, token: string, ttlMs: number): Promise<boolean> {
       prune(key);
       if (store.has(key)) return false;
-      store.set(key, { token, expiresAtMs: nowFn() + ttlMs });
+      store.set(key, { token, expiresAtMs: nowFn() + Math.max(1000, Math.floor(ttlMs)) });
       return true;
     },
     async compareAndDelete(key: string, token: string): Promise<boolean> {
@@ -264,7 +205,7 @@ export function createTestMemoryLockBackend(nowFn: () => number = Date.now): Red
       prune(key);
       const entry = store.get(key);
       if (!entry || entry.token !== token) return false;
-      entry.expiresAtMs = nowFn() + ttlMs;
+      entry.expiresAtMs = nowFn() + Math.max(1000, Math.floor(ttlMs));
       return true;
     },
     async ping(): Promise<boolean> {
@@ -274,4 +215,187 @@ export function createTestMemoryLockBackend(nowFn: () => number = Date.now): Red
       store.clear();
     },
   };
+}
+
+/**
+ * Backwards-compatible alias for unit/integration tests.
+ */
+export const createTestMemoryLockBackend = createInMemoryLockBackend;
+
+/**
+ * Workspace-isolated single-flight lock manager.
+ * Guarantees same (workspaceId, uid) cannot run parallel AI requests, while
+ * the same user operating in different workspaces is never blocked across tenants.
+ *
+ * When a `fallbackBackend` is supplied, Redis errors or missing REDIS_URL seamlessly
+ * degrade to the in-memory ownership-token lock so single-node Railway deployments
+ * never return HTTP 503 for lock outages.
+ */
+export class AiUserLockManager {
+  private readonly backend: RedisLockBackend | null;
+  private readonly fallbackBackend: RedisLockBackend | null;
+  private readonly tokenBackendMode = new Map<string, 'redis' | 'in_memory'>();
+
+  constructor(backend: RedisLockBackend | null, fallbackBackend: RedisLockBackend | null = null) {
+    this.backend = backend;
+    this.fallbackBackend = fallbackBackend;
+  }
+
+  public isConfigured(): boolean {
+    return this.backend !== null || this.fallbackBackend !== null;
+  }
+
+  public getMode(): 'redis' | 'in_memory_fallback' | 'unconfigured' {
+    if (this.backend) return 'redis';
+    if (this.fallbackBackend) return 'in_memory_fallback';
+    return 'unconfigured';
+  }
+
+  public async acquire(params: {
+    workspaceId: string;
+    uid: string;
+    ttlMs?: number;
+    token?: string;
+  }): Promise<AcquireLockResult> {
+    if (!this.backend && !this.fallbackBackend) {
+      return { acquired: false, error: 'unavailable' };
+    }
+    const key = buildAiUserLockKey(params.workspaceId, params.uid);
+    const token = params.token || createLockToken();
+    const ttlMs = Math.max(1000, Math.floor(params.ttlMs ?? DEFAULT_AI_LOCK_TTL_MS));
+
+    if (this.backend) {
+      try {
+        const ok = await this.backend.setNxPx(key, token, ttlMs);
+        if (!ok) {
+          return { acquired: false, error: 'busy' };
+        }
+        this.tokenBackendMode.set(token, 'redis');
+        return {
+          acquired: true,
+          handle: {
+            key,
+            token,
+            workspaceId: params.workspaceId,
+            uid: params.uid,
+            ttlMs,
+            expiresAtMs: Date.now() + ttlMs,
+            backendMode: 'redis',
+          },
+        };
+      } catch {
+        if (!this.fallbackBackend) {
+          return { acquired: false, error: 'unavailable' };
+        }
+        console.warn('[Veylo AI Lock] Redis unavailable; falling back to in-memory single-flight lock.');
+      }
+    }
+
+    if (!this.fallbackBackend) {
+      return { acquired: false, error: 'unavailable' };
+    }
+    try {
+      const ok = await this.fallbackBackend.setNxPx(key, token, ttlMs);
+      if (!ok) {
+        return { acquired: false, error: 'busy' };
+      }
+      this.tokenBackendMode.set(token, 'in_memory');
+      return {
+        acquired: true,
+        handle: {
+          key,
+          token,
+          workspaceId: params.workspaceId,
+          uid: params.uid,
+          ttlMs,
+          expiresAtMs: Date.now() + ttlMs,
+          backendMode: 'in_memory',
+        },
+      };
+    } catch {
+      return { acquired: false, error: 'unavailable' };
+    }
+  }
+
+  public async release(handle: Pick<AiLockHandle, 'key' | 'token' | 'backendMode'>): Promise<boolean> {
+    if (!handle?.key || !handle?.token) {
+      return false;
+    }
+    const mode = handle.backendMode ?? this.tokenBackendMode.get(handle.token);
+    this.tokenBackendMode.delete(handle.token);
+
+    if (mode === 'in_memory' && this.fallbackBackend) {
+      return this.fallbackBackend.compareAndDelete(handle.key, handle.token).catch(() => false);
+    }
+    if (this.backend) {
+      try {
+        const released = await this.backend.compareAndDelete(handle.key, handle.token);
+        if (released) return true;
+      } catch {
+        // Attempt fallback release below in case lock was held in memory during failover
+      }
+    }
+    if (this.fallbackBackend) {
+      return this.fallbackBackend.compareAndDelete(handle.key, handle.token).catch(() => false);
+    }
+    return false;
+  }
+
+  public async renew(
+    handle: Pick<AiLockHandle, 'key' | 'token' | 'backendMode'>,
+    ttlMs = DEFAULT_AI_LOCK_TTL_MS
+  ): Promise<boolean> {
+    if (!handle?.key || !handle?.token) {
+      return false;
+    }
+    const mode = handle.backendMode ?? this.tokenBackendMode.get(handle.token);
+    if (mode === 'in_memory' && this.fallbackBackend) {
+      return this.fallbackBackend.compareAndExtend(handle.key, handle.token, ttlMs).catch(() => false);
+    }
+    if (this.backend) {
+      try {
+        return await this.backend.compareAndExtend(handle.key, handle.token, ttlMs);
+      } catch {
+        if (this.fallbackBackend) {
+          return this.fallbackBackend.compareAndExtend(handle.key, handle.token, ttlMs).catch(() => false);
+        }
+        return false;
+      }
+    }
+    if (this.fallbackBackend) {
+      return this.fallbackBackend.compareAndExtend(handle.key, handle.token, ttlMs).catch(() => false);
+    }
+    return false;
+  }
+
+  public async isHealthy(): Promise<boolean> {
+    if (this.backend) {
+      const ok = await this.backend.ping().catch(() => false);
+      if (ok) return true;
+    }
+    if (this.fallbackBackend) {
+      return this.fallbackBackend.ping().catch(() => false);
+    }
+    return false;
+  }
+
+  public async close(): Promise<void> {
+    this.tokenBackendMode.clear();
+    if (this.backend) {
+      await this.backend.close().catch(() => undefined);
+    }
+    if (this.fallbackBackend) {
+      await this.fallbackBackend.close().catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Production lock manager: uses Upstash Redis (rediss:// TLS) when REDIS_URL is set and reachable,
+ * automatically falling back to an ownership-token in-memory lock if unset or unreachable.
+ */
+export function createResilientAiLockManager(redisUrlOverride?: string): AiUserLockManager {
+  const redisBackend = createIoRedisLockBackend(redisUrlOverride);
+  const memoryFallback = createInMemoryLockBackend();
+  return new AiUserLockManager(redisBackend, memoryFallback);
 }

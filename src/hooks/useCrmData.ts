@@ -42,6 +42,7 @@ import {
   normalizeLegacyOrTierPlan,
 } from '../lib/billingPlans';
 import { requestDodoCheckoutSession } from '../lib/clientCheckout';
+import { sendStaffInviteEmailRequest } from '../lib/emailSendersClient';
 import { recordDepartureCrmVerified as recordDepartureCrmVerifiedApi } from '../lib/aiJobClient';
 import {
   LEGACY_KESTREL_STORAGE_KEYS,
@@ -972,6 +973,12 @@ export interface CrmActions {
   ) => Promise<void>;
   deleteTeamMember: (id: string) => Promise<void>;
   createStaffInvite: (email: string) => Promise<StaffInvite>;
+  sendStaffInviteEmail: (params: {
+    inviteId: string;
+    senderId?: string;
+    recipientEmail?: string;
+    resend?: boolean;
+  }) => Promise<{ ok: boolean; invite?: Partial<StaffInvite>; error?: string }>;
   revokeStaffInvite: (id: string) => Promise<void>;
   recordAuditLog: (params: {
     action: AuditLogAction;
@@ -3575,6 +3582,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             expiresAt: toDate(data.expiresAt),
             createdAt: toDate(data.createdAt),
             updatedAt: toDate(data.updatedAt),
+            emailDeliveryStatus:
+              data.emailDeliveryStatus === 'pending' ||
+              data.emailDeliveryStatus === 'sent' ||
+              data.emailDeliveryStatus === 'failed'
+                ? data.emailDeliveryStatus
+                : 'not_sent',
+            emailDeliverySenderId:
+              typeof data.emailDeliverySenderId === 'string' ? data.emailDeliverySenderId : null,
+            emailDeliverySenderEmail:
+              typeof data.emailDeliverySenderEmail === 'string' ? data.emailDeliverySenderEmail : null,
+            emailDeliveryRecipientEmail:
+              typeof data.emailDeliveryRecipientEmail === 'string'
+                ? data.emailDeliveryRecipientEmail
+                : null,
+            emailDeliveryAttemptedAt: data.emailDeliveryAttemptedAt
+              ? toDate(data.emailDeliveryAttemptedAt)
+              : null,
+            emailDeliverySentAt: data.emailDeliverySentAt ? toDate(data.emailDeliverySentAt) : null,
+            emailDeliveryError:
+              typeof data.emailDeliveryError === 'string' ? data.emailDeliveryError : null,
+            emailDeliveryMessageId:
+              typeof data.emailDeliveryMessageId === 'string' ? data.emailDeliveryMessageId : null,
           } as StaffInvite;
         })
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
@@ -6217,27 +6246,23 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     ]
   );
 
-  // Latest-state refs so EncryptedTtlSpool drainer never restarts its 30s poll loop on CRM edits
+  // Latest-state refs using getters so EncryptedTtlSpool drainer never restarts its 30s poll loop on CRM edits
   const spoolDrainerContextRef = useRef({
-    campaigns,
-    companies,
-    pipelines,
-    createCompany,
-    createContact,
-    createDeal,
-    createActivity,
-    updateCampaign,
+    get campaigns() { return campaigns; },
+    get companies() { return companies; },
+    get contacts() { return contacts; },
+    get quotes() { return quotes; },
+    get deals() { return deals; },
+    get pipelines() { return pipelines; },
+    get createCompany() { return createCompany; },
+    get createContact() { return createContact; },
+    get createDeal() { return createDeal; },
+    get createActivity() { return createActivity; },
+    get updateCampaign() { return updateCampaign; },
+    get updateContact() { return updateContact; },
+    get updateQuote() { return updateQuote; },
+    get updateDeal() { return updateDeal; },
   });
-  spoolDrainerContextRef.current = {
-    campaigns,
-    companies,
-    pipelines,
-    createCompany,
-    createContact,
-    createDeal,
-    createActivity,
-    updateCampaign,
-  };
 
   // Drain encrypted bounded-TTL inbound public form leads from /api/public/leads/:workspaceId/drain -> BYOS -> SHA-256 ACK
   useEffect(() => {
@@ -6346,23 +6371,42 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               )
             );
 
-            const contactId = await ctx.createContact({
-              firstName,
-              lastName,
-              email: String(item.email || ''),
-              phone: String(item.phone || ''),
-              jobTitle: '',
-              companyId,
-              companyName: cleanCompanyName,
-              lifecycleStage: 'Lead',
-              leadStatus: 'New',
-              leadScore: 55,
-              source: 'Inbound Form',
-              tags: ['Web Form', ...(item.formName ? [clampString(item.formName, 40)] : [])].slice(0, 10),
-              notes: String(item.message || ''),
-              lastContactedAt: todayISO(),
-              customValues: normalizedCustomFields,
-            });
+            const cleanEmail = String(item.email || '').trim().toLowerCase();
+            let contactId = '';
+            const existingContact = cleanEmail
+              ? ctx.contacts.find((c) => c.email.trim().toLowerCase() === cleanEmail)
+              : null;
+
+            if (existingContact) {
+              contactId = existingContact.id;
+              await ctx.updateContact(existingContact.id, {
+                lastContactedAt: todayISO(),
+                phone: existingContact.phone || String(item.phone || ''),
+                companyId: existingContact.companyId || companyId,
+                companyName: existingContact.companyName || cleanCompanyName,
+                notes: existingContact.notes
+                  ? `${existingContact.notes}\n\n[Inbound Form]: ${String(item.message || '')}`
+                  : String(item.message || ''),
+              });
+            } else {
+              contactId = await ctx.createContact({
+                firstName,
+                lastName,
+                email: String(item.email || ''),
+                phone: String(item.phone || ''),
+                jobTitle: '',
+                companyId,
+                companyName: cleanCompanyName,
+                lifecycleStage: 'Lead',
+                leadStatus: 'New',
+                leadScore: 55,
+                source: 'Inbound Form',
+                tags: ['Web Form', ...(item.formName ? [clampString(item.formName, 40)] : [])].slice(0, 10),
+                notes: String(item.message || ''),
+                lastContactedAt: todayISO(),
+                customValues: normalizedCustomFields,
+              });
+            }
 
             const primaryPipeline = ctx.pipelines[0] || DEFAULT_PIPELINES[0];
             const firstOpenStage =
@@ -6441,6 +6485,62 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               }
             ).catch(() => undefined);
           }
+        }
+
+        // Reconcile pending public quote approvals / rejections with local BYOS
+        try {
+          const quoteResp = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/quotes/pending-sync/drain`, {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          });
+          if (quoteResp.ok) {
+            const quoteBody = (await quoteResp.json().catch(() => ({}))) as {
+              ok?: boolean;
+              pending?: Array<{
+                quoteId: string;
+                status: 'accepted' | 'rejected';
+                auditTrail: any[];
+              }>;
+            };
+            const pendingQuotes = Array.isArray(quoteBody.pending) ? quoteBody.pending : [];
+            for (const pq of pendingQuotes) {
+              const quote = spoolDrainerContextRef.current.quotes.find((q) => q.id === pq.quoteId);
+              if (quote) {
+                await spoolDrainerContextRef.current.updateQuote(quote.id, {
+                  status: pq.status === 'accepted' ? 'Accepted' : 'Declined',
+                  approvalAudit: pq.auditTrail,
+                });
+                if (quote.dealId) {
+                  const deal = spoolDrainerContextRef.current.deals.find((d) => d.id === quote.dealId);
+                  if (deal) {
+                    if (pq.status === 'accepted') {
+                      await spoolDrainerContextRef.current.updateDeal(deal.id, {
+                        status: 'Won',
+                        probability: 100,
+                      });
+                    } else {
+                      await spoolDrainerContextRef.current.updateDeal(deal.id, {
+                        status: 'Lost',
+                        lostReason: 'Quote declined by customer',
+                      });
+                    }
+                  }
+                }
+              }
+              await fetch(
+                `/api/workspaces/${encodeURIComponent(wsId)}/quotes/${encodeURIComponent(pq.quoteId)}/pending-sync/ack`,
+                {
+                  method: 'POST',
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                  },
+                }
+              ).catch(() => undefined);
+            }
+          }
+        } catch {
+          // Non-fatal quote reconciliation failure
         }
       } catch {
         // Non-fatal transient error during spool poll
@@ -7943,6 +8043,73 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
     },
     [user, activeWorkspaceId, accessContext, workspace, inviteCodes, activeStaffCount, entitlements]
+  );
+
+  const sendStaffInviteEmail = useCallback<CrmActions['sendStaffInviteEmail']>(
+    async ({ inviteId, senderId, recipientEmail, resend }) => {
+      if (!canManageTeam(accessContext)) {
+        throw new Error('Only Company Admins can send staff invitation emails.');
+      }
+      if (!user) {
+        throw new Error('Sign in and activate a paid plan to send staff invitation emails.');
+      }
+      const targetWsId = activeWorkspaceId || workspace?.id || user.uid;
+      const existing = inviteCodes.find((i) => i.id === inviteId);
+      if (!existing) {
+        throw new Error('Invitation not found.');
+      }
+      if (existing.status !== 'pending') {
+        throw new Error(`Cannot send email because invitation is ${existing.status}.`);
+      }
+      const nextRecipient = (recipientEmail || existing.email).trim().toLowerCase();
+
+      setInviteCodes((prev) =>
+        prev.map((inv) =>
+          inv.id === inviteId
+            ? {
+                ...inv,
+                email: nextRecipient,
+                emailDeliveryStatus: 'pending',
+                emailDeliveryRecipientEmail: nextRecipient,
+                emailDeliveryError: null,
+              }
+            : inv
+        )
+      );
+
+      const res = await sendStaffInviteEmailRequest({
+        inviteId,
+        workspaceId: targetWsId,
+        senderId,
+        recipientEmail: nextRecipient,
+        resend,
+      });
+
+      setInviteCodes((prev) =>
+        prev.map((inv) =>
+          inv.id === inviteId
+            ? {
+                ...inv,
+                email: (res.invite?.email || nextRecipient).trim().toLowerCase(),
+                status: 'pending',
+                emailDeliveryStatus: res.ok ? 'sent' : 'failed',
+                emailDeliverySenderId:
+                  res.invite?.emailDeliverySenderId ?? senderId ?? inv.emailDeliverySenderId ?? null,
+                emailDeliverySenderEmail:
+                  res.invite?.emailDeliverySenderEmail ?? inv.emailDeliverySenderEmail ?? null,
+                emailDeliveryRecipientEmail: nextRecipient,
+                emailDeliveryAttemptedAt: new Date(),
+                emailDeliverySentAt: res.ok ? new Date() : inv.emailDeliverySentAt ?? null,
+                emailDeliveryError: res.ok ? null : res.error || 'Email delivery failed.',
+                emailDeliveryMessageId: res.invite?.emailDeliveryMessageId ?? null,
+              }
+            : inv
+        )
+      );
+
+      return { ok: res.ok, invite: res.invite, error: res.error };
+    },
+    [accessContext, user, activeWorkspaceId, workspace?.id, inviteCodes]
   );
 
   const revokeStaffInvite = useCallback<CrmActions['revokeStaffInvite']>(
@@ -11757,6 +11924,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       updateTeamMember,
       deleteTeamMember,
       createStaffInvite,
+      sendStaffInviteEmail,
       revokeStaffInvite,
       recordAuditLog,
       exportWorkspaceBackup,
@@ -11878,6 +12046,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       updateTeamMember,
       deleteTeamMember,
       createStaffInvite,
+      sendStaffInviteEmail,
       revokeStaffInvite,
       recordAuditLog,
       exportWorkspaceBackup,

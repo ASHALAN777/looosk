@@ -5,12 +5,14 @@ import { executeVeyloAiTask, toPublicAiError } from '../lib/aiChatService.ts';
 import { createFirestoreAiCreditStore, type AiCreditStore } from '../lib/aiCredits.ts';
 import {
   AI_QUEUE_NAME,
+  AI_WORKER_STALLED_INTERVAL_MS,
   createBullMqRedisConnection,
   parseAiQueueConcurrency,
   type AiQueueJobData,
 } from '../lib/aiQueue.ts';
 import { defaultEncryptedSpool, type EncryptedTtlSpool } from '../lib/encryptedTtlSpool.ts';
 import { AiUserLockManager, createIoRedisLockBackend } from '../lib/redisLock.ts';
+import { redactSecretsForLog } from '../lib/sanitization.ts';
 
 const WORKER_LEASE_DURATION_MS = 120_000;
 const LOCK_RENEW_INTERVAL_MS = 30_000;
@@ -128,6 +130,10 @@ export async function processAiQueueJob(
   } catch (err) {
     const pubErr = toPublicAiError(err);
     const shouldRetry = pubErr.retryable && !isFinalAttempt;
+    const rawDetail = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+    console.error(
+      `[Veylo AI Worker] task=${data.taskType} job=${data.jobId} attempt=${attemptNumber}/${maxAttempts} code=${pubErr.code} retry=${shouldRetry} detail=${rawDetail}`
+    );
 
     if (shouldRetry) {
       await creditStore
@@ -189,7 +195,7 @@ async function startWorker(): Promise<void> {
       connection: redisConn,
       concurrency,
       lockDuration: WORKER_LEASE_DURATION_MS,
-      stalledInterval: 30_000,
+      stalledInterval: AI_WORKER_STALLED_INTERVAL_MS,
     }
   );
 

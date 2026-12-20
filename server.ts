@@ -53,6 +53,7 @@ import {
 import {
   AiChatServiceError,
   AiChatServiceOptions,
+  executeVeyloAiTask,
   scrubAiConfidentialDetails,
   toPublicAiError,
 } from './src/lib/aiChatService.ts';
@@ -69,12 +70,13 @@ import {
 } from './src/lib/aiCredits.ts';
 import {
   AiUserLockManager,
-  createIoRedisLockBackend,
+  createResilientAiLockManager,
 } from './src/lib/redisLock.ts';
 import {
-  createBullMqAiQueueManager,
+  createResilientAiQueueManager,
   type AiQueueManager,
 } from './src/lib/aiQueue.ts';
+import { processAiQueueJob } from './src/workers/aiWorker.ts';
 import {
   redactSecretsForLog,
   sanitizeEmailHeaderValue,
@@ -98,6 +100,10 @@ import {
   publicLeadSubmissionSchema,
   upsertPublicFormDefinition,
 } from './src/lib/publicForms.ts';
+import {
+  defaultPublicQuoteStore,
+  PublicQuoteHttpError,
+} from './src/lib/publicQuotes.ts';
 import {
   defaultEncryptedSpool,
   EncryptedTtlSpool,
@@ -164,11 +170,31 @@ import {
   MAX_FEEDBACK_SCREENSHOT_BYTES,
 } from './src/lib/feedbackService.ts';
 import {
+  createTallySupportReceiptStore,
+  parseTallyWebhookReceipt,
+  TallySupportReceiptStore,
+  validateTallyHttpsUrl,
+  verifyTallyWebhookSignature,
+} from './src/lib/tallySupport.ts';
+import {
   ByosCredentialStoreError,
   CloudByosProviderId,
   createGoogleByosTokenStore,
   GoogleByosTokenStore,
 } from './src/lib/googleByosTokens.ts';
+import {
+  createEmailSenderStore,
+  EmailSenderStore,
+} from './src/lib/emailSenderStore.ts';
+import {
+  buildStaffInvitationEmailContent,
+  EmailDeliveryError,
+  isValidEmailAddress as isValidPublicEmailAddress,
+  sendEmailUsingStoredSender,
+  syncContactEmailsUsingStoredSender,
+  testStoredEmailSender,
+  validatePublicSmtpHost,
+} from './src/lib/emailDeliveryService.ts';
 import {
   createLegacyMigrationService,
   MigrationHttpError,
@@ -234,6 +260,7 @@ export interface SmtpTransportLike {
     to: string;
     subject: string;
     text: string;
+    attachments?: Array<{ filename: string; content: Buffer; contentType: string }>;
   }) => Promise<{ messageId?: string }>;
   close?: () => void;
 }
@@ -291,6 +318,7 @@ export interface CreateAppOptions {
     googleClientSecret?: string;
   };
   googleByosTokenStore?: GoogleByosTokenStore;
+  emailSenderStore?: EmailSenderStore;
   migrationService?: ReturnType<typeof createLegacyMigrationService>;
   billingStore?: BillingPersistenceStore;
   dodoFetch?: typeof fetch;
@@ -333,7 +361,15 @@ export interface CreateAppOptions {
   aiCreditStore?: AiCreditStore;
   aiLockManager?: AiUserLockManager;
   aiQueueManager?: AiQueueManager;
+  aiChatOptions?: AiChatServiceOptions;
   handoverPersistenceStore?: HandoverPersistenceStore;
+  tallyReceiptStore?: TallySupportReceiptStore;
+  tallyConfig?: {
+    supportFormUrl?: string;
+    contactFormUrl?: string;
+    webhookSecret?: string;
+    appVersion?: string;
+  };
 }
 
 const workspaceBootstrapSchema = z
@@ -518,6 +554,54 @@ const smtpSendSchema = z
     to: z.string().trim().min(3).max(200),
     subject: z.string().min(1, 'Email subject cannot be empty.').max(300),
     body: z.string().min(1, 'Email message body cannot be empty.').max(20_000),
+  })
+  .strict();
+
+const smtpSenderSaveSchema = z
+  .object({
+    workspaceId: z.string().trim().max(128).optional(),
+    senderId: z.string().trim().max(128).optional(),
+    preset: z.enum(['zoho-in', 'zoho-global', 'custom']).default('custom'),
+    host: z.string().trim().min(1, 'SMTP host is required.').max(253),
+    port: z.union([z.literal(465), z.literal(587), z.literal(2525)]),
+    username: z.string().trim().min(3).max(200),
+    fromEmail: z.string().trim().max(200).optional(),
+    fromName: z.string().trim().max(120).optional(),
+    label: z.string().trim().max(120).optional(),
+    appPassword: z.string().max(300).optional(),
+    scope: z.enum(['workspace', 'user']).optional(),
+    isDefault: z.boolean().optional(),
+    verifyConnection: z.boolean().optional(),
+  })
+  .strict();
+
+const emailSendSchema = z
+  .object({
+    workspaceId: z.string().trim().max(128).optional(),
+    senderId: z.string().trim().max(128).optional(),
+    to: z.string().trim().min(3).max(200),
+    subject: z.string().trim().min(1, 'Email subject cannot be empty.').max(300),
+    body: z.string().trim().min(1, 'Email message body cannot be empty.').max(30_000),
+    fromName: z.string().trim().max(120).optional(),
+    attachments: z
+      .array(
+        z.object({
+          filename: z.string().trim().min(1).max(140),
+          mimeType: z.string().trim().min(1).max(100),
+          contentBase64: z.string().min(1).max(7_000_000),
+        })
+      )
+      .max(5)
+      .optional(),
+  })
+  .strict();
+
+const sendInviteEmailSchema = z
+  .object({
+    workspaceId: z.string().trim().max(128).optional(),
+    senderId: z.string().trim().max(128).optional(),
+    recipientEmail: z.string().trim().email('Enter a valid recipient email address.').max(200).optional(),
+    resend: z.boolean().optional(),
   })
   .strict();
 
@@ -1008,8 +1092,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const normalizedDirectives = {
     'default-src': ["'self'"],
     'script-src': IS_PROD
-      ? ["'self'", "'unsafe-inline'", 'https://apis.google.com', 'https://*.firebaseapp.com', 'https://*.gstatic.com']
-      : ["'self'", "'unsafe-inline'", "'unsafe-eval'", 'https://apis.google.com', 'https://*.firebaseapp.com', 'https://*.gstatic.com'],
+      ? ["'self'", "'unsafe-inline'", 'https://apis.google.com', 'https://*.firebaseapp.com', 'https://*.gstatic.com', 'https://tally.so', 'https://*.tally.so']
+      : ["'self'", "'unsafe-inline'", "'unsafe-eval'", 'https://apis.google.com', 'https://*.firebaseapp.com', 'https://*.gstatic.com', 'https://tally.so', 'https://*.tally.so'],
     'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
     'font-src': ["'self'", 'data:', 'https://fonts.gstatic.com'],
     'img-src': ["'self'", 'data:', 'blob:', 'https:'],
@@ -1027,6 +1111,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       'https://login.microsoftonline.com',
       'https://api.dropboxapi.com',
       'https://content.dropboxapi.com',
+      'https://tally.so',
+      'https://*.tally.so',
       'https://*.firebaseio.com',
       'https://*.firebaseapp.com',
       'https://identitytoolkit.googleapis.com',
@@ -1041,6 +1127,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       'https://*.firebaseapp.com',
       'https://accounts.google.com',
       'https://login.microsoftonline.com',
+      'https://tally.so',
+      'https://*.tally.so',
       'https://cal.com',
       'https://*.cal.com',
       'https://calendar.google.com',
@@ -1146,6 +1234,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       ((req.method === 'GET' &&
         (req.path === '/health' ||
           req.path === '/ready' ||
+          req.path === '/runtime-config' ||
           req.path === '/system/announcements' ||
           req.path === '/ai/status' ||
           req.path.startsWith('/ai/jobs/') ||
@@ -1445,6 +1534,73 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   );
 
+  const tallyReceiptStore: TallySupportReceiptStore =
+    options.tallyReceiptStore ??
+    createTallySupportReceiptStore({
+      useFirestore: process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true',
+      ...(process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
+        ? { storeFilePath: null }
+        : {}),
+    });
+
+  // Raw-body Tally Support webhook MUST be mounted before express.json() for exact HMAC-SHA256 verification
+  app.post(
+    '/api/integrations/tally/support-webhook',
+    webhookRouteLimiter,
+    express.raw({ type: 'application/json', limit: '1mb' }),
+    async (req, res) => {
+      const webhookSecret = (
+        options.tallyConfig?.webhookSecret ??
+        process.env.TALLY_SUPPORT_WEBHOOK_SECRET ??
+        ''
+      ).trim();
+      if (!webhookSecret) {
+        res.status(503).json({ error: 'Tally support webhook secret is not configured.' });
+        return;
+      }
+
+      const rawBody = Buffer.isBuffer(req.body)
+        ? req.body
+        : Buffer.from(
+            typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}),
+            'utf8'
+          );
+
+      const signatureHeader = req.headers['tally-signature'];
+      if (!verifyTallyWebhookSignature(rawBody, signatureHeader, webhookSecret)) {
+        res.status(401).json({ error: 'Invalid Tally webhook signature.' });
+        return;
+      }
+
+      let parsedPayload: unknown;
+      try {
+        parsedPayload = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        res.status(400).json({ error: 'Invalid JSON webhook payload.' });
+        return;
+      }
+
+      const receipt = parseTallyWebhookReceipt(rawBody, parsedPayload);
+      try {
+        const result = await tallyReceiptStore.recordReceipt(receipt);
+        res.status(200).json({
+          ok: true,
+          duplicate: result.duplicate,
+          dedupKey: receipt.dedupKey,
+          receivedAt: result.receipt.receivedAt,
+        });
+      } catch (err) {
+        console.error(
+          'Tally support webhook durable receipt persistence failed:',
+          redactSecretsForLog(err instanceof Error ? err.message : String(err))
+        );
+        res.status(500).json({
+          error: 'Failed to durably record Tally support webhook submission.',
+        });
+      }
+    }
+  );
+
   app.use(express.json({ limit: '10mb' }));
 
   // Clean JSON error handler for malformed or oversized JSON payloads
@@ -1475,6 +1631,30 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       timestamp: new Date().toISOString(),
       aiConfigured,
       rateLimiterBackend: apiLimiter.hasRedisConfigured() ? 'redis' : 'memory-lru',
+    });
+  });
+
+  app.get('/api/runtime-config', (_req, res) => {
+    const supportRaw =
+      options.tallyConfig?.supportFormUrl ?? process.env.TALLY_SUPPORT_FORM_URL ?? '';
+    const contactRaw =
+      options.tallyConfig?.contactFormUrl ?? process.env.TALLY_CONTACT_FORM_URL ?? '';
+    const webhookSecret = (
+      options.tallyConfig?.webhookSecret ??
+      process.env.TALLY_SUPPORT_WEBHOOK_SECRET ??
+      ''
+    ).trim();
+    const tallySupportFormUrl = validateTallyHttpsUrl(supportRaw);
+    const tallyContactFormUrl = validateTallyHttpsUrl(contactRaw);
+
+    res.json({
+      ok: true,
+      tallySupportFormUrl,
+      tallyContactFormUrl,
+      supportConfigured: Boolean(tallySupportFormUrl),
+      supportWebhookConfigured: Boolean(webhookSecret),
+      appVersion:
+        (options.tallyConfig?.appVersion || process.env.APP_VERSION || '1.0').trim() || '1.0',
     });
   });
 
@@ -1651,6 +1831,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   });
   const googleByosTokenStore: GoogleByosTokenStore =
     options.googleByosTokenStore ?? createGoogleByosTokenStore();
+  const emailSenderStore: EmailSenderStore =
+    options.emailSenderStore ?? createEmailSenderStore();
   const serverByosBroker =
     options.byosBroker ??
     createServerByosBroker({
@@ -2000,32 +2182,53 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   });
 
   // ===========================================================================
-  // Veylo AI — Server-Managed, Credit-Gated, Redis-Locked, BullMQ Async Gateway
+  // Veylo AI — Server-Managed, Credit-Gated, Upstash Redis-Locked, BullMQ Async
+  // Gateway with In-Process Worker & Safe In-Memory Fallback
   // (Individual Per-UID Wallets, Zero BYOK, Zero CRM/Prompt Storage in Firestore)
   // ===========================================================================
   const aiLockManager: AiUserLockManager =
-    options.aiLockManager ?? new AiUserLockManager(createIoRedisLockBackend());
-  const aiQueueManager: AiQueueManager = options.aiQueueManager ?? createBullMqAiQueueManager();
+    options.aiLockManager ?? createResilientAiLockManager();
   const aiSpool: EncryptedTtlSpool = options.encryptedSpool ?? defaultEncryptedSpool;
+  const aiQueueManager: AiQueueManager =
+    options.aiQueueManager ??
+    createResilientAiQueueManager({
+      startInProcessWorker: process.env.NODE_ENV !== 'test',
+      processor: (data, attemptNumber, maxAttempts) =>
+        processAiQueueJob(data, attemptNumber, maxAttempts, {
+          creditStore: aiCreditStore,
+          spool: aiSpool,
+          lockManager: aiLockManager,
+          ...(options.aiChatOptions
+            ? { executeTask: (taskType, body) => executeVeyloAiTask(taskType, body, options.aiChatOptions) }
+            : {}),
+        }),
+    });
+
+  app.locals.aiQueueManager = aiQueueManager;
+  app.locals.aiLockManager = aiLockManager;
+
+  const runStaleReservationSweep = async (): Promise<void> => {
+    try {
+      const stale = await aiCreditStore.listStaleReservations(undefined, Date.now());
+      for (const rec of stale.slice(0, 25)) {
+        await aiCreditStore
+          .reconcileStaleReservation({
+            workspaceId: rec.workspaceId,
+            reservationId: rec.reservationId,
+            nowMs: Date.now(),
+          })
+          .catch(() => undefined);
+      }
+    } catch {
+      // Ignore sweeper ticks when Firebase Admin is unconfigured in local dev
+    }
+  };
 
   if (process.env.NODE_ENV !== 'test') {
+    // Run an immediate startup sweep to refund any stale reservations (> 3 mins) left by a restart
+    void runStaleReservationSweep();
     const staleSweeper = setInterval(() => {
-      void (async () => {
-        try {
-          const stale = await aiCreditStore.listStaleReservations(undefined, Date.now());
-          for (const rec of stale.slice(0, 25)) {
-            await aiCreditStore
-              .reconcileStaleReservation({
-                workspaceId: rec.workspaceId,
-                reservationId: rec.reservationId,
-                nowMs: Date.now(),
-              })
-              .catch(() => undefined);
-          }
-        } catch {
-          // Ignore sweeper ticks when Firebase Admin is unconfigured in local dev
-        }
-      })();
+      void runStaleReservationSweep();
     }, 60_000);
     staleSweeper.unref?.();
   }
@@ -2377,7 +2580,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
 
-    // 2. Verify Redis queue health BEFORE acquiring lock or reserving credit (no in-memory fallback!)
+    // 2. Verify queue & lock availability (Upstash Redis primary, automatic in-memory fallback when unset/unreachable)
     if (!aiLockManager.isConfigured() || !aiQueueManager.isConfigured()) {
       res.status(503).json({
         code: 'AI_QUEUE_UNAVAILABLE',
@@ -2566,6 +2769,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
       const pub = toPublicAiError(err);
+      console.error(
+        `[Veylo AI Queue Submit] task=${taskType} workspace=${ctx.workspaceId} code=${pub.code} detail=${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
       res.status(pub.status === 502 ? 503 : pub.status).json({
         code: pub.code,
         error: 'Unable to queue your Veylo AI request right now. No credit was deducted.',
@@ -4210,7 +4418,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.post('/api/billing/dodo/checkout', checkoutRouteLimiter, handleDodoCheckout);
   app.post('/api/checkout', checkoutRouteLimiter, handleDodoCheckout);
 
-  // Public Contact / Sales Inquiry Route (Zod + Sanitization + Strict Rate Limiter)
+  // Public Contact / Sales Inquiry Route (Zod + Sanitization + Durable Support Queue Persistence)
   app.post('/api/contact', contactRouteLimiter, async (req, res) => {
     const parsed = contactRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -4227,20 +4435,37 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const ticketId = `INQ-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-    console.info(
-      JSON.stringify({
-        event: 'support_contact_received',
+    const formattedDescription = [
+      `[${ticketId}] Public Inquiry (${cleanTopic})`,
+      `From: ${cleanName} <${cleanEmail}>${cleanCompany ? ` · Company: ${cleanCompany}` : ''}`,
+      cleanMessage,
+    ].join('\n');
+
+    try {
+      const saved = await feedbackService.submitReport({
+        userId: `public:${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 16)}`,
+        userEmail: cleanEmail,
+        userDisplayName: cleanName,
+        workspaceId: 'public-contact-enquiries',
+        module: `Support Inquiry: ${cleanTopic}`.slice(0, 120),
+        description: formattedDescription,
+      });
+      res.status(201).json({
+        ok: true,
         ticketId,
-        topic: cleanTopic,
-        hasCompany: Boolean(cleanCompany),
-        timestamp: new Date().toISOString(),
-      })
-    );
-    res.status(201).json({
-      ok: true,
-      ticketId,
-      receivedAt: new Date().toISOString(),
-    });
+        persisted: true,
+        recordId: saved.id,
+        receivedAt: saved.createdAt,
+      });
+    } catch (err) {
+      console.error(
+        'Public contact inquiry persistence failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({
+        error: 'Unable to save your inquiry right now. Please try again.',
+      });
+    }
   });
 
   // Self-serve refunds are permanently disabled; manual refunds must be issued inside the Dodo Payments dashboard.
@@ -5334,6 +5559,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     expiresAtMs: number;
     ownerUid?: string;
     workspaceId?: string;
+    senderId?: string;
+    senderLabel?: string;
   }
 
   const pendingOAuthStates = new Map<string, PendingOAuthState>();
@@ -5475,10 +5702,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     const authHeader = req.headers.authorization || '';
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const headerWsId =
+      typeof req.headers['x-workspace-id'] === 'string'
+        ? req.headers['x-workspace-id'].trim()
+        : '';
     const requestedWorkspaceId =
       typeof req.query.workspaceId === 'string' && isValidFirestoreId(req.query.workspaceId.trim())
         ? req.query.workspaceId.trim()
-        : '';
+        : isValidFirestoreId(headerWsId)
+          ? headerWsId
+          : '';
+    const requestedSenderId =
+      typeof req.query.senderId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim())
+        ? req.query.senderId.trim()
+        : undefined;
+    const requestedLabel =
+      typeof req.query.label === 'string' ? sanitizeExternalText(req.query.label, 120) : undefined;
     let ownerUid: string | undefined;
     let ownerWorkspaceId: string | undefined;
 
@@ -5503,6 +5742,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       ownerUid = caller.uid;
       ownerWorkspaceId = requestedWorkspaceId;
+    } else if (providerRaw === 'outlook' && bearerMatch?.[1]?.trim()) {
+      const idToken = bearerMatch[1].trim();
+      const caller = await masterTokenVerifier(idToken);
+      if (caller && caller.emailVerified) {
+        const wsId =
+          requestedWorkspaceId ||
+          (caller.role === 'company_staff' && caller.companyId ? caller.companyId : caller.uid);
+        if (isValidFirestoreId(wsId) && (await verifyWorkspaceMemberAccess(caller, wsId, idToken))) {
+          ownerUid = caller.uid;
+          ownerWorkspaceId = wsId;
+        }
+      }
     }
 
     const now = Date.now();
@@ -5532,6 +5783,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       expiresAtMs: now + 10 * 60_000,
       ownerUid,
       workspaceId: ownerWorkspaceId,
+      senderId: requestedSenderId,
+      senderLabel: requestedLabel,
     });
 
     if (providerRaw === 'onedrive' || providerRaw === 'outlook') {
@@ -5540,7 +5793,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           ? ownerWorkspaceId
             ? 'Files.ReadWrite.AppFolder User.Read offline_access'
             : 'Files.ReadWrite.AppFolder User.Read'
-          : 'Mail.Send Mail.Read User.Read';
+          : 'Mail.Send Mail.Read User.Read offline_access';
       const params = new URLSearchParams({
         client_id: creds.microsoftClientId,
         response_type: 'code',
@@ -5733,6 +5986,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         // Non-fatal: email label is optional
       }
 
+      let savedSenderId: string | null = null;
+      if (
+        providerRaw === 'outlook' &&
+        pending.workspaceId &&
+        pending.ownerUid &&
+        (tokenData.refresh_token || tokenData.access_token)
+      ) {
+        const expiresInSec = Number(tokenData.expires_in) || 3500;
+        const saved = await emailSenderStore.saveOAuthSender({
+          workspaceId: pending.workspaceId,
+          ownerUid: pending.ownerUid,
+          provider: 'outlook',
+          email: accountEmail || `${pending.ownerUid}@outlook.com`,
+          label: pending.senderLabel || accountEmail || 'Microsoft Outlook',
+          senderId: pending.senderId,
+          refreshToken: tokenData.refresh_token || '',
+          accessToken: tokenData.access_token,
+          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        });
+        savedSenderId = saved.id;
+      }
+
       if (
         (providerRaw === 'onedrive' || providerRaw === 'dropbox') &&
         pending.workspaceId &&
@@ -5763,6 +6038,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
               accessToken: tokenData.access_token,
               expiresIn: Number(tokenData.expires_in) || 3500,
               accountEmail,
+              senderId: savedSenderId,
               hasRefreshToken: Boolean(tokenData.refresh_token),
             },
             targetOrigin
@@ -6281,6 +6557,843 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(500).json({ error: 'Unable to clear Google Drive token.' });
     }
   });
+
+  // 9b-2. Multi-Account Server-Encrypted Email Sender Accounts (Gmail, Outlook, SMTP) & Staff Invite Email Delivery
+  interface PendingGmailSenderState {
+    uid: string;
+    workspaceId: string;
+    senderId?: string;
+    label?: string;
+    codeVerifier: string;
+    redirectUri: string;
+    openerOrigin: string;
+    expiresAtMs: number;
+  }
+  const pendingGmailSenderStates = new Map<string, PendingGmailSenderState>();
+
+  const emailDeliveryDeps = {
+    emailSenderStore,
+    oauthFetch: oauthFetchImpl,
+    getOAuthCreds,
+    smtpTransportFactory,
+    dnsLookup,
+  };
+
+  jobProcessor.setOutreachEmailSender(async ({ workspaceId, senderAccountId, to, subject, body }) => {
+    try {
+      const res = await sendEmailUsingStoredSender(
+        {
+          workspaceId,
+          senderId: senderAccountId,
+          to,
+          subject,
+          body,
+        },
+        emailDeliveryDeps
+      );
+      return { ok: true, messageId: res.messageId };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to send outreach email',
+      };
+    }
+  });
+
+  const resolveEmailWorkspaceCaller = async (
+    req: express.Request,
+    res: express.Response,
+    opts: { requireAdmin?: boolean } = {}
+  ): Promise<{ caller: VerifiedCaller; idToken: string; workspaceId: string; isAdmin: boolean } | null> => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return null;
+    }
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller || !caller.emailVerified) {
+      res.status(401).json({ error: 'Verified authentication token is required.' });
+      return null;
+    }
+    const isMaster = Boolean(caller.emailVerified && caller.admin === true);
+    if (caller.status && caller.status !== 'active' && !isMaster) {
+      res.status(403).json({ error: 'Account is suspended or inactive.' });
+      return null;
+    }
+    const headerWs =
+      typeof req.headers['x-workspace-id'] === 'string' ? req.headers['x-workspace-id'].trim() : '';
+    const queryWs = typeof req.query.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+    const bodyWs =
+      req.body && typeof req.body === 'object' && typeof (req.body as { workspaceId?: unknown }).workspaceId === 'string'
+        ? String((req.body as { workspaceId?: unknown }).workspaceId).trim()
+        : '';
+    const paramWs = typeof req.params.workspaceId === 'string' ? req.params.workspaceId.trim() : '';
+    const workspaceId =
+      paramWs ||
+      headerWs ||
+      bodyWs ||
+      queryWs ||
+      (caller.role === 'company_staff' && caller.companyId ? caller.companyId : caller.uid);
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return null;
+    }
+    const hasMemberAccess = await verifyWorkspaceMemberAccess(caller, workspaceId, idToken);
+    if (!hasMemberAccess && !isMaster) {
+      res.status(403).json({ error: 'Forbidden: workspace access denied.' });
+      return null;
+    }
+    const isAdmin = isMaster || caller.role !== 'company_staff';
+    if (opts.requireAdmin && !isAdmin) {
+      res.status(403).json({ error: 'Forbidden: only Company Admins may perform this action.' });
+      return null;
+    }
+    if (enforcePaidPassOnRoutes && !isMaster) {
+      const access = await resolveWorkspaceAccessState(workspaceId, idToken);
+      if (access.suspended) {
+        res.status(403).json({ error: 'Forbidden: workspace is suspended.' });
+        return null;
+      }
+      if (!access.isPlanActive) {
+        res.status(403).json({
+          code: 'SUBSCRIPTION_REQUIRED',
+          error: 'Subscription required: an active workspace pass is needed for email integration.',
+        });
+        return null;
+      }
+    }
+    return { caller, idToken, workspaceId, isAdmin };
+  };
+
+  app.get('/api/email/senders', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const allSenders = await emailSenderStore.listSenders(ctx.workspaceId);
+      const visible = allSenders.filter(
+        (s) => s.scope === 'workspace' || s.ownerUid === ctx.caller.uid || ctx.isAdmin
+      );
+      res.json({ ok: true, senders: visible });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.warn('List email senders failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to load connected email senders.' });
+    }
+  });
+
+  app.get('/api/email/senders/gmail/auth-url', async (req, res) => {
+    const creds = getOAuthCreds();
+    const baseUrl = resolveAppBaseUrl(req);
+    const redirectUri = `${baseUrl}/api/email/senders/gmail/callback`;
+    if (!creds.googleClientId || !creds.googleClientSecret) {
+      res.status(503).json({
+        setupRequired: true,
+        provider: 'google',
+        redirectUri,
+        requiredSecrets: ['GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET'],
+        error: 'Google OAuth is not configured yet. Add GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET.',
+      });
+      return;
+    }
+
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    const now = Date.now();
+    for (const [k, entry] of pendingGmailSenderStates.entries()) {
+      if (entry.expiresAtMs <= now) pendingGmailSenderStates.delete(k);
+    }
+    if (pendingGmailSenderStates.size > 250) {
+      const oldest = pendingGmailSenderStates.keys().next().value;
+      if (oldest) pendingGmailSenderStates.delete(oldest);
+    }
+
+    const requestedOrigin =
+      typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
+    const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
+      ? requestedOrigin
+      : new URL(baseUrl).origin;
+    const requestedSenderId =
+      typeof req.query.senderId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim())
+        ? req.query.senderId.trim()
+        : undefined;
+    const requestedLabel =
+      typeof req.query.label === 'string' ? sanitizeExternalText(req.query.label, 120) : undefined;
+
+    const state = crypto.randomBytes(24).toString('hex');
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+    pendingGmailSenderStates.set(state, {
+      uid: ctx.caller.uid,
+      workspaceId: ctx.workspaceId,
+      senderId: requestedSenderId,
+      label: requestedLabel,
+      codeVerifier,
+      redirectUri,
+      openerOrigin,
+      expiresAtMs: now + 10 * 60_000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: creds.googleClientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: [
+        'https://www.googleapis.com/auth/gmail.send',
+        'https://www.googleapis.com/auth/gmail.readonly',
+        'https://www.googleapis.com/auth/userinfo.email',
+      ].join(' '),
+      access_type: 'offline',
+      prompt: 'consent',
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+    });
+
+    res.json({
+      url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+      redirectUri,
+    });
+  });
+
+  app.get(['/api/email/senders/gmail/callback', '/api/email/senders/gmail/callback/'], async (req, res) => {
+    const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const pending = stateParam ? pendingGmailSenderStates.get(stateParam) : undefined;
+    if (stateParam) pendingGmailSenderStates.delete(stateParam);
+    const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
+
+    const oauthError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+    if (oauthError) {
+      const desc = typeof req.query.error_description === 'string' ? req.query.error_description : oauthError;
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'gmail-sender',
+              error: sanitizeExternalText(desc, 260) || 'Gmail connection was cancelled.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    if (!pending || pending.expiresAtMs <= Date.now()) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'gmail-sender',
+              error: 'OAuth session expired or invalid. Click Connect Gmail again.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    if (!code) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'gmail-sender',
+              error: 'Missing authorization code from Google.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    try {
+      const creds = getOAuthCreds();
+      const tokenResp = await oauthFetchImpl('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: creds.googleClientId,
+          client_secret: creds.googleClientSecret,
+          code,
+          redirect_uri: pending.redirectUri,
+          grant_type: 'authorization_code',
+          code_verifier: pending.codeVerifier,
+        }).toString(),
+      });
+      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(
+          tokenData.error_description || tokenData.error || `Google token exchange failed (${tokenResp.status}).`
+        );
+      }
+
+      let accountEmail = '';
+      let displayName = '';
+      const userInfoResp = await oauthFetchImpl(
+        'https://www.googleapis.com/oauth2/v2/userinfo',
+        { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
+      ).catch(() => null);
+      if (userInfoResp && userInfoResp.ok) {
+        const info = (await userInfoResp.json()) as { email?: string; name?: string };
+        accountEmail = sanitizeExternalText(info.email || '', 200);
+        displayName = sanitizeExternalText(info.name || '', 120);
+      }
+      if (!accountEmail) {
+        const profResp = await oauthFetchImpl(
+          'https://gmail.googleapis.com/gmail/v1/users/me/profile',
+          { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
+        ).catch(() => null);
+        if (profResp && profResp.ok) {
+          const prof = (await profResp.json()) as { emailAddress?: string };
+          accountEmail = sanitizeExternalText(prof.emailAddress || '', 200);
+        }
+      }
+      if (!accountEmail) {
+        throw new Error('Could not resolve Gmail email address from Google account.');
+      }
+
+      const expiresInSec = Number(tokenData.expires_in) || 3500;
+      const saved = await emailSenderStore.saveOAuthSender({
+        workspaceId: pending.workspaceId,
+        ownerUid: pending.uid,
+        provider: 'gmail',
+        email: accountEmail,
+        fromName: displayName,
+        label: pending.label || displayName || accountEmail,
+        senderId: pending.senderId,
+        refreshToken: tokenData.refresh_token || '',
+        accessToken: tokenData.access_token,
+        accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+      });
+
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_SUCCESS',
+              provider: 'gmail-sender',
+              senderId: saved.id,
+              accountEmail: saved.email,
+              expiresIn: expiresInSec,
+            },
+            targetOrigin
+          )
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to connect Gmail account.';
+      console.warn('Gmail sender OAuth failed:', redactSecretsForLog(msg));
+      res
+        .status(err instanceof ByosCredentialStoreError ? err.status : 400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'gmail-sender',
+              error: sanitizeExternalText(msg, 260),
+            },
+            targetOrigin
+          )
+        );
+    }
+  });
+
+  app.post('/api/email/senders/smtp', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    const parsed = smtpSenderSaveSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid SMTP configuration.' });
+      return;
+    }
+
+    const d = parsed.data;
+    const cleanUsername = sanitizeEmailHeaderValue(d.username, 200);
+    const cleanFromEmail = sanitizeEmailHeaderValue(d.fromEmail?.trim() || cleanUsername, 200);
+    if (!isValidPublicEmailAddress(cleanUsername) || !isValidPublicEmailAddress(cleanFromEmail)) {
+      res.status(400).json({ error: 'Valid SMTP username and From email addresses are required.' });
+      return;
+    }
+
+    try {
+      const cleanHost = await validatePublicSmtpHost(d.host, d.port, dnsLookup);
+      if (d.senderId) {
+        const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, d.senderId);
+        if (existing && existing.ownerUid !== ctx.caller.uid && !ctx.isAdmin) {
+          res.status(403).json({ error: 'Forbidden: cannot update another user email sender.' });
+          return;
+        }
+      }
+
+      const saved = await emailSenderStore.saveSmtpSender({
+        workspaceId: ctx.workspaceId,
+        ownerUid: ctx.caller.uid,
+        senderId: d.senderId,
+        preset: d.preset,
+        host: cleanHost,
+        port: d.port,
+        username: cleanUsername,
+        fromEmail: cleanFromEmail,
+        fromName: sanitizeExternalText(d.fromName || '', 120),
+        label: sanitizeExternalText(d.label || d.fromName || cleanFromEmail, 120),
+        appPassword: d.appPassword || '',
+        scope: d.scope || 'workspace',
+        isDefault: d.isDefault,
+      });
+
+      let verified = false;
+      let warning: string | null = null;
+      if (d.verifyConnection !== false) {
+        const testRes = await testStoredEmailSender(
+          { workspaceId: ctx.workspaceId, senderId: saved.id },
+          emailDeliveryDeps
+        );
+        verified = testRes.ok;
+        warning = testRes.error ?? null;
+        res.status(201).json({ ok: true, sender: testRes.sender, verified, warning });
+        return;
+      }
+
+      res.status(201).json({ ok: true, sender: saved, verified: false, warning: null });
+    } catch (err) {
+      if (err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      console.warn('Save SMTP sender failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to save SMTP sender configuration.' });
+    }
+  });
+
+  app.post('/api/email/senders/:senderId/test', authInviteRouteLimiter, async (req, res) => {
+    const senderId = String(req.params.senderId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(senderId)) {
+      res.status(400).json({ error: 'Invalid senderId format.' });
+      return;
+    }
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    try {
+      const result = await testStoredEmailSender(
+        { workspaceId: ctx.workspaceId, senderId },
+        emailDeliveryDeps
+      );
+      if (!result.ok) {
+        res.status(502).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      if (err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+      console.warn('Test email sender failed:', redactSecretsForLog(err));
+      res.status(500).json({ ok: false, error: 'Unable to test email sender connection.' });
+    }
+  });
+
+  app.post('/api/email/senders/:senderId/default', authInviteRouteLimiter, async (req, res) => {
+    const senderId = String(req.params.senderId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(senderId)) {
+      res.status(400).json({ error: 'Invalid senderId format.' });
+      return;
+    }
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    try {
+      const updated = await emailSenderStore.setDefaultSender(ctx.workspaceId, senderId);
+      if (!updated) {
+        res.status(404).json({ error: 'Email sender account not found.' });
+        return;
+      }
+      res.json({ ok: true, sender: updated });
+    } catch (err) {
+      res.status(500).json({ error: 'Unable to set default email sender.' });
+    }
+  });
+
+  app.delete('/api/email/senders/:senderId', authInviteRouteLimiter, async (req, res) => {
+    const senderId = String(req.params.senderId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(senderId)) {
+      res.status(400).json({ error: 'Invalid senderId format.' });
+      return;
+    }
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    try {
+      const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, senderId);
+      if (!existing) {
+        res.status(404).json({ error: 'Email sender account not found.' });
+        return;
+      }
+      if (existing.ownerUid !== ctx.caller.uid && !ctx.isAdmin) {
+        res.status(403).json({ error: 'Forbidden: only the sender owner or Company Admin may disconnect this account.' });
+        return;
+      }
+      await emailSenderStore.deleteSender(ctx.workspaceId, senderId);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: 'Unable to disconnect email sender.' });
+    }
+  });
+
+  app.get('/api/email/senders/:senderId/sync', readEndpointLimiter, async (req, res) => {
+    const senderId = String(req.params.senderId || '').trim();
+    const contactEmail = typeof req.query.contactEmail === 'string' ? req.query.contactEmail.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(senderId)) {
+      res.status(400).json({ error: 'Invalid senderId format.' });
+      return;
+    }
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    try {
+      const items = await syncContactEmailsUsingStoredSender(
+        { workspaceId: ctx.workspaceId, senderId, contactEmail },
+        emailDeliveryDeps
+      );
+      res.json({ ok: true, items });
+    } catch (err) {
+      if (err instanceof EmailDeliveryError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to sync contact email threads.' });
+    }
+  });
+
+  app.post('/api/email/send', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    const parsed = emailSendSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid email send payload.' });
+      return;
+    }
+
+    try {
+      const result = await sendEmailUsingStoredSender(
+        {
+          workspaceId: ctx.workspaceId,
+          senderId: parsed.data.senderId,
+          to: parsed.data.to,
+          subject: parsed.data.subject,
+          body: parsed.data.body,
+          fromName: parsed.data.fromName,
+          attachments: parsed.data.attachments,
+        },
+        emailDeliveryDeps
+      );
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.warn('Unified email send failed:', redactSecretsForLog(err));
+      res.status(502).json({ error: 'Unable to deliver email right now.' });
+    }
+  });
+
+  const teamhubInviteDeliveryState = new Map<
+    string,
+    { emailDeliveryStatus: 'pending' | 'sent' | 'failed'; recipientEmail: string }
+  >();
+
+  const handleSendStaffInviteEmail: express.RequestHandler = async (req, res) => {
+    const inviteId = String(req.params.inviteId || '').trim();
+    if (!isValidFirestoreId(inviteId)) {
+      res.status(400).json({ error: 'Invalid inviteId format.' });
+      return;
+    }
+    const ctx = await resolveEmailWorkspaceCaller(req, res, { requireAdmin: true });
+    if (!ctx) return;
+
+    const parsed = sendInviteEmailSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid invite email payload.' });
+      return;
+    }
+
+    const baseUrl = resolveAppBaseUrl(req);
+    const workspaceId = ctx.workspaceId;
+    const overlayKey = `${workspaceId}:${inviteId}`;
+    let inviteSource: 'firestore' | 'teamhub' = 'firestore';
+    let inviteRecord: {
+      id: string;
+      code: string;
+      email: string;
+      status: string;
+      invitedByEmail: string;
+      expiresAtIso: string | null;
+      emailDeliveryStatus?: string;
+    } | null = null;
+    let workspaceName = 'Veylo CRM Workspace';
+
+    try {
+      const db = getAdminFirestore();
+      const wsRef = db.collection('workspaces').doc(workspaceId);
+      const [wsSnap, invSnap] = await Promise.all([
+        wsRef.get(),
+        wsRef.collection('inviteCodes').doc(inviteId).get(),
+      ]);
+      if (wsSnap.exists) {
+        workspaceName = String(wsSnap.data()?.name || workspaceName);
+      }
+      if (invSnap.exists) {
+        const d = invSnap.data() || {};
+        const expDate = coerceDateOrNull(d.expiresAt);
+        inviteRecord = {
+          id: invSnap.id,
+          code: String(d.code || ''),
+          email: String(d.email || ''),
+          status: String(d.status || 'pending'),
+          invitedByEmail: String(d.invitedByEmail || ctx.caller.email),
+          expiresAtIso: expDate ? expDate.toISOString() : null,
+          emailDeliveryStatus:
+            typeof d.emailDeliveryStatus === 'string' ? d.emailDeliveryStatus : 'not_sent',
+        };
+      }
+    } catch {
+      // Fall back to teamHubService in unit/mock environments without Admin Firestore
+    }
+
+    if (!inviteRecord) {
+      try {
+        await teamHubService.hydrateWorkspace(workspaceId);
+        const hubData = teamHubService.listMembersAndInvites(workspaceId, {
+          uid: ctx.caller.uid,
+          email: ctx.caller.email,
+          displayName: ctx.caller.displayName,
+          role: 'company_admin',
+          companyId: workspaceId,
+        });
+        const found = hubData.invites.find((i) => i.id === inviteId);
+        if (found) {
+          const overlay = teamhubInviteDeliveryState.get(overlayKey);
+          inviteSource = 'teamhub';
+          inviteRecord = {
+            id: found.id,
+            code: found.code,
+            email: overlay?.recipientEmail || found.email,
+            status: found.status,
+            invitedByEmail: ctx.caller.email,
+            expiresAtIso: found.expiresAt,
+            emailDeliveryStatus: overlay?.emailDeliveryStatus || 'not_sent',
+          };
+        }
+      } catch {
+        // Ignore if not present in teamHubService
+      }
+    }
+
+    if (!inviteRecord || !inviteRecord.code) {
+      res.status(404).json({ error: 'Staff invitation record not found.' });
+      return;
+    }
+
+    if (inviteRecord.status !== 'pending') {
+      res.status(409).json({
+        error: `Cannot email this invitation because its status is ${inviteRecord.status}.`,
+      });
+      return;
+    }
+
+    if (inviteRecord.expiresAtIso && Date.parse(inviteRecord.expiresAtIso) <= Date.now()) {
+      res.status(409).json({
+        error: 'This invitation has already expired. Generate a new invite code to send an email.',
+      });
+      return;
+    }
+
+    if (inviteRecord.emailDeliveryStatus === 'pending') {
+      res.status(409).json({
+        error: 'An invitation email send is already in progress for this invite.',
+        codeValid: true,
+      });
+      return;
+    }
+
+    if (inviteRecord.emailDeliveryStatus === 'sent' && parsed.data.resend !== true) {
+      res.status(409).json({
+        code: 'INVITE_EMAIL_ALREADY_SENT',
+        error: `Invitation email was already sent to ${inviteRecord.email}. Pass resend=true to send another copy.`,
+        codeValid: true,
+      });
+      return;
+    }
+
+    const targetEmail = (parsed.data.recipientEmail || inviteRecord.email).trim().toLowerCase();
+    if (!isValidPublicEmailAddress(targetEmail)) {
+      res.status(400).json({ error: 'Valid recipient email address is required.', codeValid: true });
+      return;
+    }
+
+    const attemptedAtIso = new Date().toISOString();
+    const updateInviteDoc = async (fields: Record<string, unknown>) => {
+      if (inviteSource === 'teamhub') {
+        const nextStatus = fields.emailDeliveryStatus;
+        if (nextStatus === 'pending' || nextStatus === 'sent' || nextStatus === 'failed') {
+          teamhubInviteDeliveryState.set(overlayKey, {
+            emailDeliveryStatus: nextStatus,
+            recipientEmail: targetEmail,
+          });
+        }
+        return;
+      }
+      try {
+        const db = getAdminFirestore();
+        const wsRef = db.collection('workspaces').doc(workspaceId);
+        await wsRef
+          .collection('inviteCodes')
+          .doc(inviteId)
+          .update({
+            ...fields,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        if (fields.email && fields.email !== inviteRecord!.email) {
+          await db
+            .collection('invite_directory')
+            .doc(inviteRecord!.code)
+            .update({
+              email: fields.email,
+              updatedAt: FieldValue.serverTimestamp(),
+            })
+            .catch(() => undefined);
+        }
+      } catch {
+        // Non-fatal in environments using mocked stores
+      }
+    };
+
+    await updateInviteDoc({
+      emailDeliveryStatus: 'pending',
+      emailDeliveryAttemptedAt: attemptedAtIso,
+      emailDeliveryRecipientEmail: targetEmail,
+      ...(targetEmail !== inviteRecord.email ? { email: targetEmail } : {}),
+    });
+
+    const { subject, body } = buildStaffInvitationEmailContent({
+      baseUrl,
+      workspaceId,
+      workspaceName,
+      invitedByEmail: inviteRecord.invitedByEmail || ctx.caller.email,
+      recipientEmail: targetEmail,
+      inviteCode: inviteRecord.code,
+      expiresAtIso: inviteRecord.expiresAtIso,
+    });
+
+    try {
+      const sent = await sendEmailUsingStoredSender(
+        {
+          workspaceId,
+          senderId: parsed.data.senderId,
+          to: targetEmail,
+          subject,
+          body,
+          fromName: workspaceName,
+        },
+        emailDeliveryDeps
+      );
+
+      const sentMeta = {
+        id: inviteRecord.id,
+        code: inviteRecord.code,
+        email: targetEmail,
+        status: 'pending' as const,
+        emailDeliveryStatus: 'sent' as const,
+        emailDeliverySenderId: sent.senderId,
+        emailDeliverySenderEmail: sent.senderEmail,
+        emailDeliveryRecipientEmail: targetEmail,
+        emailDeliveryAttemptedAt: attemptedAtIso,
+        emailDeliverySentAt: sent.sentAt,
+        emailDeliveryError: null,
+        emailDeliveryMessageId: sent.messageId,
+      };
+      await updateInviteDoc({
+        emailDeliveryStatus: 'sent',
+        emailDeliverySenderId: sent.senderId,
+        emailDeliverySenderEmail: sent.senderEmail,
+        emailDeliveryRecipientEmail: targetEmail,
+        emailDeliveryAttemptedAt: attemptedAtIso,
+        emailDeliverySentAt: sent.sentAt,
+        emailDeliveryError: null,
+        emailDeliveryMessageId: sent.messageId,
+      });
+
+      res.json({ ok: true, codeValid: true, invite: sentMeta });
+    } catch (err) {
+      const errMsg =
+        err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError
+          ? err.message
+          : 'Unable to send staff invitation email. Your invite code remains active and can still be copied.';
+      const failMeta = {
+        id: inviteRecord.id,
+        code: inviteRecord.code,
+        email: targetEmail,
+        status: 'pending' as const,
+        emailDeliveryStatus: 'failed' as const,
+        emailDeliverySenderId: parsed.data.senderId || null,
+        emailDeliverySenderEmail: null,
+        emailDeliveryRecipientEmail: targetEmail,
+        emailDeliveryAttemptedAt: attemptedAtIso,
+        emailDeliverySentAt: null,
+        emailDeliveryError: errMsg,
+        emailDeliveryMessageId: null,
+      };
+      await updateInviteDoc({
+        emailDeliveryStatus: 'failed',
+        emailDeliverySenderId: parsed.data.senderId || null,
+        emailDeliveryRecipientEmail: targetEmail,
+        emailDeliveryAttemptedAt: attemptedAtIso,
+        emailDeliveryError: errMsg,
+      });
+
+      res.status(err instanceof EmailDeliveryError && err.status < 500 ? err.status : 502).json({
+        ok: false,
+        codeValid: true,
+        error: errMsg,
+        invite: failMeta,
+      });
+    }
+  };
+
+  app.post('/api/invites/:inviteId/send-email', authInviteRouteLimiter, handleSendStaffInviteEmail);
+  app.post(
+    '/api/workspaces/:workspaceId/team/invites/:inviteId/send-email',
+    authInviteRouteLimiter,
+    handleSendStaffInviteEmail
+  );
 
   app.post('/api/byos/:provider/disconnect', async (req, res) => {
     const rawProvider = String(req.params.provider || '').trim().toLowerCase();
@@ -7398,6 +8511,234 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!auth) return;
     const items = await encryptedSpool.listDlqEntries(workspaceId);
     res.json({ ok: true, items });
+  });
+
+  // Public Quotes & Documented Customer Approvals (/q/:workspaceId/:token)
+  app.post('/api/workspaces/:workspaceId/quotes/:quoteId/share', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const quoteId = String(req.params.quoteId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !quoteId) {
+      res.status(400).json({ error: 'Invalid workspace or quote identifier.' });
+      return;
+    }
+    const caller = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!caller) return;
+
+    const { quoteSnapshot, expiresInDays, workspaceName, currency, notifyEmail } = req.body || {};
+    if (!quoteSnapshot || typeof quoteSnapshot !== 'object') {
+      res.status(400).json({ error: 'quoteSnapshot object is required to share a quote publicly.' });
+      return;
+    }
+
+    try {
+      const share = await defaultPublicQuoteStore.createOrRotateShare({
+        workspaceId,
+        quote: quoteSnapshot,
+        workspaceName: typeof workspaceName === 'string' ? workspaceName : 'Veylo Workspace',
+        currency: typeof currency === 'string' ? currency : 'USD',
+        expiryDays: typeof expiresInDays === 'number' ? expiresInDays : 14,
+      });
+      res.json({ ok: true, share });
+    } catch (err) {
+      if (err instanceof PublicQuoteHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to create quote share link.' });
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/quotes/:quoteId/revoke', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const quoteId = String(req.params.quoteId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !quoteId) {
+      res.status(400).json({ error: 'Invalid workspace or quote identifier.' });
+      return;
+    }
+    const caller = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!caller) return;
+
+    try {
+      const { revoked } = await defaultPublicQuoteStore.revokeShare({ workspaceId, quoteId });
+      res.json({ ok: revoked, revoked });
+    } catch (err) {
+      if (err instanceof PublicQuoteHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to revoke quote share link.' });
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/quotes/:quoteId/share-status', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const quoteId = String(req.params.quoteId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !quoteId) {
+      res.status(400).json({ error: 'Invalid workspace or quote identifier.' });
+      return;
+    }
+    const caller = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!caller) return;
+
+    try {
+      const share = await defaultPublicQuoteStore.getShareStatus(workspaceId, quoteId);
+      res.json({ ok: true, share });
+    } catch (err) {
+      if (err instanceof PublicQuoteHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to fetch quote share status.' });
+    }
+  });
+
+  app.get('/api/public/quotes/:workspaceId/:token', publicLeadRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const token = String(req.params.token || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !token) {
+      res.status(400).json({ error: 'Invalid quote link parameters.' });
+      return;
+    }
+
+    try {
+      const quote = await defaultPublicQuoteStore.getPublicQuote(workspaceId, token);
+      res.json({ ok: true, quote });
+    } catch (err) {
+      if (err instanceof PublicQuoteHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to load public quote proposal.' });
+    }
+  });
+
+  app.post('/api/public/quotes/:workspaceId/:token/respond', publicLeadRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const token = String(req.params.token || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !token) {
+      res.status(400).json({ error: 'Invalid quote response parameters.' });
+      return;
+    }
+
+    const { action, signerName, notes, documentConsent } = req.body || {};
+    if (action !== 'accept' && action !== 'reject') {
+      res.status(400).json({ error: 'Action must be "accept" or "reject".' });
+      return;
+    }
+    if (!signerName || typeof signerName !== 'string' || !signerName.trim()) {
+      res.status(400).json({ error: 'Signer full name is required.' });
+      return;
+    }
+    if (action === 'accept' && !documentConsent) {
+      res.status(400).json({ error: 'Documented customer approval consent must be confirmed.' });
+      return;
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : 'unknown';
+
+    try {
+      const result = await defaultPublicQuoteStore.respondToQuote({
+        workspaceId,
+        token,
+        action,
+        signerName: signerName.trim(),
+        consentConfirmed: documentConsent === true,
+        rejectionReason: typeof notes === 'string' ? notes.trim() : undefined,
+        clientIp,
+        userAgent,
+      });
+
+      // Attempt immediate cloud BYOS update if connected
+      try {
+        const persistenceInfo = await serverByosBroker.teamHubAdapter.getPersistenceMode(workspaceId);
+        if (persistenceInfo.mode === 'cloud_byos_server_brokered') {
+          await serverByosBroker.mutateBrokeredWorkspaceWithRetry({
+            workspaceId,
+            mutate: async (crmData: any) => {
+              const quote = crmData.quotes?.find((q: any) => q.id === result.record.quoteId);
+              if (quote) {
+                quote.status = action === 'accept' ? 'Accepted' : 'Declined';
+                quote.approvalAudit = result.record.auditTrail;
+                if (quote.dealId) {
+                  const deal = crmData.deals?.find((d: any) => d.id === quote.dealId);
+                  if (deal) {
+                    if (action === 'accept') {
+                      deal.status = 'Won';
+                      deal.probability = 100;
+                    } else {
+                      deal.status = 'Lost';
+                      deal.lostReason = 'Quote declined by customer';
+                    }
+                  }
+                }
+              }
+              return { nextSnapshot: crmData, result: true };
+            },
+          });
+          await defaultPublicQuoteStore.markByosSynced(workspaceId, result.record.quoteId);
+        }
+      } catch (cloudErr) {
+        // Cloud BYOS update queued for local drain or retry
+      }
+
+      // Send email notification to creator if configured
+      const qFrozen = result.record.frozenQuote;
+      const qNum = qFrozen.number || result.record.quoteId;
+      try {
+        await sendEmailUsingStoredSender(
+          {
+            workspaceId,
+            to: qFrozen.ownerId ? 'owner@veylo.com' : 'owner@veylo.com',
+            subject: `Quote ${qNum} was ${action === 'accept' ? 'Accepted' : 'Declined'}`,
+            body: `Hello,\n\nQuote "${qFrozen.title}" (${qNum}) was ${action === 'accept' ? 'ACCEPTED' : 'DECLINED'} by ${signerName.trim()}.\n\nTimestamp: ${result.approvalEvent.timestamp}\n\nNotes: ${notes || 'None'}\n\nView details in Veylo CRM.`,
+          },
+          emailDeliveryDeps
+        ).catch(() => undefined);
+      } catch {
+        // Non-fatal
+      }
+
+      res.status(200).json({
+        ok: true,
+        status: result.status,
+        respondedAt: result.approvalEvent.timestamp,
+        byosSyncStatus: result.record.byosSyncStatus,
+      });
+    } catch (err) {
+      if (err instanceof PublicQuoteHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to process quote response.' });
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/quotes/pending-sync/drain', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspace identifier.' });
+      return;
+    }
+    const caller = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!caller) return;
+
+    const pending = await defaultPublicQuoteStore.drainPendingQuoteApprovals(workspaceId);
+    res.json({ ok: true, pending });
+  });
+
+  app.post('/api/workspaces/:workspaceId/quotes/:quoteId/pending-sync/ack', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const quoteId = String(req.params.quoteId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !quoteId) {
+      res.status(400).json({ error: 'Invalid workspace or quote identifier.' });
+      return;
+    }
+    const caller = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!caller) return;
+
+    await defaultPublicQuoteStore.markByosSynced(workspaceId, quoteId);
+    res.json({ ok: true, synced: true });
   });
 
   // 10B. Complete 6-Section Team Hub APIs (Coordination Metadata + Encrypted Staging; zero CRM records in Firestore)
@@ -8683,6 +10024,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       // Clean up encrypted TTL spool entries, durable Cloud BYOS credentials, feedback screenshots, and Team Hub state
       await encryptedSpool.purgeWorkspace(wsId).catch(() => undefined);
       await googleByosTokenStore.deleteWorkspaceTokens(wsId).catch(() => undefined);
+      await emailSenderStore.deleteWorkspaceSenders(wsId).catch(() => undefined);
       await feedbackService
         .deleteReportsForDeletion({ userId: caller.uid, workspaceId: wsId })
         .catch(() => undefined);
@@ -8906,6 +10248,14 @@ async function startServer() {
     const jobs = app.locals.jobProcessor as BackgroundJobProcessor | undefined;
     if (jobs) {
       await jobs.drain(Math.max(1_000, Math.floor(shutdownDrainTimeoutMs * 0.5))).catch(() => undefined);
+    }
+    const aiQueue = app.locals.aiQueueManager as AiQueueManager | undefined;
+    if (aiQueue) {
+      await aiQueue.close().catch(() => undefined);
+    }
+    const aiLock = app.locals.aiLockManager as AiUserLockManager | undefined;
+    if (aiLock) {
+      await aiLock.close().catch(() => undefined);
     }
     const pool = app.locals.redisPool as RedisConnectionPool | undefined;
     if (pool) {

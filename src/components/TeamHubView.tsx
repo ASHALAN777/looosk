@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeftRight,
   Award,
   Bell,
@@ -8,6 +9,7 @@ import {
   Edit3,
   Eye,
   Lock,
+  Mail,
   RefreshCw,
   Send,
   Share2,
@@ -28,6 +30,7 @@ import type { SelectedRecord } from './RecordDetailDrawer';
 import type { CrmActions } from '../hooks/useCrmData';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
 import { canReopenDeal, isClosedDealStatus, resolveReopenStage } from '../lib/dealLockSecurity';
+import { listEmailSenders } from '../lib/emailSendersClient';
 import { canManageTeam, UserAccessContext } from '../lib/rbac';
 import { offsetDaysISO } from '../utils/formatters';
 import {
@@ -42,6 +45,7 @@ import {
   CurrencyCode,
   CustomRolePermissionKey,
   Deal,
+  EmailSenderAccountPublic,
   InterfaceMode,
   LeadAssignmentRecord,
   MemberRevenueAttestation,
@@ -100,7 +104,9 @@ interface TeamHubViewProps {
   isDemoMode?: boolean;
   isAuthenticated?: boolean;
   isPlanLocked?: boolean;
+  emailSenders?: EmailSenderAccountPublic[];
   onNavigateBilling?: () => void;
+  onNavigateEmailIntegrations?: () => void;
   onOpenUpgradeModal?: () => void;
   onSelectRecord?: (record: SelectedRecord) => void;
 }
@@ -157,7 +163,9 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   isDemoMode = false,
   isAuthenticated = false,
   isPlanLocked = false,
+  emailSenders: propEmailSenders,
   onNavigateBilling,
+  onNavigateEmailIntegrations,
   onOpenUpgradeModal,
   onSelectRecord,
 }) => {
@@ -176,6 +184,46 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteBusy, setInviteBusy] = useState(false);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [fetchedEmailSenders, setFetchedEmailSenders] = useState<EmailSenderAccountPublic[]>([]);
+  const [selectedInviteSenderId, setSelectedInviteSenderId] = useState<string>('');
+  const [inviteRecipientOverrides, setInviteRecipientOverrides] = useState<Record<string, string>>({});
+  const [sendingInviteId, setSendingInviteId] = useState<string | null>(null);
+  const [confirmResendInviteId, setConfirmResendInviteId] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (propEmailSenders || isDemoMode || !workspace?.id) return;
+    let active = true;
+    void listEmailSenders(workspace.id)
+      .then((rows) => {
+        if (active) setFetchedEmailSenders(rows);
+      })
+      .catch(() => {
+        // Non-fatal fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, [propEmailSenders, isDemoMode, workspace?.id]);
+
+  const emailSenders = propEmailSenders ?? fetchedEmailSenders;
+  const usableEmailSenders = useMemo(
+    () => emailSenders.filter((s) => s.status === 'connected'),
+    [emailSenders]
+  );
+
+  React.useEffect(() => {
+    if (selectedInviteSenderId && emailSenders.some((s) => s.id === selectedInviteSenderId)) {
+      return;
+    }
+    const def =
+      usableEmailSenders.find((s) => s.isDefault) ||
+      usableEmailSenders[0] ||
+      emailSenders.find((s) => s.isDefault) ||
+      emailSenders[0];
+    if (def) {
+      setSelectedInviteSenderId(def.id);
+    }
+  }, [emailSenders, usableEmailSenders, selectedInviteSenderId]);
 
   // Custom Role builder state
   const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
@@ -578,19 +626,83 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     return false;
   };
 
-  const handleCreateInvite = async (e: React.FormEvent) => {
+  const handleCreateInvite = async (e: React.FormEvent, sendEmailAfterCreate = false) => {
     e.preventDefault();
     if (guardLockWrite()) return;
     if (!inviteEmail.trim()) return;
+    const cleanTargetEmail = inviteEmail.trim();
     setInviteBusy(true);
     try {
-      const inv = await actions.createStaffInvite(inviteEmail.trim());
+      const inv = await actions.createStaffInvite(cleanTargetEmail);
       setInviteEmail('');
-      notify(`Created invite ${inv.code} for ${inv.email}.`);
+      if (sendEmailAfterCreate && selectedInviteSenderId) {
+        const sendResult = await actions.sendStaffInviteEmail({
+          inviteId: inv.id,
+          senderId: selectedInviteSenderId,
+          recipientEmail: cleanTargetEmail,
+        });
+        if (sendResult.ok) {
+          notify(`Created invite ${inv.code} and emailed joining instructions to ${cleanTargetEmail}.`);
+        } else {
+          fail(
+            new Error(
+              sendResult.error ||
+                'Email delivery failed, but the invite code remains valid and copyable below.'
+            ),
+            'Invite created, email failed.'
+          );
+        }
+      } else {
+        notify(`Created invite ${inv.code} for ${inv.email}.`);
+      }
     } catch (err) {
       fail(err, 'Unable to create invitation.');
     } finally {
       setInviteBusy(false);
+    }
+  };
+
+  const handleSendInviteEmail = async (inv: StaffInvite, resend = false) => {
+    if (guardLockWrite()) return;
+    const recipient = (inviteRecipientOverrides[inv.id] ?? inv.email).trim();
+    if (!recipient) {
+      fail(new Error('Enter a recipient email address first.'), 'Recipient email required.');
+      return;
+    }
+    if (!selectedInviteSenderId) {
+      fail(
+        new Error('Connect an email sender account in Settings → Veylo AI & Integrations first.'),
+        'No connected sender selected.'
+      );
+      return;
+    }
+    if (inv.emailDeliveryStatus === 'sent' && !resend) {
+      setConfirmResendInviteId(inv.id);
+      return;
+    }
+    setConfirmResendInviteId(null);
+    setSendingInviteId(inv.id);
+    try {
+      const result = await actions.sendStaffInviteEmail({
+        inviteId: inv.id,
+        senderId: selectedInviteSenderId,
+        recipientEmail: recipient,
+        resend,
+      });
+      if (result.ok) {
+        notify(`Invitation email sent to ${recipient}. Invite code ${inv.code} is active.`);
+      } else {
+        fail(
+          new Error(
+            `${result.error || 'Email delivery failed.'} Invite code ${inv.code} remains valid and ready to copy.`
+          ),
+          'Invite email failed.'
+        );
+      }
+    } catch (err) {
+      fail(err, 'Unable to send invitation email.');
+    } finally {
+      setSendingInviteId(null);
     }
   };
 
@@ -1130,22 +1242,39 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                           </td>
                           <td className="py-2.5 text-right whitespace-nowrap">
                             {s.status === 'pending' ? (
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleShareAction(s.id, 'accept')}
-                                  className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
-                                >
-                                  Accept
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => void handleShareAction(s.id, 'reject')}
-                                  className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
-                                >
-                                  Decline
-                                </button>
-                              </div>
+                              isDemoMode || currentUserUid === s.recipientUid ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleShareAction(s.id, 'accept')}
+                                    className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
+                                  >
+                                    Accept
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleShareAction(s.id, 'reject')}
+                                    className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                  >
+                                    Decline
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                                    Pending acceptance by {toLabel}
+                                  </span>
+                                  {currentUserUid === s.senderUid && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleShareAction(s.id, 'revoke')}
+                                      className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                    >
+                                      Cancel Request
+                                    </button>
+                                  )}
+                                </div>
+                              )
                             ) : (
                               <button
                                 type="button"
@@ -1208,24 +1337,42 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                           </td>
                           <td className="py-2.5 text-right whitespace-nowrap">
                             {tx.status === 'awaiting_destination_ack' ? (
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={transferBusyId === tx.id}
-                                  onClick={() => void handleCommitTransfer(tx.id, tx.stagedSha256)}
-                                  className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
-                                >
-                                  Accept Transfer
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={transferBusyId === tx.id}
-                                  onClick={() => void handleCancelTransfer(tx.id)}
-                                  className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
-                                >
-                                  Decline
-                                </button>
-                              </div>
+                              isDemoMode || currentUserUid === tx.newOwnerUid ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={transferBusyId === tx.id}
+                                    onClick={() => void handleCommitTransfer(tx.id, tx.stagedSha256)}
+                                    className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
+                                  >
+                                    Accept Transfer
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={transferBusyId === tx.id}
+                                    onClick={() => void handleCancelTransfer(tx.id)}
+                                    className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                  >
+                                    Decline
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                                    Pending acceptance by {toLabel}
+                                  </span>
+                                  {currentUserUid === tx.previousOwnerUid && (
+                                    <button
+                                      type="button"
+                                      disabled={transferBusyId === tx.id}
+                                      onClick={() => void handleCancelTransfer(tx.id)}
+                                      className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                    >
+                                      Cancel Request
+                                    </button>
+                                  )}
+                                </div>
+                              )
                             ) : (
                               <button
                                 type="button"
@@ -1361,27 +1508,74 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             </div>
 
             {isCompanyAdmin ? (
-              <form onSubmit={handleCreateInvite} className="flex flex-col sm:flex-row gap-2.5">
-                <input
-                  type="email"
-                  required
-                  value={inviteEmail}
-                  onChange={(e) => setInviteEmail(e.target.value)}
-                  placeholder="teammate@company.com"
-                  aria-label="Teammate work email"
-                  data-testid="team-invite-email-input"
-                  className="flex-1 h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface"
-                />
-                <button
-                  type="submit"
-                  disabled={inviteBusy || (!isDemoMode && seats.availableSeats <= 0)}
-                  data-testid="team-invite-submit-btn"
-                  className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded-md inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  <span>{inviteBusy ? 'Issuing Invite...' : 'Send Staff Invite'}</span>
-                </button>
-              </form>
+              <div className="space-y-2.5">
+                <form onSubmit={(e) => void handleCreateInvite(e, false)} className="flex flex-col sm:flex-row gap-2.5">
+                  <input
+                    type="email"
+                    required
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="teammate@company.com"
+                    aria-label="Teammate work email"
+                    data-testid="team-invite-email-input"
+                    className="flex-1 h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface"
+                  />
+                  {usableEmailSenders.length > 0 && (
+                    <select
+                      aria-label="Invitation email sender account"
+                      data-testid="team-invite-sender-select"
+                      value={selectedInviteSenderId}
+                      onChange={(e) => setSelectedInviteSenderId(e.target.value)}
+                      className="h-9 px-2.5 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface max-w-xs"
+                    >
+                      {usableEmailSenders.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.label} · {s.email}
+                          {s.isDefault ? ' (Default)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={inviteBusy || (!isDemoMode && seats.availableSeats <= 0)}
+                    data-testid="team-invite-submit-btn"
+                    className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded-md inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{inviteBusy ? 'Issuing Invite...' : 'Send Staff Invite'}</span>
+                  </button>
+                  {usableEmailSenders.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={inviteBusy || !inviteEmail.trim() || (!isDemoMode && seats.availableSeats <= 0)}
+                      data-testid="team-invite-create-and-email-btn"
+                      onClick={(e) => void handleCreateInvite(e, true)}
+                      className="studio-press h-9 px-3.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50 rounded-md inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Create &amp; Email</span>
+                    </button>
+                  )}
+                </form>
+                {usableEmailSenders.length === 0 && !isDemoMode && (
+                  <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant flex flex-wrap items-center gap-1.5">
+                    <Mail className="w-3 h-3 shrink-0" />
+                    <span>
+                      Connect Gmail, Outlook, or SMTP to send staff invitations directly by email (invite codes always work for manual sharing).
+                    </span>
+                    {onNavigateEmailIntegrations && (
+                      <button
+                        type="button"
+                        onClick={onNavigateEmailIntegrations}
+                        className="font-semibold text-light-primary dark:text-dark-primary underline cursor-pointer"
+                      >
+                        Connect Sender
+                      </button>
+                    )}
+                  </p>
+                )}
+              </div>
             ) : (
               <div className="p-3 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-lg text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center gap-2">
                 <Lock className="w-3.5 h-3.5 shrink-0" />
@@ -1397,49 +1591,168 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 Invitations ({inviteCodes.length})
               </h3>
               <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
-                {inviteCodes.map((inv) => (
-                  <div
-                    key={inv.id}
-                    className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-medium text-light-on-surface dark:text-dark-on-surface truncate">
-                        {inv.email}{' '}
-                        <span className="ml-1.5 font-mono text-[11px] px-1.5 py-0.5 rounded bg-light-surface-container dark:bg-dark-surface-container">
-                          {inv.code}
-                        </span>
-                      </p>
-                      <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                        Status: <span className="capitalize font-medium">{inv.status}</span>
-                        {!isSimple &&
-                          ` · Expires ${formatShortDate(
-                            inv.expiresAt instanceof Date
-                              ? inv.expiresAt.toISOString()
-                              : String(inv.expiresAt)
-                          )}`}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyCode(inv.code)}
-                        className="h-7 px-2.5 text-[11px] font-medium border border-light-outline-variant dark:border-dark-outline-variant rounded inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        {copiedCode === inv.code ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                        <span>{copiedCode === inv.code ? 'Copied' : 'Copy Code'}</span>
-                      </button>
-                      {isCompanyAdmin && inv.status === 'pending' && (
-                        <button
-                          type="button"
-                          onClick={() => void actions.revokeStaffInvite(inv.id).catch((e) => fail(e, 'Revoke failed'))}
-                          className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
-                        >
-                          Revoke
-                        </button>
+                {inviteCodes.map((inv) => {
+                  const deliveryStatus = inv.emailDeliveryStatus || 'not_sent';
+                  const recipientValue = inviteRecipientOverrides[inv.id] ?? inv.email;
+                  const deliveryBadgeClass =
+                    deliveryStatus === 'sent'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                      : deliveryStatus === 'pending'
+                        ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                        : deliveryStatus === 'failed'
+                          ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                          : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant';
+                  const deliveryLabel =
+                    deliveryStatus === 'sent'
+                      ? 'Email Sent'
+                      : deliveryStatus === 'pending'
+                        ? 'Email Pending'
+                        : deliveryStatus === 'failed'
+                          ? 'Email Failed'
+                          : 'Email Not Sent';
+
+                  return (
+                    <div
+                      key={inv.id}
+                      data-testid={`team-invite-row-${inv.id}`}
+                      className="py-3 flex flex-col gap-2 text-xs"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-light-on-surface dark:text-dark-on-surface truncate">
+                              {inv.email}
+                            </span>
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-light-surface-container dark:bg-dark-surface-container">
+                              {inv.code}
+                            </span>
+                            <span
+                              data-testid={`team-invite-delivery-badge-${inv.id}`}
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${deliveryBadgeClass}`}
+                            >
+                              {deliveryLabel}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            Invite Status: <span className="capitalize font-medium">{inv.status}</span>
+                            {!isSimple &&
+                              ` · Expires ${formatShortDate(
+                                inv.expiresAt instanceof Date
+                                  ? inv.expiresAt.toISOString()
+                                  : String(inv.expiresAt)
+                              )}`}
+                            {deliveryStatus === 'sent' && inv.emailDeliverySenderEmail
+                              ? ` · Sent via ${inv.emailDeliverySenderEmail}`
+                              : ''}
+                          </p>
+                          {deliveryStatus === 'failed' && inv.emailDeliveryError && (
+                            <p className="text-[11px] text-rose-700 dark:text-rose-300 inline-flex items-center gap-1">
+                              <AlertCircle className="w-3 h-3 shrink-0" />
+                              <span>
+                                {inv.emailDeliveryError} (Invite code {inv.code} remains valid and copyable.)
+                              </span>
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyCode(inv.code)}
+                            data-testid={`team-invite-copy-${inv.id}`}
+                            className="h-7 px-2.5 text-[11px] font-medium border border-light-outline-variant dark:border-dark-outline-variant rounded inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            {copiedCode === inv.code ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedCode === inv.code ? 'Copied' : 'Copy Code'}</span>
+                          </button>
+                          {isCompanyAdmin && inv.status === 'pending' && usableEmailSenders.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={sendingInviteId === inv.id}
+                              data-testid={`team-invite-send-email-${inv.id}`}
+                              onClick={() => void handleSendInviteEmail(inv, false)}
+                              className="h-7 px-2.5 text-[11px] font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Mail className="w-3 h-3" />
+                              <span>
+                                {sendingInviteId === inv.id
+                                  ? 'Sending...'
+                                  : deliveryStatus === 'sent'
+                                    ? 'Resend Email'
+                                    : deliveryStatus === 'failed'
+                                      ? 'Retry Email'
+                                      : 'Send Email Invitation'}
+                              </span>
+                            </button>
+                          )}
+                          {isCompanyAdmin && inv.status === 'pending' && (
+                            <button
+                              type="button"
+                              onClick={() => void actions.revokeStaffInvite(inv.id).catch((e) => fail(e, 'Revoke failed'))}
+                              className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                            >
+                              Revoke
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isCompanyAdmin && inv.status === 'pending' && usableEmailSenders.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 pl-0 sm:pl-1">
+                          <input
+                            type="email"
+                            value={recipientValue}
+                            onChange={(e) =>
+                              setInviteRecipientOverrides((prev) => ({
+                                ...prev,
+                                [inv.id]: e.target.value,
+                              }))
+                            }
+                            aria-label={`Recipient email for ${inv.code}`}
+                            className="h-7 px-2 text-[11px] bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded w-52"
+                            placeholder="Recipient email"
+                          />
+                          <select
+                            aria-label={`Sender account for ${inv.code}`}
+                            value={selectedInviteSenderId}
+                            onChange={(e) => setSelectedInviteSenderId(e.target.value)}
+                            className="h-7 px-2 text-[11px] bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded max-w-[230px]"
+                          >
+                            {usableEmailSenders.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.label} · {s.email}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      {confirmResendInviteId === inv.id && (
+                        <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-amber-900 dark:text-amber-200">
+                            An email was already sent for this invite ({inv.code}). Resend to {recipientValue}?
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmResendInviteId(null)}
+                              className="px-2 py-0.5 rounded border border-amber-300 dark:border-amber-700 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sendingInviteId === inv.id}
+                              onClick={() => void handleSendInviteEmail(inv, true)}
+                              className="px-2.5 py-0.5 rounded bg-amber-600 text-white font-semibold cursor-pointer"
+                            >
+                              Confirm Resend
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1501,10 +1814,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                           }}
                           className="h-8 px-2 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded"
                         >
-                          <option value="">Default Staff Scope</option>
+                          <option value="">Standard Staff · Base Access</option>
                           {teamCustomRoles.map((r) => (
                             <option key={r.id} value={r.id}>
-                              {r.name}
+                              {r.name} · Custom Role ({r.permissions.length}/{ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} permissions)
                             </option>
                           ))}
                         </select>
@@ -1934,25 +2247,48 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 <pre className="p-2 rounded bg-white dark:bg-slate-900 border border-blue-200/70 dark:border-blue-800/70 text-[11px] font-mono overflow-x-auto">
                   {JSON.stringify(previewedShare.payload || {}, null, 2)}
                 </pre>
-                {previewedShare.share.status === 'pending' && (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid={`share-accept-btn-${previewedShare.share.id}`}
-                      onClick={() => void handleShareAction(previewedShare.share.id, 'accept')}
-                      className="h-8 px-3 bg-emerald-600 text-white font-semibold rounded cursor-pointer"
-                    >
-                      Accept into Workspace
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleShareAction(previewedShare.share.id, 'reject')}
-                      className="h-8 px-3 bg-white dark:bg-slate-800 border border-light-outline-variant dark:border-dark-outline-variant rounded cursor-pointer"
-                    >
-                      Reject
-                    </button>
-                  </div>
-                )}
+                {previewedShare.share.status === 'pending' && (() => {
+                  const previewRecipientLabel =
+                    memberNameByUid.get(previewedShare.share.recipientUid)?.displayName ||
+                    previewedShare.share.recipientEmail;
+                  const isRecipient =
+                    isDemoMode || currentUserUid === previewedShare.share.recipientUid;
+                  const isSender = currentUserUid === previewedShare.share.senderUid;
+                  return isRecipient ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid={`share-accept-btn-${previewedShare.share.id}`}
+                        onClick={() => void handleShareAction(previewedShare.share.id, 'accept')}
+                        className="h-8 px-3 bg-emerald-600 text-white font-semibold rounded cursor-pointer"
+                      >
+                        Accept into Workspace
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleShareAction(previewedShare.share.id, 'reject')}
+                        className="h-8 px-3 bg-white dark:bg-slate-800 border border-light-outline-variant dark:border-dark-outline-variant rounded cursor-pointer"
+                      >
+                        Decline
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2.5 py-1 text-[11px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                        Pending acceptance by {previewRecipientLabel}
+                      </span>
+                      {isSender && (
+                        <button
+                          type="button"
+                          onClick={() => void handleShareAction(previewedShare.share.id, 'revoke')}
+                          className="h-8 px-3 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 rounded cursor-pointer"
+                        >
+                          Cancel Request
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -1986,24 +2322,45 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         <Eye className="w-3 h-3" />
                         <span>Preview</span>
                       </button>
-                      {s.status === 'pending' && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => void handleShareAction(s.id, 'accept')}
-                            className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 text-white rounded cursor-pointer"
-                          >
-                            Accept
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleShareAction(s.id, 'revoke')}
-                            className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
-                          >
-                            Revoke
-                          </button>
-                        </>
-                      )}
+                      {s.status === 'pending' && (() => {
+                        const recipientLabel =
+                          memberNameByUid.get(s.recipientUid)?.displayName || s.recipientEmail;
+                        const isRecipient = isDemoMode || currentUserUid === s.recipientUid;
+                        const isSender = currentUserUid === s.senderUid;
+                        return isRecipient ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleShareAction(s.id, 'accept')}
+                              className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 text-white rounded cursor-pointer"
+                            >
+                              Accept
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleShareAction(s.id, 'reject')}
+                              className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                            >
+                              Decline
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                              Pending acceptance by {recipientLabel}
+                            </span>
+                            {isSender && (
+                              <button
+                                type="button"
+                                onClick={() => void handleShareAction(s.id, 'revoke')}
+                                className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                              >
+                                Cancel Request
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   </div>
                 ))}
@@ -2213,36 +2570,62 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 <p className="font-mono text-[11px] break-all">
                   SHA-256: {pulledTransferPreview.computedSha256}
                 </p>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    data-testid="transfer-commit-btn"
-                    onClick={() =>
-                      void handleCommitTransfer(
-                        pulledTransferPreview.transfer.id,
-                        pulledTransferPreview.computedSha256
-                      )
-                    }
-                    className="h-8 px-3 bg-emerald-600 text-white font-semibold rounded cursor-pointer"
-                  >
-                    Verify SHA-256 &amp; Commit
-                  </button>
-                  {!isSimple && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleCommitTransfer(
-                          pulledTransferPreview.transfer.id,
-                          pulledTransferPreview.computedSha256,
-                          'Simulated destination BYOS write error'
-                        )
-                      }
-                      className="h-8 px-3 border border-amber-300 text-amber-900 dark:text-amber-200 rounded cursor-pointer"
-                    >
-                      Simulate Failure (Safe Rollback)
-                    </button>
-                  )}
-                </div>
+                {(() => {
+                  const txRecipientLabel =
+                    memberNameByUid.get(pulledTransferPreview.transfer.newOwnerUid)?.displayName ||
+                    pulledTransferPreview.transfer.newOwnerEmail;
+                  const isRecipient =
+                    isDemoMode || currentUserUid === pulledTransferPreview.transfer.newOwnerUid;
+                  const isSender =
+                    currentUserUid === pulledTransferPreview.transfer.previousOwnerUid;
+                  return isRecipient ? (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        data-testid="transfer-commit-btn"
+                        onClick={() =>
+                          void handleCommitTransfer(
+                            pulledTransferPreview.transfer.id,
+                            pulledTransferPreview.computedSha256
+                          )
+                        }
+                        className="h-8 px-3 bg-emerald-600 text-white font-semibold rounded cursor-pointer"
+                      >
+                        Verify SHA-256 &amp; Commit
+                      </button>
+                      {!isSimple && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCommitTransfer(
+                              pulledTransferPreview.transfer.id,
+                              pulledTransferPreview.computedSha256,
+                              'Simulated destination BYOS write error'
+                            )
+                          }
+                          className="h-8 px-3 border border-amber-300 text-amber-900 dark:text-amber-200 rounded cursor-pointer"
+                        >
+                          Simulate Failure (Safe Rollback)
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2.5 py-1 text-[11px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                        Pending acceptance by {txRecipientLabel}
+                      </span>
+                      {isSender && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelTransfer(pulledTransferPreview.transfer.id)}
+                          className="h-8 px-3 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 bg-white dark:bg-slate-800 rounded cursor-pointer"
+                        >
+                          Cancel Request
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -2272,27 +2655,49 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                       )}
                     </div>
 
-                    {tx.status === 'awaiting_destination_ack' && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          disabled={transferBusyId === tx.id}
-                          data-testid={`transfer-pull-btn-${tx.id}`}
-                          onClick={() => void handlePullAndVerifyTransfer(tx.id)}
-                          className="h-7 px-2.5 text-[11px] font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded cursor-pointer"
-                        >
-                          Pull &amp; Verify SHA-256
-                        </button>
-                        <button
-                          type="button"
-                          disabled={transferBusyId === tx.id}
-                          onClick={() => void handleCancelTransfer(tx.id)}
-                          className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    )}
+                    {tx.status === 'awaiting_destination_ack' && (() => {
+                      const txRecipientLabel =
+                        memberNameByUid.get(tx.newOwnerUid)?.displayName || tx.newOwnerEmail;
+                      const isRecipient = isDemoMode || currentUserUid === tx.newOwnerUid;
+                      const isSender = currentUserUid === tx.previousOwnerUid;
+                      return isRecipient ? (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={transferBusyId === tx.id}
+                            data-testid={`transfer-pull-btn-${tx.id}`}
+                            onClick={() => void handlePullAndVerifyTransfer(tx.id)}
+                            className="h-7 px-2.5 text-[11px] font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded cursor-pointer"
+                          >
+                            Pull &amp; Verify SHA-256
+                          </button>
+                          <button
+                            type="button"
+                            disabled={transferBusyId === tx.id}
+                            onClick={() => void handleCancelTransfer(tx.id)}
+                            className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                            Pending acceptance by {txRecipientLabel}
+                          </span>
+                          {isSender && (
+                            <button
+                              type="button"
+                              disabled={transferBusyId === tx.id}
+                              onClick={() => void handleCancelTransfer(tx.id)}
+                              className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                            >
+                              Cancel Request
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 ))}
               </div>

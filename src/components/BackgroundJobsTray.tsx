@@ -5,6 +5,8 @@ import {
   ChevronUp,
   Layers,
   Loader2,
+  Pause,
+  Play,
   X,
   XCircle,
 } from 'lucide-react';
@@ -13,6 +15,8 @@ import type { BackgroundJobRecord } from '../hooks/useBackgroundJobs';
 interface BackgroundJobsTrayProps {
   jobs: BackgroundJobRecord[];
   onCancelJob: (jobId: string) => Promise<void> | void;
+  onPauseJob?: (jobId: string) => Promise<void> | void;
+  onResumeJob?: (jobId: string) => Promise<void> | void;
   onDismissJob: (jobId: string) => void;
   onClearFinished: () => void;
 }
@@ -20,6 +24,8 @@ interface BackgroundJobsTrayProps {
 export const BackgroundJobsTray: React.FC<BackgroundJobsTrayProps> = ({
   jobs,
   onCancelJob,
+  onPauseJob,
+  onResumeJob,
   onDismissJob,
   onClearFinished,
 }) => {
@@ -118,14 +124,37 @@ export const BackgroundJobsTray: React.FC<BackgroundJobsTrayProps> = ({
                     </div>
                   </div>
 
-                  {isActive ? (
-                    <button
-                      type="button"
-                      onClick={() => void onCancelJob(job.id)}
-                      className="px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#161F30] rounded shrink-0 cursor-pointer"
-                    >
-                      Cancel
-                    </button>
+                  {isActive || job.status === 'paused' ? (
+                    <div className="flex items-center gap-1 shrink-0">
+                      {job.status === 'paused' && onResumeJob ? (
+                        <button
+                          type="button"
+                          onClick={() => void onResumeJob(job.id)}
+                          className="px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 border border-amber-200 dark:border-amber-900/50 hover:bg-amber-50 dark:hover:bg-amber-950/30 rounded cursor-pointer flex items-center gap-1"
+                          title="Resume job"
+                        >
+                          <Play className="w-2.5 h-2.5 fill-current" />
+                          Resume
+                        </button>
+                      ) : isActive && onPauseJob ? (
+                        <button
+                          type="button"
+                          onClick={() => void onPauseJob(job.id)}
+                          className="px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#161F30] rounded cursor-pointer flex items-center gap-1"
+                          title="Pause job"
+                        >
+                          <Pause className="w-2.5 h-2.5 fill-current" />
+                          Pause
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => void onCancelJob(job.id)}
+                        className="px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#161F30] rounded shrink-0 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="button"

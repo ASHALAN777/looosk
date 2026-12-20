@@ -22,6 +22,7 @@ export type BackgroundJobType =
 export type BackgroundJobStatus =
   | 'queued'
   | 'processing'
+  | 'paused'
   | 'completed'
   | 'failed'
   | 'cancelled';
@@ -65,6 +66,8 @@ export interface OutreachBatchRecipient {
   email: string;
   phone?: string;
   companyName?: string;
+  customValues?: Record<string, string>;
+  emailOptOut?: boolean;
 }
 
 export interface OutreachBatchJobPayload {
@@ -73,6 +76,8 @@ export interface OutreachBatchJobPayload {
   channel: 'Email' | 'WhatsApp' | 'SMS';
   subjectTemplate: string;
   bodyTemplate: string;
+  senderAccountId?: string;
+  throttleMs?: number;
   recipients: OutreachBatchRecipient[];
 }
 
@@ -114,6 +119,9 @@ export interface RenderedOutreachItem {
   channel: 'Email' | 'WhatsApp' | 'SMS';
   subject: string;
   body: string;
+  status: 'sent' | 'failed' | 'skipped' | 'rendered_only';
+  error?: string;
+  deliveredAt?: string;
 }
 
 export type BackgroundJobResult =
@@ -199,11 +207,28 @@ function isPlaceholderEmail(email: string): boolean {
 }
 
 function renderTemplateTokens(template: string, r: OutreachBatchRecipient): string {
-  return template
+  let rendered = template
     .replace(/\{\{first_name\}\}/gi, r.firstName || 'there')
     .replace(/\{\{last_name\}\}/gi, r.lastName || '')
     .replace(/\{\{company_name\}\}/gi, r.companyName || 'your team')
-    .replace(/\{\{email\}\}/gi, r.email || '');
+    .replace(/\{\{email\}\}/gi, r.email || '')
+    .replace(/\{\{phone\}\}/gi, r.phone || '');
+
+  if (r.customValues && typeof r.customValues === 'object') {
+    for (const [key, val] of Object.entries(r.customValues)) {
+      if (val !== undefined && val !== null) {
+        const strVal = String(val);
+        const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        rendered = rendered
+          .replace(new RegExp(`\\{\\{custom\\.${escapedKey}\\}\\}`, 'gi'), strVal)
+          .replace(new RegExp(`\\{\\{${escapedKey}\\}\\}`, 'gi'), strVal);
+      }
+    }
+  }
+
+  // Clear unresolved custom tokens
+  rendered = rendered.replace(/\{\{custom\.[a-zA-Z0-9_-]+\}\}/gi, '');
+  return rendered;
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -212,10 +237,25 @@ function yieldToEventLoop(): Promise<void> {
   });
 }
 
+export interface OutreachEmailSendResult {
+  ok: boolean;
+  messageId?: string;
+  error?: string;
+}
+
+export type OutreachEmailSenderFn = (params: {
+  workspaceId: string;
+  senderAccountId?: string;
+  to: string;
+  subject: string;
+  body: string;
+}) => Promise<OutreachEmailSendResult>;
+
 export interface BackgroundJobProcessorOptions {
   redisPool?: RedisConnectionPool;
   maxConcurrentWorkers?: number;
   chunkYieldMs?: number;
+  executeOutreachEmail?: OutreachEmailSenderFn;
 }
 
 /**
@@ -226,10 +266,12 @@ export interface BackgroundJobProcessorOptions {
 export class BackgroundJobProcessor {
   private readonly redisPool: RedisConnectionPool | null;
   private readonly maxConcurrentWorkers: number;
+  private executeOutreachEmail?: OutreachEmailSenderFn;
   private readonly memoryJobs = new Map<string, BackgroundJobRecord>();
   private readonly memoryWorkspaceIndex = new Map<string, string[]>();
   private readonly pendingQueue: InternalQueuedEntry[] = [];
   private readonly cancelledIds = new Set<string>();
+  private readonly pausedIds = new Set<string>();
   private readonly lastPersistByJob = new Map<string, { atMs: number; percent: number }>();
   private activeWorkers = 0;
   private totalProcessedJobs = 0;
@@ -239,6 +281,11 @@ export class BackgroundJobProcessor {
   constructor(options: BackgroundJobProcessorOptions = {}) {
     this.redisPool = options.redisPool?.isConfigured() ? options.redisPool : null;
     this.maxConcurrentWorkers = Math.max(1, Math.min(16, options.maxConcurrentWorkers ?? 4));
+    this.executeOutreachEmail = options.executeOutreachEmail;
+  }
+
+  setOutreachEmailSender(sender: OutreachEmailSenderFn): void {
+    this.executeOutreachEmail = sender;
   }
 
   getQueueBackend(): 'redis' | 'memory' {
@@ -261,6 +308,10 @@ export class BackgroundJobProcessor {
 
   private jobCancelRedisKey(jobId: string): string {
     return `kestrel:job:cancel:${jobId}`;
+  }
+
+  private jobPauseRedisKey(jobId: string): string {
+    return `kestrel:job:pause:${jobId}`;
   }
 
   private workspaceListKey(workspaceId: string): string {
@@ -286,6 +337,21 @@ export class BackgroundJobProcessor {
       }
     } catch {
       // Rely on local cancellation set during transient Redis blip
+    }
+    return false;
+  }
+
+  private async isPausedAnywhere(jobId: string): Promise<boolean> {
+    if (this.pausedIds.has(jobId)) return true;
+    if (!this.redisPool?.isConfigured()) return false;
+    try {
+      const flag = await this.redisPool.executeCommand(['GET', this.jobPauseRedisKey(jobId)]);
+      if (flag === '1') {
+        this.pausedIds.add(jobId);
+        return true;
+      }
+    } catch {
+      // Rely on local paused set
     }
     return false;
   }
@@ -663,6 +729,48 @@ export class BackgroundJobProcessor {
     return structuredClone(job);
   }
 
+  async pauseJob(workspaceId: string, jobId: string): Promise<BackgroundJobRecord | null> {
+    const job = await this.getJob(workspaceId, jobId);
+    if (!job) return null;
+
+    if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+      return job;
+    }
+
+    this.pausedIds.add(jobId);
+    if (this.redisPool?.isConfigured()) {
+      await this.redisPool
+        .executeCommand(['SET', this.jobPauseRedisKey(jobId), '1', 'EX', String(JOB_TTL_SECONDS)])
+        .catch(() => undefined);
+    }
+
+    job.status = 'paused';
+    job.progress.message = 'Paused by user';
+    await this.persistJobState(job, { force: true });
+    return structuredClone(job);
+  }
+
+  async resumeJob(workspaceId: string, jobId: string): Promise<BackgroundJobRecord | null> {
+    const job = await this.getJob(workspaceId, jobId);
+    if (!job) return null;
+
+    if (job.status !== 'paused') {
+      return job;
+    }
+
+    this.pausedIds.delete(jobId);
+    if (this.redisPool?.isConfigured()) {
+      await this.redisPool
+        .executeCommand(['DEL', this.jobPauseRedisKey(jobId)])
+        .catch(() => undefined);
+    }
+
+    job.status = 'processing';
+    job.progress.message = 'Resuming background job...';
+    await this.persistJobState(job, { force: true });
+    return structuredClone(job);
+  }
+
   private scheduleNextWorkers() {
     while (
       !this.drained &&
@@ -927,38 +1035,172 @@ export class BackgroundJobProcessor {
   ): Promise<void> {
     const deliveries: RenderedOutreachItem[] = [];
     const recipients = payload.recipients;
+    const seenEmails = new Set<string>();
 
     for (let i = 0; i < recipients.length; i += OUTREACH_CHUNK_SIZE) {
       if ((await this.isCancelledAnywhere(job.id)) || this.drained) {
         return;
       }
 
+      // Check if job was paused
+      while (await this.isPausedAnywhere(job.id)) {
+        if ((await this.isCancelledAnywhere(job.id)) || this.drained) {
+          return;
+        }
+        await new Promise((res) => setTimeout(res, 250));
+      }
+
       const chunk = recipients.slice(i, i + OUTREACH_CHUNK_SIZE);
       for (const r of chunk) {
-        const hasAddress =
-          payload.channel === 'Email'
-            ? Boolean(r.email && r.email.includes('@'))
-            : Boolean((r.phone || '').replace(/\D/g, '').length >= 7);
+        if (payload.channel === 'Email') {
+          const normEmail = (r.email || '').trim().toLowerCase();
+          if (!normEmail || !normEmail.includes('@') || isPlaceholderEmail(normEmail)) {
+            job.progress.skipped++;
+            deliveries.push({
+              contactId: r.contactId,
+              contactName: `${r.firstName} ${r.lastName}`.trim() || r.email || 'Unknown Contact',
+              email: r.email || '',
+              channel: 'Email',
+              subject: renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180),
+              body: renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000),
+              status: 'skipped',
+              error: 'Missing or invalid email address',
+            });
+            continue;
+          }
 
-        if (!hasAddress) {
-          job.progress.skipped++;
-          continue;
+          if (r.emailOptOut) {
+            job.progress.skipped++;
+            deliveries.push({
+              contactId: r.contactId,
+              contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+              email: r.email,
+              channel: 'Email',
+              subject: renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180),
+              body: renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000),
+              status: 'skipped',
+              error: 'Contact opted out of marketing emails',
+            });
+            continue;
+          }
+
+          if (seenEmails.has(normEmail)) {
+            job.progress.skipped++;
+            deliveries.push({
+              contactId: r.contactId,
+              contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+              email: r.email,
+              channel: 'Email',
+              subject: renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180),
+              body: renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000),
+              status: 'skipped',
+              error: 'Duplicate email suppressed in batch',
+            });
+            continue;
+          }
+          seenEmails.add(normEmail);
+
+          const subject = renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180);
+          const body = renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000);
+
+          if (this.executeOutreachEmail) {
+            try {
+              const sendResult = await this.executeOutreachEmail({
+                workspaceId: job.workspaceId,
+                senderAccountId: payload.senderAccountId,
+                to: r.email,
+                subject,
+                body,
+              });
+
+              if (sendResult.ok) {
+                deliveries.push({
+                  contactId: r.contactId,
+                  contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                  email: r.email,
+                  channel: 'Email',
+                  subject,
+                  body,
+                  status: 'sent',
+                  deliveredAt: new Date().toISOString(),
+                });
+                job.progress.succeeded++;
+              } else {
+                deliveries.push({
+                  contactId: r.contactId,
+                  contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                  email: r.email,
+                  channel: 'Email',
+                  subject,
+                  body,
+                  status: 'failed',
+                  error: sendResult.error || 'Failed to send outreach email',
+                });
+                job.progress.failed++;
+              }
+            } catch (err) {
+              deliveries.push({
+                contactId: r.contactId,
+                contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                email: r.email,
+                channel: 'Email',
+                subject,
+                body,
+                status: 'failed',
+                error: err instanceof Error ? err.message : 'Unknown email send error',
+              });
+              job.progress.failed++;
+            }
+
+            const throttleMs = payload.throttleMs ?? 80;
+            if (throttleMs > 0) {
+              await new Promise((res) => setTimeout(res, throttleMs));
+            }
+          } else {
+            deliveries.push({
+              contactId: r.contactId,
+              contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+              email: r.email,
+              channel: 'Email',
+              subject,
+              body,
+              status: 'rendered_only',
+            });
+            job.progress.succeeded++;
+          }
+        } else {
+          const hasPhone = Boolean((r.phone || '').replace(/\D/g, '').length >= 7);
+          if (!hasPhone) {
+            job.progress.skipped++;
+            deliveries.push({
+              contactId: r.contactId,
+              contactName: `${r.firstName} ${r.lastName}`.trim() || r.phone || 'Unknown Contact',
+              email: r.email || '',
+              channel: payload.channel,
+              subject: renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180),
+              body: renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000),
+              status: 'skipped',
+              error: 'Missing or invalid phone number',
+            });
+            continue;
+          }
+
+          deliveries.push({
+            contactId: r.contactId,
+            contactName: `${r.firstName} ${r.lastName}`.trim() || r.phone || 'Contact',
+            email: r.email,
+            channel: payload.channel,
+            subject: renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180),
+            body: renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000),
+            status: 'rendered_only',
+          });
+          job.progress.succeeded++;
         }
-
-        deliveries.push({
-          contactId: r.contactId,
-          contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
-          email: r.email,
-          channel: payload.channel,
-          subject: renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180),
-          body: renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000),
-        });
-        job.progress.succeeded++;
       }
 
       job.progress.processed = Math.min(recipients.length, i + chunk.length);
       job.progress.percent = Math.round((job.progress.processed / recipients.length) * 100);
-      job.progress.message = `Rendered ${job.progress.processed} of ${recipients.length} ${payload.channel} messages`;
+      job.progress.message = `Processed ${job.progress.processed} of ${recipients.length} messages (${job.progress.succeeded} succeeded, ${job.progress.failed} failed, ${job.progress.skipped} skipped)`;
       await this.persistJobState(job);
 
       if (i + OUTREACH_CHUNK_SIZE < recipients.length) {
@@ -969,7 +1211,7 @@ export class BackgroundJobProcessor {
     job.status = 'completed';
     job.completedAt = new Date().toISOString();
     job.progress.percent = 100;
-    job.progress.message = `Prepared ${deliveries.length} ${payload.channel} outreach messages`;
+    job.progress.message = `Completed outreach batch (${job.progress.succeeded} succeeded, ${job.progress.failed} failed, ${job.progress.skipped} skipped)`;
     job.result = {
       kind: 'outreach_campaign_batch',
       campaignId: payload.campaignId,

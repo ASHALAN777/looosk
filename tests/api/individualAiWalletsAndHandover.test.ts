@@ -43,6 +43,8 @@ function createInMemoryQueueHarness(): {
       getTelemetry: async () => ({
         configured: true,
         connected: true,
+        mode: 'in_memory_fallback',
+        tls: false,
         concurrency: 4,
         waiting: jobs.length,
         active: 0,

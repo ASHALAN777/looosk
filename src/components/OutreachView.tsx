@@ -13,8 +13,16 @@ import {
 } from 'lucide-react';
 import type { OutreachBatchJobPayload } from '../hooks/useBackgroundJobs';
 import type { CrmActions } from '../hooks/useCrmData';
+import { listEmailSenders, sendEmailWithSender } from '../lib/emailSendersClient';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
-import { Campaign, Company, Contact, CustomFieldDefinition } from '../types/crm';
+import {
+  Campaign,
+  Company,
+  Contact,
+  CustomFieldDefinition,
+  EmailProviderId,
+  EmailSenderAccountPublic,
+} from '../types/crm';
 import {
   OUTREACH_CATEGORIES,
   OUTREACH_TEMPLATES,
@@ -23,10 +31,17 @@ import {
   OutreachVariables,
   interpolateOutreachText,
 } from '../lib/outreachTemplates';
+import {
+  WHATSAPP_MANUAL_SEND_NOTICE,
+  buildWhatsAppLaunchUrl,
+  formatWhatsAppContactDetails,
+  formatWhatsAppDisplayPhone,
+} from '../lib/whatsapp';
 
 const CampaignsView = lazyWithRetry(() =>
   import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
 );
+import { BulkOutreachStudio } from './BulkOutreachStudio';
 
 export type OutreachHubTab = 'templates' | 'forms';
 
@@ -48,6 +63,9 @@ interface OutreachViewProps {
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
   initialTab?: OutreachHubTab;
+  activeEmailProvider?: EmailProviderId;
+  emailSenders?: EmailSenderAccountPublic[];
+  onOpenEmailSettings?: () => void;
 }
 
 export const OutreachView: React.FC<OutreachViewProps> = ({
@@ -68,19 +86,64 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
   isDemoMode = false,
   onRequireAuth,
   initialTab = 'templates',
+  activeEmailProvider = 'gmail',
+  emailSenders: propEmailSenders,
+  onOpenEmailSettings,
 }) => {
   const [hubTab, setHubTab] = useState<OutreachHubTab>(initialTab);
+  const [outreachMode, setOutreachMode] = useState<'single' | 'multiple'>('single');
   const [activeCategory, setActiveCategory] = useState<'all' | OutreachCategoryId>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>(OUTREACH_TEMPLATES[0].id);
   const [selectedContactId, setSelectedContactId] = useState<string>('');
-  const [copiedKey, setCopiedKey] = useState<'all' | 'subject' | null>(null);
+  const [prospectPhone, setProspectPhone] = useState<string>('');
+  const [copiedKey, setCopiedKey] = useState<'all' | 'subject' | 'phone' | 'details' | null>(null);
   const [customSubjectMap, setCustomSubjectMap] = useState<Record<string, string>>({});
   const [customBodyMap, setCustomBodyMap] = useState<Record<string, string>>({});
   const [batchScope, setBatchScope] = useState<'all' | 'leads' | 'custom'>('all');
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [queueingBatch, setQueueingBatch] = useState(false);
   const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
+  const [fetchedSenders, setFetchedSenders] = useState<EmailSenderAccountPublic[]>([]);
+  const [selectedSenderId, setSelectedSenderId] = useState<string>('');
+  const [confirmSingleSend, setConfirmSingleSend] = useState(false);
+  const [sendingSingleEmail, setSendingSingleEmail] = useState(false);
+  const [singleSendNotice, setSingleSendNotice] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (propEmailSenders || isDemoMode || !workspaceId || workspaceId === 'demo-workspace') return;
+    let active = true;
+    void listEmailSenders(workspaceId)
+      .then((rows) => {
+        if (active) setFetchedSenders(rows);
+      })
+      .catch(() => {
+        // Non-fatal fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, [propEmailSenders, isDemoMode, workspaceId]);
+
+  const emailSenders = propEmailSenders ?? fetchedSenders;
+  const usableEmailSenders = useMemo(
+    () => emailSenders.filter((s) => s.status === 'connected'),
+    [emailSenders]
+  );
+
+  useEffect(() => {
+    if (selectedSenderId && usableEmailSenders.some((s) => s.id === selectedSenderId)) return;
+    const def = usableEmailSenders.find((s) => s.isDefault) || usableEmailSenders[0];
+    setSelectedSenderId(def ? def.id : '');
+  }, [usableEmailSenders, selectedSenderId]);
+
+  const activeSender = useMemo(
+    () => usableEmailSenders.find((s) => s.id === selectedSenderId) || null,
+    [usableEmailSenders, selectedSenderId]
+  );
 
   const [vars, setVars] = useState<OutreachVariables>({
     firstName: '',
@@ -183,6 +246,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
       company: companyName || prev.company,
       prospectEmail: contact.email || prev.prospectEmail,
     }));
+    setProspectPhone(contact.phone || '');
   };
 
   const handleCopyFull = async () => {
@@ -230,6 +294,60 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
     });
     return `https://mail.google.com/mail/?${params.toString()}`;
   }, [vars.prospectEmail, renderedSubject, renderedBody, selectedTemplate.title]);
+
+  const handleConfirmedSingleEmailSend = async () => {
+    if (isDemoMode) {
+      onRequireAuth?.('Live Email & WhatsApp Outreach');
+      return;
+    }
+    const to = vars.prospectEmail.trim();
+    if (!to || !activeSender) return;
+    setSendingSingleEmail(true);
+    setSingleSendNotice(null);
+    try {
+      const subjectLine = renderedSubject || selectedTemplate.title;
+      const sent = await sendEmailWithSender({
+        workspaceId: workspaceId === 'demo-workspace' ? undefined : workspaceId,
+        senderId: activeSender.id,
+        to,
+        subject: subjectLine,
+        body: renderedBody,
+        fromName: vars.senderName || defaultSenderName || undefined,
+      });
+      const matchedContact =
+        contacts.find((c) => c.id === selectedContactId) ||
+        contacts.find((c) => (c.email || '').trim().toLowerCase() === to.toLowerCase());
+      if (actions && matchedContact) {
+        await actions.createActivity({
+          type: 'Email',
+          subject: subjectLine,
+          body: renderedBody,
+          status: 'Completed',
+          priority: 'Medium',
+          dueDate: new Date().toISOString().slice(0, 10),
+          outcome: `Sent via ${activeSender.label} (${sent.senderEmail})`,
+          contactId: matchedContact.id,
+          contactName: `${matchedContact.firstName} ${matchedContact.lastName}`.trim(),
+          companyId: matchedContact.companyId,
+          companyName: matchedContact.companyName,
+          dealId: '',
+          dealTitle: '',
+        });
+      }
+      setConfirmSingleSend(false);
+      setSingleSendNotice({
+        ok: true,
+        message: `Sent to ${to} via ${activeSender.label} (${sent.senderEmail}).`,
+      });
+    } catch (err) {
+      setSingleSendNotice({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Unable to send email.',
+      });
+    } finally {
+      setSendingSingleEmail(false);
+    }
+  };
 
   const batchTargetContacts = useMemo(() => {
     if (batchScope === 'leads') {
@@ -348,8 +466,68 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
 
       {hubTab === 'templates' ? (
         <div data-testid="outreach-templates-view" className="space-y-4">
-          {/* Category Filters & Search Header */}
-          <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 space-y-3">
+          {/* Outreach Submode Toggle: Single Email vs Multiple Emails */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-3">
+            <div className="flex items-center gap-2">
+              <Send className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <div>
+                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
+                  Outreach Mode
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Switch between 1:1 direct message composing and bulk targeted email campaigns.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#161F30] rounded-lg">
+              <button
+                type="button"
+                onClick={() => setOutreachMode('single')}
+                data-testid="outreach-mode-single"
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
+                  outreachMode === 'single'
+                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Single Email &amp; WhatsApp
+              </button>
+              <button
+                type="button"
+                onClick={() => setOutreachMode('multiple')}
+                data-testid="outreach-mode-multiple"
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
+                  outreachMode === 'multiple'
+                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Multiple Emails (Bulk Campaign)
+              </button>
+            </div>
+          </div>
+
+          {outreachMode === 'multiple' ? (
+            <BulkOutreachStudio
+              contacts={contacts}
+              companies={companies}
+              campaigns={campaigns}
+              customFields={customFields}
+              usableEmailSenders={usableEmailSenders}
+              selectedSenderId={selectedSenderId}
+              onSelectSenderId={setSelectedSenderId}
+              onOpenEmailSettings={onOpenEmailSettings}
+              onEnqueueOutreachBatch={onEnqueueOutreachBatch}
+              actions={actions}
+              isDemoMode={isDemoMode}
+              onRequireAuth={onRequireAuth}
+              defaultTemplate={selectedTemplate}
+            />
+          ) : (
+            <>
+              {/* Category Filters & Search Header */}
+              <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 space-y-3">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface font-headline">
@@ -457,6 +635,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
                             {tpl.channel === 'LinkedIn' ? (
                               <MessageSquare className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                            ) : tpl.channel === 'WhatsApp' ? (
+                              <MessageSquare className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
                             ) : (
                               <Mail className="w-3 h-3 text-slate-400" />
                             )}
@@ -491,6 +671,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                     type="button"
                     onClick={() => {
                       setSelectedContactId('');
+                      setProspectPhone('');
                       setVars({
                         firstName: '',
                         company: '',
@@ -618,6 +799,20 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                       className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
                     />
                   </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Prospect Phone <span className="text-slate-400">(for WhatsApp)</span>
+                    </label>
+                    <input
+                      type="tel"
+                      data-testid="outreach-input-prospectPhone"
+                      value={prospectPhone}
+                      onChange={(e) => setProspectPhone(e.target.value)}
+                      placeholder="+91 98765 43210"
+                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -726,47 +921,226 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                   </p>
                 )}
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    data-testid="outreach-copy-btn"
-                    onClick={() => void handleCopyFull()}
-                    className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {copiedKey === 'all' ? (
-                      <>
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Copied to Clipboard</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy {renderedSubject ? 'Subject & Body' : 'Message'}</span>
-                      </>
-                    )}
-                  </button>
-
-                  {selectedTemplate.channel === 'Email' && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={mailtoHref}
-                        data-testid="outreach-mailto-link"
-                        className="h-9 px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      <button
+                        type="button"
+                        data-testid="outreach-copy-btn"
+                        onClick={() => void handleCopyFull()}
+                        className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        <Mail className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-                        <span>Open in Mail</span>
-                      </a>
-                      <a
-                        href={gmailHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        data-testid="outreach-gmail-link"
-                        className="h-9 px-3.5 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Open in Gmail</span>
-                      </a>
+                        {copiedKey === 'all' ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Copied Message</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy {renderedSubject ? 'Subject & Body' : 'Message'}</span>
+                          </>
+                        )}
+                      </button>
+
+                      {selectedTemplate.channel === 'WhatsApp' && (() => {
+                        const formattedPhone = formatWhatsAppDisplayPhone(
+                          prospectPhone,
+                          defaultCountryCode
+                        );
+                        const selectedContact = contacts.find((c) => c.id === selectedContactId);
+                        const detailsText = formatWhatsAppContactDetails({
+                          firstName: selectedContact?.firstName || vars.firstName,
+                          lastName: selectedContact?.lastName || '',
+                          companyName: vars.company || selectedContact?.companyName,
+                          jobTitle: selectedContact?.jobTitle,
+                          email: vars.prospectEmail || selectedContact?.email,
+                          phone: prospectPhone,
+                          defaultCountryCode,
+                        });
+                        return (
+                          <>
+                            {formattedPhone && (
+                              <button
+                                type="button"
+                                data-testid="outreach-copy-phone-btn"
+                                onClick={async () => {
+                                  await navigator.clipboard?.writeText(formattedPhone);
+                                  setCopiedKey('phone');
+                                  window.setTimeout(
+                                    () => setCopiedKey((curr) => (curr === 'phone' ? null : curr)),
+                                    2000
+                                  );
+                                }}
+                                className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                {copiedKey === 'phone' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                                <span>{copiedKey === 'phone' ? 'Copied Phone' : `Copy Phone (${formattedPhone})`}</span>
+                              </button>
+                            )}
+                            {detailsText && (
+                              <button
+                                type="button"
+                                data-testid="outreach-copy-details-btn"
+                                onClick={async () => {
+                                  await navigator.clipboard?.writeText(detailsText);
+                                  setCopiedKey('details');
+                                  window.setTimeout(
+                                    () => setCopiedKey((curr) => (curr === 'details' ? null : curr)),
+                                    2000
+                                  );
+                                }}
+                                className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                {copiedKey === 'details' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                                <span>{copiedKey === 'details' ? 'Copied Contact' : 'Copy Contact Details'}</span>
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
+
+                    {selectedTemplate.channel === 'Email' && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {usableEmailSenders.length > 0 && (
+                          <>
+                            <select
+                              aria-label="Outreach email sender account"
+                              data-testid="outreach-sender-select"
+                              value={selectedSenderId}
+                              onChange={(e) => setSelectedSenderId(e.target.value)}
+                              className="h-9 px-2.5 text-xs text-slate-800 dark:text-slate-100 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg max-w-[220px]"
+                            >
+                              {usableEmailSenders.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.label} · {s.email}
+                                  {s.isDefault ? ' (Default)' : ''}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={!vars.prospectEmail.trim() || sendingSingleEmail}
+                              data-testid="outreach-send-direct-btn"
+                              onClick={() => {
+                                if (isDemoMode) {
+                                  onRequireAuth?.('Live Email & WhatsApp Outreach');
+                                  return;
+                                }
+                                setSingleSendNotice(null);
+                                setConfirmSingleSend(true);
+                              }}
+                              className="h-9 px-3.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Send Direct Email</span>
+                            </button>
+                          </>
+                        )}
+                        {usableEmailSenders.length === 0 && !isDemoMode && onOpenEmailSettings && (
+                          <button
+                            type="button"
+                            onClick={onOpenEmailSettings}
+                            className="h-9 px-3 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                            <span>Connect Sender ({activeEmailProvider.toUpperCase()})</span>
+                          </button>
+                        )}
+                        <a
+                          href={mailtoHref}
+                          data-testid="outreach-mailto-link"
+                          className="h-9 px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Mail className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                          <span>Open in Mail</span>
+                        </a>
+                        <a
+                          href={gmailHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          data-testid="outreach-gmail-link"
+                          className="h-9 px-3.5 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open in Gmail</span>
+                        </a>
+                      </div>
+                    )}
+
+                    {selectedTemplate.channel === 'WhatsApp' && (() => {
+                      const waUrl = buildWhatsAppLaunchUrl({
+                        phone: prospectPhone,
+                        message: renderedBody,
+                        defaultCountryCode,
+                      });
+                      return waUrl ? (
+                        <a
+                          href={isDemoMode ? '#demo-locked' : waUrl}
+                          target={isDemoMode ? undefined : '_blank'}
+                          rel="noopener noreferrer"
+                          data-testid="outreach-whatsapp-link"
+                          onClick={(e) => {
+                            if (isDemoMode) {
+                              e.preventDefault();
+                              onRequireAuth?.('Live Email & WhatsApp Outreach');
+                            }
+                          }}
+                          className="h-9 px-3.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>Open in WhatsApp (Manual)</span>
+                        </a>
+                      ) : (
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          Enter a phone number above to launch WhatsApp manually
+                        </span>
+                      );
+                    })()}
+                  </div>
+
+                  {confirmSingleSend && activeSender && vars.prospectEmail.trim() && (
+                    <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-emerald-900 dark:text-emerald-200 font-medium">
+                        Send this email to <span className="font-mono">{vars.prospectEmail.trim()}</span> via {activeSender.label} ({activeSender.email})?
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmSingleSend(false)}
+                          className="px-2.5 py-1 rounded border border-emerald-300 dark:border-emerald-700 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={sendingSingleEmail}
+                          onClick={() => void handleConfirmedSingleEmailSend()}
+                          className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50 cursor-pointer"
+                        >
+                          {sendingSingleEmail ? 'Sending...' : 'Confirm & Send'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {singleSendNotice && (
+                    <div
+                      className={`p-2.5 rounded-lg border text-xs ${
+                        singleSendNotice.ok
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                          : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                      }`}
+                    >
+                      {singleSendNotice.message}
+                    </div>
+                  )}
+
+                  {selectedTemplate.channel === 'WhatsApp' && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {WHATSAPP_MANUAL_SEND_NOTICE}
+                    </p>
                   )}
                 </div>
               </div>
@@ -880,6 +1254,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
               )}
             </div>
           </div>
+            </>
+          )}
         </div>
       ) : (
         <div data-testid="outreach-lead-forms-view">

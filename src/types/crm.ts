@@ -190,7 +190,7 @@ export type CampaignKind =
 export type CampaignStatus = 'Draft' | 'Active' | 'Paused';
 
 export type QuoteKind = 'Quote' | 'Invoice';
-export type QuoteStatus = 'Draft' | 'Sent' | 'Accepted' | 'Paid' | 'Overdue';
+export type QuoteStatus = 'Draft' | 'Sent' | 'Accepted' | 'Paid' | 'Overdue' | 'Declined';
 
 export type AutomationTrigger =
   | 'deal_stage_changed'
@@ -330,6 +330,28 @@ export type StorageProviderId =
   | 'local-folder';
 
 export type EmailProviderId = 'gmail' | 'outlook' | 'smtp';
+export type EmailSenderStatus = 'connected' | 'needs_reconnect' | 'error';
+export type InviteEmailDeliveryStatus = 'not_sent' | 'pending' | 'sent' | 'failed';
+
+export interface EmailSenderAccountPublic {
+  id: string;
+  workspaceId: string;
+  ownerUid: string;
+  provider: EmailProviderId;
+  email: string;
+  fromName: string;
+  label: string;
+  scope: 'workspace' | 'user';
+  smtpHost?: string;
+  smtpPort?: 465 | 587 | 2525;
+  smtpPreset?: 'zoho-in' | 'zoho-global' | 'custom';
+  status: EmailSenderStatus;
+  isDefault: boolean;
+  lastTestedAtIso: string | null;
+  lastError: string | null;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
 
 export type SyncStatus =
   | 'idle'
@@ -657,6 +679,14 @@ export interface StaffInvite {
   expiresAt: Date;
   createdAt: Date;
   updatedAt: Date;
+  emailDeliveryStatus?: InviteEmailDeliveryStatus;
+  emailDeliverySenderId?: string | null;
+  emailDeliverySenderEmail?: string | null;
+  emailDeliveryRecipientEmail?: string | null;
+  emailDeliveryAttemptedAt?: Date | string | null;
+  emailDeliverySentAt?: Date | string | null;
+  emailDeliveryError?: string | null;
+  emailDeliveryMessageId?: string | null;
 }
 
 export interface PlatformAdminInvite {
@@ -819,6 +849,8 @@ export interface Contact {
   notes: string;
   lastContactedAt: string;
   customValues: Record<string, string>;
+  emailOptOut?: boolean;
+  emailOptOutUpdatedAt?: string;
   deletedAt?: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -902,6 +934,32 @@ export interface Activity {
   updatedAt: Date;
 }
 
+export interface OutreachCampaignRecipientResult {
+  contactId: string;
+  contactName?: string;
+  email: string;
+  status: 'sent' | 'failed' | 'skipped' | 'rendered_only';
+  error?: string;
+  deliveredAt?: string;
+  sentAt?: string;
+}
+
+export interface OutreachCampaignRunRecord {
+  id: string;
+  campaignId: string;
+  campaignName: string;
+  channel: 'Email' | 'WhatsApp' | 'SMS';
+  senderAccountId?: string;
+  senderEmail?: string;
+  runAt?: string;
+  executedAt: string;
+  totalRecipients: number;
+  sentCount: number;
+  failedCount: number;
+  skippedCount: number;
+  recipientResults: OutreachCampaignRecipientResult[];
+}
+
 export interface Campaign {
   id: string;
   ownerId: string;
@@ -916,6 +974,7 @@ export interface Campaign {
   conversionCount: number;
   mappedCustomFieldIds: string[];
   formConfig?: LeadFormConfig;
+  outreachHistory?: OutreachCampaignRunRecord[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -925,6 +984,35 @@ export interface QuoteLineItem {
   description: string;
   quantity: number;
   unitPrice: number;
+}
+
+export interface QuoteApprovalEvent {
+  id: string;
+  action: 'accepted' | 'rejected' | 'revoked' | 'superseded';
+  signerName?: string;
+  signerEmail?: string;
+  rejectionReason?: string;
+  timestamp: string;
+  clientIpHash?: string;
+  ipHash?: string;
+  userAgent?: string;
+  snapshotSha256?: string;
+  consentNotice?: string;
+  notes?: string;
+  documentConsentNotice?: string;
+}
+
+export interface QuotePublicShareLink {
+  token: string;
+  version: number;
+  shareUrl: string;
+  expiresAt: string;
+  createdAt: string;
+  revokedAt?: string | null;
+  supersededByToken?: string | null;
+  status: 'active' | 'accepted' | 'rejected' | 'revoked' | 'superseded' | 'expired';
+  lastApprovalEvent?: QuoteApprovalEvent | null;
+  byosSyncStatus?: 'synced' | 'pending_byos_sync';
 }
 
 export interface Quote {
@@ -950,6 +1038,9 @@ export interface Quote {
   currencyCode?: CurrencyCode;
   exchangeRateSnapshot?: ExchangeRateSnapshot;
   notes: string;
+  version?: number;
+  publicShare?: QuotePublicShareLink;
+  approvalAudit?: QuoteApprovalEvent[];
   deletedAt?: string | null;
   createdAt: Date;
   updatedAt: Date;

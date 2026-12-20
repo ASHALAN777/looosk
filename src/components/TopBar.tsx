@@ -11,7 +11,6 @@ import {
   LogIn,
   Menu,
   Moon,
-  Phone,
   Plus,
   RefreshCw,
   Search,
@@ -58,13 +57,12 @@ interface TopBarProps {
   onReconnectStorage?: () => void;
   billingSummary?: WorkspaceBillingSummary;
   isCompanyAdmin?: boolean;
+  canManageBilling?: boolean;
   isPlanLocked?: boolean;
   onOpenUpgradeModal?: () => void;
   onNavigateBilling?: () => void;
   isDarkMode?: boolean;
   onToggleTheme?: () => void;
-  callDockOpen?: boolean;
-  onToggleCallDock?: () => void;
 }
 
 const COMPLETE_TITLES: Record<NavSection, string> = {
@@ -142,13 +140,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   onReconnectStorage,
   billingSummary,
   isCompanyAdmin = false,
+  canManageBilling = false,
   isPlanLocked = false,
   onOpenUpgradeModal,
   onNavigateBilling,
   isDarkMode = true,
   onToggleTheme,
-  callDockOpen = false,
-  onToggleCallDock,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -408,25 +405,6 @@ export const TopBar: React.FC<TopBarProps> = ({
               )}
             </div>
 
-        {!isPlanLocked && onToggleCallDock && (
-          <button
-            type="button"
-            data-testid="topbar-call-dock-toggle"
-            onClick={onToggleCallDock}
-            aria-expanded={callDockOpen}
-            aria-label={callDockOpen ? 'Hide Live Call Log' : 'Open Live Call Log'}
-            title={callDockOpen ? 'Hide Live Call Log' : 'Live Call Log — Quick call timer & notes'}
-            className={`h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:h-9 sm:w-auto sm:px-2 2xl:px-2.5 border text-xs font-medium rounded-md inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-              callDockOpen
-                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
-                : 'bg-light-surface-container-low dark:bg-[#161F30] border-light-outline-variant dark:border-[#1E293B] hover:bg-light-surface-container-lowest dark:hover:bg-slate-800 text-light-on-surface-variant dark:text-slate-200'
-            }`}
-          >
-            <Phone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <span className="hidden 2xl:inline">Call Log</span>
-          </button>
-        )}
-
         {onToggleTheme && (
           <button
             type="button"
@@ -575,8 +553,11 @@ export const TopBar: React.FC<TopBarProps> = ({
         )}
 
         {billingSummary && (() => {
-          const canNavigateOrUpgrade = !isAuthenticated || isCompanyAdmin || Boolean(onNavigateBilling);
           const isDemo = !isAuthenticated;
+          const canAccessBilling = isDemo || isCompanyAdmin || canManageBilling;
+          if (!canAccessBilling) {
+            return null;
+          }
           let pillLabel = 'Pricing & Plans';
           let pillTone = 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200';
 
@@ -612,34 +593,24 @@ export const TopBar: React.FC<TopBarProps> = ({
           }
 
           const handleBillingClick = onNavigateBilling || onOpenUpgradeModal;
-          if (canNavigateOrUpgrade && handleBillingClick) {
-            return (
-              <button
-                type="button"
-                data-testid="topbar-plan-pill"
-                onClick={handleBillingClick}
-                title={
-                  isDemo
-                    ? 'View Pricing & Billing or sign up to activate a cloud workspace'
-                    : `${pillLabel} — Open Pricing & Billing`
-                }
-                className={`h-8 sm:h-9 px-2 2xl:px-2.5 border text-xs font-medium rounded-lg hidden md:inline-flex items-center gap-1.5 transition-colors hover:brightness-95 whitespace-nowrap shrink-0 cursor-pointer ${pillTone}`}
-              >
-                <CreditCard className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden 2xl:inline max-w-[140px] truncate">{pillLabel}</span>
-              </button>
-            );
+          if (!handleBillingClick) {
+            return null;
           }
-
           return (
-            <span
+            <button
+              type="button"
               data-testid="topbar-plan-pill"
-              title={`${pillLabel} (Company Admin manages billing & upgrades)`}
-              className={`h-8 sm:h-9 px-2 2xl:px-2.5 border text-xs font-medium rounded-lg hidden md:inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${pillTone}`}
+              onClick={handleBillingClick}
+              title={
+                isDemo
+                  ? 'View Pricing & Billing or sign up to activate a cloud workspace'
+                  : `${pillLabel} — Open Pricing & Billing`
+              }
+              className={`h-8 sm:h-9 px-2 2xl:px-2.5 border text-xs font-medium rounded-lg hidden md:inline-flex items-center gap-1.5 transition-colors hover:brightness-95 whitespace-nowrap shrink-0 cursor-pointer ${pillTone}`}
             >
               <CreditCard className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden 2xl:inline max-w-[140px] truncate">{pillLabel}</span>
-            </span>
+            </button>
           );
         })()}
 

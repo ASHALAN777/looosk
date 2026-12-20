@@ -73,3 +73,55 @@ export function buildWhatsAppLaunchUrl(params: {
     : sanitizeExternalText(params.message, 2500);
   return `https://wa.me/${digits}?text=${encodeURIComponent(merged)}`;
 }
+
+export const WHATSAPP_MANUAL_SEND_NOTICE =
+  'Opens WhatsApp with your draft prefilled — click Send manually inside WhatsApp (Veylo never sends automated WhatsApp messages).';
+
+/**
+ * Formats a phone number into clean international format (+...) for display & clipboard copy.
+ * Returns null if the raw value has no usable digits.
+ */
+export function formatWhatsAppDisplayPhone(
+  rawPhone: string | undefined | null,
+  defaultCountryCode = '+1'
+): string | null {
+  const digits = normalizeWhatsAppPhone(rawPhone, defaultCountryCode);
+  if (!digits) return null;
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return `+1 ${digits.slice(1, 4)} ${digits.slice(4, 7)} ${digits.slice(7)}`;
+  }
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
+  }
+  return `+${digits}`;
+}
+
+export function formatWhatsAppContactDetails(params: {
+  firstName?: string | null;
+  lastName?: string | null;
+  companyName?: string | null;
+  jobTitle?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  defaultCountryCode?: string;
+}): string {
+  const fullName = [params.firstName, params.lastName].filter(Boolean).join(' ').trim();
+  const displayPhone = formatWhatsAppDisplayPhone(params.phone, params.defaultCountryCode || '+1');
+  const lines: string[] = [];
+  if (fullName) lines.push(sanitizeExternalText(fullName, 160));
+  if (params.jobTitle || params.companyName) {
+    lines.push(
+      [
+        params.jobTitle ? sanitizeExternalText(params.jobTitle, 120) : '',
+        params.companyName ? sanitizeExternalText(params.companyName, 120) : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    );
+  }
+  if (displayPhone) lines.push(`Phone: ${displayPhone}`);
+  else if (params.phone?.trim()) lines.push(`Phone: ${sanitizeExternalText(params.phone.trim(), 60)}`);
+  if (params.email?.trim()) lines.push(`Email: ${sanitizeExternalText(params.email.trim(), 160)}`);
+  return lines.join('\n');
+}
+

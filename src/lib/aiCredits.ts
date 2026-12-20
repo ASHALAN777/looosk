@@ -3594,6 +3594,7 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
     },
 
     async listStaleReservations(workspaceId, nowMs = Date.now()) {
+      const staleAgeCutoffMs = nowMs - 3 * 60_000;
       const snap = workspaceId
         ? await wsRef(workspaceId)
             .collection('ai_reservations')
@@ -3607,7 +3608,13 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
             .get();
       return snap.docs
         .map((d) => d.data() as AiReservationRecord)
-        .filter((r) => r.leaseExpiresAtMs !== null && r.leaseExpiresAtMs <= nowMs);
+        .filter((r) => {
+          if (r.leaseExpiresAtMs !== null && r.leaseExpiresAtMs <= nowMs) {
+            return true;
+          }
+          const lastTouched = Number(r.updatedAtMs || r.createdAtMs || 0);
+          return r.leaseExpiresAtMs === null && lastTouched > 0 && lastTouched <= staleAgeCutoffMs;
+        });
     },
   };
 }
@@ -5200,16 +5207,23 @@ export function createInMemoryAiCreditStoreForTests(options?: {
         .slice(0, limit);
     },
     async listStaleReservations(workspaceId, nowMs = Date.now()) {
-      return Array.from(reservations.values()).filter(
-        (r) =>
-          (!workspaceId || r.workspaceId === workspaceId) &&
-          (r.status === 'reserved' ||
-            r.status === 'queued' ||
-            r.status === 'processing' ||
-            r.status === 'retry_pending') &&
-          r.leaseExpiresAtMs !== null &&
-          r.leaseExpiresAtMs <= nowMs
-      );
+      const staleAgeCutoffMs = nowMs - 3 * 60_000;
+      return Array.from(reservations.values()).filter((r) => {
+        if (workspaceId && r.workspaceId !== workspaceId) return false;
+        if (
+          r.status !== 'reserved' &&
+          r.status !== 'queued' &&
+          r.status !== 'processing' &&
+          r.status !== 'retry_pending'
+        ) {
+          return false;
+        }
+        if (r.leaseExpiresAtMs !== null && r.leaseExpiresAtMs <= nowMs) {
+          return true;
+        }
+        const lastTouched = Number(r.updatedAtMs || r.createdAtMs || 0);
+        return r.leaseExpiresAtMs === null && lastTouched > 0 && lastTouched <= staleAgeCutoffMs;
+      });
     },
   };
 }

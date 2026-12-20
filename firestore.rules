@@ -741,6 +741,11 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Server-only AES-256-GCM encrypted BYOS OAuth token envelopes (Firebase Admin SDK only)
+      match /byos_tokens/{tokenId} {
+        allow read, write: if false;
+      }
+
       // Minimal non-PII server control state for paginated legacy BYOS migration jobs (Admin SDK writes only)
       match /migration_jobs/{jobId} {
         allow get, list: if isPlatformOperator() || (isValidId(jobId) && (isWorkspaceOwner(workspaceId) || isCompanyAdmin(workspaceId)));

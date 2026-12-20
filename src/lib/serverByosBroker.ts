@@ -1650,6 +1650,45 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         };
       });
     },
+    async mutateBrokeredWorkspaceWithRetry<T>(params: {
+      workspaceId: string;
+      mutate: (snapshot: WorkspaceBackupSnapshot) =>
+        | Promise<{ nextSnapshot: WorkspaceBackupSnapshot; result: T }>
+        | { nextSnapshot: WorkspaceBackupSnapshot; result: T };
+    }): Promise<{ provider: CloudByosProviderId; result: T } | null> {
+      return withWorkspaceLock(params.workspaceId, async () => {
+        const conn = await resolveActiveCloudConnection(params.workspaceId);
+        if (!conn) return null;
+        const maxAttempts = 5;
+        let lastError: unknown;
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          const loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
+          if (!loaded) return null;
+          const mutation = await params.mutate(loaded.snapshot);
+          const serializedSize = utf8ByteLength(JSON.stringify(mutation.nextSnapshot));
+          if (serializedSize > 32 * 1024 * 1024) {
+            throw new ByosBrokerError(413, 'SNAPSHOT_TOO_LARGE', 'Brokered snapshot exceeds 32 MB request limit.');
+          }
+          try {
+            await savePartitionedWorkspace(conn.transport, mutation.nextSnapshot, {
+              workspaceId: params.workspaceId,
+              expectedManifestVersionToken: loaded.manifestVersionToken ?? null,
+            });
+            return { provider: conn.provider, result: mutation.result };
+          } catch (err) {
+            lastError = err;
+            if (err instanceof ByosTransportError && err.code === 'conflict' && attempt < maxAttempts - 1) {
+              await new Promise((r) => setTimeout(r, 40 + Math.floor(Math.random() * 60)));
+              continue;
+            }
+            throw err;
+          }
+        }
+        throw lastError instanceof Error
+          ? lastError
+          : new ByosBrokerError(409, 'BYOS_CONFLICT', 'Concurrent workspace update conflict.');
+      });
+    },
     async listBrokeredAttachments(params: {
       workspaceId: string;
       caller: { uid: string; role: string; isMaster?: boolean };

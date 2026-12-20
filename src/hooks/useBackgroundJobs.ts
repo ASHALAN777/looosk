@@ -8,6 +8,7 @@ import {
   CustomFieldDefinition,
   LeadSource,
   LifecycleStage,
+  OutreachCampaignRunRecord,
 } from '../types/crm';
 import type { CsvColumnMapping } from '../utils/csvImportSchema';
 import { todayISO } from '../utils/formatters';
@@ -21,6 +22,7 @@ export type BackgroundJobType =
 export type BackgroundJobStatus =
   | 'queued'
   | 'processing'
+  | 'paused'
   | 'completed'
   | 'failed'
   | 'cancelled';
@@ -64,6 +66,8 @@ export interface OutreachBatchRecipient {
   email: string;
   phone?: string;
   companyName?: string;
+  customValues?: Record<string, string>;
+  emailOptOut?: boolean;
 }
 
 export interface OutreachBatchJobPayload {
@@ -72,6 +76,8 @@ export interface OutreachBatchJobPayload {
   channel: 'Email' | 'WhatsApp' | 'SMS';
   subjectTemplate: string;
   bodyTemplate: string;
+  senderAccountId?: string;
+  throttleMs?: number;
   recipients: OutreachBatchRecipient[];
 }
 
@@ -113,6 +119,9 @@ export interface RenderedOutreachItem {
   channel: 'Email' | 'WhatsApp' | 'SMS';
   subject: string;
   body: string;
+  status: 'sent' | 'failed' | 'skipped' | 'rendered_only';
+  error?: string;
+  deliveredAt?: string;
 }
 
 export type BackgroundJobResult =
@@ -359,7 +368,12 @@ export function useBackgroundJobs({
           contactById.set(c.id, c);
         }
 
-        for (const delivery of deliveries) {
+        const sentItems = deliveries.filter((d) => d.status === 'sent');
+        const failedItems = deliveries.filter((d) => d.status === 'failed');
+        const skippedItems = deliveries.filter((d) => d.status === 'skipped');
+
+        // CRM Activity logged STRICTLY for status === 'sent'
+        for (const delivery of sentItems) {
           const contact = contactById.get(delivery.contactId);
           await actionsRef.current.createActivity({
             type: channel,
@@ -368,7 +382,7 @@ export function useBackgroundJobs({
             status: 'Completed',
             priority: 'Medium',
             dueDate: todayISO(),
-            outcome: `Batch ${channel} queued & sent via "${campaignName}"`,
+            outcome: `Batch ${channel} sent via "${campaignName}"`,
             contactId: delivery.contactId,
             contactName: delivery.contactName,
             companyId: contact?.companyId || '',
@@ -385,10 +399,35 @@ export function useBackgroundJobs({
           }
         }
 
+        // Campaign definitions, recipient snapshots, delivery results & history persisted permanently in customer BYOS!
         const matchedCampaign = campaignsRef.current.find((c) => c.id === campaignId);
-        if (matchedCampaign && deliveries.length > 0) {
+        if (matchedCampaign) {
+          const runRecord: OutreachCampaignRunRecord = {
+            id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            campaignId,
+            campaignName,
+            channel,
+            executedAt: new Date().toISOString(),
+            totalRecipients: deliveries.length,
+            sentCount: sentItems.length,
+            failedCount: failedItems.length,
+            skippedCount: skippedItems.length,
+            recipientResults: deliveries.map((d) => ({
+              contactId: d.contactId,
+              contactName: d.contactName,
+              email: d.email,
+              status: d.status,
+              error: d.error,
+              deliveredAt: d.deliveredAt,
+            })),
+          };
+
+          const existingHistory = Array.isArray(matchedCampaign.outreachHistory)
+            ? matchedCampaign.outreachHistory
+            : [];
           await actionsRef.current.updateCampaign(matchedCampaign.id, {
-            sentCount: matchedCampaign.sentCount + deliveries.length,
+            sentCount: (matchedCampaign.sentCount || 0) + sentItems.length,
+            outreachHistory: [runRecord, ...existingHistory].slice(0, 50),
           });
         }
       }
@@ -534,6 +573,42 @@ export function useBackgroundJobs({
     }
   }, [isDemoMode]);
 
+  const pauseJob = useCallback(async (jobId: string) => {
+    try {
+      const headers = await buildJobAuthHeaders('jobs:cancel', isDemoMode);
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/pause`, {
+        method: 'POST',
+        headers,
+        body: '{}',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { job?: BackgroundJobRecord };
+      if (data.job) {
+        setJobs((prev) => prev.map((j) => (j.id === jobId ? data.job! : j)));
+      }
+    } catch {
+      // Ignore transient pause failure
+    }
+  }, [isDemoMode]);
+
+  const resumeJob = useCallback(async (jobId: string) => {
+    try {
+      const headers = await buildJobAuthHeaders('jobs:cancel', isDemoMode);
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/resume`, {
+        method: 'POST',
+        headers,
+        body: '{}',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { job?: BackgroundJobRecord };
+      if (data.job) {
+        setJobs((prev) => prev.map((j) => (j.id === jobId ? data.job! : j)));
+      }
+    } catch {
+      // Ignore transient resume failure
+    }
+  }, [isDemoMode]);
+
   const dismissJob = useCallback((jobId: string) => {
     dismissedIdsRef.current.add(jobId);
     setJobs((prev) => prev.filter((j) => j.id !== jobId));
@@ -563,6 +638,8 @@ export function useBackgroundJobs({
     hasActiveJobs,
     enqueueOutreachBatchJob,
     cancelJob,
+    pauseJob,
+    resumeJob,
     dismissJob,
     clearFinishedJobs,
   };

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Printer } from 'lucide-react';
+import { Download, FileText, Printer } from 'lucide-react';
 import { csvMatrixToFile } from '../lib/byosUniversalPersistence';
+import { downloadExecutiveReportPdf } from '../lib/pdfExport';
 import {
   Activity,
   Company,
@@ -34,6 +35,7 @@ interface ReportsViewProps {
   activities: Activity[];
   teamMembers: TeamMember[];
   currency: CurrencyCode;
+  workspaceName?: string;
   onPersistExport?: (file: File) => void;
 }
 
@@ -48,9 +50,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   activities,
   teamMembers,
   currency,
+  workspaceName = 'Veylo CRM',
   onPersistExport,
 }) => {
   const [report, setReport] = useState<ReportType>('executive');
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [hoveredStage, setHoveredStage] = useState<string | null>(null);
   const [selectedStage, setSelectedStage] = useState<string | null>(null);
   const [hoveredMonthKey, setHoveredMonthKey] = useState<string | null>(null);
@@ -231,6 +235,26 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           m.active ? 'Active' : 'Inactive',
         ])
       );
+    }
+  };
+
+  const handleDownloadPdfReport = async () => {
+    if (downloadingPdf) return;
+    setDownloadingPdf(true);
+    try {
+      const result = await downloadExecutiveReportPdf({
+        reportType: report,
+        workspaceName,
+        currency,
+        deals,
+        stages,
+        contacts,
+        activities,
+        teamMembers,
+      });
+      onPersistExport?.(result.file);
+    } finally {
+      setDownloadingPdf(false);
     }
   };
 
@@ -877,16 +901,26 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             className="studio-press h-9 px-3.5 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Export Report CSV</span>
+            <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            data-testid="reports-download-pdf"
+            disabled={downloadingPdf}
+            onClick={() => void handleDownloadPdfReport()}
+            className="studio-press h-9 px-3.5 text-xs font-semibold text-white bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>{downloadingPdf ? 'Generating PDF...' : 'Download Executive PDF'}</span>
           </button>
           <button
             type="button"
             data-testid="reports-print-pdf"
             onClick={handlePrintPdf}
-            className="studio-press h-9 px-3.5 text-xs font-semibold text-white bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="studio-press h-9 px-3 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer print:hidden"
           >
             <Printer className="w-3.5 h-3.5" />
-            <span>Print / Save Executive PDF Summary</span>
+            <span>Print</span>
           </button>
         </div>
       </div>
