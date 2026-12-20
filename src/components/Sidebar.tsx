@@ -25,8 +25,15 @@ import {
   X,
 } from 'lucide-react';
 import { InterfaceMode, NavSection, Workspace } from '../types/crm';
+import {
+  LEGACY_KESTREL_STORAGE_KEYS,
+  readStorageWithLegacyFallback,
+  VEYLO_STORAGE_KEYS,
+  writeStorageKey,
+} from '../lib/browserStorage';
 import { getInitials } from '../utils/formatters';
 import { BrandLogo } from './BrandLogo';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -59,7 +66,8 @@ interface SidebarProps {
   unreadTeamNotifications?: number;
 }
 
-const SIDEBAR_COLLAPSE_KEY = 'kestrel_sidebar_collapsed';
+const SIDEBAR_COLLAPSE_KEY = VEYLO_STORAGE_KEYS.sidebarCollapsed;
+const LEGACY_SIDEBAR_COLLAPSE_KEY = LEGACY_KESTREL_STORAGE_KEYS.sidebarCollapsed;
 
 const COMPLETE_NAV_GROUPS: {
   label: string;
@@ -154,25 +162,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   unreadTeamNotifications = 0,
 }) => {
+  const mobileNavRef = useAccessibleDialog<HTMLDivElement>({
+    isOpen: Boolean(mobileOpen),
+    onClose: onCloseMobile,
+    returnFocusOnClose: true,
+  });
+
   const [collapsed, setCollapsed] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    try {
-      return window.localStorage.getItem(SIDEBAR_COLLAPSE_KEY) === '1';
-    } catch {
-      return false;
-    }
+    return (
+      readStorageWithLegacyFallback(
+        'local',
+        SIDEBAR_COLLAPSE_KEY,
+        LEGACY_SIDEBAR_COLLAPSE_KEY
+      ) === '1'
+    );
   });
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
       const next = !prev;
-      if (typeof window !== 'undefined') {
-        try {
-          window.localStorage.setItem(SIDEBAR_COLLAPSE_KEY, next ? '1' : '0');
-        } catch {
-          // Ignore storage error
-        }
-      }
+      writeStorageKey('local', SIDEBAR_COLLAPSE_KEY, next ? '1' : '0');
       return next;
     });
   };
@@ -500,7 +509,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <div className="relative z-10 h-full max-w-[85vw] sm:max-w-xs shadow-2xl flex flex-col">
+          <div
+            ref={mobileNavRef}
+            tabIndex={-1}
+            className="relative z-10 h-full max-w-[85vw] sm:max-w-xs shadow-2xl flex flex-col outline-none"
+          >
             {renderNavContent(true)}
           </div>
         </div>

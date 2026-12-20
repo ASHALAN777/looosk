@@ -22,6 +22,7 @@ import {
   persistFileToByosBeforeSuccess,
 } from '../lib/byosUniversalPersistence';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
+import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
 import {
   Company,
@@ -1009,13 +1010,12 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       </Suspense>
 
       {confirmBulkTrashOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setConfirmBulkTrashOpen(false)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <AccessibleDialog
+          onClose={() => setConfirmBulkTrashOpen(false)}
+          closeOnEscape={!bulkBusy}
+          ariaLabel="Confirm move selected contacts to trash"
+          panelClassName="relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-md bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-red-600 dark:text-rose-400 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
@@ -1053,21 +1053,15 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 Move to Trash
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
       {qualifyTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div
-            className="fixed inset-0 bg-black/70"
-            onClick={() => setQualifyTarget(null)}
-            aria-hidden="true"
-          />
-          <div
-            role="dialog"
-            aria-label="Veylo AI Lead Qualification"
-            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal p-5 space-y-3"
-          >
+        <AccessibleDialog
+          onClose={() => setQualifyTarget(null)}
+          ariaLabel="Veylo AI Lead Qualification"
+          backdropClassName="bg-black/70"
+          panelClassName="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal p-5 space-y-3"
+        >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6]" />
@@ -1077,8 +1071,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Close lead qualification dialog"
                 onClick={() => setQualifyTarget(null)}
-                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] cursor-pointer rounded-[6px]"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1088,7 +1083,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               <AiProgressPanel status={qualifyProgress} taskLabel="Lead Qualification" compact />
             )}
             {qualifyError && (
-              <p className="text-xs text-[#E11D48] dark:text-[#FB7185]">{qualifyError}</p>
+              <p role="alert" className="text-xs text-[#E11D48] dark:text-[#FB7185]">{qualifyError}</p>
             )}
             {qualifyDraft && (
               <div className="space-y-3 text-xs">
@@ -1153,8 +1148,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 </div>
               </div>
             )}
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );

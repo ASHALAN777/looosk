@@ -294,9 +294,37 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function hasNoServerOnlyHandoverFields(data) {
+      return !data.keys().hasAny([
+        'handoverPending',
+        'handoverOperationId',
+        'handoverStage',
+        'handoverReason',
+        'handoverSuspendedAt',
+        'handoverSuspendedByUid',
+        'handoverReplacementUid',
+        'handoverCompletedAt',
+        'handoverCompletedByUid'
+      ]);
+    }
+
+    function doesNotTouchServerOnlyHandoverFields(data, prev) {
+      return !data.diff(prev).affectedKeys().hasAny([
+        'handoverPending',
+        'handoverOperationId',
+        'handoverStage',
+        'handoverReason',
+        'handoverSuspendedAt',
+        'handoverSuspendedByUid',
+        'handoverReplacementUid',
+        'handoverCompletedAt',
+        'handoverCompletedByUid'
+      ]);
+    }
+
     function isValidWorkspaceMember(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'status', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'status', 'inviteCode', 'expiresAt', 'revokedAt', 'seatAccessState', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'workspaceId', 'companyId', 'role', 'status', 'inviteCode', 'expiresAt', 'revokedAt', 'seatAccessState', 'handoverPending', 'handoverOperationId', 'handoverStage', 'handoverReason', 'handoverSuspendedAt', 'handoverSuspendedByUid', 'handoverReplacementUid', 'handoverCompletedAt', 'handoverCompletedByUid', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
@@ -308,6 +336,15 @@ service cloud.firestore {
         && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp)
         && (!('revokedAt' in data) || data.revokedAt == null || data.revokedAt is timestamp)
         && (!('seatAccessState' in data) || data.seatAccessState in ['active', 'seat_locked'])
+        && (!('handoverPending' in data) || data.handoverPending is bool)
+        && (!('handoverOperationId' in data) || data.handoverOperationId == null || (data.handoverOperationId is string && data.handoverOperationId.size() <= 128))
+        && (!('handoverStage' in data) || data.handoverStage == null || data.handoverStage in ['access_suspended', 'crm_verified', 'ai_transferred', 'completed'])
+        && (!('handoverReason' in data) || data.handoverReason == null || (data.handoverReason is string && data.handoverReason.size() <= 500))
+        && (!('handoverSuspendedAt' in data) || data.handoverSuspendedAt == null || data.handoverSuspendedAt is timestamp)
+        && (!('handoverSuspendedByUid' in data) || data.handoverSuspendedByUid == null || isValidId(data.handoverSuspendedByUid))
+        && (!('handoverReplacementUid' in data) || data.handoverReplacementUid == null || isValidId(data.handoverReplacementUid))
+        && (!('handoverCompletedAt' in data) || data.handoverCompletedAt == null || data.handoverCompletedAt is timestamp)
+        && (!('handoverCompletedByUid' in data) || data.handoverCompletedByUid == null || isValidId(data.handoverCompletedByUid))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -647,6 +684,7 @@ service cloud.firestore {
         allow list: if isMasterAdmin() || isCompanyMember(workspaceId);
         allow create: if isValidId(workspaceId) && isValidId(memberUid)
           && isValidWorkspaceMember(incoming())
+          && hasNoServerOnlyHandoverFields(incoming())
           && incoming().uid == memberUid
           && incoming().workspaceId == workspaceId
           && incoming().createdAt == request.time
@@ -678,7 +716,16 @@ service cloud.firestore {
               && getAfter(/databases/$(database)/documents/invite_directory/$(incoming().inviteCode)).data.status == 'accepted'
             )
           );
-        allow update, delete: if isMasterAdmin() || isCompanyAdmin(workspaceId);
+        allow update: if (isMasterAdmin() || isCompanyAdmin(workspaceId))
+          && doesNotTouchServerOnlyHandoverFields(incoming(), existing());
+        allow delete: if isMasterAdmin() || isCompanyAdmin(workspaceId);
+      }
+
+      // Server-only non-CRM departure saga & idempotency ledger (Admin SDK writes only; Admin read-only for cross-device recovery)
+      match /handover_operations/{operationId} {
+        allow get: if isPlatformOperator() || (isValidId(operationId) && isCompanyAdmin(workspaceId));
+        allow list: if isPlatformOperator() || isCompanyAdmin(workspaceId);
+        allow create, update, delete: if false;
       }
 
       // BYOS-only tenant data & deprecated coordination collections strictly blocked in Firestore

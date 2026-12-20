@@ -25,6 +25,7 @@ import {
 } from '../utils/formatters';
 import { canReopenDeal, resolveReopenStage } from '../lib/dealLockSecurity';
 import { SelectedRecord } from './RecordDetailDrawer';
+import { AccessibleDialog } from './AccessibleDialog';
 import { ReopenDealModal } from './ReopenDealModal';
 import { SavedViewsBar } from './SavedViewsBar';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
@@ -328,11 +329,11 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
       </div>
 
       {/* Toolbar */}
-      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-3 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-6 text-sm">
+      <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-3 sm:p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-4 sm:gap-5 text-sm shrink-0">
           <div>
-            <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label">Open Pipeline</span>
-            <span className="font-bold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums">
+            <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label whitespace-nowrap">Open Pipeline</span>
+            <span className="font-bold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums whitespace-nowrap">
               {formatCurrency(summary.total, currency)}
             </span>
           </div>
@@ -340,8 +341,8 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             <>
               <div className="h-7 w-px bg-light-outline-variant dark:bg-dark-outline-variant hidden sm:block" />
               <div>
-                <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label">Weighted Forecast</span>
-                <span className="font-semibold text-light-primary dark:text-dark-primary font-mono tabular-nums">
+                <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label whitespace-nowrap">Weighted Forecast</span>
+                <span className="font-semibold text-light-primary dark:text-dark-primary font-mono tabular-nums whitespace-nowrap">
                   {formatCurrency(summary.weighted, currency)}
                 </span>
               </div>
@@ -349,22 +350,22 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
           )}
           <div className="h-7 w-px bg-light-outline-variant dark:bg-dark-outline-variant hidden sm:block" />
           <div>
-            <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label">Closed Won</span>
-            <span className="font-semibold text-emerald font-mono tabular-nums">
+            <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant block font-label whitespace-nowrap">Closed Won</span>
+            <span className="font-semibold text-emerald font-mono tabular-nums whitespace-nowrap">
               {formatCurrency(summary.won, currency)}
             </span>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative flex-1 sm:flex-initial min-w-[160px]">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 sm:flex-initial min-w-[150px]">
             <Search className="w-4 h-4 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Filter deals..."
-              className="h-8 sm:h-9 pl-8 pr-3 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 w-full sm:w-52"
+              className="h-8 sm:h-9 pl-8 pr-3 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 w-full sm:w-40"
             />
           </div>
 
@@ -618,7 +619,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
       {/* Kanban Board */}
       {viewMode === 'board' ? (
         <div className="w-full max-w-full overflow-x-auto pb-2">
-          <div className="flex gap-3 min-w-max">
+          <div className={`flex gap-2.5 ${stages.length <= 5 ? 'min-w-max xl:min-w-0 xl:w-full' : 'min-w-max'}`}>
             {stages.map((stageMeta) => {
               const stageDeals = filteredDeals.filter((d) => d.stage === stageMeta.stage);
               const stageSum = roundCurrencyAmount(
@@ -646,7 +647,11 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                   }}
                   onDragLeave={() => setDragOverStage(null)}
                   onDrop={() => handleDropOnStage(stageMeta)}
-                  className={`w-[245px] shrink-0 bg-light-surface-container-low dark:bg-dark-surface-container-low border rounded-md p-3 flex flex-col min-h-[540px] transition-colors ${
+                  className={`${
+                    stages.length <= 5
+                      ? 'w-[240px] shrink-0 xl:w-auto xl:flex-1 xl:min-w-[195px] xl:shrink'
+                      : 'w-[240px] shrink-0'
+                  } bg-light-surface-container-low dark:bg-dark-surface-container-low border rounded-md p-3 flex flex-col min-h-[540px] transition-colors ${
                     isDropTarget
                       ? 'border-light-primary dark:border-dark-primary bg-light-primary-container/20 dark:bg-dark-primary-container/20'
                       : 'border-light-outline-variant dark:border-dark-outline-variant'
@@ -817,18 +822,14 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
       {/* Closed Lost Reason Prompt */}
       {pendingLostDeal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setPendingLostDeal(null)}
-            aria-hidden="true"
-          />
-          <form
-            onSubmit={confirmLostMove}
-            className="relative z-10 w-full max-w-md bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-          >
+        <AccessibleDialog
+          onClose={() => setPendingLostDeal(null)}
+          ariaLabelledBy="pipeline-lost-modal-title"
+          panelClassName="relative z-10 w-full max-w-md bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
+          <form onSubmit={confirmLostMove} className="flex flex-col flex-1 min-h-0 overflow-hidden">
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
+              <h3 id="pipeline-lost-modal-title" className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display">
                 Mark Deal {pendingLostDeal.targetStage}
               </h3>
             </div>
@@ -840,6 +841,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
               </p>
               <input
                 type="text"
+                aria-label="Lost reason"
                 autoFocus
                 maxLength={FIELD_LIMITS.lostReason}
                 value={lostReason}
@@ -864,7 +866,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
               </button>
             </div>
           </form>
-        </div>
+        </AccessibleDialog>
       )}
 
       <ReopenDealModal

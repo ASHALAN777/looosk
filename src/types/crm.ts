@@ -118,6 +118,8 @@ export interface CrmFileLink {
   externalId: string;
   relativePath?: string;
   uploadedAt: string;
+  ownerId?: string;
+  ownerName?: string;
   uploadedByUid?: string;
   uploadedByName?: string;
   linkedEntityType?: CrmFileLinkedEntityType;
@@ -611,6 +613,12 @@ export interface Workspace {
   updatedAt: Date;
 }
 
+export type HandoverSagaStage =
+  | 'access_suspended'
+  | 'crm_verified'
+  | 'ai_transferred'
+  | 'completed';
+
 export interface WorkspaceMember {
   id: string;
   uid: string;
@@ -621,6 +629,18 @@ export interface WorkspaceMember {
   role: 'company_admin' | 'company_staff';
   status: 'active' | 'suspended' | 'revoked';
   seatAccessState?: 'active' | 'seat_locked';
+  handoverPending?: boolean;
+  handoverOperationId?: string | null;
+  handoverStage?: HandoverSagaStage | null;
+  handoverCrmVerified?: boolean;
+  handoverAiStatus?: 'pending' | 'transferred' | 'not_applicable' | null;
+  handoverAiTransferredCredits?: number;
+  handoverReason?: string | null;
+  handoverSuspendedAt?: string | Date | null;
+  handoverSuspendedByUid?: string | null;
+  handoverReplacementUid?: string | null;
+  handoverCompletedAt?: string | Date | null;
+  handoverCompletedByUid?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -851,6 +871,7 @@ export interface Deal {
   outcomeHistory?: DealOutcomeEvent[];
   pendingReopenEventId?: string;
   deletedAt?: string | null;
+  isHistorical?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -862,6 +883,7 @@ export interface Activity {
   type: ActivityType;
   subject: string;
   body: string;
+  notes?: string;
   status: ActivityStatus;
   priority: PriorityLevel;
   dueDate: string;
@@ -1018,6 +1040,8 @@ export type AuditLogAction =
   | 'MASTER_ACCOUNT_SUSPENDED'
   | 'MASTER_ACCOUNT_REACTIVATED'
   | 'OWNERSHIP_TRANSFERRED'
+  | 'MEMBER_EMERGENCY_SUSPENDED'
+  | 'DEPARTURE_HANDOVER_COMPLETED'
   | 'FILE_ATTACHED'
   | 'FILE_DELETED';
 
@@ -1406,6 +1430,18 @@ export interface TeamMemberDirectoryEntry {
   customRoleId?: string | null;
   customRoleName?: string | null;
   status: 'active' | 'suspended' | 'revoked';
+  handoverPending?: boolean;
+  handoverOperationId?: string | null;
+  handoverStage?: HandoverSagaStage | null;
+  handoverCrmVerified?: boolean;
+  handoverAiStatus?: 'pending' | 'transferred' | 'not_applicable' | null;
+  handoverAiTransferredCredits?: number;
+  handoverReason?: string | null;
+  handoverSuspendedAt?: string | null;
+  handoverSuspendedByUid?: string | null;
+  handoverReplacementUid?: string | null;
+  handoverCompletedAt?: string | null;
+  handoverCompletedByUid?: string | null;
   joinedAt: string;
   updatedAt: string;
 }

@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { LockOpen, X } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import { Deal } from '../types/crm';
 
 interface ReopenDealModalProps {
@@ -17,6 +18,14 @@ export const ReopenDealModal: React.FC<ReopenDealModalProps> = ({
 }) => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useAccessibleDialog({
+    open: Boolean(deal),
+    containerRef: dialogRef,
+    onClose,
+    closeOnEscape: !submitting,
+  });
 
   if (!deal) return null;
 
@@ -51,7 +60,11 @@ export const ReopenDealModal: React.FC<ReopenDealModalProps> = ({
         onClick={() => !submitting && onClose()}
         aria-hidden="true"
       />
-      <div className="studio-modal relative z-10 w-full max-w-md shadow-2xl overflow-hidden studio-animate-in">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="studio-modal relative z-10 w-full max-w-md shadow-2xl overflow-hidden studio-animate-in focus:outline-none"
+      >
         <div className="px-5 py-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <LockOpen className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
@@ -98,7 +111,10 @@ export const ReopenDealModal: React.FC<ReopenDealModalProps> = ({
             )}
           </p>
           {error && (
-            <div className="p-2.5 rounded-lg bg-light-error-container dark:bg-dark-error-container text-light-on-error-container dark:text-dark-on-error-container text-xs">
+            <div
+              role="alert"
+              className="p-2.5 rounded-lg bg-light-error-container dark:bg-dark-error-container text-light-on-error-container dark:text-dark-on-error-container text-xs"
+            >
               {error}
             </div>
           )}

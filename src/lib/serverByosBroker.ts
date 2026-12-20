@@ -1953,10 +1953,36 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       linkedEntityType?: string;
       linkedEntityId?: string;
       linkedEntityName?: string;
+      ownerId?: string;
+      ownerName?: string;
     }) {
-      const targetType = normalizeLinkedEntityType(params.linkedEntityType);
-      const targetId = params.linkedEntityId?.trim() || undefined;
-      const targetName = params.linkedEntityName?.trim() || undefined;
+      const hasOwnerChange =
+        params.ownerId !== undefined || params.ownerName !== undefined;
+      if (hasOwnerChange) {
+        const isAdmin =
+          Boolean(params.caller.isMaster) ||
+          params.caller.role === 'master_admin' ||
+          params.caller.role === 'company_admin';
+        if (!isAdmin) {
+          throw new ByosBrokerError(
+            403,
+            'ATTACHMENT_REASSIGN_DENIED',
+            'Forbidden: only Company Admins can reassign attachment ownership.'
+          );
+        }
+      }
+      const hasLinkChange = params.linkedEntityType !== undefined;
+      const targetType = hasLinkChange
+        ? normalizeLinkedEntityType(params.linkedEntityType)
+        : undefined;
+      const targetId =
+        params.linkedEntityId !== undefined
+          ? params.linkedEntityId.trim() || undefined
+          : undefined;
+      const targetName =
+        params.linkedEntityName !== undefined
+          ? params.linkedEntityName.trim() || undefined
+          : undefined;
       const committed = await mutateBrokeredFileLinksWithRetry({
         workspaceId: params.workspaceId,
         mutate: ({ snapshot }) => {
@@ -1974,7 +2000,8 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
               existing.linkedEntityId,
               existing
             ) ||
-            !canCallerAccessLinkedEntity(snapshot, params.caller, targetType, targetId, existing)
+            (targetType &&
+              !canCallerAccessLinkedEntity(snapshot, params.caller, targetType, targetId, existing))
           ) {
             throw new ByosBrokerError(
               403,
@@ -1984,9 +2011,20 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           }
           const updated: CrmFileLink = {
             ...existing,
-            linkedEntityType: targetType,
-            linkedEntityId: targetId,
-            linkedEntityName: targetName,
+            linkedEntityType: targetType ?? existing.linkedEntityType,
+            linkedEntityId:
+              params.linkedEntityId !== undefined ? targetId : existing.linkedEntityId,
+            linkedEntityName:
+              params.linkedEntityName !== undefined ? targetName : existing.linkedEntityName,
+            ...(params.ownerId !== undefined && params.ownerId.trim()
+              ? { ownerId: params.ownerId.trim() }
+              : {}),
+            ...(params.ownerName !== undefined && params.ownerName.trim()
+              ? { ownerName: params.ownerName.trim() }
+              : {}),
+            // Always preserve original uploader provenance
+            ...(existing.uploadedByUid ? { uploadedByUid: existing.uploadedByUid } : {}),
+            ...(existing.uploadedByName ? { uploadedByName: existing.uploadedByName } : {}),
           };
           const nextLinks = mergeFileLinksConcurrent({
             existingLinks: snapshot.workspace?.fileLinks || [],

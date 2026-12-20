@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -9,6 +9,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import { getAuthRequestHeaders } from '../lib/authHeaders';
 import {
   AiCreditPackPublic,
@@ -83,6 +84,26 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
   // Read-only legacy migration audit & explicit execution
   const [migrationAudit, setMigrationAudit] = useState<Record<string, unknown> | null>(null);
   const [migrationLoading, setMigrationLoading] = useState(false);
+
+  const allocDialogRef = useRef<HTMLFormElement | null>(null);
+  const reassignDialogRef = useRef<HTMLFormElement | null>(null);
+  const ledgerDialogRef = useRef<HTMLDivElement | null>(null);
+
+  useAccessibleDialog({
+    open: allocOpen,
+    containerRef: allocDialogRef,
+    onClose: () => setAllocOpen(false),
+  });
+  useAccessibleDialog({
+    open: Boolean(reassignSource),
+    containerRef: reassignDialogRef,
+    onClose: () => setReassignSource(null),
+  });
+  useAccessibleDialog({
+    open: Boolean(ledgerFor),
+    containerRef: ledgerDialogRef,
+    onClose: () => setLedgerFor(null),
+  });
 
   const loadData = useCallback(async () => {
     if (!workspaceId) return;
@@ -665,14 +686,26 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
 
       {allocOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-black/70" onClick={() => setAllocOpen(false)} />
+          <div className="fixed inset-0 bg-black/70" onClick={() => setAllocOpen(false)} aria-hidden="true" />
           <form
+            ref={allocDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="alloc-ai-credits-title"
+            tabIndex={-1}
             onSubmit={handleAllocateFromAdmin}
-            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] p-5 space-y-3 text-xs"
+            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] p-5 space-y-3 text-xs shadow-2xl focus:outline-none"
           >
-            <div className="flex items-center justify-between">
-              <h4 className="text-sm font-semibold font-display">Allocate Purchased AI Credits to Staff</h4>
-              <button type="button" onClick={() => setAllocOpen(false)} className="cursor-pointer">
+            <div className="flex items-center justify-between gap-2">
+              <h4 id="alloc-ai-credits-title" className="text-sm font-semibold font-display">
+                Allocate Purchased AI Credits to Staff
+              </h4>
+              <button
+                type="button"
+                aria-label="Close allocate AI credits dialog"
+                onClick={() => setAllocOpen(false)}
+                className="p-1 rounded-[6px] text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-[#F1F5F9] dark:hover:bg-[#161F30] cursor-pointer"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -680,6 +713,7 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
               Available in your Admin purchased balance: <strong className="font-mono">{adminOwnPaidBalance}</strong>. Lifetime free requests cannot be allocated to Staff.
             </p>
             <select
+              aria-label="Target staff member"
               value={allocTargetUid}
               onChange={(e) => setAllocTargetUid(e.target.value)}
               className="w-full h-9 px-2.5 studio-input rounded-[6px]"
@@ -692,6 +726,7 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
             </select>
             <input
               type="number"
+              aria-label="Credits to allocate"
               min={1}
               max={Math.max(1, adminOwnPaidBalance)}
               value={allocAmount}
@@ -700,14 +735,23 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
               placeholder="Credits to allocate"
             />
             <input
+              aria-label="Allocation note"
               value={allocReason}
               onChange={(e) => setAllocReason(e.target.value)}
               className="w-full h-9 px-2.5 studio-input rounded-[6px]"
               placeholder="Allocation note (optional)"
             />
-            {allocError && <p className="text-[#E11D48] dark:text-[#FB7185]">{allocError}</p>}
+            {allocError && (
+              <p role="alert" className="text-[#E11D48] dark:text-[#FB7185]">
+                {allocError}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setAllocOpen(false)} className="px-3 py-1.5 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setAllocOpen(false)}
+                className="px-3 py-1.5 rounded-[6px] text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-[#F1F5F9] dark:hover:bg-[#161F30] cursor-pointer"
+              >
                 Cancel
               </button>
               <button
@@ -724,14 +768,26 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
 
       {reassignSource && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-black/70" onClick={() => setReassignSource(null)} />
+          <div className="fixed inset-0 bg-black/70" onClick={() => setReassignSource(null)} aria-hidden="true" />
           <form
+            ref={reassignDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reassign-ai-credits-title"
+            tabIndex={-1}
             onSubmit={handleReassign}
-            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] p-5 space-y-3 text-xs"
+            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] p-5 space-y-3 text-xs shadow-2xl focus:outline-none"
           >
-            <div className="flex items-center justify-between">
-              <h4 className="text-sm font-semibold font-display">Transfer Staff Purchased AI Credits</h4>
-              <button type="button" onClick={() => setReassignSource(null)} className="cursor-pointer">
+            <div className="flex items-center justify-between gap-2">
+              <h4 id="reassign-ai-credits-title" className="text-sm font-semibold font-display">
+                Transfer Staff Purchased AI Credits
+              </h4>
+              <button
+                type="button"
+                aria-label="Close transfer staff AI credits dialog"
+                onClick={() => setReassignSource(null)}
+                className="p-1 rounded-[6px] text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-[#F1F5F9] dark:hover:bg-[#161F30] cursor-pointer"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -739,6 +795,7 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
               Transfers <strong>{reassignSource.displayName}</strong>&apos;s entire eligible balance (<strong>{reassignSource.purchasedRemaining + reassignSource.allocatedRemaining}</strong> credits) to an active replacement while preserving purchase provenance and disabling source AI access. For full employee resignation with CRM record handover, use the Team Departure Wizard below.
             </p>
             <select
+              aria-label="Replacement team member"
               value={reassignTargetUid}
               onChange={(e) => setReassignTargetUid(e.target.value)}
               className="w-full h-9 px-2.5 studio-input rounded-[6px]"
@@ -753,14 +810,23 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
             </select>
             <input
               required
+              aria-label="Audit reason"
               value={reassignReason}
               onChange={(e) => setReassignReason(e.target.value)}
               className="w-full h-9 px-2.5 studio-input rounded-[6px]"
               placeholder="Audit reason (e.g. Role handover)"
             />
-            {reassignError && <p className="text-[#E11D48] dark:text-[#FB7185]">{reassignError}</p>}
+            {reassignError && (
+              <p role="alert" className="text-[#E11D48] dark:text-[#FB7185]">
+                {reassignError}
+              </p>
+            )}
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setReassignSource(null)} className="px-3 py-1.5 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setReassignSource(null)}
+                className="px-3 py-1.5 rounded-[6px] text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-[#F1F5F9] dark:hover:bg-[#161F30] cursor-pointer"
+              >
                 Cancel
               </button>
               <button
@@ -776,11 +842,25 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
 
       {ledgerFor && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-black/70" onClick={() => setLedgerFor(null)} />
-          <div className="relative z-10 w-full max-w-lg max-h-[80vh] flex flex-col bg-white dark:bg-[#0F1623] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] overflow-hidden text-xs">
-            <div className="px-4 py-3 border-b border-[#E2E8F0] dark:border-[#1E293B] flex items-center justify-between">
-              <h4 className="font-semibold font-display">AI Credit Ledger · {ledgerFor.displayName}</h4>
-              <button type="button" onClick={() => setLedgerFor(null)} className="cursor-pointer">
+          <div className="fixed inset-0 bg-black/70" onClick={() => setLedgerFor(null)} aria-hidden="true" />
+          <div
+            ref={ledgerDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ai-credit-ledger-title"
+            tabIndex={-1}
+            className="relative z-10 w-full max-w-lg max-h-[80vh] flex flex-col bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] overflow-hidden text-xs shadow-2xl focus:outline-none"
+          >
+            <div className="px-4 py-3 border-b border-[#E2E8F0] dark:border-[#1E293B] flex items-center justify-between gap-2">
+              <h4 id="ai-credit-ledger-title" className="font-semibold font-display">
+                AI Credit Ledger · {ledgerFor.displayName}
+              </h4>
+              <button
+                type="button"
+                aria-label="Close AI credit ledger dialog"
+                onClick={() => setLedgerFor(null)}
+                className="p-1 rounded-[6px] text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-[#F1F5F9] dark:hover:bg-[#161F30] cursor-pointer"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>

@@ -162,6 +162,7 @@ export function OnboardingSetupModal({
               <button
                 key={item.num}
                 type="button"
+                aria-current={active ? 'step' : undefined}
                 onClick={() => setStep(item.num)}
                 className={`py-1.5 px-2.5 rounded-[6px] text-left font-medium transition-colors truncate cursor-pointer ${
                   active
@@ -179,7 +180,10 @@ export function OnboardingSetupModal({
 
         <div className="p-5 sm:p-6 space-y-5">
           {error && (
-            <div className="p-3 bg-[#FEF2F2] dark:bg-rose-950/40 border border-[#FCA5A5]/40 dark:border-rose-800/60 rounded-lg text-xs text-[#DC2626] dark:text-rose-300">
+            <div
+              role="alert"
+              className="p-3 bg-[#FEF2F2] dark:bg-rose-950/40 border border-[#FCA5A5]/40 dark:border-rose-800/60 rounded-lg text-xs text-[#DC2626] dark:text-rose-300"
+            >
               {error}
             </div>
           )}
@@ -226,6 +230,7 @@ export function OnboardingSetupModal({
                     <button
                       key={opt.id}
                       type="button"
+                      aria-pressed={selected}
                       data-testid={`onboarding-storage-${opt.id}`}
                       onClick={() => setStorageChoice(opt.id)}
                       className={`studio-press p-3.5 text-left border rounded-xl transition-colors cursor-pointer ${
@@ -246,6 +251,7 @@ export function OnboardingSetupModal({
               </div>
               <button
                 type="button"
+                aria-pressed={storageChoice === 'later'}
                 data-testid="onboarding-storage-later"
                 onClick={() => setStorageChoice('later')}
                 className={`studio-press w-full p-3 text-left border rounded-xl text-xs transition-colors cursor-pointer ${
@@ -277,6 +283,7 @@ export function OnboardingSetupModal({
                     <button
                       key={plan.id}
                       type="button"
+                      aria-pressed={selected}
                       data-testid={`onboarding-plan-${plan.id}`}
                       onClick={() => setSelectedPlanTier(plan.id)}
                       className={`studio-press p-4 text-left border rounded-xl transition-colors cursor-pointer flex flex-col justify-between gap-2 ${
@@ -331,7 +338,7 @@ export function OnboardingSetupModal({
                   type="button"
                   data-testid="onboarding-setup-next"
                   onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
-                  className="studio-press h-10 px-5 bg-[#0B1120] hover:bg-[#1E293B] text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="studio-press h-10 px-5 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-500 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <span>{step === 1 ? 'Next: BYOS Storage' : 'Next: Plan Showcase'}</span>
                   <ArrowRight className="w-3.5 h-3.5" />

@@ -27,6 +27,7 @@ import {
   sortHistoryEvents,
 } from '../lib/crmHistory';
 import { Activity, Company, Contact, Deal, Quote } from '../types/crm';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 
 interface HistoryViewProps {
   workspaceId: string;
@@ -109,6 +110,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     entityId: string;
     entityLabel: string;
   } | null>(null);
+
+  const timelineDialogRef = useAccessibleDialog<HTMLDivElement>({
+    isOpen: Boolean(timelineTarget),
+    onClose: () => setTimelineTarget(null),
+    returnFocusOnClose: true,
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -853,7 +860,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             onClick={() => setTimelineTarget(null)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-full max-w-md h-full studio-drawer flex flex-col">
+          <div
+            ref={timelineDialogRef}
+            tabIndex={-1}
+            className="relative z-10 w-full max-w-md h-full studio-drawer flex flex-col outline-none"
+          >
             <div className="px-5 py-4 border-b border-[rgba(15,23,42,0.06)] dark:border-[#1E293B] flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <p className="text-[11px] uppercase tracking-wider font-semibold text-[#64748B] dark:text-[#94A3B8]">

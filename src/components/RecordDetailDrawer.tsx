@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import {
   AiJobError,
   AiJobStatusResponse,
@@ -244,13 +245,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setCollabBusy(null);
   }, [selected?.kind, selected?.id]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && selected) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [selected, onClose]);
+  const drawerRef = useAccessibleDialog<HTMLElement>({
+    isOpen: Boolean(selected),
+    onClose,
+    returnFocusOnClose: true,
+  });
 
   const contact = useMemo(
     () => (selected?.kind === 'contact' ? contacts.find((c) => c.id === selected.id) || null : null),
@@ -647,9 +646,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end overflow-hidden" role="dialog" aria-modal="true">
+    <div className="fixed inset-0 z-50 flex justify-end overflow-hidden" role="dialog" aria-modal="true" aria-label="Record Details">
       <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
-      <aside className="relative z-10 w-full max-w-full sm:max-w-2xl bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] h-full border-l border-slate-200 dark:border-[#1E293B] shadow-2xl flex flex-col overflow-hidden">
+      <aside
+        ref={drawerRef}
+        tabIndex={-1}
+        aria-label="Record Details Drawer"
+        className="relative z-10 w-full max-w-full sm:max-w-2xl bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] h-full border-l border-slate-200 dark:border-[#1E293B] shadow-2xl flex flex-col overflow-hidden outline-none"
+      >
         {/* Drawer Header */}
         <div className="px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-[#1E293B] flex items-start justify-between gap-4 shrink-0 bg-white dark:bg-[#0F1623]">
           <div className="min-w-0">

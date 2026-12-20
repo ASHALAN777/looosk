@@ -81,6 +81,7 @@ import {
   subscribePerformanceSnapshots,
   usePerformanceMonitor,
 } from '../hooks/usePerformanceMonitor';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import {
   OperationType,
   auth,
@@ -388,6 +389,16 @@ export const AdminConsole: React.FC = () => {
   const [modalFallbackSecret, setModalFallbackSecret] = useState('');
   const [executingPlanAction, setExecutingPlanAction] = useState(false);
   const [modalActionError, setModalActionError] = useState<string | null>(null);
+
+  const planModalRef = useAccessibleDialog<HTMLDivElement>({
+    isOpen: Boolean(pendingPlanModal),
+    onClose: () => {
+      if (!executingPlanAction) {
+        setPendingPlanModal(null);
+      }
+    },
+    returnFocusOnClose: true,
+  });
 
   // Existing oversight collections
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -3423,7 +3434,7 @@ export const AdminConsole: React.FC = () => {
                   Component Mount &amp; Virtualization Footprint
                 </h2>
                 <span className="text-xs text-slate-500 font-mono">
-                  window.__KESTREL_PERF__
+                  window.__VEYLO_PERF__
                 </span>
               </div>
               {perfEntries.length === 0 ? (
@@ -3865,11 +3876,13 @@ export const AdminConsole: React.FC = () => {
             aria-hidden="true"
           />
           <div
+            ref={planModalRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
             aria-label="Confirm Master Plan Action"
             data-testid="plan-action-2fa-modal"
-            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden"
+            className="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden outline-none"
           >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">

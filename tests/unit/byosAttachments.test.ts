@@ -237,6 +237,8 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
       ['deck.ppt', 'application/vnd.ms-powerpoint'],
       ['pitch.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
       ['notes.txt', 'text/plain'],
+      ['readme.md', 'text/markdown'],
+      ['data.json', 'application/json'],
     ];
 
     for (const [name, mime] of supported) {

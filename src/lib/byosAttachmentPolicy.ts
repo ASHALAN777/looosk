@@ -20,6 +20,8 @@ export const SUPPORTED_ATTACHMENT_EXTENSIONS = [
   'ppt',
   'pptx',
   'txt',
+  'md',
+  'json',
   'webm',
   'mp3',
   'wav',
@@ -31,10 +33,10 @@ export const SUPPORTED_ATTACHMENT_EXTENSIONS = [
 export type SupportedAttachmentExtension = (typeof SUPPORTED_ATTACHMENT_EXTENSIONS)[number];
 
 export const ATTACHMENT_FILE_INPUT_ACCEPT =
-  '.pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.webm,.mp3,.wav,.m4a,.ogg,.aac';
+  '.pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.csv,.ppt,.pptx,.txt,.md,.json,.webm,.mp3,.wav,.m4a,.ogg,.aac';
 
 export const SUPPORTED_ATTACHMENT_FORMAT_LABEL =
-  'PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX, XLS, XLSX, CSV, PPT, PPTX, TXT, WEBM, MP3, WAV, M4A, OGG, AAC';
+  'PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX, XLS, XLSX, CSV, PPT, PPTX, TXT, MD, JSON, WEBM, MP3, WAV, M4A, OGG, AAC';
 
 export const ALLOWED_ATTACHMENT_MIMES_BY_EXT: Record<SupportedAttachmentExtension, readonly string[]> = {
   pdf: ['application/pdf'],
@@ -50,6 +52,8 @@ export const ALLOWED_ATTACHMENT_MIMES_BY_EXT: Record<SupportedAttachmentExtensio
   ppt: ['application/vnd.ms-powerpoint'],
   pptx: ['application/vnd.openxmlformats-officedocument.presentationml.presentation'],
   txt: ['text/plain'],
+  md: ['text/markdown', 'text/x-markdown', 'text/plain'],
+  json: ['application/json', 'text/json', 'text/plain'],
   webm: ['audio/webm', 'video/webm'],
   mp3: ['audio/mpeg', 'audio/mp3'],
   wav: ['audio/wav', 'audio/x-wav', 'audio/wave'],
@@ -72,6 +76,8 @@ const CANONICAL_MIME_BY_EXT: Record<SupportedAttachmentExtension, string> = {
   ppt: 'application/vnd.ms-powerpoint',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   txt: 'text/plain',
+  md: 'text/markdown',
+  json: 'application/json',
   webm: 'audio/webm',
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
@@ -280,7 +286,18 @@ export function isAttachmentPreviewable(mimeType: string, name: string): boolean
   ) {
     return true;
   }
-  if (mime === 'text/plain' || mime === 'text/csv' || ext === 'txt' || ext === 'csv') {
+  if (
+    mime === 'text/plain' ||
+    mime === 'text/csv' ||
+    mime === 'text/markdown' ||
+    mime === 'text/x-markdown' ||
+    mime === 'application/json' ||
+    mime === 'text/json' ||
+    ext === 'txt' ||
+    ext === 'csv' ||
+    ext === 'md' ||
+    ext === 'json'
+  ) {
     return true;
   }
   return false;
@@ -342,7 +359,7 @@ export function canCallerAccessLinkedEntity(
   caller: AttachmentCallerContext,
   linkedEntityType: CrmFileLinkedEntityType | undefined,
   linkedEntityId: string | undefined,
-  existingLink?: Pick<CrmFileLink, 'uploadedByUid'> | null
+  existingLink?: Pick<CrmFileLink, 'uploadedByUid' | 'ownerId'> | null
 ): boolean {
   if (isCallerAdmin(caller)) return true;
   const staffMode = snapshot.workspace?.staffVisibilityMode || 'all';
@@ -386,8 +403,9 @@ export function canCallerAccessLinkedEntity(
   }
 
   // Linked CRM record was purged while attachment was preserved: restrict under assigned mode
-  // to the original uploader (or admins, handled above) to prevent indirect leakage.
-  if (existingLink?.uploadedByUid && existingLink.uploadedByUid === caller.uid) {
+  // to the current owner (after reassignment) or original uploader when ownerId is unset.
+  const effectiveOwnerUid = existingLink?.ownerId || existingLink?.uploadedByUid;
+  if (effectiveOwnerUid && effectiveOwnerUid === caller.uid) {
     return true;
   }
   return false;
@@ -432,7 +450,8 @@ export function canCallerDeleteAttachment(
     return false;
   }
   if (isCallerAdmin(caller)) return true;
-  return Boolean(link.uploadedByUid && link.uploadedByUid === caller.uid);
+  const effectiveOwnerUid = link.ownerId || link.uploadedByUid;
+  return Boolean(effectiveOwnerUid && effectiveOwnerUid === caller.uid);
 }
 
 export function mergeFileLinksConcurrent(params: {

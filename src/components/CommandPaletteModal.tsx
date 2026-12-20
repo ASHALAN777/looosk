@@ -17,6 +17,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import {
   Company,
   Contact,
@@ -79,26 +80,19 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useAccessibleDialog({
+    open,
+    containerRef: dialogRef,
+    initialFocusRef: inputRef,
+    onClose,
+  });
 
   useEffect(() => {
     if (!open) return;
     setQuery('');
     setActiveIdx(0);
-    inputRef.current?.focus();
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
-    const handleWindowEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener('keydown', handleWindowEscape);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', handleWindowEscape);
-    };
   }, [open]);
 
   const items = useMemo<PaletteItem[]>(() => {
@@ -396,11 +390,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         aria-hidden="true"
       />
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
+        tabIndex={-1}
         onKeyDown={handleKeyDown}
-        className="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[82vh]"
+        className="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-slate-200 dark:border-[#1E293B] rounded-2xl shadow-2xl studio-modal studio-animate-in overflow-hidden flex flex-col max-h-[82vh] focus:outline-none"
       >
         <div className="shrink-0 px-4 py-3 border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623] flex items-center gap-3">
           <Search className="w-4 h-4 text-slate-400 dark:text-[#94A3B8] shrink-0" />

@@ -721,9 +721,11 @@ export async function fetchCrmFileBlob(
 export async function relinkCrmAttachmentRemote(params: {
   attachmentId: string;
   workspaceId?: string;
-  linkedEntityType: CrmFileLinkedEntityType;
+  linkedEntityType?: CrmFileLinkedEntityType;
   linkedEntityId?: string;
   linkedEntityName?: string;
+  ownerId?: string;
+  ownerName?: string;
   isDemoMode?: boolean;
   provider?: CrmFileLink['provider'];
 }): Promise<{ fileLink?: CrmFileLink; manifestVersionToken: string | null }> {
@@ -740,9 +742,11 @@ export async function relinkCrmAttachmentRemote(params: {
       method: 'PATCH',
       headers,
       body: JSON.stringify({
-        linkedEntityType: params.linkedEntityType,
-        ...(params.linkedEntityId ? { linkedEntityId: params.linkedEntityId } : {}),
-        ...(params.linkedEntityName ? { linkedEntityName: params.linkedEntityName } : {}),
+        ...(params.linkedEntityType ? { linkedEntityType: params.linkedEntityType } : {}),
+        ...(params.linkedEntityId !== undefined ? { linkedEntityId: params.linkedEntityId } : {}),
+        ...(params.linkedEntityName !== undefined ? { linkedEntityName: params.linkedEntityName } : {}),
+        ...(params.ownerId !== undefined ? { ownerId: params.ownerId } : {}),
+        ...(params.ownerName !== undefined ? { ownerName: params.ownerName } : {}),
       }),
     }
   );

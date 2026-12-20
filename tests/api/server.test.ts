@@ -691,7 +691,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       .get('/api/oauth/onedrive/callback/')
       .query({ code: 'auth-code-od', state: oneDriveState })
       .expect(200);
-    expect(callbackOk.text).toContain('KESTREL_OAUTH_SUCCESS');
+    expect(callbackOk.text).toContain('VEYLO_OAUTH_SUCCESS');
     expect(callbackOk.text).toContain('ms-access-token-123');
     expect(callbackOk.text).toContain('sales@acme.test');
 
@@ -705,7 +705,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       .get('/api/oauth/onedrive/callback')
       .query({ code: 'auth-code-od', state: oneDriveState })
       .expect(400);
-    expect(replayRes.text).toContain('KESTREL_OAUTH_ERROR');
+    expect(replayRes.text).toContain('VEYLO_OAUTH_ERROR');
 
     // 2. Outlook authorize URL scope verification
     const outlookUrlRes = await request(app).get('/api/oauth/outlook/url').expect(200);

@@ -93,7 +93,7 @@ export async function launchOAuthPopup(
   // Open synchronously within user-click call stack to avoid browser popup blockers.
   const popup = window.open(
     '',
-    `kestrel_oauth_${provider}`,
+    `veylo_oauth_${provider}`,
     'width=560,height=680,menubar=no,toolbar=no,status=no,resizable=yes,scrollbars=yes'
   );
   if (!popup) {
@@ -166,7 +166,10 @@ export async function launchOAuthPopup(
         | undefined;
       if (!msg || msg.provider !== provider) return;
 
-      if (msg.type === 'KESTREL_OAUTH_SUCCESS' && msg.accessToken) {
+      if (
+        (msg.type === 'VEYLO_OAUTH_SUCCESS' || msg.type === 'KESTREL_OAUTH_SUCCESS') &&
+        msg.accessToken
+      ) {
         settled = true;
         cleanup();
         resolve({
@@ -175,7 +178,7 @@ export async function launchOAuthPopup(
           expiresIn: Number(msg.expiresIn) || 3500,
           accountEmail: typeof msg.accountEmail === 'string' ? msg.accountEmail : null,
         });
-      } else if (msg.type === 'KESTREL_OAUTH_ERROR') {
+      } else if (msg.type === 'VEYLO_OAUTH_ERROR' || msg.type === 'KESTREL_OAUTH_ERROR') {
         settled = true;
         cleanup();
         reject(new Error(msg.error || `Unable to connect ${provider}.`));

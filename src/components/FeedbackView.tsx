@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { Workspace } from '../types/crm';
+import { AccessibleDialog } from './AccessibleDialog';
 
 export interface ClientFeedbackReport {
   id: string;
@@ -611,22 +612,18 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
 
       {/* Screenshot Lightbox Modal */}
       {previewUrl && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setPreviewUrl(null)}
+        <AccessibleDialog
+          onClose={() => setPreviewUrl(null)}
+          ariaLabel="Attached screenshot preview"
+          panelClassName="studio-modal studio-animate-in relative z-10 w-full max-w-3xl mx-4 max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3"
         >
-          <div
-            className="studio-modal studio-animate-in w-full max-w-3xl mx-4 max-h-[90vh] overflow-y-auto bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-3"
-            onClick={(e) => e.stopPropagation()}
-          >
             <div className="flex items-center justify-between px-1">
               <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Attached Screenshot</span>
               <button
                 type="button"
+                aria-label="Close screenshot preview"
                 onClick={() => setPreviewUrl(null)}
-                className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer rounded-md"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -636,8 +633,7 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
               alt="Submitted bug report screenshot"
               className="w-full max-h-[75vh] object-contain rounded-lg bg-slate-100 dark:bg-slate-800"
             />
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );

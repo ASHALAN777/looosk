@@ -861,7 +861,7 @@ export function buildInitialSeedData(ownerName: string, ownerEmail: string): See
       {
         id: 'tm_claire_reed',
         name: 'Claire Reed',
-        email: 'claire@kestrel-workspace.local',
+        email: 'claire@veylo-workspace.local',
         role: 'Sales Rep',
         monthlyQuota: 15000,
         active: true,
@@ -869,7 +869,7 @@ export function buildInitialSeedData(ownerName: string, ownerEmail: string): See
       {
         id: 'tm_marcus_cole',
         name: 'Marcus Cole',
-        email: 'marcus@kestrel-workspace.local',
+        email: 'marcus@veylo-workspace.local',
         role: 'Sales Rep',
         monthlyQuota: 12000,
         active: true,

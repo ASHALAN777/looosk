@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -10,6 +10,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import { NavSection } from '../types/crm';
 
 export interface OnboardingWalkthroughModalProps {
@@ -111,6 +112,13 @@ export const OnboardingWalkthroughModal: React.FC<OnboardingWalkthroughModalProp
   onOpenAiCopilot,
 }) => {
   const [stepIndex, setStepIndex] = useState(initialStep);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useAccessibleDialog({
+    open,
+    containerRef: dialogRef,
+    onClose: () => onClose(true),
+  });
 
   useEffect(() => {
     if (open) {
@@ -143,11 +151,13 @@ export const OnboardingWalkthroughModal: React.FC<OnboardingWalkthroughModalProp
         aria-hidden="true"
       />
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Workspace Quick Tour"
+        aria-labelledby="onboarding-walkthrough-title"
+        tabIndex={-1}
         data-testid="onboarding-walkthrough-modal"
-        className="studio-modal studio-animate-in relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="studio-modal studio-animate-in relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] focus:outline-none"
       >
         {/* Header */}
         <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
@@ -159,7 +169,7 @@ export const OnboardingWalkthroughModal: React.FC<OnboardingWalkthroughModalProp
               <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 block">
                 Quick Tour · Step {stepIndex + 1} of {WALKTHROUGH_STEPS.length}
               </span>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
+              <h2 id="onboarding-walkthrough-title" className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
                 {current.title}
               </h2>
             </div>
@@ -181,6 +191,7 @@ export const OnboardingWalkthroughModal: React.FC<OnboardingWalkthroughModalProp
             <button
               key={s.id}
               type="button"
+              aria-current={idx === stepIndex ? 'step' : undefined}
               onClick={() => setStepIndex(idx)}
               aria-label={`Jump to step ${idx + 1}: ${s.title}`}
               className={`h-1.5 flex-1 rounded-full transition-colors cursor-pointer ${

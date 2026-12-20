@@ -1,4 +1,11 @@
 import { useEffect, useRef } from 'react';
+import {
+  LEGACY_KESTREL_STORAGE_KEYS,
+  readStorageWithLegacyFallback,
+  removeStorageKeys,
+  VEYLO_STORAGE_KEYS,
+  writeStorageKey,
+} from '../lib/browserStorage';
 
 export interface MemorySample {
   usedHeapMB: number | null;
@@ -42,7 +49,8 @@ interface PerformanceMemoryLike {
 }
 
 const MAX_ENTRIES = 60;
-const SESSION_STORAGE_KEY = 'kestrel_perf_metrics';
+const SESSION_STORAGE_KEY = VEYLO_STORAGE_KEYS.perfMetrics;
+const LEGACY_SESSION_STORAGE_KEY = LEGACY_KESTREL_STORAGE_KEYS.perfMetrics;
 
 const memoryEntries: PerformanceMetricEntry[] = [];
 const listeners = new Set<() => void>();
@@ -122,7 +130,11 @@ export function setPerformancePersistenceDisabled(disabled: boolean): void {
 function hydrateFromSession(): void {
   if (persistenceDisabled || memoryEntries.length > 0 || typeof window === 'undefined') return;
   try {
-    const raw = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    const raw = readStorageWithLegacyFallback(
+      'session',
+      SESSION_STORAGE_KEY,
+      LEGACY_SESSION_STORAGE_KEY
+    );
     if (!raw) return;
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -139,14 +151,11 @@ function hydrateFromSession(): void {
 
 function persistToSession(): void {
   if (persistenceDisabled || typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.setItem(
-      SESSION_STORAGE_KEY,
-      JSON.stringify(memoryEntries.slice(-MAX_ENTRIES))
-    );
-  } catch {
-    // Ignore storage quota errors
-  }
+  writeStorageKey(
+    'session',
+    SESSION_STORAGE_KEY,
+    JSON.stringify(memoryEntries.slice(-MAX_ENTRIES))
+  );
 }
 
 function notifyListeners(): void {
@@ -186,13 +195,7 @@ export function getPerformanceSnapshots(): PerformanceMetricEntry[] {
 
 export function clearPerformanceSnapshots(): void {
   memoryEntries.length = 0;
-  if (typeof window !== 'undefined') {
-    try {
-      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // Ignore storage errors
-    }
-  }
+  removeStorageKeys('session', SESSION_STORAGE_KEY, LEGACY_SESSION_STORAGE_KEY);
   notifyListeners();
 }
 
@@ -203,22 +206,25 @@ export function subscribePerformanceSnapshots(listener: () => void): () => void 
   };
 }
 
+interface GlobalPerfBridgeApi {
+  getReport: () => {
+    entries: PerformanceMetricEntry[];
+    memory: MemorySample;
+    chunks: ChunkSample;
+  };
+  printSummary: () => void;
+  clear: () => void;
+}
+
 export function installGlobalPerfBridge(): void {
   if (typeof window === 'undefined') return;
   const win = window as Window & {
-    __KESTREL_PERF__?: {
-      getReport: () => {
-        entries: PerformanceMetricEntry[];
-        memory: MemorySample;
-        chunks: ChunkSample;
-      };
-      printSummary: () => void;
-      clear: () => void;
-    };
+    __VEYLO_PERF__?: GlobalPerfBridgeApi;
+    __KESTREL_PERF__?: GlobalPerfBridgeApi;
   };
 
-  if (!win.__KESTREL_PERF__) {
-    win.__KESTREL_PERF__ = {
+  if (!win.__VEYLO_PERF__) {
+    const bridge: GlobalPerfBridgeApi = {
       getReport: () => ({
         entries: getPerformanceSnapshots(),
         memory: sampleMemoryUsage(),
@@ -228,7 +234,7 @@ export function installGlobalPerfBridge(): void {
         const entries = getPerformanceSnapshots();
         const mem = sampleMemoryUsage();
         const chunks = sampleLoadedChunks();
-        console.info('[Kestrel Perf Summary]', {
+        console.info('[Veylo Perf Summary]', {
           entriesCount: entries.length,
           usedHeapMB: mem.usedHeapMB,
           loadedJsChunks: chunks.loadedJsChunks,
@@ -253,6 +259,10 @@ export function installGlobalPerfBridge(): void {
         clearPerformanceSnapshots();
       },
     };
+    win.__VEYLO_PERF__ = bridge;
+    if (!win.__KESTREL_PERF__) {
+      win.__KESTREL_PERF__ = bridge;
+    }
   }
 }
 
@@ -330,7 +340,7 @@ export function usePerformanceMonitor(
           ? ` | DOM rows: ${renderedItems}/${totalItems} (${domReductionPct ?? 0}% saved)`
           : '';
       console.info(
-        `[Kestrel Perf] ${componentName} mounted in ${recorded.mountMs}ms | Heap: ${heapLabel} | JS chunks: ${chunks.loadedJsChunks}${virtLabel}`
+        `[Veylo Perf] ${componentName} mounted in ${recorded.mountMs}ms | Heap: ${heapLabel} | JS chunks: ${chunks.loadedJsChunks}${virtLabel}`
       );
     }
     // Intentionally run once on mount; virtualization dataset updates handled below
@@ -373,7 +383,7 @@ export function usePerformanceMonitor(
     if (shouldLog) {
       const heapLabel = mem.usedHeapMB !== null ? `${mem.usedHeapMB} MB` : 'n/a';
       console.info(
-        `[Kestrel Perf] ${componentName} dataset updated: ${renderedItems}/${totalItems} DOM rows (${domReductionPct ?? 0}% saved) | Heap: ${heapLabel}`
+        `[Veylo Perf] ${componentName} dataset updated: ${renderedItems}/${totalItems} DOM rows (${domReductionPct ?? 0}% saved) | Heap: ${heapLabel}`
       );
     }
   }, [componentName, totalItems, renderedItems, shouldLog]);

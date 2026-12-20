@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ClientFeedbackReport } from './FeedbackView';
+import { AccessibleDialog } from './AccessibleDialog';
 
 interface MasterFeedbackTabProps {
   authUser: User | null;
@@ -328,37 +329,35 @@ export const MasterFeedbackTab: React.FC<MasterFeedbackTabProps> = ({
         </div>
       )}
 
-      {previewUrl && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
-          onClick={() => setPreviewUrl(null)}
-        >
-          <div
-            className="bg-white rounded-xl border border-slate-200 max-w-4xl w-full p-3 space-y-2 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between px-1">
-              <span className="text-xs font-semibold text-slate-800">
-                Customer Bug Screenshot
-              </span>
-              <button
-                type="button"
-                onClick={() => setPreviewUrl(null)}
-                className="p-1 text-slate-500 hover:text-slate-900 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <AccessibleDialog
+        isOpen={Boolean(previewUrl)}
+        onClose={() => setPreviewUrl(null)}
+        title="Customer Bug Screenshot"
+        maxWidthClassName="max-w-4xl"
+      >
+        <div className="space-y-2">
+          <div className="flex items-center justify-between px-1">
+            <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Customer Bug Screenshot
+            </h3>
+            <button
+              type="button"
+              onClick={() => setPreviewUrl(null)}
+              aria-label="Close screenshot preview"
+              className="p-1 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {previewUrl && (
             <img
               src={previewUrl}
               alt="Customer bug report screenshot preview"
-              className="w-full max-h-[80vh] object-contain rounded-lg bg-slate-50"
+              className="w-full max-h-[80vh] object-contain rounded-lg bg-slate-50 dark:bg-slate-900"
             />
-          </div>
+          )}
         </div>
-      )}
+      </AccessibleDialog>
     </div>
   );
 };

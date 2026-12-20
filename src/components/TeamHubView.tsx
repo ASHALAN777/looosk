@@ -110,16 +110,17 @@ type TeamHubSubTabId = TeamHubSectionId | 'team-ai' | 'team-departure';
 const SECTION_TABS: {
   id: TeamHubSubTabId;
   label: string;
+  completeLabel: string;
   shortLabel: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: 'team-overview', label: 'Team Activity & Audit History', shortLabel: 'Activity', icon: Users },
-  { id: 'team-members', label: 'Members & Invites', shortLabel: 'Members', icon: UserPlus },
-  { id: 'team-roles', label: 'Roles & Permissions', shortLabel: 'Roles', icon: Shield },
-  { id: 'team-ai', label: 'AI Access & Allocation', shortLabel: 'AI Access', icon: Sparkles },
-  { id: 'team-departure', label: 'Team Departure & Reassignment', shortLabel: 'Departure', icon: UserMinus },
-  { id: 'team-collaboration', label: 'Lead & Deal Collaboration', shortLabel: 'Collaborate', icon: Share2 },
-  { id: 'team-performance', label: 'Performance & Revenue', shortLabel: 'Performance', icon: Award },
+  { id: 'team-overview', label: 'Team Activity & Audit History', completeLabel: 'Activity & Audit', shortLabel: 'Activity', icon: Users },
+  { id: 'team-members', label: 'Members & Invites', completeLabel: 'Members & Invites', shortLabel: 'Members', icon: UserPlus },
+  { id: 'team-roles', label: 'Roles & Permissions', completeLabel: 'Roles & Permissions', shortLabel: 'Roles', icon: Shield },
+  { id: 'team-ai', label: 'AI Access & Allocation', completeLabel: 'AI Access', shortLabel: 'AI Access', icon: Sparkles },
+  { id: 'team-departure', label: 'Team Departure & Reassignment', completeLabel: 'Departure', shortLabel: 'Departure', icon: UserMinus },
+  { id: 'team-collaboration', label: 'Lead & Deal Collaboration', completeLabel: 'Collaboration', shortLabel: 'Collaborate', icon: Share2 },
+  { id: 'team-performance', label: 'Performance & Revenue', completeLabel: 'Performance & Revenue', shortLabel: 'Performance', icon: Award },
 ];
 
 const SHAREABLE_FIELDS = ['title', 'firstName', 'lastName', 'email', 'phone', 'companyName', 'value', 'stage', 'status', 'notes'];
@@ -225,28 +226,6 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     setBannerError(err instanceof Error ? err.message : fallback);
   };
 
-  // Authoritative seat stats fallback
-  const seats = useMemo<AuthoritativeSeatBreakdown>(() => {
-    if (teamSeats) return teamSeats;
-    const activeCount = workspaceMembers.filter(
-      (m) => m.status === 'active' && m.uid !== workspace?.ownerId
-    ).length;
-    const pendingCount = inviteCodes.filter((i) => i.status === 'pending').length;
-    const totalAllowed = billingSummary.totalAllowedStaff;
-    return {
-      purchasedSeats: Math.max(0, totalAllowed),
-      baseSeats: billingSummary.baseSeats,
-      extraSeats: billingSummary.extraSeats,
-      totalAllowedStaff: totalAllowed,
-      activeMembersCount: activeCount + 1,
-      reservedPendingInvitesCount: pendingCount,
-      suspendedMembersCount: workspaceMembers.filter((m) => m.status === 'suspended').length,
-      availableSeats: Math.max(0, totalAllowed - activeCount - pendingCount),
-      excessSeatsCount: billingSummary.excessSeatsCount,
-      isPlanActive: billingSummary.isPlanActive,
-    };
-  }, [teamSeats, workspaceMembers, workspace?.ownerId, inviteCodes, billingSummary]);
-
   // Unified Member Directory (API directory -> workspaceMembers -> Demo fallback from teamMembers)
   const directoryMembers = useMemo<TeamMemberDirectoryEntry[]>(() => {
     if (teamDirectoryMembers.length > 0) return teamDirectoryMembers;
@@ -295,6 +274,43 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       }));
     return [ownerEntry, ...staffEntries];
   }, [teamDirectoryMembers, workspaceMembers, workspace, teamMembers]);
+
+  // Consistent seat & active member stats shared across Header, Overview KPI, and Members card
+  const seats = useMemo<AuthoritativeSeatBreakdown>(() => {
+    const activeDirectoryCount = directoryMembers.filter((m) => m.status === 'active').length;
+    const activeStaffDirectoryCount = directoryMembers.filter(
+      (m) => m.status === 'active' && m.uid !== (workspace?.ownerId || 'local') && m.systemRole !== 'company_admin'
+    ).length;
+
+    if (teamSeats) {
+      const normalizedActive = Math.max(teamSeats.activeMembersCount, activeDirectoryCount);
+      return {
+        ...teamSeats,
+        activeMembersCount: normalizedActive,
+      };
+    }
+
+    const activeStaffCount =
+      workspaceMembers.length > 0
+        ? workspaceMembers.filter((m) => m.status === 'active' && m.uid !== workspace?.ownerId).length
+        : activeStaffDirectoryCount;
+    const pendingCount = inviteCodes.filter((i) => i.status === 'pending').length;
+    const totalAllowed = isDemoMode
+      ? Math.max(billingSummary.totalAllowedStaff, activeStaffCount)
+      : billingSummary.totalAllowedStaff;
+    return {
+      purchasedSeats: Math.max(0, totalAllowed),
+      baseSeats: billingSummary.baseSeats,
+      extraSeats: billingSummary.extraSeats,
+      totalAllowedStaff: totalAllowed,
+      activeMembersCount: Math.max(1, activeDirectoryCount),
+      reservedPendingInvitesCount: pendingCount,
+      suspendedMembersCount: directoryMembers.filter((m) => m.status === 'suspended').length,
+      availableSeats: Math.max(0, totalAllowed - activeStaffCount - pendingCount),
+      excessSeatsCount: billingSummary.excessSeatsCount,
+      isPlanActive: billingSummary.isPlanActive,
+    };
+  }, [teamSeats, directoryMembers, workspaceMembers, workspace?.ownerId, inviteCodes, billingSummary, isDemoMode]);
 
   const currentUserUid = accessContext.uid || (isDemoMode ? 'local' : workspace?.ownerId || 'local');
 
@@ -851,7 +867,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       <div
         role="tablist"
         aria-label="Team Hub Sections"
-        className="sticky top-14 sm:top-16 z-20 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar border-y border-light-outline-variant dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
+        className="relative sm:sticky sm:top-16 z-20 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto lg:overflow-visible md:flex-wrap xl:flex-nowrap no-scrollbar border-y border-light-outline-variant dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
       >
         {SECTION_TABS.map((tab) => {
           const Icon = tab.icon;
@@ -871,14 +887,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   onSelectSection(tab.id);
                 }
               }}
-              className={`min-h-[44px] flex-none md:flex-1 px-3 py-2 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              className={`min-h-[44px] flex-none xl:flex-1 px-2.5 xl:px-2 py-2 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 selected
                   ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30] font-semibold'
                   : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
               }`}
             >
               <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span>{isSimple ? tab.shortLabel : tab.label}</span>
+              <span>{isSimple ? tab.shortLabel : tab.completeLabel}</span>
             </button>
           );
         })}
@@ -977,10 +993,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 Active Members
               </p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {directoryMembers.filter((m) => m.status === 'active').length}
+                {seats.activeMembersCount}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {seats.availableSeats} staff invite seat{seats.availableSeats === 1 ? '' : 's'} free
+                {seats.availableSeats} staff invite seat{seats.availableSeats === 1 ? '' : 's'} free · {seats.activeMembersCount}/{seats.totalAllowedStaff + 1} seats used
               </p>
             </div>
 

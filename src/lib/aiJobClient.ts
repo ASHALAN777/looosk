@@ -526,6 +526,56 @@ export async function previewDepartureAiHandover(
   return data.preview as AiHandoverPreview;
 }
 
+export async function recordDepartureCrmVerified(
+  workspaceId: string,
+  params: {
+    departingUid: string;
+    replacementUid: string;
+    operationId: string;
+    manifestHash: string;
+    crmIntegrityPassed: true;
+  }
+): Promise<{
+  ok: boolean;
+  deduplicated?: boolean;
+  operation?: {
+    operationId: string;
+    stage: string;
+    crmIntegrityPassed: boolean;
+    crmIntegrityDigest: string | null;
+  };
+}> {
+  const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+  const res = await fetch(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/departure-batches/crm-verified`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new AiJobError(
+      res.status,
+      typeof data?.error === 'string'
+        ? data.error
+        : 'Unable to persist verified CRM handover checkpoint.',
+      typeof data?.code === 'string' ? data.code : undefined
+    );
+  }
+  return data as {
+    ok: boolean;
+    deduplicated?: boolean;
+    operation?: {
+      operationId: string;
+      stage: string;
+      crmIntegrityPassed: boolean;
+      crmIntegrityDigest: string | null;
+    };
+  };
+}
+
 export async function executeDepartureAiHandover(
   workspaceId: string,
   params: {
@@ -533,7 +583,6 @@ export async function executeDepartureAiHandover(
     recipientUid: string;
     operationId: string;
     crmIntegrityPassed: boolean;
-    emergencyOverride?: boolean;
     reason?: string;
   }
 ): Promise<AiHandoverExecutionResult> {

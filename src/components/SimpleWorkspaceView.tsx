@@ -24,6 +24,7 @@ import {
 } from '../lib/aiJobClient';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
 import { sanitizeMeetingUrl } from '../lib/dealLockSecurity';
+import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
 import {
   Activity,
@@ -252,7 +253,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
   const openDeals = useMemo(
     () =>
       deals
-        .filter((d) => d.status === 'Open')
+        .filter((d) => !d.deletedAt && !d.isHistorical && d.status === 'Open')
         .sort((a, b) => a.expectedCloseDate.localeCompare(b.expectedCloseDate)),
     [deals]
   );
@@ -284,7 +285,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       0
     );
     const wonVal = deals
-      .filter((d) => d.status === 'Won')
+      .filter((d) => !d.deletedAt && !d.isHistorical && d.status === 'Won')
       .reduce(
         (s, d) =>
           s +
@@ -1537,19 +1538,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
       {/* Quick Book Call / Meeting Modal */}
       {quickBookOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => !qbSubmitting && setQuickBookOpen(false)}
-            aria-hidden="true"
-          />
-          <div
-            data-testid="quick-book-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="quick-book-modal-title"
-            className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh] studio-animate-in"
-          >
+        <AccessibleDialog
+          onClose={() => !qbSubmitting && setQuickBookOpen(false)}
+          closeOnEscape={!qbSubmitting}
+          ariaLabelledBy="quick-book-modal-title"
+          testId="quick-book-modal"
+          panelClassName="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-lg overflow-hidden flex flex-col max-h-[90vh] studio-animate-in"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 min-w-0">
                 <CalendarClock className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
@@ -1745,23 +1740,23 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
 
       {/* 60-Second Daily Wrap-Up Modal */}
       {wrapupOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setWrapupOpen(false)}
-            aria-hidden="true"
-          />
-          <div className="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh] studio-animate-in">
+        <AccessibleDialog
+          onClose={() => setWrapupOpen(false)}
+          ariaLabelledBy="wrapup-modal-title"
+          panelClassName="studio-modal relative z-10 w-[calc(100vw-1.5rem)] sm:w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh] studio-animate-in"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 min-w-0">
                 <CalendarClock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <h3 className="text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-display truncate">
+                <h3
+                  id="wrapup-modal-title"
+                  className="text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-display truncate"
+                >
                   60-Second Daily Wrap-Up
                 </h3>
               </div>
@@ -2160,8 +2155,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 Done
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );

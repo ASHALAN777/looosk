@@ -180,9 +180,14 @@ const SEEDED_BOOKING_SLUGS = new Set([
 ]);
 
 const SEEDED_TEAM_EMAILS = new Set([
+  'owner@veylo-crm.local',
+  'claire@veylo-workspace.local',
+  'marcus@veylo-workspace.local',
   'owner@kestrel-crm.local',
   'claire@kestrel-crm.local',
   'marcus@kestrel-crm.local',
+  'claire@kestrel-workspace.local',
+  'marcus@kestrel-workspace.local',
 ]);
 
 const DEMO_VAULT_FILE_IDS = new Set([

@@ -173,7 +173,6 @@ function getMainClient(options: AiChatServiceOptions = {}): GoogleGenAI {
   }
   const client = new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
   cachedDefaultClient = { key: apiKey, client };
   return client;
@@ -190,7 +189,6 @@ function getAudioClient(options: AiChatServiceOptions = {}): GoogleGenAI {
   const client = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
   cachedAudioClient = { key: apiKey, client };
   return client;

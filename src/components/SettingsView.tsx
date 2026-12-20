@@ -38,6 +38,7 @@ import {
 } from '../lib/aiJobClient';
 import { VEYLO_AI_BRAND_NAME } from '../lib/aiModels';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
+import { AccessibleDialog } from './AccessibleDialog';
 import { AiTopUpModal } from './AiTopUpModal';
 import { INDUSTRY_BLUEPRINTS, IndustryBlueprint } from '../lib/blueprints';
 import {
@@ -256,7 +257,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [currency, setCurrency] = useState<CurrencyCode>(
     workspace?.baseCurrency || workspace?.currency || 'USD'
   );
-  const [monthlyGoal, setMonthlyGoal] = useState(String(workspace?.monthlyGoal ?? 35000));
+  const [monthlyGoal, setMonthlyGoal] = useState(String(workspace?.monthlyGoal ?? 0));
   const [savingWs, setSavingWs] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
 
@@ -960,7 +961,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         role="tablist"
         aria-label="Settings sections"
         data-testid="settings-tab-bar"
-        className="sticky top-14 sm:top-16 z-20 -mt-4 sm:-mt-5 lg:-mt-6 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
+        className="relative sm:sticky sm:top-16 z-20 -mt-4 sm:-mt-5 lg:-mt-6 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
       >
         {visibleTabs.map((tab) => {
           const Icon = tab.icon;
@@ -1197,18 +1198,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
 
               <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#161F30] rounded-lg self-start">
-                {(['deal', 'contact', 'company'] as CustomFieldEntity[]).map((entity) => (
+                {(
+                  [
+                    { id: 'deal', label: 'Deals' },
+                    { id: 'contact', label: 'Contacts' },
+                    { id: 'company', label: 'Companies' },
+                  ] as const
+                ).map((entity) => (
                   <button
-                    key={entity}
+                    key={entity.id}
                     type="button"
-                    onClick={() => setFieldEntityTab(entity)}
-                    className={`px-3 py-1 text-xs font-medium rounded-md capitalize whitespace-nowrap shrink-0 cursor-pointer ${
-                      fieldEntityTab === entity
+                    onClick={() => setFieldEntityTab(entity.id)}
+                    className={`px-3 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer ${
+                      fieldEntityTab === entity.id
                         ? 'bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                     }`}
                   >
-                    {entity}s
+                    {entity.label}
                   </button>
                 ))}
               </div>
@@ -2812,7 +2819,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
                 <p className="font-semibold text-slate-900 dark:text-slate-100">Strict Identity &amp; License Metadata</p>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Authentication runs via Firebase Auth. Firebase Firestore stores strictly lightweight account identity, workspace membership, and billing entitlements—never CRM leads, contacts, deals, quotes, or private backups. Offline edits queue locally in IndexedDB (<code className="font-mono">kestrel_crm_byos_v1</code>).
+                  Authentication runs via Firebase Auth. Firebase Firestore stores strictly lightweight account identity, workspace membership, and billing entitlements—never CRM leads, contacts, deals, quotes, or private backups. Offline edits queue locally in IndexedDB (<code className="font-mono">veylo_crm_byos_v1</code>).
                 </p>
               </div>
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
@@ -3289,13 +3296,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Permanent Delete Single Trash Item Confirmation Modal */}
       {confirmPermanentDelete && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0"
-            onClick={() => setConfirmPermanentDelete(null)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <AccessibleDialog
+          onClose={() => setConfirmPermanentDelete(null)}
+          closeOnEscape={trashBusyKey === null}
+          ariaLabel="Delete record permanently"
+        >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
@@ -3335,19 +3340,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Delete Permanently
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
 
       {/* Empty Entire Recycle Bin Confirmation Modal */}
       {confirmEmptyTrashOpen && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0"
-            onClick={() => setConfirmEmptyTrashOpen(false)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <AccessibleDialog
+          onClose={() => setConfirmEmptyTrashOpen(false)}
+          closeOnEscape={!emptyingTrash}
+          ariaLabel="Empty recycle bin"
+        >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
@@ -3385,21 +3387,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {emptyingTrash ? 'Emptying...' : 'Empty Recycle Bin'}
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
 
       {/* Company Admin Ownership Transfer Confirmation Modal */}
       {transferCandidate && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0"
-            onClick={() => {
-              if (!transferringOwnership) setTransferCandidate(null);
-            }}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-md mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <AccessibleDialog
+          onClose={() => setTransferCandidate(null)}
+          closeOnEscape={!transferringOwnership}
+          ariaLabel="Transfer workspace ownership"
+        >
             <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
@@ -3437,7 +3434,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </div>
               {transferError && (
-                <div className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300">
+                <div
+                  role="alert"
+                  className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300"
+                >
                   {transferError}
                 </div>
               )}
@@ -3480,8 +3480,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {transferringOwnership ? 'Transferring...' : 'Confirm Transfer'}
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );

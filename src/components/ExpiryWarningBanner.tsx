@@ -1,5 +1,11 @@
 import React, { useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
+import {
+  LEGACY_KESTREL_STORAGE_KEYS,
+  readStorageWithLegacyFallback,
+  VEYLO_STORAGE_KEYS,
+  writeStorageKey,
+} from '../lib/browserStorage';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
 
 interface ExpiryWarningBannerProps {
@@ -11,7 +17,8 @@ interface ExpiryWarningBannerProps {
   onOpenUpgradeModal?: () => void;
 }
 
-const DISMISS_STORAGE_PREFIX = 'kestrel_expiry_banner_dismissed_';
+const DISMISS_STORAGE_PREFIX = VEYLO_STORAGE_KEYS.expiryBannerDismissedPrefix;
+const LEGACY_DISMISS_STORAGE_PREFIX = LEGACY_KESTREL_STORAGE_KEYS.expiryBannerDismissedPrefix;
 
 export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
   workspaceId = 'default',
@@ -22,13 +29,9 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
   onOpenUpgradeModal,
 }) => {
   const storageKey = `${DISMISS_STORAGE_PREFIX}${workspaceId}`;
+  const legacyStorageKey = `${LEGACY_DISMISS_STORAGE_PREFIX}${workspaceId}`;
   const [dismissed, setDismissed] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    try {
-      return window.sessionStorage.getItem(storageKey) === '1';
-    } catch {
-      return false;
-    }
+    return readStorageWithLegacyFallback('session', storageKey, legacyStorageKey) === '1';
   });
 
   if (
@@ -64,11 +67,7 @@ export const ExpiryWarningBanner: React.FC<ExpiryWarningBannerProps> = ({
 
   const handleDismiss = () => {
     setDismissed(true);
-    try {
-      window.sessionStorage.setItem(storageKey, '1');
-    } catch {
-      // ignore sessionStorage failure
-    }
+    writeStorageKey('session', storageKey, '1');
   };
 
   return (

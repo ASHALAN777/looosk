@@ -11,6 +11,7 @@ import {
   LogIn,
   Menu,
   Moon,
+  Phone,
   Plus,
   RefreshCw,
   Search,
@@ -62,6 +63,8 @@ interface TopBarProps {
   onNavigateBilling?: () => void;
   isDarkMode?: boolean;
   onToggleTheme?: () => void;
+  callDockOpen?: boolean;
+  onToggleCallDock?: () => void;
 }
 
 const COMPLETE_TITLES: Record<NavSection, string> = {
@@ -144,6 +147,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   onNavigateBilling,
   isDarkMode = true,
   onToggleTheme,
+  callDockOpen = false,
+  onToggleCallDock,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -191,9 +196,9 @@ export const TopBar: React.FC<TopBarProps> = ({
     interfaceMode === 'simple' ? SIMPLE_TITLES[activeSection] : COMPLETE_TITLES[activeSection];
 
   return (
-    <header className="h-14 sm:h-16 w-full max-w-full overflow-x-clip bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-b border-light-outline-variant dark:border-dark-outline-variant px-2.5 sm:px-5 xl:px-6 flex items-center justify-between gap-1.5 sm:gap-3 sticky top-0 z-30 min-w-0">
+    <header className="min-h-14 sm:h-16 w-full max-w-full overflow-x-clip bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border-b border-light-outline-variant dark:border-dark-outline-variant px-2.5 sm:px-5 xl:px-6 py-2 sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2 gap-y-2 sm:gap-3 sticky top-0 z-30 min-w-0">
       {/* Left: Mobile Drawer Trigger & Page Title */}
-      <div className="flex items-center gap-1 sm:gap-2 min-w-0 flex-1">
+      <div className="order-1 flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
         <button
           type="button"
           onClick={onOpenMobileMenu}
@@ -202,49 +207,82 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Menu className="w-4 h-4 sm:w-5 sm:h-5" />
         </button>
-        <h1 className="font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate text-xs sm:text-sm md:text-[15px] min-w-0">
+        <h1 className="font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate text-sm md:text-[15px] min-w-0">
           {title}
         </h1>
       </div>
 
-      {/* Center: Simple vs. Complete Interface Switcher */}
-      <div
-        role="tablist"
-        aria-label="CRM interface complexity"
-        className="inline-flex items-center p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-[8px] shrink-0"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={interfaceMode === 'simple'}
-          onClick={() => onChangeInterfaceMode('simple')}
-          className={`px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-            interfaceMode === 'simple'
-              ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
-              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
-          }`}
+      {/* Center (Row 2 on <sm so full title stays readable at 390px) */}
+      <div className="order-3 sm:order-2 w-full sm:w-auto flex items-center justify-between sm:justify-center gap-2">
+        <div
+          role="tablist"
+          aria-label="CRM interface complexity"
+          className="inline-flex items-center p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-[8px] shrink-0"
         >
-          <LayoutGrid className="hidden min-[420px]:inline w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
-          <span>Simple</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={interfaceMode === 'complete'}
-          onClick={() => onChangeInterfaceMode('complete')}
-          className={`px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-            interfaceMode === 'complete'
-              ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
-              : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
-          }`}
-        >
-          <Layers className="hidden min-[420px]:inline w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-on-surface dark:text-dark-on-surface shrink-0" />
-          <span>Complete</span>
-        </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={interfaceMode === 'simple'}
+            onClick={() => onChangeInterfaceMode('simple')}
+            className={`px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              interfaceMode === 'simple'
+                ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
+                : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
+            }`}
+          >
+            <LayoutGrid className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
+            <span>Simple</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={interfaceMode === 'complete'}
+            onClick={() => onChangeInterfaceMode('complete')}
+            className={`px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-semibold rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              interfaceMode === 'complete'
+                ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
+                : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
+            }`}
+          >
+            <Layers className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-light-on-surface dark:text-dark-on-surface shrink-0" />
+            <span>Complete</span>
+          </button>
+        </div>
+
+        {/* Mobile Auth / Verify actions sit cleanly on Row 2 alongside switcher */}
+        {onOpenAuth && isAuthenticated && needsEmailVerification && (
+          <button
+            type="button"
+            onClick={() => onOpenAuth('login')}
+            className="sm:hidden h-7 px-2 text-[11px] font-medium rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer bg-amber-soft dark:bg-amber-dark-soft border border-light-outline-variant dark:border-dark-outline-variant text-amber-text dark:text-amber-dark-text"
+          >
+            <LogIn className="w-3 h-3 shrink-0" />
+            <span>Verify</span>
+          </button>
+        )}
+
+        {onOpenAuth && !isAuthenticated && (
+          <div className="flex sm:hidden items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onOpenAuth('login')}
+              className="h-7 px-2 text-[11px] font-medium rounded-md inline-flex items-center whitespace-nowrap shrink-0 cursor-pointer bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenAuth('signup')}
+              className="h-7 px-2.5 text-[11px] font-semibold rounded-md inline-flex items-center whitespace-nowrap shrink-0 cursor-pointer bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary"
+            >
+              Sign Up
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Right: Search & Quick Operations */}
-      <div className="flex items-center justify-end gap-1 sm:gap-1.5 xl:gap-2 shrink-0">
+      <div className="order-2 sm:order-3 flex items-center justify-end gap-1 sm:gap-1.5 xl:gap-2 shrink-0">
             {/* Compact Mobile Search Button (<640px) triggers Command Palette directly */}
             <button
               type="button"
@@ -259,7 +297,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             {/* Bounded Desktop Search Bar (>=640px) with embedded ⌘K trigger */}
             <div
               ref={searchRef}
-              className="relative hidden sm:block w-24 md:w-28 lg:w-32 xl:w-36 2xl:w-52 min-[1700px]:w-64 shrink-0"
+              className="relative hidden sm:block w-44 md:w-48 lg:w-52 xl:w-52 2xl:w-60 min-[1700px]:w-64 shrink-0"
             >
               <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 sm:left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -271,7 +309,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   setSearchOpen(true);
                 }}
                 placeholder={interfaceMode === 'simple' ? 'Search...' : 'Search CRM...'}
-                className="w-full min-w-0 h-8 sm:h-9 pl-8 sm:pl-9 pr-2 xl:pr-11 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30"
+                className="w-full min-w-0 h-8 sm:h-9 pl-8 sm:pl-9 pr-3 xl:pr-12 text-xs sm:text-sm bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500 focus:ring-1 focus:ring-blue-500/30"
               />
               <button
                 type="button"
@@ -369,6 +407,25 @@ export const TopBar: React.FC<TopBarProps> = ({
                 </div>
               )}
             </div>
+
+        {!isPlanLocked && onToggleCallDock && (
+          <button
+            type="button"
+            data-testid="topbar-call-dock-toggle"
+            onClick={onToggleCallDock}
+            aria-expanded={callDockOpen}
+            aria-label={callDockOpen ? 'Hide Live Call Log' : 'Open Live Call Log'}
+            title={callDockOpen ? 'Hide Live Call Log' : 'Live Call Log — Quick call timer & notes'}
+            className={`h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:h-9 sm:w-auto sm:px-2 2xl:px-2.5 border text-xs font-medium rounded-md inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              callDockOpen
+                ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                : 'bg-light-surface-container-low dark:bg-[#161F30] border-light-outline-variant dark:border-[#1E293B] hover:bg-light-surface-container-lowest dark:hover:bg-slate-800 text-light-on-surface-variant dark:text-slate-200'
+            }`}
+          >
+            <Phone className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="hidden 2xl:inline">Call Log</span>
+          </button>
+        )}
 
         {onToggleTheme && (
           <button
@@ -603,7 +660,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             onClick={() => onOpenAuth('login')}
-            className="h-8 sm:h-9 px-2 sm:px-3 text-xs font-medium rounded-md inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-amber-soft dark:bg-amber-dark-soft border border-light-outline-variant dark:border-dark-outline-variant text-amber-text dark:text-amber-dark-text hover:brightness-95"
+            className="hidden sm:inline-flex h-8 sm:h-9 px-2 sm:px-3 text-xs font-medium rounded-md items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-amber-soft dark:bg-amber-dark-soft border border-light-outline-variant dark:border-dark-outline-variant text-amber-text dark:text-amber-dark-text hover:brightness-95"
           >
             <LogIn className="w-3.5 h-3.5 shrink-0" />
             <span className="hidden lg:inline">Verify Email</span>
@@ -611,11 +668,11 @@ export const TopBar: React.FC<TopBarProps> = ({
         )}
 
         {onOpenAuth && !isAuthenticated && (
-          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          <div className="hidden sm:flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => onOpenAuth('login')}
-              className="h-8 sm:h-9 px-2 lg:px-2.5 text-xs font-medium rounded-md hidden sm:inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low"
+              className="h-8 sm:h-9 px-2 lg:px-2.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low"
             >
               <LogIn className="w-3.5 h-3.5 hidden 2xl:inline shrink-0" />
               <span>Sign In</span>
@@ -623,7 +680,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               onClick={() => onOpenAuth('signup')}
-              className="h-7 min-[375px]:h-8 sm:h-9 px-1.5 min-[375px]:px-2 sm:px-2.5 text-[11px] sm:text-xs font-semibold rounded-md inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary hover:brightness-110"
+              className="h-8 sm:h-9 px-2.5 text-xs font-semibold rounded-md inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary hover:brightness-110"
             >
               <span>Sign Up</span>
             </button>

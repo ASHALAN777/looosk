@@ -88,7 +88,7 @@ describe('performanceMonitor utilities', () => {
     expect(sample.chunkNames).toEqual(['react-vendor-abc.js', 'ContactsView-def.js']);
   });
 
-  it('maintains bounded 60-entry buffer, notifies subscribers, and exposes window.__KESTREL_PERF__', () => {
+  it('maintains bounded 60-entry buffer, notifies subscribers, and exposes window.__VEYLO_PERF__', () => {
     const events: number[] = [];
     const unsub = subscribePerformanceSnapshots(() => {
       events.push(getPerformanceSnapshots().length);
@@ -121,11 +121,12 @@ describe('performanceMonitor utilities', () => {
     vi.stubGlobal('window', mockWindow);
     installGlobalPerfBridge();
 
-    const bridge = mockWindow.__KESTREL_PERF__ as {
+    const bridge = mockWindow.__VEYLO_PERF__ as {
       getReport: () => { entries: unknown[]; memory: unknown; chunks: unknown };
       clear: () => void;
     };
     expect(bridge).toBeDefined();
+    expect(mockWindow.__KESTREL_PERF__).toBe(bridge);
     expect(bridge.getReport().entries).toHaveLength(60);
 
     bridge.clear();

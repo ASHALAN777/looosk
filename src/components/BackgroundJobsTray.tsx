@@ -35,7 +35,7 @@ export const BackgroundJobsTray: React.FC<BackgroundJobsTrayProps> = ({
   return (
     <div
       data-testid="background-jobs-tray"
-      className="studio-modal fixed bottom-4 left-4 lg:left-[17rem] z-40 w-[348px] max-w-[calc(100vw-2rem)] overflow-hidden studio-animate-in"
+      className="studio-modal fixed bottom-16 lg:bottom-4 left-4 lg:left-[17rem] z-40 w-[348px] max-w-[calc(100vw-2rem)] overflow-hidden studio-animate-in"
     >
       <div className="px-3.5 py-2.5 bg-[#0B1120] text-white flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">

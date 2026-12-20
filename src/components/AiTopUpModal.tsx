@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Check, CreditCard, ShieldAlert, Sparkles, X } from 'lucide-react';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import { getAuthRequestHeaders } from '../lib/authHeaders';
 import { AiCreditPackPublic } from '../lib/aiJobClient';
 import { WorkspaceMember } from '../types/crm';
 import { getClientAiCreditPacks } from '../lib/billingPlans';
+import { validateDodoCheckoutUrl } from '../lib/checkoutUrlSecurity';
 
 interface AiTopUpModalProps {
   isAdmin: boolean;
@@ -57,6 +59,14 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useAccessibleDialog({
+    open: true,
+    containerRef: dialogRef,
+    onClose,
+    closeOnEscape: !submitting,
+  });
 
   const selectedPack = availablePacks.find((p) => p.id === selectedPackId) || availablePacks[0];
 
@@ -80,7 +90,14 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
         setError(data?.error || 'Unable to start AI credit checkout right now.');
         return;
       }
-      window.location.href = String(data.checkoutUrl);
+      let safeCheckoutUrl: string;
+      try {
+        safeCheckoutUrl = validateDodoCheckoutUrl(data.checkoutUrl);
+      } catch {
+        setError('Payment provider returned an untrusted checkout URL. Redirect blocked.');
+        return;
+      }
+      window.location.href = safeCheckoutUrl;
     } catch {
       setError('Network error starting checkout. Please try again.');
     } finally {
@@ -92,15 +109,18 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
     <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 overflow-y-auto">
       <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
       <div
+        ref={dialogRef}
         role="dialog"
-        aria-label="Buy Veylo AI Request Pack"
+        aria-modal="true"
+        aria-labelledby="ai-topup-modal-title"
+        tabIndex={-1}
         data-testid="ai-topup-modal"
-        className="relative z-10 w-full max-w-xl bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal studio-animate-in overflow-hidden"
+        className="relative z-10 w-full max-w-xl bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-[8px] studio-modal studio-animate-in overflow-hidden focus:outline-none"
       >
         <div className="px-5 py-4 border-b border-[#E2E8F0] dark:border-[#1E293B] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6] shrink-0" />
-            <h2 className="text-base font-semibold font-display tracking-[-0.02em] truncate">
+            <h2 id="ai-topup-modal-title" className="text-base font-semibold font-display tracking-[-0.02em] truncate">
               {isAdmin ? 'Buy Veylo AI Request Pack' : 'Veylo AI Request Balance'}
             </h2>
           </div>
@@ -141,6 +161,7 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
                     <button
                       key={pack.id}
                       type="button"
+                      aria-pressed={active}
                       data-testid={`ai-pack-${pack.id}`}
                       onClick={() => setSelectedPackId(pack.id)}
                       className={`text-left p-3.5 rounded-[8px] border transition-colors cursor-pointer space-y-1.5 ${
@@ -194,6 +215,7 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
 
               {error && (
                 <div
+                  role="alert"
                   data-testid="ai-topup-error"
                   className="p-2.5 rounded-[6px] border border-[#E11D48]/30 dark:border-[#FB7185]/30 bg-rose-50 dark:bg-[#4C0519]/40 text-xs text-[#E11D48] dark:text-[#FB7185]"
                 >

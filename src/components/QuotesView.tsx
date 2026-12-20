@@ -25,6 +25,7 @@ import {
 } from '../lib/aiJobClient';
 import { ByosConnectionState } from '../lib/byosFiles';
 import { createEmailProvider } from '../lib/emailProviders';
+import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
 import { RecordAttachmentsPanel } from './RecordAttachmentsPanel';
 import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
@@ -999,15 +1000,13 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
 
       {/* Line-Item Quote / Invoice Builder Modal */}
       {editorOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setEditorOpen(false)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-3xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <AccessibleDialog
+          onClose={() => setEditorOpen(false)}
+          ariaLabelledBy="quote-editor-modal-title"
+          panelClassName="relative z-10 w-full max-w-3xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
+              <h2 id="quote-editor-modal-title" className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
                 {editingQuote ? `Edit ${editingQuote.number}` : 'Create Quote or Invoice'}
               </h2>
               <button
@@ -1484,19 +1483,16 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 </div>
               </div>
             </form>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
 
       {/* Printable Proposal / Invoice Preview & Client Sign-Off Modal */}
       {previewQuote && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setPreviewQuote(null)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] printable-quote-content">
+        <AccessibleDialog
+          onClose={() => setPreviewQuote(null)}
+          ariaLabel={`Preview ${previewQuote.number}`}
+          panelClassName="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] printable-quote-content"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-3.5 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 print:hidden">
               <div className="flex items-center gap-2">
                 <FileText className="w-4 h-4 text-slate-600 dark:text-slate-300" />
@@ -1859,23 +1855,20 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 Close Preview
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
 
       {/* Overdue / Payment Nudge Modal */}
       {nudgeQuote && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-          <div
-            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
-            onClick={() => setNudgeQuote(null)}
-            aria-hidden="true"
-          />
-          <div className="relative z-10 w-full max-w-lg mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+        <AccessibleDialog
+          onClose={() => setNudgeQuote(null)}
+          ariaLabelledBy="payment-nudge-modal-title"
+          panelClassName="relative z-10 w-full max-w-lg mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        >
             <div className="shrink-0 px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 min-w-0">
                 <Bell className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
+                <h3 id="payment-nudge-modal-title" className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display truncate">
                   Payment Nudge · {nudgeQuote.number}
                 </h3>
               </div>
@@ -2082,8 +2075,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 {loggingNudge ? 'Logging...' : 'Log Nudge Sent'}
               </button>
             </div>
-          </div>
-        </div>
+        </AccessibleDialog>
       )}
     </div>
   );
