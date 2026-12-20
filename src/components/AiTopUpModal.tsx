@@ -8,6 +8,7 @@ import { getClientAiCreditPacks } from '../lib/billingPlans';
 import { validateDodoCheckoutUrl } from '../lib/checkoutUrlSecurity';
 
 interface AiTopUpModalProps {
+  workspaceId?: string;
   isAdmin: boolean;
   currentUid: string;
   members?: WorkspaceMember[];
@@ -17,6 +18,7 @@ interface AiTopUpModalProps {
 }
 
 export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
+  workspaceId,
   isAdmin,
   currentUid,
   members = [],
@@ -72,6 +74,11 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
 
   const handleCheckout = async () => {
     if (!isAdmin || submitting) return;
+    const resolvedWorkspaceId = (workspaceId || '').trim();
+    if (!resolvedWorkspaceId) {
+      setError('Workspace context is missing. Please reload the page and try again.');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -80,6 +87,7 @@ export const AiTopUpModal: React.FC<AiTopUpModalProps> = ({
         method: 'POST',
         headers,
         body: JSON.stringify({
+          workspaceId: resolvedWorkspaceId,
           addonType: 'ai_credits',
           aiPackId: selectedPack.id,
           targetUserId: recipientUid || currentUid,

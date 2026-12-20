@@ -42,6 +42,7 @@ interface AiCopilotModalProps {
   aiLocked?: boolean;
   aiEnabled?: boolean;
   isAdmin?: boolean;
+  workspaceId?: string;
   currentUid?: string;
   workspaceMembers?: WorkspaceMember[];
   onOpenAiSettings?: () => void;
@@ -130,6 +131,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
   crmContextSummary,
   aiEnabled = true,
   isAdmin = false,
+  workspaceId = '',
   currentUid = '',
   workspaceMembers = [],
   onOpenAiSettings,
@@ -1265,6 +1267,7 @@ export const AiCopilotModal: React.FC<AiCopilotModalProps> = ({
 
       {showTopUp && (
         <AiTopUpModal
+          workspaceId={workspaceId}
           isAdmin={resolvedIsAdmin}
           currentUid={currentUid}
           members={workspaceMembers}

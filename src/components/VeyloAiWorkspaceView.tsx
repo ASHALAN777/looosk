@@ -1352,6 +1352,7 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
 
       {showTopUp && (
         <AiTopUpModal
+          workspaceId={workspaceId}
           isAdmin={resolvedIsAdmin}
           currentUid={currentUid || accessContext.uid || 'local'}
           members={workspaceMembers}

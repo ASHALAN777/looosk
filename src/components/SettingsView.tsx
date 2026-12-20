@@ -2335,6 +2335,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {showAiTopUp && (
             <AiTopUpModal
+              workspaceId={workspace?.id || accessContext.uid || ''}
               isAdmin={accessContext.isCompanyAdmin}
               currentUid={accessContext.uid || ''}
               members={workspaceMembers}
