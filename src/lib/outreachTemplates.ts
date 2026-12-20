@@ -9,7 +9,7 @@ export interface OutreachTemplate {
   category: OutreachCategoryId;
   title: string;
   description: string;
-  channel: 'Email' | 'LinkedIn';
+  channel: 'Email' | 'LinkedIn' | 'WhatsApp';
   subject?: string;
   body: string;
   charLimit?: number;
@@ -217,6 +217,22 @@ Let me know if you need additional team seats or want a quick review of how we c
 
 Warm regards,
 {{senderName}}`,
+  },
+  {
+    id: 'whatsapp-intro-checkin',
+    category: 'follow_up',
+    title: 'WhatsApp Quick Intro & Booking Check-In',
+    description: 'Concise manual WhatsApp message with booking link for warm leads.',
+    channel: 'WhatsApp',
+    body: `Hi {{firstName}}, this is {{senderName}}. Saw you were exploring ways to solve {{painPoint}} at {{company}} — happy to share a quick 10-minute walkthrough whenever works: {{bookingLink}}`,
+  },
+  {
+    id: 'whatsapp-quote-nudge',
+    category: 'follow_up',
+    title: 'WhatsApp Proposal & Quote Follow-Up',
+    description: 'Polite manual WhatsApp nudge referencing your sent proposal.',
+    channel: 'WhatsApp',
+    body: `Hi {{firstName}} — following up from {{company}}'s proposal note. Let me know if you have any questions on scope or timeline, or feel free to grab a slot here: {{bookingLink}} — {{senderName}}`,
   },
 ];
 

@@ -9,6 +9,9 @@ const CrmWorkspace = lazyWithRetry(() =>
 const PublicFormPage = lazyWithRetry(() =>
   import('./components/PublicFormPage').then((m) => ({ default: m.PublicFormPage }))
 );
+const PublicQuotePage = lazyWithRetry(() =>
+  import('./components/PublicQuotePage').then((m) => ({ default: m.PublicQuotePage }))
+);
 
 function parsePublicFormRoute(): { workspaceId: string; formId: string } | null {
   if (typeof window === 'undefined') return null;
@@ -22,13 +25,31 @@ function parsePublicFormRoute(): { workspaceId: string; formId: string } | null 
   };
 }
 
+function parsePublicQuoteRoute(): { workspaceId: string; token: string } | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(
+    /^\/q\/([a-zA-Z0-9_-]{1,128})\/([a-zA-Z0-9_-]{1,128})\/?$/
+  );
+  if (!match) return null;
+  return {
+    workspaceId: decodeURIComponent(match[1]),
+    token: decodeURIComponent(match[2]),
+  };
+}
+
 export default function App() {
   const publicFormRoute = parsePublicFormRoute();
+  const publicQuoteRoute = parsePublicQuoteRoute();
 
   return (
     <ErrorBoundary>
       <Suspense fallback={<WorkspaceSkeleton />}>
-        {publicFormRoute ? (
+        {publicQuoteRoute ? (
+          <PublicQuotePage
+            workspaceId={publicQuoteRoute.workspaceId}
+            token={publicQuoteRoute.token}
+          />
+        ) : publicFormRoute ? (
           <PublicFormPage
             workspaceId={publicFormRoute.workspaceId}
             formId={publicFormRoute.formId}

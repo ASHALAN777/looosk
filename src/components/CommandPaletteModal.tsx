@@ -9,7 +9,6 @@ import {
   Kanban,
   Layers,
   Lock,
-  Phone,
   Plus,
   Search,
   Sparkles,
@@ -44,7 +43,6 @@ interface CommandPaletteModalProps {
   onSelectRecord: (record: SelectedRecord) => void;
   onQuickCreate: (type: 'deal' | 'contact' | 'company' | 'activity') => void;
   onOpenAiCopilot: () => void;
-  onOpenCallDock: () => void;
   onExportBackup: () => void;
   onOpenAuth?: (mode: 'login' | 'signup' | 'reset') => void;
 }
@@ -73,7 +71,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onSelectRecord,
   onQuickCreate,
   onOpenAiCopilot,
-  onOpenCallDock,
   onExportBackup,
   onOpenAuth,
 }) => {
@@ -116,17 +113,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         icon: Layers,
         onRun: () => {
           onChangeInterfaceMode(interfaceMode === 'simple' ? 'complete' : 'simple');
-          onClose();
-        },
-      },
-      {
-        id: 'act_call_dock',
-        group: 'Quick Actions',
-        title: 'Open Live-Call Quick Log & Timer',
-        subtitle: 'Jot call notes and time a call while browsing any screen',
-        icon: Phone,
-        onRun: () => {
-          onOpenCallDock();
           onClose();
         },
       },
@@ -352,7 +338,6 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     onSelectRecord,
     onQuickCreate,
     onOpenAiCopilot,
-    onOpenCallDock,
     onExportBackup,
     onOpenAuth,
     onClose,

@@ -35,9 +35,19 @@ import { AiProgressPanel } from './AiProgressPanel';
 import { HistoricalDealIntelligencePanel } from './HistoricalDealIntelligencePanel';
 import { ByosConnectionState, getProviderDisplayLabel } from '../lib/byosFiles';
 import { SyncedEmailItem, createEmailProvider } from '../lib/emailProviders';
+import {
+  listEmailSenders,
+  sendEmailWithSender,
+  syncContactEmailsWithSender,
+} from '../lib/emailSendersClient';
 import { canReopenDeal, resolveReopenStage } from '../lib/dealLockSecurity';
 import { UserAccessContext } from '../lib/rbac';
-import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
+import {
+  WHATSAPP_MANUAL_SEND_NOTICE,
+  buildWhatsAppLaunchUrl,
+  formatWhatsAppContactDetails,
+  formatWhatsAppDisplayPhone,
+} from '../lib/whatsapp';
 import { ReopenDealModal } from './ReopenDealModal';
 import {
   Activity,
@@ -52,6 +62,7 @@ import {
   DEFAULT_PIPELINE_STAGES,
   Deal,
   EmailProviderId,
+  EmailSenderAccountPublic,
   FIELD_LIMITS,
   LEAD_STATUSES,
   LIFECYCLE_STAGES,
@@ -104,6 +115,8 @@ interface RecordDetailDrawerProps {
   onCreateQuoteForDeal?: (dealId: string) => void;
   defaultCountryCode?: string;
   activeEmailProvider?: EmailProviderId;
+  workspaceId?: string;
+  emailSenders?: EmailSenderAccountPublic[];
   activeStorageProvider?: StorageProviderId;
   fileLinks?: CrmFileLink[];
   aiLocked?: boolean;
@@ -146,6 +159,8 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   onCreateQuoteForDeal,
   defaultCountryCode = '+1',
   activeEmailProvider = 'gmail',
+  workspaceId,
+  emailSenders: propEmailSenders,
   activeStorageProvider = 'google-drive',
   fileLinks = [],
   aiLocked = false,
@@ -213,12 +228,47 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   const [confirmEmailSend, setConfirmEmailSend] = useState(false);
   const [sendingDirectEmail, setSendingDirectEmail] = useState(false);
   const [emailSendNotice, setEmailSendNotice] = useState<string | null>(null);
+  const [fetchedSenders, setFetchedSenders] = useState<EmailSenderAccountPublic[]>([]);
+  const [selectedSenderId, setSelectedSenderId] = useState<string>('');
+
+  useEffect(() => {
+    if (propEmailSenders || isDemoMode || !workspaceId) return;
+    let active = true;
+    void listEmailSenders(workspaceId)
+      .then((rows) => {
+        if (active) setFetchedSenders(rows);
+      })
+      .catch(() => {
+        // Non-fatal fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, [propEmailSenders, isDemoMode, workspaceId]);
+
+  const emailSenders = propEmailSenders ?? fetchedSenders;
+  const usableEmailSenders = useMemo(
+    () => emailSenders.filter((s) => s.status === 'connected'),
+    [emailSenders]
+  );
+
+  useEffect(() => {
+    if (selectedSenderId && usableEmailSenders.some((s) => s.id === selectedSenderId)) return;
+    const def = usableEmailSenders.find((s) => s.isDefault) || usableEmailSenders[0];
+    setSelectedSenderId(def ? def.id : '');
+  }, [usableEmailSenders, selectedSenderId]);
+
+  const activeSenderAccount = useMemo(
+    () => usableEmailSenders.find((s) => s.id === selectedSenderId) || null,
+    [usableEmailSenders, selectedSenderId]
+  );
 
   // Team Collaboration (Share & Transfer) state
   const [collabRecipientUid, setCollabRecipientUid] = useState('');
   const [collabBusy, setCollabBusy] = useState<string | null>(null);
   const [collabNotice, setCollabNotice] = useState<string | null>(null);
   const [collabError, setCollabError] = useState<string | null>(null);
+  const [waCopiedKind, setWaCopiedKind] = useState<'message' | 'phone' | 'details' | null>(null);
 
   useEffect(() => {
     setLostPromptStage(null);
@@ -232,6 +282,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setDraftError(null);
     setDraftSavedNotice(null);
     setDraftLaunchHref(null);
+    setWaCopiedKind(null);
     setSyncedEmails([]);
     setSyncEmailError(null);
     setEmailComposerOpen(false);
@@ -515,13 +566,24 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setSyncingEmails(true);
     setSyncEmailError(null);
     try {
-      const provider = createEmailProvider(activeEmailProvider);
-      const items = await provider.syncContactEmails(targetEmail);
+      let items: SyncedEmailItem[] = [];
+      let providerType = activeEmailProvider;
+      if (activeSenderAccount) {
+        providerType = activeSenderAccount.provider;
+        items = await syncContactEmailsWithSender(
+          activeSenderAccount.id,
+          targetEmail,
+          workspaceId
+        );
+      } else {
+        const provider = createEmailProvider(activeEmailProvider);
+        items = await provider.syncContactEmails(targetEmail);
+      }
       setSyncedEmails(items);
       if (items.length === 0) {
         setSyncEmailError(
-          activeEmailProvider === 'smtp'
-            ? 'SMTP mode is outbound-only. Connect Gmail or Outlook for inbox thread sync.'
+          providerType === 'smtp'
+            ? 'SMTP mode is outbound-only. Select or connect a Gmail or Outlook sender for inbox thread sync.'
             : `No recent threads found for ${targetEmail}.`
         );
       }
@@ -544,12 +606,25 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     setSendingDirectEmail(true);
     setEmailSendNotice(null);
     try {
-      const provider = createEmailProvider(activeEmailProvider);
-      await provider.sendEmail({
-        to: targetEmail,
-        subject: emailSubject.trim(),
-        body: emailBody.trim(),
-      });
+      let viaLabel = '';
+      if (activeSenderAccount) {
+        const result = await sendEmailWithSender({
+          workspaceId,
+          senderId: activeSenderAccount.id,
+          to: targetEmail,
+          subject: emailSubject.trim(),
+          body: emailBody.trim(),
+        });
+        viaLabel = `${activeSenderAccount.label} (${result.senderEmail})`;
+      } else {
+        const provider = createEmailProvider(activeEmailProvider);
+        await provider.sendEmail({
+          to: targetEmail,
+          subject: emailSubject.trim(),
+          body: emailBody.trim(),
+        });
+        viaLabel = provider.label;
+      }
       await actions.createActivity({
         type: 'Email',
         subject: emailSubject.trim(),
@@ -557,7 +632,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
         status: 'Completed',
         priority: 'Medium',
         dueDate: todayISO(),
-        outcome: `Sent via ${provider.label}`,
+        outcome: `Sent via ${viaLabel}`,
         contactId: targetContactForOutreach?.id || deal?.contactId || '',
         contactName: targetContactForOutreach
           ? `${targetContactForOutreach.firstName} ${targetContactForOutreach.lastName}`
@@ -577,7 +652,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
       setEmailComposerOpen(false);
       setEmailSubject('');
       setEmailBody('');
-      setEmailSendNotice(`Sent via ${provider.label} and logged to timeline.`);
+      setEmailSendNotice(`Sent via ${viaLabel} and logged to timeline.`);
     } catch (err) {
       setEmailSendNotice(
         err instanceof Error ? err.message : 'Unable to send email through active provider.'
@@ -1441,12 +1516,15 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     {recordShares.map((sh) => {
                       const targetMember = teamDirectoryMembers.find((m) => m.uid === sh.recipientUid);
                       const senderMember = teamDirectoryMembers.find((m) => m.uid === sh.senderUid);
+                      const recipientName = targetMember?.displayName || sh.recipientEmail;
                       const isPending = sh.status === 'pending';
+                      const isRecipient = isDemoMode || currentUid === sh.recipientUid;
+                      const isSender = currentUid === sh.senderUid;
                       return (
                         <div key={sh.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="min-w-0">
                             <span className="font-semibold text-slate-900 dark:text-slate-100">
-                              Share → {targetMember?.displayName || sh.recipientEmail}
+                              Share → {recipientName}
                             </span>
                             <span className="text-slate-400 mx-1.5">·</span>
                             <span className="text-slate-500 dark:text-slate-400">
@@ -1465,49 +1543,75 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                             </span>
                           </div>
                           {!readOnly && isPending && (
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                disabled={collabBusy === sh.id}
-                                onClick={async () => {
-                                  setCollabBusy(sh.id);
-                                  setCollabError(null);
-                                  try {
-                                    await actions.actOnTeamShare(sh.id, 'accept');
-                                    setCollabNotice('Share accepted — co-access active.');
-                                  } catch (err) {
-                                    setCollabError(err instanceof Error ? err.message : 'Accept failed.');
-                                  } finally {
-                                    setCollabBusy(null);
-                                  }
-                                }}
-                                className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
-                              >
-                                Accept
-                              </button>
-                              <button
-                                type="button"
-                                disabled={collabBusy === sh.id}
-                                onClick={async () => {
-                                  setCollabBusy(sh.id);
-                                  setCollabError(null);
-                                  try {
-                                    await actions.actOnTeamShare(
-                                      sh.id,
-                                      sh.senderUid === currentUid && !isDemoMode ? 'revoke' : 'reject'
-                                    );
-                                    setCollabNotice('Share request declined.');
-                                  } catch (err) {
-                                    setCollabError(err instanceof Error ? err.message : 'Decline failed.');
-                                  } finally {
-                                    setCollabBusy(null);
-                                  }
-                                }}
-                                className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
-                              >
-                                Decline
-                              </button>
-                            </div>
+                            isRecipient ? (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={collabBusy === sh.id}
+                                  onClick={async () => {
+                                    setCollabBusy(sh.id);
+                                    setCollabError(null);
+                                    try {
+                                      await actions.actOnTeamShare(sh.id, 'accept');
+                                      setCollabNotice('Share accepted — co-access active.');
+                                    } catch (err) {
+                                      setCollabError(err instanceof Error ? err.message : 'Accept failed.');
+                                    } finally {
+                                      setCollabBusy(null);
+                                    }
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
+                                >
+                                  Accept
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={collabBusy === sh.id}
+                                  onClick={async () => {
+                                    setCollabBusy(sh.id);
+                                    setCollabError(null);
+                                    try {
+                                      await actions.actOnTeamShare(sh.id, 'reject');
+                                      setCollabNotice('Share request declined.');
+                                    } catch (err) {
+                                      setCollabError(err instanceof Error ? err.message : 'Decline failed.');
+                                    } finally {
+                                      setCollabBusy(null);
+                                    }
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
+                                >
+                                  Decline
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                                  Pending acceptance by {recipientName}
+                                </span>
+                                {isSender && (
+                                  <button
+                                    type="button"
+                                    disabled={collabBusy === sh.id}
+                                    onClick={async () => {
+                                      setCollabBusy(sh.id);
+                                      setCollabError(null);
+                                      try {
+                                        await actions.actOnTeamShare(sh.id, 'revoke');
+                                        setCollabNotice('Share request cancelled.');
+                                      } catch (err) {
+                                        setCollabError(err instanceof Error ? err.message : 'Cancel failed.');
+                                      } finally {
+                                        setCollabBusy(null);
+                                      }
+                                    }}
+                                    className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
+                                  >
+                                    Cancel Request
+                                  </button>
+                                )}
+                              </div>
+                            )
                           )}
                         </div>
                       );
@@ -1515,16 +1619,19 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     {recordTransfers.map((xf) => {
                       const fromMember = teamDirectoryMembers.find((m) => m.uid === xf.previousOwnerUid);
                       const toMember = teamDirectoryMembers.find((m) => m.uid === xf.newOwnerUid);
+                      const recipientName = toMember?.displayName || xf.newOwnerEmail;
                       const isPending =
                         xf.status === 'staged' ||
                         xf.status === 'initiated' ||
                         xf.status === 'destination_verified';
+                      const isRecipient = isDemoMode || currentUid === xf.newOwnerUid;
+                      const isSender = currentUid === xf.previousOwnerUid;
                       return (
                         <div key={xf.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="min-w-0">
                             <span className="font-semibold text-slate-900 dark:text-slate-100">
                               Transfer: {fromMember?.displayName || fromMember?.email || xf.previousOwnerUid} →{' '}
-                              {toMember?.displayName || xf.newOwnerEmail}
+                              {recipientName}
                             </span>
                             <span
                               className={`ml-2 px-1.5 py-0.5 text-[10px] font-medium rounded ${
@@ -1545,47 +1652,76 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                             </span>
                           </div>
                           {!readOnly && isPending && (
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                disabled={collabBusy === xf.id}
-                                onClick={async () => {
-                                  setCollabBusy(xf.id);
-                                  setCollabError(null);
-                                  try {
-                                    const pulled = await actions.pullAndVerifyTransfer(xf.id);
-                                    await actions.commitOwnershipTransfer(xf.id, pulled.computedSha256);
-                                    setCollabNotice('Transfer accepted & ownership reassigned.');
-                                  } catch (err) {
-                                    setCollabError(err instanceof Error ? err.message : 'Unable to accept transfer.');
-                                  } finally {
-                                    setCollabBusy(null);
-                                  }
-                                }}
-                                className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
-                              >
-                                Accept
-                              </button>
-                              <button
-                                type="button"
-                                disabled={collabBusy === xf.id}
-                                onClick={async () => {
-                                  setCollabBusy(xf.id);
-                                  setCollabError(null);
-                                  try {
-                                    await actions.cancelOwnershipTransfer(xf.id);
-                                    setCollabNotice('Ownership transfer declined/cancelled.');
-                                  } catch (err) {
-                                    setCollabError(err instanceof Error ? err.message : 'Unable to decline transfer.');
-                                  } finally {
-                                    setCollabBusy(null);
-                                  }
-                                }}
-                                className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
-                              >
-                                Decline
-                              </button>
-                            </div>
+                            isRecipient ? (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={collabBusy === xf.id}
+                                  onClick={async () => {
+                                    setCollabBusy(xf.id);
+                                    setCollabError(null);
+                                    try {
+                                      const pulled = await actions.pullAndVerifyTransfer(xf.id);
+                                      await actions.commitOwnershipTransfer(xf.id, pulled.computedSha256);
+                                      setCollabNotice('Transfer accepted & ownership reassigned.');
+                                    } catch (err) {
+                                      setCollabError(err instanceof Error ? err.message : 'Unable to accept transfer.');
+                                    } finally {
+                                      setCollabBusy(null);
+                                    }
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
+                                >
+                                  Accept
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={collabBusy === xf.id}
+                                  onClick={async () => {
+                                    setCollabBusy(xf.id);
+                                    setCollabError(null);
+                                    try {
+                                      await actions.cancelOwnershipTransfer(xf.id);
+                                      setCollabNotice('Ownership transfer declined/cancelled.');
+                                    } catch (err) {
+                                      setCollabError(err instanceof Error ? err.message : 'Unable to decline transfer.');
+                                    } finally {
+                                      setCollabBusy(null);
+                                    }
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
+                                >
+                                  Decline
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                                  Pending acceptance by {recipientName}
+                                </span>
+                                {isSender && (
+                                  <button
+                                    type="button"
+                                    disabled={collabBusy === xf.id}
+                                    onClick={async () => {
+                                      setCollabBusy(xf.id);
+                                      setCollabError(null);
+                                      try {
+                                        await actions.cancelOwnershipTransfer(xf.id);
+                                        setCollabNotice('Transfer request cancelled.');
+                                      } catch (err) {
+                                        setCollabError(err instanceof Error ? err.message : 'Cancel failed.');
+                                      } finally {
+                                        setCollabBusy(null);
+                                      }
+                                    }}
+                                    className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
+                                  >
+                                    Cancel Request
+                                  </button>
+                                )}
+                              </div>
+                            )
                           )}
                         </div>
                       );
@@ -2084,7 +2220,72 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     <span className="text-[11px] text-[#059669] dark:text-emerald-400 font-medium">
                       {draftSavedNotice || `Tip: ${draftResult.nextBestStep}`}
                     </span>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const text =
+                            draftChannel === 'Email' && draftResult.subject
+                              ? `${draftResult.subject}\n\n${draftResult.body}`
+                              : draftResult.body;
+                          await navigator.clipboard?.writeText(text);
+                          setWaCopiedKind('message');
+                          window.setTimeout(() => setWaCopiedKind(null), 1600);
+                        }}
+                        className="studio-press px-2 py-1 text-[11px] font-medium text-[#334155] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {waCopiedKind === 'message' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                        <span>{waCopiedKind === 'message' ? 'Copied Message' : 'Copy Message'}</span>
+                      </button>
+                      {draftChannel === 'WhatsApp' && (() => {
+                        const formattedPhone = formatWhatsAppDisplayPhone(
+                          targetContactForOutreach?.phone,
+                          defaultCountryCode
+                        );
+                        const contactDetails = targetContactForOutreach
+                          ? formatWhatsAppContactDetails({
+                              firstName: targetContactForOutreach.firstName,
+                              lastName: targetContactForOutreach.lastName,
+                              companyName: targetContactForOutreach.companyName,
+                              jobTitle: targetContactForOutreach.jobTitle,
+                              email: targetContactForOutreach.email,
+                              phone: targetContactForOutreach.phone,
+                              defaultCountryCode,
+                            })
+                          : '';
+                        return (
+                          <>
+                            {formattedPhone && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await navigator.clipboard?.writeText(formattedPhone);
+                                  setWaCopiedKind('phone');
+                                  window.setTimeout(() => setWaCopiedKind(null), 1600);
+                                }}
+                                className="studio-press px-2 py-1 text-[11px] font-medium text-[#334155] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {waCopiedKind === 'phone' ? <Check className="w-3 h-3 text-emerald-600" /> : <Phone className="w-3 h-3" />}
+                                <span>{waCopiedKind === 'phone' ? 'Copied Phone' : 'Copy Phone'}</span>
+                              </button>
+                            )}
+                            {contactDetails && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await navigator.clipboard?.writeText(contactDetails);
+                                  setWaCopiedKind('details');
+                                  window.setTimeout(() => setWaCopiedKind(null), 1600);
+                                }}
+                                className="studio-press px-2 py-1 text-[11px] font-medium text-[#334155] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.12)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                {waCopiedKind === 'details' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                <span>{waCopiedKind === 'details' ? 'Copied Contact' : 'Copy Contact Details'}</span>
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
                       {draftLaunchHref && (
                         <a
                           href={isDemoMode ? '#demo-locked' : draftLaunchHref}
@@ -2098,7 +2299,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           }}
                           className="studio-press px-2.5 py-1.5 text-xs font-medium text-[#2563EB] dark:text-blue-300 bg-[#EFF6FF] dark:bg-slate-800 border border-[#BFDBFE] dark:border-blue-700/70 hover:bg-[#DBEAFE] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1"
                         >
-                          <span>Launch {draftChannel}</span>
+                          <span>{draftChannel === 'WhatsApp' ? 'Open WhatsApp' : `Launch ${draftChannel}`}</span>
                         </a>
                       )}
                       <button
@@ -2111,6 +2312,13 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       </button>
                     </div>
                   </div>
+                  {draftChannel === 'WhatsApp' && (
+                    <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                      {buildWhatsAppLaunchUrl({ phone: targetContactForOutreach?.phone, message: draftResult.body, defaultCountryCode })
+                        ? WHATSAPP_MANUAL_SEND_NOTICE
+                        : 'No valid phone number on this contact — add a phone number to launch WhatsApp, or copy the message & contact details manually.'}
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -2124,7 +2332,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 <div className="flex items-center gap-1.5">
                   <Inbox className="w-4 h-4 text-[#2563EB] dark:text-blue-400" />
                   <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
-                    Email Sync &amp; Send ({activeEmailProvider.toUpperCase()})
+                    Email Sync &amp; Send (
+                    {activeSenderAccount
+                      ? `${activeSenderAccount.label} · ${activeSenderAccount.email}`
+                      : activeEmailProvider.toUpperCase()}
+                    )
                   </h3>
                 </div>
                 <div className="flex items-center gap-2">
@@ -2154,6 +2366,31 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </button>
                 </div>
               </div>
+
+              {usableEmailSenders.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label
+                    htmlFor="drawer-sender-select"
+                    className="text-[11px] font-medium text-[#64748B] dark:text-slate-400"
+                  >
+                    Sender Account:
+                  </label>
+                  <select
+                    id="drawer-sender-select"
+                    data-testid="drawer-email-sender-select"
+                    value={selectedSenderId}
+                    onChange={(e) => setSelectedSenderId(e.target.value)}
+                    className="studio-input h-7 px-2 text-xs text-[#0F172A] dark:text-slate-100 max-w-xs"
+                  >
+                    {usableEmailSenders.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label} · {s.email}
+                        {s.isDefault ? ' (Default)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {emailSendNotice && (
                 <div className="p-2.5 studio-card-subtle text-xs text-[#334155] dark:text-slate-300">
@@ -2256,46 +2493,96 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               <h3 className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
                 Activity Timeline &amp; Quick Logger
               </h3>
-              {!readOnly && targetContactForOutreach?.phone && (() => {
+              {!readOnly && targetContactForOutreach && (() => {
+                const formattedPhone = formatWhatsAppDisplayPhone(
+                  targetContactForOutreach.phone,
+                  defaultCountryCode
+                );
                 const waQuickUrl = buildWhatsAppLaunchUrl({
                   phone: targetContactForOutreach.phone,
                   message: `Hi ${targetContactForOutreach.firstName || 'there'}, following up from Veylo CRM.`,
                   defaultCountryCode,
                 });
+                const contactDetailsText = formatWhatsAppContactDetails({
+                  firstName: targetContactForOutreach.firstName,
+                  lastName: targetContactForOutreach.lastName,
+                  companyName: targetContactForOutreach.companyName,
+                  jobTitle: targetContactForOutreach.jobTitle,
+                  email: targetContactForOutreach.email,
+                  phone: targetContactForOutreach.phone,
+                  defaultCountryCode,
+                });
                 return (
-                  <div className="flex items-center gap-2 text-xs">
-                    {waQuickUrl && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    {formattedPhone && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard?.writeText(formattedPhone);
+                          setWaCopiedKind('phone');
+                          window.setTimeout(() => setWaCopiedKind(null), 1600);
+                        }}
+                        title={`Copy phone (${formattedPhone})`}
+                        className="studio-press px-2 py-1 text-slate-700 dark:text-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {waCopiedKind === 'phone' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                        <span>{waCopiedKind === 'phone' ? 'Phone Copied' : `Copy Phone (${formattedPhone})`}</span>
+                      </button>
+                    )}
+                    {contactDetailsText && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard?.writeText(contactDetailsText);
+                          setWaCopiedKind('details');
+                          window.setTimeout(() => setWaCopiedKind(null), 1600);
+                        }}
+                        className="studio-press px-2 py-1 text-slate-700 dark:text-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {waCopiedKind === 'details' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                        <span>{waCopiedKind === 'details' ? 'Details Copied' : 'Copy Contact Details'}</span>
+                      </button>
+                    )}
+                    {waQuickUrl ? (
                       <a
                         href={isDemoMode ? '#demo-locked' : waQuickUrl}
                         target={isDemoMode ? undefined : '_blank'}
                         rel="noopener noreferrer"
+                        title={WHATSAPP_MANUAL_SEND_NOTICE}
                         onClick={(e) => {
                           if (isDemoMode) {
                             e.preventDefault();
                             onRequireAuth?.('Live Email & WhatsApp Outreach');
                           }
                         }}
-                        className="studio-press px-2 py-1 text-[#059669] dark:text-emerald-300 dark:bg-slate-800 border border-[#A7F3D0] dark:border-emerald-700/70 hover:bg-[#ECFDF5] dark:hover:bg-slate-700 rounded-md"
+                        className="studio-press px-2 py-1 text-[#059669] dark:text-emerald-300 dark:bg-slate-800 border border-[#A7F3D0] dark:border-emerald-700/70 hover:bg-[#ECFDF5] dark:hover:bg-slate-700 rounded-md inline-flex items-center gap-1"
                       >
-                        Send via WhatsApp
+                        <MessageSquare className="w-3 h-3" />
+                        <span>Open WhatsApp (Manual)</span>
+                      </a>
+                    ) : (
+                      <span className="px-2 py-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        Add phone for WhatsApp
+                      </span>
+                    )}
+                    {targetContactForOutreach.phone && (
+                      <a
+                        href={
+                          isDemoMode
+                            ? '#demo-locked'
+                            : `sms:${targetContactForOutreach.phone.replace(/[^0-9+]/g, '')}`
+                        }
+                        onClick={(e) => {
+                          if (isDemoMode) {
+                            e.preventDefault();
+                            onRequireAuth?.('Live Email & WhatsApp Outreach');
+                          }
+                        }}
+                        className="studio-press px-2 py-1 text-[#2563EB] dark:text-blue-300 dark:bg-slate-800 border border-[#BFDBFE] dark:border-blue-700/70 hover:bg-[#EFF6FF] dark:hover:bg-slate-700 rounded-md"
+                      >
+                        SMS
                       </a>
                     )}
-                    <a
-                      href={
-                        isDemoMode
-                          ? '#demo-locked'
-                          : `sms:${targetContactForOutreach.phone.replace(/[^0-9+]/g, '')}`
-                      }
-                      onClick={(e) => {
-                        if (isDemoMode) {
-                          e.preventDefault();
-                          onRequireAuth?.('Live Email & WhatsApp Outreach');
-                        }
-                      }}
-                      className="studio-press px-2 py-1 text-[#2563EB] dark:text-blue-300 dark:bg-slate-800 border border-[#BFDBFE] dark:border-blue-700/70 hover:bg-[#EFF6FF] dark:hover:bg-slate-700 rounded-md"
-                    >
-                      SMS
-                    </a>
                   </div>
                 );
               })()}

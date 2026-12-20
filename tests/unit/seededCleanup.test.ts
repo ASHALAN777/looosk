@@ -107,7 +107,8 @@ describe('Clean-Slate Workspace & Seeded Record Cleanup', () => {
     );
     expect(workspaceSrc).not.toContain('workspace-pass-locked-view');
     expect(workspaceSrc).not.toContain('blur-sm');
-    expect(/\{!isPassLocked\s*&&[\s\S]*?<LiveCallDock/.test(workspaceSrc)).toBe(true);
+    expect(workspaceSrc).not.toContain('LiveCallDock');
+    expect(workspaceSrc).not.toContain('callDockOpen');
     expect(/\{!isPassLocked\s*&&[\s\S]*?<AiCopilotModal/.test(workspaceSrc)).toBe(true);
     expect(/<RecordDetailDrawer[\s\S]*?readOnly=\{isPassLocked\}/.test(workspaceSrc)).toBe(true);
     expect(workspaceSrc).toContain('data-testid="readonly-upgrade-banner"');

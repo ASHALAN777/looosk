@@ -3,7 +3,7 @@ import type { ChatTurnMessage, VeyloAiTaskType } from './aiModels.ts';
 import { sanitizeAiPayload, sanitizeExternalText } from './sanitization.ts';
 
 // Strictly server-only model routing (never exposed to clients or API payloads).
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 
 export function resolveGeminiModel(
   env: Record<string, string | undefined> = process.env
@@ -61,12 +61,37 @@ const SENSITIVE_VENDOR_REGEX =
   /\b(gemini(?:[-\s]\d+(?:\.\d+)*[-\s]?(?:flash|pro|lite|hydrogen|neon|argon|carbon|transcribe|live|tts|image|omni)*)?|google\s*ai\s*studio|generativelanguage\.googleapis\.com|googleapis\.com|vertex\s*ai|openai|gpt[-\s]?\d+[a-z0-9.-]*|whisper(?:[-\s]?\d+)?|claude|anthropic|groq|llama|mixtral|openrouter|custom-api|byok|ai_api_key|gemini_api_key|x-goog-api-key|aiza[0-9a-z_-]{10,})\b/gi;
 
 /**
+ * Redacts only API keys/tokens for exact server-side diagnostics (preserving upstream status/model/detail in Railway logs).
+ */
+export function redactSecretsForServerLog(raw: string): string {
+  if (!raw || typeof raw !== 'string') return 'Unknown error';
+  return raw
+    .replace(/key=[A-Za-z0-9_-]+/gi, 'key=[redacted]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 600);
+}
+
+function logUpstreamAiError(context: string, model: string, err: unknown): void {
+  const status =
+    err && typeof err === 'object' && 'status' in err
+      ? (err as { status?: unknown }).status
+      : undefined;
+  const rawMessage = err instanceof Error ? err.message : String(err || 'Unknown upstream error');
+  console.error(
+    `[Veylo AI] ${context} failed (model=${model}${status !== undefined ? `, status=${String(status)}` : ''}): ${redactSecretsForServerLog(rawMessage)}`
+  );
+}
+
+/**
  * Scrubs any upstream vendor/model names, API keys, headers, or query URLs
- * before returning messages or writing safe logs.
+ * before returning messages to clients.
  */
 export function scrubAiConfidentialDetails(raw: string, fallback = 'Veylo AI could not complete this request.'): string {
   if (!raw || typeof raw !== 'string') return fallback;
-  let cleaned = raw
+  const cleaned = raw
     .replace(/https?:\/\/[^\s"'<>]+/gi, '[internal]')
     .replace(/key=[A-Za-z0-9_-]+/gi, 'key=[redacted]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
@@ -101,61 +126,93 @@ export function toPublicAiError(err: unknown): {
   if (
     statusFromErr === 401 ||
     statusFromErr === 403 ||
-    /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMessage)
+    /API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED/i.test(rawMessage)
   ) {
     return {
       status: 503,
-      code: 'AI_SERVICE_UNAVAILABLE',
-      message: 'Veylo AI is temporarily unavailable. Your credit was not consumed.',
+      code: 'AI_AUTH_ERROR',
+      message: 'Veylo AI credentials were rejected by the server configuration. Your credit was refunded.',
       retryable: false,
     };
   }
-  if (statusFromErr === 404 || /NOT_FOUND/i.test(rawMessage)) {
+  if (statusFromErr === 404 || /NOT_FOUND|model.*not found/i.test(rawMessage)) {
     return {
       status: 503,
-      code: 'AI_SERVICE_UNAVAILABLE',
-      message: 'Veylo AI is temporarily unavailable. Please try again shortly.',
+      code: 'AI_MODEL_UNAVAILABLE',
+      message: 'The configured Veylo AI service endpoint is unavailable. Your credit was refunded.',
       retryable: false,
     };
   }
-  if (statusFromErr === 429 || /RESOURCE_EXHAUSTED|RATE_LIMIT/i.test(rawMessage)) {
+  if (statusFromErr === 429 || /RESOURCE_EXHAUSTED|RATE_LIMIT|quota/i.test(rawMessage)) {
     return {
       status: 429,
       code: 'AI_CAPACITY_BUSY',
-      message: 'Veylo AI is currently busy handling high demand. Retrying shortly.',
+      message: 'Veylo AI hit a temporary capacity limit. Retrying shortly or refunding your credit automatically.',
+      retryable: true,
+    };
+  }
+  if (statusFromErr === 504 || /timeout|ETIMEDOUT|DEADLINE_EXCEEDED/i.test(rawMessage)) {
+    return {
+      status: 504,
+      code: 'AI_TIMEOUT',
+      message: 'Veylo AI timed out before finishing your request. Please try again—your credit was refunded.',
       retryable: true,
     };
   }
   if (
     statusFromErr === 503 ||
-    statusFromErr === 504 ||
     statusFromErr === 500 ||
-    /timeout|ETIMEDOUT|ECONNRESET|UNAVAILABLE|DEADLINE_EXCEEDED/i.test(rawMessage)
+    /ECONNRESET|UNAVAILABLE|fetch failed|network/i.test(rawMessage)
   ) {
     return {
       status: 503,
       code: 'AI_TRANSIENT_ERROR',
-      message: 'Veylo AI experienced a temporary interruption. Please try again shortly.',
+      message: 'Veylo AI experienced a temporary upstream interruption. Retrying shortly.',
       retryable: true,
     };
   }
   return {
     status: 502,
     code: 'AI_GENERATION_FAILED',
-    message: 'Veylo AI could not finish generating this response. Please try again.',
+    message: 'Veylo AI could not finish generating this response. Please try again—your credit was refunded.',
     retryable: false,
   };
 }
 
+function shouldFallbackToGenerateContent(err: unknown): boolean {
+  if (err instanceof AiChatServiceError) {
+    return err.code === 'EMPTY_RESPONSE' || err.code === 'EMPTY_TRANSCRIPT';
+  }
+  const rawMessage = err instanceof Error ? err.message : '';
+  const statusFromErr =
+    err && typeof err === 'object' && 'status' in err
+      ? Number((err as { status?: number }).status)
+      : NaN;
+  if (
+    statusFromErr === 401 ||
+    statusFromErr === 403 ||
+    statusFromErr === 429 ||
+    /API_KEY_INVALID|PERMISSION_DENIED|RESOURCE_EXHAUSTED|RATE_LIMIT/i.test(rawMessage)
+  ) {
+    return false;
+  }
+  return (
+    statusFromErr === 400 ||
+    statusFromErr === 404 ||
+    statusFromErr === 501 ||
+    /interactions|not found|unsupported|is not a function|INVALID_ARGUMENT/i.test(rawMessage)
+  );
+}
+
 let cachedDefaultClient: { key: string; client: GoogleGenAI } | null = null;
-let cachedAudioClient: { key: string; client: GoogleGenAI } | null = null;
+let cachedV1BetaClient: { key: string; client: GoogleGenAI } | null = null;
 
 function resolveServerApiKey(options: AiChatServiceOptions = {}): string {
   const key = (options.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
   if (!key || key === 'MY_GEMINI_API_KEY') {
     throw new AiChatServiceError(
       503,
-      'Veylo AI is not configured on this server yet. Please contact support.',
+      'Veylo AI is not configured on this server yet (missing server key). Your credit was refunded.',
       'AI_NOT_CONFIGURED',
       false
     );
@@ -173,25 +230,52 @@ function getMainClient(options: AiChatServiceOptions = {}): GoogleGenAI {
   }
   const client = new GoogleGenAI({
     apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
   cachedDefaultClient = { key: apiKey, client };
   return client;
 }
 
-function getAudioClient(options: AiChatServiceOptions = {}): GoogleGenAI {
+function getV1BetaClient(options: AiChatServiceOptions = {}): GoogleGenAI {
   const apiKey = resolveServerApiKey(options);
   if (options.audioClientFactory) {
     return options.audioClientFactory(apiKey);
   }
-  if (cachedAudioClient && cachedAudioClient.key === apiKey) {
-    return cachedAudioClient.client;
+  if (cachedV1BetaClient && cachedV1BetaClient.key === apiKey) {
+    return cachedV1BetaClient.client;
   }
   const client = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
-  cachedAudioClient = { key: apiKey, client };
+  cachedV1BetaClient = { key: apiKey, client };
   return client;
+}
+
+function extractGenerateContentText(resp: unknown): string {
+  if (!resp || typeof resp !== 'object') return '';
+  const r = resp as {
+    text?: string | (() => string);
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  if (typeof r.text === 'string' && r.text.trim()) return r.text;
+  if (typeof r.text === 'function') {
+    try {
+      const val = r.text();
+      if (typeof val === 'string' && val.trim()) return val;
+    } catch {
+      // Fall through to candidates parsing
+    }
+  }
+  const parts = r.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts)) {
+    return parts
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join('')
+      .trim();
+  }
+  return '';
 }
 
 async function callWithTimeout<T>(
@@ -261,39 +345,72 @@ export async function transcribeAudioMedia(
   mediaMimeType: string,
   options: AiChatServiceOptions = {}
 ): Promise<string> {
-  const audioAi = getAudioClient(options);
+  const model = resolveGeminiModel();
+  const audioAi = getV1BetaClient(options);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const promptText = 'Transcribe the spoken audio accurately and verbatim into plain text.';
+
   try {
-    const interaction = await callWithTimeout(
-      audioAi.interactions.create({
-        model: resolveGeminiModel(),
-        input: [
-          {
-            type: 'audio',
-            mime_type: mediaMimeType,
-            data: mediaBase64,
-          },
-          {
-            type: 'text',
-            text: 'Transcribe the spoken audio accurately and verbatim into plain text.',
-          },
-        ],
-        store: false,
-      }),
-      timeoutMs,
-      'Audio transcription took too long. Please try a shorter clip.'
-    );
-    const transcript = sanitizeExternalText(interaction.output_text ?? '', 12_000);
-    if (!transcript) {
-      throw new AiChatServiceError(
-        502,
-        'Veylo AI could not extract speech from that recording.',
-        'EMPTY_TRANSCRIPT',
-        false
-      );
+    if (audioAi.interactions?.create) {
+      try {
+        const interaction = await callWithTimeout(
+          audioAi.interactions.create({
+            model,
+            input: [
+              {
+                type: 'audio',
+                mime_type: mediaMimeType,
+                data: mediaBase64,
+              },
+              {
+                type: 'text',
+                text: promptText,
+              },
+            ],
+            store: false,
+          }),
+          timeoutMs,
+          'Audio transcription took too long. Please try a shorter clip.'
+        );
+        const transcript = sanitizeExternalText(interaction.output_text ?? '', 12_000);
+        if (transcript) return transcript;
+      } catch (err) {
+        logUpstreamAiError('audio_interactions', model, err);
+        if (!shouldFallbackToGenerateContent(err) || !audioAi.models?.generateContent) {
+          throw err;
+        }
+      }
     }
-    return transcript;
+
+    if (audioAi.models?.generateContent) {
+      const resp = await callWithTimeout(
+        audioAi.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType: mediaMimeType, data: mediaBase64 } },
+                { text: promptText },
+              ],
+            },
+          ],
+        }),
+        timeoutMs,
+        'Audio transcription took too long. Please try a shorter clip.'
+      );
+      const transcript = sanitizeExternalText(extractGenerateContentText(resp), 12_000);
+      if (transcript) return transcript;
+    }
+
+    throw new AiChatServiceError(
+      502,
+      'Veylo AI could not extract speech from that recording. Your credit was refunded.',
+      'EMPTY_TRANSCRIPT',
+      false
+    );
   } catch (err) {
+    logUpstreamAiError('audio_transcription', model, err);
     throw mapInteractionError(err);
   }
 }
@@ -302,6 +419,7 @@ export async function runAiStructuredJson<T>(
   task: AiStructuredTaskInput<T>,
   options: AiChatServiceOptions = {}
 ): Promise<T> {
+  const model = resolveGeminiModel();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let effectivePrompt = task.prompt;
   let imageBase64 = '';
@@ -327,32 +445,91 @@ export async function runAiStructuredJson<T>(
       : effectivePrompt;
 
   try {
-    const interaction = await callWithTimeout(
-      ai.interactions.create({
-        model: resolveGeminiModel(),
-        input: inputPayload,
-        ...(task.systemInstruction ? { system_instruction: task.systemInstruction } : {}),
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: task.schema,
-        },
-        store: false,
-      }),
-      timeoutMs,
-      'Veylo AI timed out while preparing structured output. Please try again.'
-    );
-    const parsed = parseJsonPayload<T>(interaction.output_text, task.fallback);
+    let rawJsonText = '';
+    let interactionsErr: unknown = null;
+
+    if (ai.interactions?.create) {
+      try {
+        const interaction = await callWithTimeout(
+          ai.interactions.create({
+            model,
+            input: inputPayload,
+            ...(task.systemInstruction ? { system_instruction: task.systemInstruction } : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: task.schema,
+            },
+            store: false,
+          }),
+          timeoutMs,
+          'Veylo AI timed out while preparing structured output. Please try again.'
+        );
+        rawJsonText = interaction.output_text ?? '';
+      } catch (err) {
+        interactionsErr = err;
+        logUpstreamAiError('structured_interactions', model, err);
+        if (!shouldFallbackToGenerateContent(err)) {
+          throw err;
+        }
+      }
+    }
+
+    if (!rawJsonText.trim()) {
+      const hasGenerateContent =
+        typeof (ai.models as { generateContent?: unknown } | undefined)?.generateContent === 'function';
+      const betaClient = hasGenerateContent
+        ? ai
+        : options.clientFactory
+          ? null
+          : getV1BetaClient(options);
+      if (
+        betaClient &&
+        typeof (betaClient.models as { generateContent?: unknown } | undefined)?.generateContent === 'function'
+      ) {
+        const contents =
+          imageBase64 && imageMime
+            ? [
+                {
+                  role: 'user',
+                  parts: [
+                    { inlineData: { mimeType: imageMime, data: imageBase64 } },
+                    { text: effectivePrompt },
+                  ],
+                },
+              ]
+            : effectivePrompt;
+        const resp = await callWithTimeout(
+          betaClient.models.generateContent({
+            model,
+            contents,
+            config: {
+              ...(task.systemInstruction ? { systemInstruction: task.systemInstruction } : {}),
+              responseMimeType: 'application/json',
+            },
+          }),
+          timeoutMs,
+          'Veylo AI timed out while preparing structured output. Please try again.'
+        );
+        rawJsonText = extractGenerateContentText(resp);
+      } else if (interactionsErr) {
+        throw interactionsErr;
+      }
+    }
+
+    const parsed = parseJsonPayload<T>(rawJsonText, task.fallback);
     return sanitizeAiPayload(parsed);
   } catch (err) {
     if (err instanceof SyntaxError) {
+      logUpstreamAiError('structured_json_parse', model, err);
       throw new AiChatServiceError(
         502,
-        'Veylo AI returned an unexpected format. Please try again.',
+        'Veylo AI returned an unexpected format. Please try again—your credit was refunded.',
         'INVALID_JSON_OUTPUT',
         true
       );
     }
+    logUpstreamAiError('structured_task', model, err);
     throw mapInteractionError(err);
   }
 }
@@ -361,6 +538,7 @@ export async function runAiChatCompletion(
   input: AiChatRequestInput,
   options: AiChatServiceOptions = {}
 ): Promise<AiChatResult> {
+  const model = resolveGeminiModel();
   const messages = sanitizeMessages(input.messages);
   const baseSystemPrompt =
     typeof input.systemPrompt === 'string' && input.systemPrompt.trim()
@@ -384,22 +562,69 @@ export async function runAiChatCompletion(
   );
 
   try {
-    const interaction = await callWithTimeout(
-      ai.interactions.create({
-        model: resolveGeminiModel(),
-        input: transcript.length === 1 ? messages[0].content : transcript,
-        system_instruction: systemInstruction,
-        store: false,
-      }),
-      timeoutMs,
-      'Veylo AI took too long to respond. Please try again.'
-    );
+    let rawReply = '';
+    let interactionsErr: unknown = null;
 
-    const reply = sanitizeExternalText(interaction.output_text ?? '', 12_000);
+    if (ai.interactions?.create) {
+      try {
+        const interaction = await callWithTimeout(
+          ai.interactions.create({
+            model,
+            input: transcript.length === 1 ? messages[0].content : transcript,
+            system_instruction: systemInstruction,
+            store: false,
+          }),
+          timeoutMs,
+          'Veylo AI took too long to respond. Please try again.'
+        );
+        rawReply = interaction.output_text ?? '';
+      } catch (err) {
+        interactionsErr = err;
+        logUpstreamAiError('chat_interactions', model, err);
+        if (!shouldFallbackToGenerateContent(err)) {
+          throw err;
+        }
+      }
+    }
+
+    if (!rawReply.trim()) {
+      const hasGenerateContent =
+        typeof (ai.models as { generateContent?: unknown } | undefined)?.generateContent === 'function';
+      const betaClient = hasGenerateContent
+        ? ai
+        : options.clientFactory
+          ? null
+          : getV1BetaClient(options);
+      if (
+        betaClient &&
+        typeof (betaClient.models as { generateContent?: unknown } | undefined)?.generateContent === 'function'
+      ) {
+        const contents = messages.map((m) => ({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: m.content }],
+        }));
+        const resp = await callWithTimeout(
+          betaClient.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+            },
+          }),
+          timeoutMs,
+          'Veylo AI took too long to respond. Please try again.'
+        );
+        rawReply = extractGenerateContentText(resp);
+      } else if (interactionsErr) {
+        throw interactionsErr;
+      }
+    }
+
+    const reply = sanitizeExternalText(rawReply, 12_000);
     if (!reply) {
       throw new AiChatServiceError(
         502,
-        'Veylo AI returned an empty response. Please try again.',
+        'Veylo AI returned an empty response. Please try again—your credit was refunded.',
         'EMPTY_RESPONSE',
         true
       );
@@ -409,6 +634,7 @@ export async function runAiChatCompletion(
       reply,
     };
   } catch (err) {
+    logUpstreamAiError('chat_completion', model, err);
     throw mapInteractionError(err);
   }
 }

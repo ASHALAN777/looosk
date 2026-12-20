@@ -44,7 +44,6 @@ import { INDUSTRY_BLUEPRINTS, IndustryBlueprint } from '../lib/blueprints';
 import {
   SMTP_PRESETS,
   SmtpSettingsConfig,
-  connectOutlookEmailWithPopup,
   disconnectOutlookEmail,
   getOutlookAccountEmail,
   getOutlookEmailToken,
@@ -52,7 +51,15 @@ import {
   setSmtpRuntimeConfig,
 } from '../lib/emailProviders';
 import {
-  connectGoogleWorkspace,
+  connectGmailEmailSenderPopup,
+  connectOutlookEmailSenderPopup,
+  deleteEmailSender,
+  listEmailSenders,
+  saveSmtpEmailSender,
+  setDefaultEmailSender,
+  testEmailSender,
+} from '../lib/emailSendersClient';
+import {
   getGoogleWorkspaceConnectionInfo,
   revokeGoogleWorkspaceAccess,
 } from '../lib/googleWorkspaceAuth';
@@ -90,6 +97,7 @@ import {
   DEFAULT_PIPELINE_STAGES,
   Deal,
   EmailProviderId,
+  EmailSenderAccountPublic,
   FIELD_LIMITS,
   PipelineDefinition,
   PipelineStageConfig,
@@ -151,6 +159,8 @@ interface SettingsViewProps {
   onConnectStorage?: (id: StorageProviderId, token?: string) => Promise<void>;
   onDisconnectStorage?: (id: StorageProviderId) => Promise<void>;
   onChangeEmailProvider?: (id: EmailProviderId) => void;
+  emailSenders?: EmailSenderAccountPublic[];
+  onRefreshEmailSenders?: () => Promise<void>;
   onReplayWalkthrough?: () => void;
   onDeleteWorkspace?: (options?: { deleteAuthAccount?: boolean; scope?: 'self' | 'workspace' }) => Promise<void>;
   billingSummary?: WorkspaceBillingSummary;
@@ -231,6 +241,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onConnectStorage,
   onDisconnectStorage,
   onChangeEmailProvider,
+  emailSenders: propEmailSenders,
+  onRefreshEmailSenders,
   onReplayWalkthrough,
   onDeleteWorkspace,
   billingSummary,
@@ -362,6 +374,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     existingSmtp?.fromName || workspace?.name || ''
   );
   const [smtpAppPassword, setSmtpAppPassword] = useState(existingSmtp?.appPassword || '');
+  const [smtpLabel, setSmtpLabel] = useState('');
+  const [smtpEditingSenderId, setSmtpEditingSenderId] = useState<string | null>(null);
+  const [smtpVerifyOnSave, setSmtpVerifyOnSave] = useState(true);
+  const [savingSmtpSender, setSavingSmtpSender] = useState(false);
+
+  const [fetchedSenders, setFetchedSenders] = useState<EmailSenderAccountPublic[]>([]);
+  const [loadingSenders, setLoadingSenders] = useState(false);
+  const [connectingGmailSender, setConnectingGmailSender] = useState(false);
+  const [senderLabelInput, setSenderLabelInput] = useState('');
+  const [testingSenderId, setTestingSenderId] = useState<string | null>(null);
+  const [senderBusyId, setSenderBusyId] = useState<string | null>(null);
+  const emailSenders = propEmailSenders ?? fetchedSenders;
 
   // Danger Zone & Staff Visibility
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -460,6 +484,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       timersRef.current = [];
     };
   }, []);
+
+  const refreshConnectedSenders = async () => {
+    if (isDemoMode) return;
+    setLoadingSenders(true);
+    try {
+      if (onRefreshEmailSenders) {
+        await onRefreshEmailSenders();
+      } else if (workspace?.id) {
+        const list = await listEmailSenders(workspace.id);
+        setFetchedSenders(list);
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingSenders(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isDemoMode || rawTab !== 'byok' || propEmailSenders !== undefined || !workspace?.id) return;
+    let active = true;
+    setLoadingSenders(true);
+    listEmailSenders(workspace.id)
+      .then((list) => {
+        if (active) setFetchedSenders(list);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setLoadingSenders(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [rawTab, isDemoMode, propEmailSenders, workspace?.id]);
 
   useEffect(() => {
     if (workspace) {
@@ -796,7 +854,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleSaveSmtpInMemory = (e: React.FormEvent) => {
+  const handleSaveSmtpInMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isDemoMode) {
       onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
@@ -804,24 +862,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
     if (workspaceLocked) return;
     setIntegrationError(null);
-    if (!smtpHost.trim() || !smtpUsername.trim() || !smtpAppPassword.trim()) {
+    setIntegrationNotice(null);
+    if (!smtpHost.trim() || !smtpUsername.trim() || (!smtpAppPassword.trim() && !smtpEditingSenderId)) {
       setIntegrationError('SMTP Host, Email/Username, and App Password are required.');
       return;
     }
-    setSmtpRuntimeConfig({
-      preset: smtpPreset,
-      host: smtpHost.trim(),
-      port: smtpPort,
-      username: smtpUsername.trim(),
-      fromEmail: smtpFromEmail.trim() || smtpUsername.trim(),
-      fromName: smtpFromName.trim() || workspace?.name || 'Veylo CRM',
-      appPassword: smtpAppPassword,
-    });
-    onChangeEmailProvider?.('smtp');
-    setIntegrationNotice(
-      'SMTP configuration saved in session memory only (never stored in database or localStorage).'
-    );
-    scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
+    setSavingSmtpSender(true);
+    try {
+      const saved = await saveSmtpEmailSender({
+        workspaceId: workspace?.id,
+        senderId: smtpEditingSenderId || undefined,
+        preset: smtpPreset,
+        host: smtpHost.trim(),
+        port: smtpPort,
+        username: smtpUsername.trim(),
+        fromEmail: smtpFromEmail.trim() || smtpUsername.trim(),
+        fromName: smtpFromName.trim() || workspace?.name || 'Veylo CRM',
+        label: smtpLabel.trim() || smtpFromName.trim() || smtpFromEmail.trim() || smtpUsername.trim(),
+        appPassword: smtpAppPassword,
+        verifyConnection: smtpVerifyOnSave,
+      });
+      setSmtpRuntimeConfig(null);
+      setSmtpAppPassword('');
+      setSmtpEditingSenderId(null);
+      setSmtpLabel('');
+      onChangeEmailProvider?.('smtp');
+      await refreshConnectedSenders();
+      setIntegrationNotice(
+        saved.verified
+          ? `Connected and verified SMTP sender ${saved.sender.email} (credentials encrypted server-side).`
+          : saved.warning
+            ? `Saved SMTP sender ${saved.sender.email}, but verification reported: ${saved.warning}`
+            : `Saved encrypted SMTP sender ${saved.sender.email}.`
+      );
+      scheduleNoticeClear(() => setIntegrationNotice(null), 5000);
+    } catch (err) {
+      setIntegrationError(err instanceof Error ? err.message : 'Unable to save SMTP sender.');
+    } finally {
+      setSavingSmtpSender(false);
+    }
   };
 
   const handleStorageAction = async (
@@ -871,7 +950,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleGmailEmailAction = async (mode: 'connect' | 'disconnect') => {
+  const handleGmailEmailAction = async (
+    mode: 'connect' | 'disconnect',
+    reconnectSenderId?: string
+  ) => {
     if (isDemoMode) {
       onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
       return;
@@ -880,28 +962,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setIntegrationError(null);
     setIntegrationNotice(null);
     setOauthSetupGuide(null);
+    setConnectingGmailSender(true);
     try {
       if (mode === 'connect') {
-        const res = await connectGoogleWorkspace();
+        const res = await connectGmailEmailSenderPopup({
+          workspaceId: workspace?.id,
+          senderId: reconnectSenderId,
+          label: senderLabelInput.trim() || undefined,
+        });
+        setSenderLabelInput('');
         onChangeEmailProvider?.('gmail');
+        await refreshConnectedSenders();
         setIntegrationNotice(
-          res.email
-            ? `Connected Gmail email account (${res.email}).`
-            : 'Connected Gmail email account.'
+          res.accountEmail
+            ? `Connected Gmail sender account (${res.accountEmail}).`
+            : 'Connected Gmail sender account.'
         );
       } else {
         await revokeGoogleWorkspaceAccess();
-        setIntegrationNotice('Disconnected Gmail email session token.');
+        setIntegrationNotice('Disconnected legacy Gmail session token.');
       }
       scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
     } catch (err) {
+      if (err instanceof OAuthSetupRequiredError) {
+        setOauthSetupGuide({
+          provider: err.provider,
+          redirectUri: err.redirectUri,
+          requiredSecrets: err.requiredSecrets,
+        });
+      }
       setIntegrationError(
         err instanceof Error ? err.message : 'Unable to update Gmail connection.'
       );
+    } finally {
+      setConnectingGmailSender(false);
     }
   };
 
-  const handleOutlookConnect = async () => {
+  const handleOutlookConnect = async (reconnectSenderId?: string) => {
     if (isDemoMode) {
       onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
       return;
@@ -912,13 +1010,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setOauthSetupGuide(null);
     setConnectingOutlook(true);
     try {
-      const res = await connectOutlookEmailWithPopup();
+      const res = await connectOutlookEmailSenderPopup({
+        workspaceId: workspace?.id,
+        senderId: reconnectSenderId,
+        label: senderLabelInput.trim() || undefined,
+      });
+      setSenderLabelInput('');
       setOutlookConnected(true);
       setOutlookEmailLabel(res.accountEmail);
       onChangeEmailProvider?.('outlook');
+      await refreshConnectedSenders();
       setIntegrationNotice(
         res.accountEmail
-          ? `Connected Microsoft Outlook (${res.accountEmail}).`
+          ? `Connected Microsoft Outlook sender (${res.accountEmail}).`
           : 'Connected Microsoft Outlook / 365.'
       );
       scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
@@ -942,6 +1046,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setOutlookEmailLabel(null);
     setIntegrationNotice('Disconnected Microsoft Outlook and wiped session token.');
     scheduleNoticeClear(() => setIntegrationNotice(null), 3500);
+  };
+
+  const handleTestSenderConnection = async (sender: EmailSenderAccountPublic) => {
+    setIntegrationError(null);
+    setIntegrationNotice(null);
+    setTestingSenderId(sender.id);
+    try {
+      const res = await testEmailSender(sender.id, workspace?.id);
+      await refreshConnectedSenders();
+      if (res.ok) {
+        setIntegrationNotice(`Connection verified for ${sender.email} (${sender.provider.toUpperCase()}).`);
+      } else {
+        setIntegrationError(res.error || `Connection test failed for ${sender.email}.`);
+      }
+      scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
+    } catch (err) {
+      setIntegrationError(err instanceof Error ? err.message : 'Unable to verify sender connection.');
+    } finally {
+      setTestingSenderId(null);
+    }
+  };
+
+  const handleSetDefaultSender = async (sender: EmailSenderAccountPublic) => {
+    setIntegrationError(null);
+    setSenderBusyId(sender.id);
+    try {
+      await setDefaultEmailSender(sender.id, workspace?.id);
+      onChangeEmailProvider?.(sender.provider);
+      await refreshConnectedSenders();
+      setIntegrationNotice(`${sender.email} is now the default workspace sender.`);
+      scheduleNoticeClear(() => setIntegrationNotice(null), 3500);
+    } catch (err) {
+      setIntegrationError(err instanceof Error ? err.message : 'Unable to set default sender.');
+    } finally {
+      setSenderBusyId(null);
+    }
+  };
+
+  const handleDisconnectStoredSender = async (sender: EmailSenderAccountPublic) => {
+    setIntegrationError(null);
+    setSenderBusyId(sender.id);
+    try {
+      await deleteEmailSender(sender.id, workspace?.id);
+      await refreshConnectedSenders();
+      setIntegrationNotice(`Disconnected ${sender.email} and purged encrypted credentials.`);
+      scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
+    } catch (err) {
+      setIntegrationError(err instanceof Error ? err.message : 'Unable to disconnect sender.');
+    } finally {
+      setSenderBusyId(null);
+    }
+  };
+
+  const handleReconnectStoredSender = (sender: EmailSenderAccountPublic) => {
+    if (sender.provider === 'gmail') {
+      void handleGmailEmailAction('connect', sender.id);
+      return;
+    }
+    if (sender.provider === 'outlook') {
+      void handleOutlookConnect(sender.id);
+      return;
+    }
+    onChangeEmailProvider?.('smtp');
+    setSmtpEditingSenderId(sender.id);
+    setSmtpPreset(sender.smtpPreset || 'custom');
+    setSmtpHost(sender.smtpHost || '');
+    setSmtpPort(sender.smtpPort || 587);
+    setSmtpFromEmail(sender.email);
+    setSmtpFromName(sender.fromName);
+    setSmtpLabel(sender.label);
+    setIntegrationNotice(`Update app password below to reconnect ${sender.email}.`);
   };
 
   const handleCopyCallbackUri = async (uri: string) => {
@@ -2377,21 +2552,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     {
                       id: 'gmail',
                       label: 'Gmail',
-                      status: googleInfo.connected
-                        ? googleInfo.email || 'Connected'
-                        : 'Google OAuth',
+                      status: (() => {
+                        const cnt = emailSenders.filter((s) => s.provider === 'gmail').length;
+                        return cnt > 0
+                          ? `${cnt} account${cnt === 1 ? '' : 's'} connected`
+                          : googleInfo.connected
+                            ? googleInfo.email || 'Connected'
+                            : 'Google OAuth';
+                      })(),
                     },
                     {
                       id: 'outlook',
                       label: 'Microsoft Outlook / 365',
-                      status: outlookConnected
-                        ? outlookEmailLabel || 'Connected'
-                        : 'Microsoft OAuth',
+                      status: (() => {
+                        const cnt = emailSenders.filter((s) => s.provider === 'outlook').length;
+                        return cnt > 0
+                          ? `${cnt} account${cnt === 1 ? '' : 's'} connected`
+                          : outlookConnected
+                            ? outlookEmailLabel || 'Connected'
+                            : 'Microsoft OAuth';
+                      })(),
                     },
                     {
                       id: 'smtp',
                       label: 'Zoho Mail / Custom SMTP',
-                      status: existingSmtp?.host ? `${existingSmtp.host}` : 'SMTP Relay',
+                      status: (() => {
+                        const cnt = emailSenders.filter((s) => s.provider === 'smtp').length;
+                        return cnt > 0
+                          ? `${cnt} account${cnt === 1 ? '' : 's'} connected`
+                          : existingSmtp?.host
+                            ? `${existingSmtp.host}`
+                            : 'SMTP Relay';
+                      })(),
                     },
                   ] as Array<{ id: EmailProviderId; label: string; status: string }>
                 ).map((opt) => {
@@ -2426,46 +2618,180 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 })}
               </div>
 
-              {activeEmailProvider === 'gmail' && (
-                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    {googleInfo.connected
-                      ? `Connected Gmail account: ${googleInfo.email || 'Google Workspace'}.`
-                      : 'Connect your Google account for Gmail sending and contact thread sync.'}
-                  </span>
-                  {allowStorageManagement && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={workspaceLocked}
-                        data-testid="connect-gmail-btn"
-                        onClick={() => void handleGmailEmailAction('connect')}
-                        className="h-8 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        {googleInfo.connected ? 'Reconnect Google' : 'Connect with Google'}
-                      </button>
-                      {googleInfo.connected && (
-                        <button
-                          type="button"
-                          onClick={() => void handleGmailEmailAction('disconnect')}
-                          className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Disconnect
-                        </button>
-                      )}
+              {/* Connected Multi-Account Senders Roster */}
+              {!isDemoMode && (
+                <div
+                  data-testid="connected-email-senders-list"
+                  className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Connected Sender Accounts ({emailSenders.length})
+                    </span>
+                    <button
+                      type="button"
+                      disabled={loadingSenders}
+                      onClick={() => void refreshConnectedSenders()}
+                      className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingSenders ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                  {emailSenders.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      No persistent email senders connected yet. Connect Gmail, Outlook, or SMTP below — you can connect multiple accounts and choose any sender per email.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-slate-200 dark:divide-[#1E293B]">
+                      {emailSenders.map((sender) => {
+                        const statusClass =
+                          sender.status === 'connected'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                            : sender.status === 'needs_reconnect'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800'
+                              : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/50 dark:text-red-300 dark:border-red-800';
+                        const statusLabel =
+                          sender.status === 'connected'
+                            ? 'Connected'
+                            : sender.status === 'needs_reconnect'
+                              ? 'Needs Reconnect'
+                              : 'Error';
+                        return (
+                          <div
+                            key={sender.id}
+                            data-testid={`email-sender-row-${sender.id}`}
+                            className="py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                  {sender.label || sender.email}
+                                </span>
+                                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                                  {sender.email}
+                                </span>
+                                <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                                  {sender.provider}
+                                </span>
+                                <span className={`text-[11px] px-2 py-0.5 rounded border font-medium ${statusClass}`}>
+                                  {statusLabel}
+                                </span>
+                                {sender.isDefault && (
+                                  <span className="text-[11px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-semibold">
+                                    Default
+                                  </span>
+                                )}
+                              </div>
+                              {(sender.smtpHost || sender.lastError || sender.lastTestedAtIso) && (
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                                  {sender.smtpHost ? `${sender.smtpHost}:${sender.smtpPort} · ` : ''}
+                                  {sender.lastError
+                                    ? `Last error: ${sender.lastError}`
+                                    : sender.lastTestedAtIso
+                                      ? `Verified ${new Date(sender.lastTestedAtIso).toLocaleDateString()}`
+                                      : ''}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={testingSenderId === sender.id || workspaceLocked}
+                                onClick={() => void handleTestSenderConnection(sender)}
+                                className="h-7 px-2.5 text-[11px] font-medium bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E293B] rounded cursor-pointer disabled:opacity-50"
+                              >
+                                {testingSenderId === sender.id ? 'Testing...' : 'Test Connection'}
+                              </button>
+                              {!sender.isDefault && (
+                                <button
+                                  type="button"
+                                  disabled={senderBusyId === sender.id || workspaceLocked}
+                                  onClick={() => void handleSetDefaultSender(sender)}
+                                  className="h-7 px-2.5 text-[11px] font-medium bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E293B] rounded cursor-pointer disabled:opacity-50"
+                                >
+                                  Set Default
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={workspaceLocked}
+                                onClick={() => handleReconnectStoredSender(sender)}
+                                className="h-7 px-2.5 text-[11px] font-medium bg-white dark:bg-[#0F1623] border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded cursor-pointer disabled:opacity-50"
+                              >
+                                Reconnect
+                              </button>
+                              <button
+                                type="button"
+                                disabled={senderBusyId === sender.id}
+                                onClick={() => void handleDisconnectStoredSender(sender)}
+                                className="h-7 px-2.5 text-[11px] font-medium bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 rounded cursor-pointer disabled:opacity-50"
+                              >
+                                Disconnect
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
               )}
 
+              {activeEmailProvider === 'gmail' && (
+                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <p>
+                      Connect one or more Google Workspace / Gmail accounts with email-only scopes (<span className="font-mono">gmail.send</span>, <span className="font-mono">gmail.readonly</span>).
+                    </p>
+                    <input
+                      type="text"
+                      value={senderLabelInput}
+                      onChange={(e) => setSenderLabelInput(e.target.value)}
+                      placeholder="Optional account label (e.g. Sales Inbox)"
+                      maxLength={80}
+                      className="h-8 w-full sm:w-64 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={workspaceLocked || connectingGmailSender}
+                      data-testid="connect-gmail-btn"
+                      onClick={() => void handleGmailEmailAction('connect')}
+                      className="h-8 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {connectingGmailSender ? 'Connecting...' : 'Connect Gmail Account'}
+                    </button>
+                    {googleInfo.connected && (
+                      <button
+                        type="button"
+                        onClick={() => void handleGmailEmailAction('disconnect')}
+                        className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Disconnect Legacy Session
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {activeEmailProvider === 'outlook' && (
-                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    {outlookConnected
-                      ? `Connected Outlook account: ${outlookEmailLabel || 'Microsoft 365'}.`
-                      : 'Sign in with Microsoft 365 or Outlook.com to send emails and sync contact threads.'}
-                  </span>
-                  <div className="flex items-center gap-2">
+                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="space-y-1 flex-1 min-w-0">
+                    <p>
+                      Connect Microsoft 365 / Outlook accounts (<span className="font-mono">Mail.Send</span>, <span className="font-mono">Mail.Read</span>, <span className="font-mono">offline_access</span>). Credentials are encrypted server-side.
+                    </p>
+                    <input
+                      type="text"
+                      value={senderLabelInput}
+                      onChange={(e) => setSenderLabelInput(e.target.value)}
+                      placeholder="Optional account label (e.g. Support M365)"
+                      maxLength={80}
+                      className="h-8 w-full sm:w-64 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
                       disabled={workspaceLocked || connectingOutlook}
@@ -2473,11 +2799,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onClick={() => void handleOutlookConnect()}
                       className="h-8 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      {connectingOutlook
-                        ? 'Connecting...'
-                        : outlookConnected
-                          ? 'Reconnect Outlook'
-                          : 'Connect with Microsoft'}
+                      {connectingOutlook ? 'Connecting...' : 'Connect Outlook Account'}
                     </button>
                     {outlookConnected && (
                       <button
@@ -2485,7 +2807,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         onClick={handleOutlookDisconnect}
                         className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
                       >
-                        Disconnect
+                        Clear Browser Session
                       </button>
                     )}
                   </div>
@@ -2499,7 +2821,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-semibold text-slate-800 dark:text-slate-200">
-                      Stateless SMTP Relay (App Password stays in memory only — never persisted)
+                      {smtpEditingSenderId
+                        ? `Reconnect / Update SMTP Account (${smtpFromEmail})`
+                        : 'Add Custom SMTP / Zoho Account (Encrypted Server-Side — Never Stored in Browser)'}
                     </span>
                     <div className="flex items-center gap-1.5">
                       {(['zoho-in', 'zoho-global', 'custom'] as const).map((presetKey) => (
@@ -2572,22 +2896,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     />
                     <input
                       type="password"
-                      required
+                      required={!smtpEditingSenderId}
                       disabled={workspaceLocked}
                       value={smtpAppPassword}
                       onChange={(e) => setSmtpAppPassword(e.target.value)}
-                      placeholder="App Password (memory-only)"
+                      placeholder={smtpEditingSenderId ? 'New App Password' : 'App Password'}
                       className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
                     />
+                    <input
+                      type="text"
+                      disabled={workspaceLocked}
+                      value={smtpLabel}
+                      onChange={(e) => setSmtpLabel(e.target.value)}
+                      placeholder="Sender Label (e.g. Founder Zoho)"
+                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md sm:col-span-2"
+                    />
+                    <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={smtpVerifyOnSave}
+                        onChange={(e) => setSmtpVerifyOnSave(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span>Verify SMTP connection now</span>
+                    </label>
                   </div>
 
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-end gap-2">
+                    {smtpEditingSenderId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSmtpEditingSenderId(null);
+                          setSmtpAppPassword('');
+                        }}
+                        className="h-9 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-lg text-slate-700 dark:text-slate-300 cursor-pointer"
+                      >
+                        Cancel Edit
+                      </button>
+                    )}
                     <button
                       type="submit"
-                      disabled={workspaceLocked}
+                      disabled={workspaceLocked || savingSmtpSender}
                       className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
                     >
-                      Apply Session SMTP Config
+                      {savingSmtpSender
+                        ? 'Saving & Verifying...'
+                        : smtpEditingSenderId
+                          ? 'Update SMTP Sender'
+                          : 'Save & Connect SMTP'}
                     </button>
                   </div>
                 </form>

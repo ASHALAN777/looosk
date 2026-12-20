@@ -607,5 +607,41 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
     res.json({ job });
   });
 
+  router.post('/:jobId/pause', async (req, res) => {
+    const callerCtx = await resolveCallerWorkspace(req, res, 'jobs:cancel');
+    if (!callerCtx) return;
+
+    const { jobId } = req.params;
+    if (!isValidFirestoreId(jobId)) {
+      res.status(400).json({ error: 'Invalid jobId format.' });
+      return;
+    }
+
+    const job = await processor.pauseJob(callerCtx.workspaceId, jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Background job not found.' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  router.post('/:jobId/resume', async (req, res) => {
+    const callerCtx = await resolveCallerWorkspace(req, res, 'jobs:cancel');
+    if (!callerCtx) return;
+
+    const { jobId } = req.params;
+    if (!isValidFirestoreId(jobId)) {
+      res.status(400).json({ error: 'Invalid jobId format.' });
+      return;
+    }
+
+    const job = await processor.resumeJob(callerCtx.workspaceId, jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Background job not found.' });
+      return;
+    }
+    res.json({ job });
+  });
+
   return router;
 }

@@ -74,10 +74,10 @@ export class ByosCredentialStoreError extends Error {
 }
 
 export interface DurableCredentialBackend {
-  name: 'gcp-secret-manager' | 'durable-directory' | 'test-memory';
+  name: 'firestore' | 'gcp-secret-manager' | 'durable-directory' | 'test-memory';
   put: (storageKey: string, envelope: EncryptedCredentialEnvelope) => Promise<void>;
-  get: (storageKey: string) => Promise<EncryptedCredentialEnvelope | null>;
-  delete: (storageKey: string) => Promise<void>;
+  get: (storageKey: string, workspaceId?: string) => Promise<EncryptedCredentialEnvelope | null>;
+  delete: (storageKey: string, workspaceId?: string) => Promise<void>;
   deleteByWorkspace?: (workspaceId: string) => Promise<void>;
 }
 
@@ -465,6 +465,100 @@ function createGcpSecretManagerBackend(
   };
 }
 
+function createFirestoreCredentialBackend(
+  getDb: () => ReturnType<typeof getFirebaseAdminFirestore> = getFirebaseAdminFirestore
+): DurableCredentialBackend {
+  const tokenCollection = (workspaceId: string) => {
+    const safeWsId = workspaceId.trim();
+    if (!safeWsId || safeWsId.includes('/')) {
+      throw new ByosCredentialStoreError(
+        400,
+        'BYOS_INVALID_WORKSPACE_ID',
+        'Invalid workspace ID for BYOS token storage.'
+      );
+    }
+    return getDb().collection('workspaces').doc(safeWsId).collection('byos_tokens');
+  };
+
+  return {
+    name: 'firestore',
+    async put(storageKey, envelope) {
+      const safeKey = storageKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+      await tokenCollection(envelope.workspaceId)
+        .doc(safeKey)
+        .set({
+          v: envelope.v,
+          alg: envelope.alg,
+          keyVersion: envelope.keyVersion,
+          workspaceId: envelope.workspaceId,
+          uid: envelope.uid,
+          provider: envelope.provider,
+          credentialScope: envelope.credentialScope,
+          email: envelope.email,
+          iv: envelope.iv,
+          authTag: envelope.authTag,
+          ciphertext: envelope.ciphertext,
+          encryptedToken: envelope.ciphertext,
+          updatedAt: envelope.updatedAtIso,
+          updatedAtIso: envelope.updatedAtIso,
+        });
+    },
+    async get(storageKey, workspaceId) {
+      if (!workspaceId) return null;
+      const safeKey = storageKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const snap = await tokenCollection(workspaceId).doc(safeKey).get();
+      if (!snap.exists) return null;
+      const data = snap.data() as (Partial<EncryptedCredentialEnvelope> & {
+        encryptedToken?: string;
+        updatedAt?: string;
+      }) | undefined;
+      if (!data) return null;
+      const ciphertext =
+        typeof data.ciphertext === 'string' && data.ciphertext
+          ? data.ciphertext
+          : typeof data.encryptedToken === 'string' && data.encryptedToken
+            ? data.encryptedToken
+            : '';
+      if (!ciphertext || typeof data.iv !== 'string' || typeof data.authTag !== 'string') {
+        return null;
+      }
+      return {
+        v: 2,
+        alg: 'aes-256-gcm',
+        keyVersion: typeof data.keyVersion === 'number' && data.keyVersion >= 1 ? data.keyVersion : 1,
+        workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : workspaceId,
+        uid: typeof data.uid === 'string' ? data.uid : '',
+        provider: (data.provider as CloudByosProviderId) || 'google-drive',
+        credentialScope: (data.credentialScope as ByosCredentialScope) || 'owner_workspace_shared',
+        email: typeof data.email === 'string' ? data.email : null,
+        iv: data.iv,
+        authTag: data.authTag,
+        ciphertext,
+        updatedAtIso:
+          typeof data.updatedAtIso === 'string'
+            ? data.updatedAtIso
+            : typeof data.updatedAt === 'string'
+              ? data.updatedAt
+              : new Date().toISOString(),
+      };
+    },
+    async delete(storageKey, workspaceId) {
+      if (!workspaceId) return;
+      const safeKey = storageKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+      await tokenCollection(workspaceId).doc(safeKey).delete().catch(() => undefined);
+    },
+    async deleteByWorkspace(workspaceId) {
+      const col = tokenCollection(workspaceId);
+      const snap = await col.limit(200).get().catch(() => null);
+      if (snap && !snap.empty) {
+        for (const docSnap of snap.docs) {
+          await docSnap.ref.delete().catch(() => undefined);
+        }
+      }
+    },
+  };
+}
+
 function createInMemoryTestBackend(): DurableCredentialBackend {
   const store = new Map<string, EncryptedCredentialEnvelope>();
   return {
@@ -524,15 +618,19 @@ export interface CreateGoogleByosTokenStoreOptions {
   backend?: DurableCredentialBackend;
   gcpProjectId?: string;
   fetchImpl?: typeof fetch;
-  /** Deprecated: ignored in Stage 1 because OAuth tokens must never be persisted to Firestore. */
+  /** Opt-in override for Firestore Admin SDK storage (`workspaces/{workspaceId}/byos_tokens/{docId}`). */
   useFirestore?: boolean;
+  /** Optional custom Firestore Admin getter (useful for unit testing). */
+  firestoreDbGetter?: () => ReturnType<typeof getFirebaseAdminFirestore>;
 }
 
 /**
  * Durable, encrypted server-side credential store for Cloud BYOS OAuth refresh credentials.
- * - Never stores OAuth tokens in Firestore (`byos_google_tokens` is strictly purged/deprecated).
- * - Never falls back to random per-process ephemeral keys or `os.tmpdir()`.
- * - Uses GCP Secret Manager or durable encrypted volume storage in production (failing closed 503 if unconfigured).
+ * - Defaults to AES-256-GCM encrypted envelopes in Firestore at
+ *   `workspaces/{workspaceId}/byos_tokens/{docId}` via Firebase Admin SDK
+ *   (client SDK access is strictly locked via `allow read, write: if false;` in `firestore.rules`).
+ * - GCP Secret Manager is strictly opt-in via `USE_GCP_SECRET_MANAGER === 'true'`.
+ * - Legacy unencrypted/top-level `byos_google_tokens` collection remains deprecated and purged.
  */
 export function createGoogleByosTokenStore(
   options: CreateGoogleByosTokenStoreOptions = {}
@@ -545,6 +643,14 @@ export function createGoogleByosTokenStore(
 
   const getBackend = (): DurableCredentialBackend => {
     if (resolvedBackend) return resolvedBackend;
+
+    if (options.useFirestore === true) {
+      resolvedBackend = createFirestoreCredentialBackend(
+        options.firestoreDbGetter || getFirebaseAdminFirestore
+      );
+      return resolvedBackend;
+    }
+
     const explicitDir = (
       options.durableStoreDir ||
       process.env.BYOS_CREDENTIAL_STORE_DIR ||
@@ -562,10 +668,12 @@ export function createGoogleByosTokenStore(
       credCfg.projectId ||
       ''
     ).trim();
+    // GCP Secret Manager is strictly opt-in so deployments like Railway (which set
+    // Firebase Admin service-account credentials without Secret Manager IAM) use Firestore.
     if (
       !isTestRuntime() &&
       projectId &&
-      (credCfg.serviceAccount || process.env.K_SERVICE || process.env.USE_GCP_SECRET_MANAGER === 'true')
+      process.env.USE_GCP_SECRET_MANAGER === 'true'
     ) {
       resolvedBackend = createGcpSecretManagerBackend(projectId, options.fetchImpl);
       return resolvedBackend;
@@ -576,12 +684,14 @@ export function createGoogleByosTokenStore(
       return resolvedBackend;
     }
 
-    if (process.env.NODE_ENV === 'production') {
-      throw new ByosCredentialStoreError(
-        503,
-        'BYOS_DURABLE_STORE_UNCONFIGURED',
-        'Durable BYOS credential store is not configured in production (configure GCP Secret Manager or BYOS_CREDENTIAL_STORE_DIR).'
+    if (
+      options.useFirestore !== false &&
+      (credCfg.serviceAccount || credCfg.projectId || process.env.NODE_ENV === 'production')
+    ) {
+      resolvedBackend = createFirestoreCredentialBackend(
+        options.firestoreDbGetter || getFirebaseAdminFirestore
       );
+      return resolvedBackend;
     }
 
     // Local non-production development storage strictly outside os.tmpdir()
@@ -728,7 +838,7 @@ export function createGoogleByosTokenStore(
         credentialScope: 'owner_workspace_shared',
         hmacSecret: primarySecret,
       });
-      const sharedEnv = await backend.get(sharedKey);
+      const sharedEnv = await backend.get(sharedKey, workspaceId);
       if (sharedEnv) {
         return decryptEnvelope(sharedEnv, sharedKey);
       }
@@ -740,7 +850,7 @@ export function createGoogleByosTokenStore(
         credentialScope: 'user_scoped',
         hmacSecret: primarySecret,
       });
-      const userEnv = await backend.get(userKey);
+      const userEnv = await backend.get(userKey, workspaceId);
       if (userEnv) {
         return decryptEnvelope(userEnv, userKey);
       }
@@ -757,7 +867,7 @@ export function createGoogleByosTokenStore(
         credentialScope: 'owner_workspace_shared',
         hmacSecret: primarySecret,
       });
-      const sharedEnv = await backend.get(sharedKey);
+      const sharedEnv = await backend.get(sharedKey, workspaceId);
       if (!sharedEnv) return null;
       return decryptEnvelope(sharedEnv, sharedKey);
     },
@@ -779,8 +889,8 @@ export function createGoogleByosTokenStore(
         credentialScope: 'user_scoped',
         hmacSecret: primarySecret,
       });
-      await backend.delete(sharedKey);
-      await backend.delete(userKey);
+      await backend.delete(sharedKey, workspaceId);
+      await backend.delete(userKey, workspaceId);
       await bestEffortPurgeLegacyFirestoreTokenDoc(workspaceId, uid);
     },
 
@@ -798,7 +908,7 @@ export function createGoogleByosTokenStore(
             credentialScope: 'owner_workspace_shared',
             hmacSecret: primarySecret,
           });
-          await backend.delete(sharedKey).catch(() => undefined);
+          await backend.delete(sharedKey, workspaceId).catch(() => undefined);
         }
       }
       await bestEffortPurgeLegacyFirestoreTokenDoc(workspaceId);

@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Bell,
   BookmarkPlus,
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FileText,
   Lock,
   Mail,
@@ -13,6 +15,7 @@ import {
   Printer,
   Search,
   Send,
+  Share2,
   Sparkles,
   Trash2,
   X,
@@ -25,10 +28,18 @@ import {
 } from '../lib/aiJobClient';
 import { ByosConnectionState } from '../lib/byosFiles';
 import { createEmailProvider } from '../lib/emailProviders';
+import { listEmailSenders, sendEmailWithSender } from '../lib/emailSendersClient';
+import { buildQuoteOrInvoicePdf, downloadQuoteOrInvoicePdf } from '../lib/pdfExport';
 import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
+import { PublicShareQuoteModal } from './PublicShareQuoteModal';
 import { RecordAttachmentsPanel } from './RecordAttachmentsPanel';
-import { buildWhatsAppLaunchUrl } from '../lib/whatsapp';
+import {
+  WHATSAPP_MANUAL_SEND_NOTICE,
+  buildWhatsAppLaunchUrl,
+  formatWhatsAppContactDetails,
+  formatWhatsAppDisplayPhone,
+} from '../lib/whatsapp';
 import {
   AttachmentOrphanRecoveryRecord,
   Company,
@@ -38,6 +49,7 @@ import {
   DEFAULT_SERVICE_CATALOG,
   Deal,
   EmailProviderId,
+  EmailSenderAccountPublic,
   ExchangeRateSnapshot,
   FIELD_LIMITS,
   QUOTE_STATUSES,
@@ -81,6 +93,8 @@ interface QuotesViewProps {
   onClearDefaultDeal?: () => void;
   defaultCountryCode?: string;
   activeEmailProvider?: EmailProviderId;
+  workspaceId?: string;
+  emailSenders?: EmailSenderAccountPublic[];
   aiLocked?: boolean;
   aiEnabled?: boolean;
   onOpenAiSettings?: () => void;
@@ -112,6 +126,8 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   onClearDefaultDeal,
   defaultCountryCode = '+1',
   activeEmailProvider = 'gmail',
+  workspaceId,
+  emailSenders: propEmailSenders,
   aiLocked = false,
   aiEnabled = true,
   onOpenAiSettings,
@@ -138,6 +154,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingQuote, setEditingQuote] = useState<Quote | null>(null);
+  const [sharingQuote, setSharingQuote] = useState<Quote | null>(null);
 
   // Saved Service Catalog (backed strictly by workspace BYOS / IndexedDB state)
   const [catalog, setCatalog] = useState<ServiceCatalogItem[]>(() =>
@@ -154,11 +171,47 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   const [nudgeChannel, setNudgeChannel] = useState<NudgeChannel>('Email');
   const [nudgeSubject, setNudgeSubject] = useState('');
   const [nudgeBody, setNudgeBody] = useState('');
-  const [nudgeCopied, setNudgeCopied] = useState(false);
+  const [nudgeCopied, setNudgeCopied] = useState<'message' | 'phone' | 'details' | null>(null);
+  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
   const [loggingNudge, setLoggingNudge] = useState(false);
   const [nudgeConfirmEmailSend, setNudgeConfirmEmailSend] = useState(false);
   const [nudgeSendingEmail, setNudgeSendingEmail] = useState(false);
   const [nudgeEmailFeedback, setNudgeEmailFeedback] = useState<string | null>(null);
+  const [nudgeAttachPdf, setNudgeAttachPdf] = useState(true);
+  const [fetchedSenders, setFetchedSenders] = useState<EmailSenderAccountPublic[]>([]);
+  const [selectedNudgeSenderId, setSelectedNudgeSenderId] = useState<string>('');
+
+  useEffect(() => {
+    if (propEmailSenders || isDemoMode || !workspaceId) return;
+    let active = true;
+    void listEmailSenders(workspaceId)
+      .then((rows) => {
+        if (active) setFetchedSenders(rows);
+      })
+      .catch(() => {
+        // Non-fatal fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, [propEmailSenders, isDemoMode, workspaceId]);
+
+  const emailSenders = propEmailSenders ?? fetchedSenders;
+  const usableEmailSenders = useMemo(
+    () => emailSenders.filter((s) => s.status === 'connected'),
+    [emailSenders]
+  );
+
+  useEffect(() => {
+    if (selectedNudgeSenderId && usableEmailSenders.some((s) => s.id === selectedNudgeSenderId)) return;
+    const def = usableEmailSenders.find((s) => s.isDefault) || usableEmailSenders[0];
+    setSelectedNudgeSenderId(def ? def.id : '');
+  }, [usableEmailSenders, selectedNudgeSenderId]);
+
+  const activeNudgeSender = useMemo(
+    () => usableEmailSenders.find((s) => s.id === selectedNudgeSenderId) || null,
+    [usableEmailSenders, selectedNudgeSenderId]
+  );
 
   const workspaceBase = normalizeCurrencyCode(currency, 'USD');
 
@@ -366,7 +419,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   const openNudgeModal = (q: Quote) => {
     setNudgeQuote(q);
     setNudgeChannel('Email');
-    setNudgeCopied(false);
+    setNudgeCopied(null);
     setNudgeConfirmEmailSend(false);
     setNudgeEmailFeedback(null);
     buildNudgeMessage(q, 'Email');
@@ -554,13 +607,47 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     setNudgeSendingEmail(true);
     setNudgeEmailFeedback(null);
     try {
-      const provider = createEmailProvider(activeEmailProvider);
-      await provider.sendEmail({
-        to: nudgeContact.email,
-        subject: nudgeSubject,
-        body: nudgeBody,
-        fromName: workspaceName,
-      });
+      let viaLabel = '';
+      if (activeNudgeSender) {
+        let attachments:
+          | Array<{ filename: string; mimeType: string; contentBase64: string }>
+          | undefined;
+        if (nudgeAttachPdf) {
+          const pdf = await buildQuoteOrInvoicePdf({
+            quote: nudgeQuote,
+            workspaceName,
+            baseCurrency: currency,
+            contact: nudgeContact,
+            company: companies.find((c) => c.id === nudgeQuote.companyId),
+          });
+          attachments = [
+            {
+              filename: pdf.filename,
+              mimeType: 'application/pdf',
+              contentBase64: pdf.base64,
+            },
+          ];
+        }
+        const sent = await sendEmailWithSender({
+          workspaceId,
+          senderId: activeNudgeSender.id,
+          to: nudgeContact.email,
+          subject: nudgeSubject,
+          body: nudgeBody,
+          fromName: workspaceName,
+          attachments,
+        });
+        viaLabel = `${activeNudgeSender.label} (${sent.senderEmail})`;
+      } else {
+        const provider = createEmailProvider(activeEmailProvider);
+        await provider.sendEmail({
+          to: nudgeContact.email,
+          subject: nudgeSubject,
+          body: nudgeBody,
+          fromName: workspaceName,
+        });
+        viaLabel = provider.label;
+      }
       await actions.createActivity({
         type: 'Email',
         subject: `Payment reminder sent for ${nudgeQuote.number}`,
@@ -568,7 +655,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
         status: 'Completed',
         priority: 'Medium',
         dueDate: todayISO(),
-        outcome: `Sent directly via ${provider.label}`,
+        outcome: `Sent directly via ${viaLabel}`,
         contactId: nudgeQuote.contactId,
         contactName: nudgeQuote.contactName,
         companyId: nudgeQuote.companyId,
@@ -577,7 +664,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
         dealTitle: nudgeQuote.dealTitle,
       });
       setNudgeConfirmEmailSend(false);
-      setNudgeEmailFeedback(`Email sent via ${provider.label} and logged to timeline.`);
+      setNudgeEmailFeedback(
+        `Email sent via ${viaLabel}${activeNudgeSender && nudgeAttachPdf ? ' with PDF attached' : ''} and logged to timeline.`
+      );
     } catch (err) {
       setNudgeEmailFeedback(
         err instanceof Error ? err.message : 'Unable to send email through selected provider.'
@@ -747,12 +836,48 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   const nudgeContact = nudgeQuote
     ? contacts.find((c) => c.id === nudgeQuote.contactId)
     : undefined;
+  const nudgeCompany = nudgeQuote
+    ? companies.find((c) => c.id === nudgeQuote.companyId)
+    : undefined;
   const nudgePhoneDigits = (nudgeContact?.phone || '').replace(/\D/g, '');
+  const nudgeFormattedPhone = formatWhatsAppDisplayPhone(
+    nudgeContact?.phone,
+    defaultCountryCode
+  );
+  const nudgeContactDetails = nudgeContact
+    ? formatWhatsAppContactDetails({
+        firstName: nudgeContact.firstName,
+        lastName: nudgeContact.lastName,
+        companyName: nudgeCompany?.name || nudgeQuote?.companyName || nudgeContact.companyName,
+        jobTitle: nudgeContact.jobTitle,
+        email: nudgeContact.email,
+        phone: nudgeContact.phone,
+        defaultCountryCode,
+      })
+    : '';
   const nudgeWhatsAppUrl = buildWhatsAppLaunchUrl({
     phone: nudgeContact?.phone,
     message: nudgeBody,
     defaultCountryCode,
   });
+
+  const handleDownloadQuotePdf = async (q: Quote) => {
+    if (downloadingPdfId) return;
+    setDownloadingPdfId(q.id);
+    try {
+      const linkedContact = contacts.find((c) => c.id === q.contactId);
+      const linkedCompany = companies.find((c) => c.id === q.companyId);
+      await downloadQuoteOrInvoicePdf({
+        quote: q,
+        workspaceName,
+        baseCurrency: currency,
+        contact: linkedContact,
+        company: linkedCompany,
+      });
+    } finally {
+      setDownloadingPdfId(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -940,6 +1065,26 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-md cursor-pointer transition-colors studio-press"
                         >
                           Preview
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`quote-row-download-pdf-${q.id}`}
+                          disabled={downloadingPdfId === q.id}
+                          onClick={() => void handleDownloadQuotePdf(q)}
+                          className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-[#F8FAFC] bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-md inline-flex items-center gap-1 cursor-pointer transition-colors studio-press disabled:opacity-50"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>{downloadingPdfId === q.id ? 'PDF...' : 'PDF'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`quote-row-share-${q.id}`}
+                          onClick={() => setSharingQuote(q)}
+                          className="px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 rounded-md inline-flex items-center gap-1 cursor-pointer transition-colors studio-press"
+                          title="Share public proposal link with customer"
+                        >
+                          <Share2 className="w-3 h-3" />
+                          <span>{q.publicShare?.status === 'active' ? 'Shared' : 'Share'}</span>
                         </button>
                         {(q.status === 'Sent' || q.status === 'Overdue') && (
                           <button
@@ -1491,7 +1636,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
         <AccessibleDialog
           onClose={() => setPreviewQuote(null)}
           ariaLabel={`Preview ${previewQuote.number}`}
-          panelClassName="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh] printable-quote-content"
+          panelClassName="relative z-10 w-full max-w-2xl mx-4 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
         >
             <div className="shrink-0 px-5 sm:px-6 py-3.5 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 print:hidden">
               <div className="flex items-center gap-2">
@@ -1575,6 +1720,16 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                     )}
                   </>
                 )}
+                <button
+                  type="button"
+                  data-testid="quote-preview-download-pdf"
+                  disabled={downloadingPdfId === previewQuote.id}
+                  onClick={() => void handleDownloadQuotePdf(previewQuote)}
+                  className="px-2.5 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{downloadingPdfId === previewQuote.id ? 'Building PDF...' : 'Download PDF'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => window.print()}
@@ -1913,14 +2068,51 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               </div>
 
               {nudgeChannel === 'Email' && (
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Subject</label>
-                  <input
-                    type="text"
-                    value={nudgeSubject}
-                    onChange={(e) => setNudgeSubject(e.target.value)}
-                    className="w-full h-9 px-3 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  />
+                <div className="space-y-3">
+                  {usableEmailSenders.length > 0 && (
+                    <div className="space-y-2">
+                      <div>
+                        <label
+                          htmlFor="quotes-nudge-sender-select"
+                          className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1"
+                        >
+                          Sender Account
+                        </label>
+                        <select
+                          id="quotes-nudge-sender-select"
+                          data-testid="quotes-nudge-sender-select"
+                          value={selectedNudgeSenderId}
+                          onChange={(e) => setSelectedNudgeSenderId(e.target.value)}
+                          className="w-full h-9 px-3 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        >
+                          {usableEmailSenders.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.label} · {s.email}
+                              {s.isDefault ? ' (Default)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={nudgeAttachPdf}
+                          onChange={(e) => setNudgeAttachPdf(e.target.checked)}
+                          className="rounded border-slate-300 dark:border-slate-600"
+                        />
+                        <span>Attach {nudgeQuote.kind} PDF ({nudgeQuote.number}.pdf)</span>
+                      </label>
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">Subject</label>
+                    <input
+                      type="text"
+                      value={nudgeSubject}
+                      onChange={(e) => setNudgeSubject(e.target.value)}
+                      className="w-full h-9 px-3 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
+                    />
+                  </div>
                 </div>
               )}
 
@@ -1967,32 +2159,133 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               )}
             </div>
 
-            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await navigator.clipboard?.writeText(nudgeBody);
-                    setNudgeCopied(true);
-                    setTimeout(() => setNudgeCopied(false), 1500);
-                  }}
-                  className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  {nudgeCopied ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                  <span>{nudgeCopied ? 'Copied' : 'Copy'}</span>
-                </button>
+            <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard?.writeText(nudgeBody);
+                      setNudgeCopied('message');
+                      setTimeout(() => setNudgeCopied(null), 1500);
+                    }}
+                    className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {nudgeCopied === 'message' ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{nudgeCopied === 'message' ? 'Copied Message' : 'Copy Message'}</span>
+                  </button>
 
-                {nudgeChannel === 'Email' && nudgeContact?.email && (
-                  <>
+                  {nudgeChannel === 'WhatsApp' && nudgeFormattedPhone && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard?.writeText(nudgeFormattedPhone);
+                        setNudgeCopied('phone');
+                        setTimeout(() => setNudgeCopied(null), 1500);
+                      }}
+                      className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {nudgeCopied === 'phone' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{nudgeCopied === 'phone' ? 'Copied Phone' : `Copy Phone (${nudgeFormattedPhone})`}</span>
+                    </button>
+                  )}
+
+                  {nudgeChannel === 'WhatsApp' && nudgeContactDetails && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard?.writeText(nudgeContactDetails);
+                        setNudgeCopied('details');
+                        setTimeout(() => setNudgeCopied(null), 1500);
+                      }}
+                      className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {nudgeCopied === 'details' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{nudgeCopied === 'details' ? 'Copied Contact' : 'Copy Contact Details'}</span>
+                    </button>
+                  )}
+
+                  {nudgeChannel === 'Email' && nudgeContact?.email && (
+                    <>
+                      <a
+                        href={
+                          isDemoMode
+                            ? '#demo-locked'
+                            : `mailto:${encodeURIComponent(nudgeContact.email)}?subject=${encodeURIComponent(nudgeSubject)}&body=${encodeURIComponent(nudgeBody)}`
+                        }
+                        onClick={(e) => {
+                          if (isDemoMode) {
+                            e.preventDefault();
+                            onRequireAuth?.('Live Email & WhatsApp Outreach');
+                          }
+                        }}
+                        className="h-9 px-3 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-blue-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        <span>Mail App</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isDemoMode) {
+                            onRequireAuth?.('Live Email & WhatsApp Outreach');
+                            return;
+                          }
+                          setNudgeConfirmEmailSend(true);
+                        }}
+                        className="h-9 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>
+                          {activeNudgeSender
+                            ? `Send via ${activeNudgeSender.label}`
+                            : `Send via ${activeEmailProvider.toUpperCase()}`}
+                        </span>
+                      </button>
+                    </>
+                  )}
+
+                  {nudgeChannel === 'WhatsApp' &&
+                    (nudgeWhatsAppUrl ? (
+                      <a
+                        href={isDemoMode ? '#demo-locked' : nudgeWhatsAppUrl}
+                        target={isDemoMode ? undefined : '_blank'}
+                        rel="noopener noreferrer"
+                        onClick={(e) => {
+                          if (isDemoMode) {
+                            e.preventDefault();
+                            onRequireAuth?.('Live Email & WhatsApp Outreach');
+                          }
+                        }}
+                        className="h-9 px-3 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700/70 hover:bg-emerald-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        <span>Open WhatsApp (Manual)</span>
+                      </a>
+                    ) : (
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        No valid phone number on contact — add phone to open WhatsApp
+                      </span>
+                    ))}
+
+                  {nudgeChannel === 'SMS' && nudgePhoneDigits && (
                     <a
                       href={
                         isDemoMode
                           ? '#demo-locked'
-                          : `mailto:${encodeURIComponent(nudgeContact.email)}?subject=${encodeURIComponent(nudgeSubject)}&body=${encodeURIComponent(nudgeBody)}`
+                          : `sms:${nudgePhoneDigits}?body=${encodeURIComponent(nudgeBody)}`
                       }
                       onClick={(e) => {
                         if (isDemoMode) {
@@ -2000,82 +2293,172 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                           onRequireAuth?.('Live Email & WhatsApp Outreach');
                         }
                       }}
-                      className="h-9 px-3 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-blue-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
-                    >
-                      <Mail className="w-3.5 h-3.5" />
-                      <span>Mail App</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (isDemoMode) {
-                          onRequireAuth?.('Live Email & WhatsApp Outreach');
-                          return;
-                        }
-                        setNudgeConfirmEmailSend(true);
-                      }}
-                      className="h-9 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>Send via {activeEmailProvider.toUpperCase()}</span>
-                    </button>
-                  </>
-                )}
-
-                {nudgeChannel === 'WhatsApp' &&
-                  (nudgeWhatsAppUrl ? (
-                    <a
-                      href={isDemoMode ? '#demo-locked' : nudgeWhatsAppUrl}
-                      target={isDemoMode ? undefined : '_blank'}
-                      rel="noopener noreferrer"
-                      onClick={(e) => {
-                        if (isDemoMode) {
-                          e.preventDefault();
-                          onRequireAuth?.('Live Email & WhatsApp Outreach');
-                        }
-                      }}
-                      className="h-9 px-3 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-700/70 hover:bg-emerald-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
+                      className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
                     >
                       <MessageSquare className="w-3.5 h-3.5" />
-                      <span>Send via WhatsApp</span>
+                      <span>Open SMS</span>
                     </a>
-                  ) : (
-                    <span className="text-xs text-slate-400">
-                      Add phone for WhatsApp
-                    </span>
-                  ))}
+                  )}
+                </div>
 
-                {nudgeChannel === 'SMS' && nudgePhoneDigits && (
-                  <a
-                    href={
-                      isDemoMode
-                        ? '#demo-locked'
-                        : `sms:${nudgePhoneDigits}?body=${encodeURIComponent(nudgeBody)}`
-                    }
-                    onClick={(e) => {
-                      if (isDemoMode) {
-                        e.preventDefault();
-                        onRequireAuth?.('Live Email & WhatsApp Outreach');
-                      }
-                    }}
-                    className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5" />
-                    <span>Open SMS</span>
-                  </a>
-                )}
+                <button
+                  type="button"
+                  disabled={loggingNudge}
+                  onClick={handleLogNudgeSent}
+                  className="h-9 px-3.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg ml-auto cursor-pointer"
+                >
+                  {loggingNudge ? 'Logging...' : 'Log Nudge Sent'}
+                </button>
               </div>
-
-              <button
-                type="button"
-                disabled={loggingNudge}
-                onClick={handleLogNudgeSent}
-                className="h-9 px-3.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg ml-auto cursor-pointer"
-              >
-                {loggingNudge ? 'Logging...' : 'Log Nudge Sent'}
-              </button>
+              {nudgeChannel === 'WhatsApp' && nudgeWhatsAppUrl && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {WHATSAPP_MANUAL_SEND_NOTICE}
+                </p>
+              )}
             </div>
         </AccessibleDialog>
+      )}
+      {previewQuote && typeof document !== 'undefined' && createPortal(
+        <div
+          data-testid="quote-print-portal"
+          className="quote-print-portal hidden print:block bg-white text-slate-900"
+        >
+          <div className="max-w-3xl mx-auto p-6 space-y-6">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-300 pb-5">
+              <div>
+                <p className="text-xs font-semibold text-blue-700 uppercase tracking-wider">
+                  {previewQuote.kind}
+                </p>
+                <h2 className="mt-1 text-2xl font-bold text-slate-900 font-display">
+                  {workspaceName}
+                </h2>
+                <p className="text-xs text-slate-600 mt-1">{previewQuote.title}</p>
+              </div>
+              <div className="text-right text-xs space-y-1">
+                <p className="font-mono font-bold text-sm text-slate-900">{previewQuote.number}</p>
+                <p className="text-slate-600 font-mono tabular-nums">
+                  Issued: {formatShortDate(previewQuote.issueDate)}
+                </p>
+                <p className="text-slate-600 font-mono tabular-nums">
+                  Due: {formatShortDate(previewQuote.dueDate)}
+                </p>
+                <p className="font-semibold text-slate-800">{previewQuote.status}</p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-4 text-xs">
+              <div>
+                <span className="text-slate-500 block">Prepared For</span>
+                <span className="font-semibold text-slate-900 text-sm">
+                  {previewQuote.companyName || previewQuote.contactName || 'Client Account'}
+                </span>
+                {previewQuote.contactName && previewQuote.companyName && (
+                  <span className="block text-slate-700 mt-0.5">{previewQuote.contactName}</span>
+                )}
+              </div>
+              {previewQuote.dealTitle && previewMode === 'internal' && (
+                <div className="text-right">
+                  <span className="text-slate-500 block">Linked Opportunity</span>
+                  <span className="font-medium text-slate-800">{previewQuote.dealTitle}</span>
+                </div>
+              )}
+            </div>
+
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-y border-slate-300 bg-slate-100 text-slate-700">
+                  <th className="py-2 px-3">Description</th>
+                  <th className="py-2 px-3 text-right">Qty</th>
+                  <th className="py-2 px-3 text-right">Unit Price</th>
+                  <th className="py-2 px-3 text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {previewQuote.items.map((item) => {
+                  const pCurr = previewQuote.currencyCode || currency;
+                  return (
+                    <tr key={item.id}>
+                      <td className="py-2.5 px-3 font-medium text-slate-900">{item.description}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                        {item.quantity}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                        {formatCurrency(item.unitPrice, pCurr)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
+                        {formatCurrency(item.quantity * item.unitPrice, pCurr)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+
+            {(() => {
+              const pCurr = previewQuote.currencyCode || currency;
+              const pConv = convertToBaseCurrency(
+                previewQuote.total,
+                pCurr,
+                previewQuote.exchangeRateSnapshot,
+                currency
+              );
+              return (
+                <div className="flex justify-end">
+                  <div className="w-72 space-y-1.5 text-xs">
+                    {previewQuote.discount > 0 && (
+                      <div className="flex justify-between text-slate-700">
+                        <span>Discount</span>
+                        <span className="font-mono tabular-nums">
+                          -{formatCurrency(previewQuote.discount, pCurr)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-slate-700">
+                      <span>Tax ({previewQuote.taxRate}%)</span>
+                      <span className="font-mono tabular-nums">Included in total</span>
+                    </div>
+                    <div className="pt-2 border-t border-slate-300 flex justify-between items-baseline">
+                      <span className="font-semibold text-slate-900 text-sm">
+                        Total Due ({pCurr})
+                      </span>
+                      <span className="font-bold text-lg text-slate-900 font-mono tabular-nums">
+                        {formatCurrency(previewQuote.total, pCurr)}
+                      </span>
+                    </div>
+                    {(pConv.convertedFromForeign || pConv.isLegacyBase) && (
+                      <div className="text-right text-[11px] text-slate-600 font-mono tabular-nums">
+                        Frozen FX: ≈ {formatCurrency(pConv.baseAmount, pConv.snapshotBaseCurrency || currency)}{' '}
+                        (1 {pCurr} = {pConv.rateUsed} {pConv.snapshotBaseCurrency || currency})
+                        {pConv.isLegacyBase ? ' · Legacy Base' : ''}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {previewQuote.notes && (
+              <div className="p-3.5 bg-slate-50 border border-slate-300 rounded-lg text-xs text-slate-700">
+                <span className="font-semibold text-slate-900 block mb-0.5">Terms &amp; Notes</span>
+                {previewQuote.notes}
+              </div>
+            )}
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {sharingQuote && (
+        <PublicShareQuoteModal
+          quote={sharingQuote}
+          workspaceId={workspaceId || ''}
+          workspaceName={workspaceName}
+          currency={currency}
+          actions={actions}
+          onClose={() => setSharingQuote(null)}
+          isDemoMode={isDemoMode}
+          onRequireAuth={onRequireAuth}
+        />
       )}
     </div>
   );

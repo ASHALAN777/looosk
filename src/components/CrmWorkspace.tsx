@@ -11,7 +11,6 @@ import {
 import { AccessibleDialog } from './AccessibleDialog';
 import { BackgroundJobsTray } from './BackgroundJobsTray';
 import { DashboardView } from './DashboardView';
-import { LiveCallDock } from './LiveCallDock';
 import { OnboardingSetupModal, OnboardingSetupResult } from './OnboardingSetupModal';
 import { OnboardingWalkthroughModal } from './OnboardingWalkthroughModal';
 import type { SelectedRecord } from './RecordDetailDrawer';
@@ -22,6 +21,7 @@ import {
   DealModal,
 } from './RecordModals';
 import { Sidebar } from './Sidebar';
+import { SupportTallyWidget } from './SupportTallyWidget';
 import { TopBar } from './TopBar';
 import type { SettingsTabId } from './SettingsView';
 import { WorkspaceSkeleton } from './WorkspaceSkeleton';
@@ -31,6 +31,7 @@ import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { canOperateMasterConsole } from '../lib/adminConfig';
 import { filterVisibleFileLinksForCaller } from '../lib/byosAttachmentPolicy';
 import { canManageTeam } from '../lib/rbac';
+import { listEmailSenders } from '../lib/emailSendersClient';
 import { DRIVE_FOLDER_NAME, DRIVE_WORKSPACE_FILE_NAME } from '../lib/storageProviders';
 import { downloadWorkspaceBackup } from '../utils/backup';
 import { convertToBaseCurrency, roundCurrencyAmount } from '../utils/currency';
@@ -43,6 +44,7 @@ import {
   DEFAULT_PIPELINES,
   DEFAULT_PIPELINE_STAGES,
   Deal,
+  EmailSenderAccountPublic,
   InterfaceMode,
   NavSection,
   StorageProviderId,
@@ -312,6 +314,24 @@ export function CrmWorkspace() {
     () => parseSectionFromLocation() || 'dashboard'
   );
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('general');
+  const [emailSenders, setEmailSenders] = useState<EmailSenderAccountPublic[]>([]);
+
+  const refreshEmailSenders = useCallback(async () => {
+    if (demoEntryActive || !user || needsEmailVerification || !workspace?.id) {
+      setEmailSenders([]);
+      return;
+    }
+    try {
+      const rows = await listEmailSenders(workspace.id);
+      setEmailSenders(rows);
+    } catch {
+      // Keep previous list if offline
+    }
+  }, [demoEntryActive, user, needsEmailVerification, workspace?.id]);
+
+  useEffect(() => {
+    void refreshEmailSenders();
+  }, [refreshEmailSenders]);
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
     try {
@@ -381,7 +401,6 @@ export function CrmWorkspace() {
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [aiCopilotOpen, setAiCopilotOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [callDockOpen, setCallDockOpen] = useState(false);
   const [quoteDealIdToCreate, setQuoteDealIdToCreate] = useState<string | null>(null);
   const [pendingBookingSnippet, setPendingBookingSnippet] = useState<string | null>(null);
   const [backupToast, setBackupToast] = useState<string | null>(null);
@@ -622,7 +641,6 @@ export function CrmWorkspace() {
     if (!isPassLocked) return;
     setActiveModal(null);
     setAiCopilotOpen(false);
-    setCallDockOpen(false);
     setWalkthroughOpen(false);
     setQuoteDealIdToCreate(null);
 
@@ -946,6 +964,14 @@ export function CrmWorkspace() {
   );
 
   const isCompanyAdmin = canManageTeam(accessContext);
+  const hasBillingPermission = useMemo(() => {
+    if (isCompanyAdmin) return true;
+    if (!user?.uid) return false;
+    const selfMember = teamDirectoryMembers.find((m) => m.uid === user.uid);
+    if (!selfMember?.customRoleId) return false;
+    const assignedRole = teamCustomRoles.find((r) => r.id === selfMember.customRoleId);
+    return Boolean(assignedRole?.permissions?.includes('manage_billing'));
+  }, [isCompanyAdmin, user?.uid, teamDirectoryMembers, teamCustomRoles]);
   const effectiveCurrentUid =
     accessContext.uid || user?.uid || (demoEntryActive ? 'local' : workspace?.ownerId || 'local');
   const effectiveIsAdmin = demoEntryActive || isCompanyAdmin;
@@ -1004,7 +1030,12 @@ export function CrmWorkspace() {
         <AuthPortal
           initialMode={authPortalMode ?? 'login'}
           needsEmailVerification={needsEmailVerification}
-          pendingEmail={user?.email || ''}
+          pendingEmail={
+            user?.email ||
+            (typeof window !== 'undefined'
+              ? new URLSearchParams(window.location.search).get('email') || ''
+              : '')
+          }
           pendingInviteCode={pendingInviteCode}
           pendingPlatformInviteCode={pendingPlatformInviteCode}
           inviteError={inviteError}
@@ -1188,20 +1219,13 @@ export function CrmWorkspace() {
           onReconnectStorage={handleReconnectFromTopBar}
           billingSummary={billingSummary}
           isCompanyAdmin={isCompanyAdmin}
+          canManageBilling={hasBillingPermission}
           onNavigateBilling={() => setActiveSection('billing')}
           onOpenUpgradeModal={() => {
             setActiveSection('billing');
           }}
           isDarkMode={isDarkMode}
           onToggleTheme={() => setIsDarkMode((prev) => !prev)}
-          callDockOpen={!isPassLocked && callDockOpen}
-          onToggleCallDock={() => {
-            if (isPassLocked) {
-              setUpgradeModalOpen(true);
-              return;
-            }
-            setCallDockOpen((prev) => !prev);
-          }}
         />
 
         {billingSuccessBanner && (
@@ -1663,6 +1687,8 @@ export function CrmWorkspace() {
                   onConnectStorage={handleConnectStorage}
                   onDisconnectStorage={actions.disconnectStorageProvider}
                   onChangeEmailProvider={actions.setEmailProvider}
+                  emailSenders={emailSenders}
+                  onRefreshEmailSenders={refreshEmailSenders}
                   onReplayWalkthrough={() => setWalkthroughOpen(true)}
                   onDeleteWorkspace={actions.deleteWorkspace}
                   billingSummary={billingSummary}
@@ -1826,6 +1852,8 @@ export function CrmWorkspace() {
                         onClearDefaultDeal={() => setQuoteDealIdToCreate(null)}
                         defaultCountryCode={defaultCountryCode}
                         activeEmailProvider={activeEmailProvider}
+                        workspaceId={workspace?.id}
+                        emailSenders={emailSenders}
                         aiLocked={effectiveWorkspaceAiLocked}
                         aiEnabled={workspaceAiEnabled}
                         onOpenAiSettings={() => handleOpenSettingsTab('byok')}
@@ -1884,6 +1912,9 @@ export function CrmWorkspace() {
                         isDemoMode={demoEntryActive}
                         onRequireAuth={requireAuthForDemo}
                         initialTab={effectiveSection === 'campaigns' ? 'forms' : 'templates'}
+                        activeEmailProvider={activeEmailProvider}
+                        emailSenders={emailSenders}
+                        onOpenEmailSettings={() => handleOpenSettingsTab('byok')}
                       />
                     )}
 
@@ -1935,6 +1966,7 @@ export function CrmWorkspace() {
                         activities={activities}
                         teamMembers={teamMembers}
                         currency={currency}
+                        workspaceName={workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')}
                         onPersistExport={(file) => {
                           void workspaceActions
                             .uploadAttachment({
@@ -2040,7 +2072,9 @@ export function CrmWorkspace() {
                         isDemoMode={demoEntryActive}
                         isAuthenticated={Boolean(user)}
                         isPlanLocked={isPassLocked}
+                        emailSenders={emailSenders}
                         onNavigateBilling={() => setActiveSection('billing')}
+                        onNavigateEmailIntegrations={() => handleOpenSettingsTab('byok')}
                         onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
                         onSelectRecord={(rec) => setSelectedRecord(rec)}
                       />
@@ -2056,20 +2090,11 @@ export function CrmWorkspace() {
       <BackgroundJobsTray
         jobs={backgroundJobs.jobs}
         onCancelJob={backgroundJobs.cancelJob}
+        onPauseJob={backgroundJobs.pauseJob}
+        onResumeJob={backgroundJobs.resumeJob}
         onDismissJob={backgroundJobs.dismissJob}
         onClearFinished={backgroundJobs.clearFinishedJobs}
       />
-
-      {/* Persistent Floating Live-Call Scratchpad & Timer */}
-      {!isPassLocked && (
-        <LiveCallDock
-          open={callDockOpen}
-          onToggleOpen={setCallDockOpen}
-          contacts={contacts}
-          deals={deals}
-          actions={actions}
-        />
-      )}
 
       {/* Lazy Overlays */}
       <Suspense fallback={null}>
@@ -2131,6 +2156,8 @@ export function CrmWorkspace() {
             }}
             defaultCountryCode={defaultCountryCode}
             activeEmailProvider={activeEmailProvider}
+            workspaceId={workspace?.id}
+            emailSenders={emailSenders}
             activeStorageProvider={activeStorageProvider}
             fileLinks={visibleFileLinks}
             aiLocked={effectiveWorkspaceAiLocked}
@@ -2203,13 +2230,6 @@ export function CrmWorkspace() {
                 return;
               }
               setAiCopilotOpen(true);
-            }}
-            onOpenCallDock={() => {
-              if (isPassLocked) {
-                setUpgradeModalOpen(true);
-                return;
-              }
-              setCallDockOpen(true);
             }}
             onExportBackup={handleExportBackup}
             onOpenAuth={(mode) => openAuthPortal(mode)}
@@ -2545,6 +2565,16 @@ export function CrmWorkspace() {
               </button>
             </div>
         </AccessibleDialog>
+      )}
+
+      {!demoEntryActive && (
+        <SupportTallyWidget
+          customerName={user?.displayName || user?.email?.split('@')[0] || null}
+          customerEmail={user?.email || null}
+          workspace={workspace}
+          activeSection={effectiveSection}
+          onOpenFeedback={() => handleSelectSection('feedback')}
+        />
       )}
 
       {/* Compact Mobile Bottom Navigation */}
