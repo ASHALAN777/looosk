@@ -34,6 +34,7 @@ export interface BackgroundJobProgress {
   succeeded: number;
   skipped: number;
   failed: number;
+  unknown?: number;
   message: string;
 }
 
@@ -122,7 +123,17 @@ export interface RenderedOutreachItem {
   channel: 'Email' | 'WhatsApp' | 'SMS';
   subject: string;
   body: string;
-  status: 'sent' | 'failed' | 'skipped' | 'rendered_only';
+  status:
+    | 'queued'
+    | 'sending'
+    | 'sent'
+    | 'failed'
+    | 'delivery_unknown'
+    | 'cancelled'
+    | 'skipped'
+    | 'rendered_only';
+  attemptId?: string;
+  messageId?: string;
   error?: string;
   deliveredAt?: string;
 }
@@ -152,6 +163,8 @@ export type BackgroundJobResult =
 export interface BackgroundJobRecord {
   id: string;
   workspaceId: string;
+  actorUid?: string;
+  actorIsAdmin?: boolean;
   type: BackgroundJobType;
   label: string;
   status: BackgroundJobStatus;
@@ -159,6 +172,10 @@ export interface BackgroundJobRecord {
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
+  committedAt?: string | null;
+  commitKey?: string | null;
+  leaseExpiresAt?: string | null;
+  attempts?: number;
   error: string | null;
   result: BackgroundJobResult | null;
 }
@@ -173,6 +190,8 @@ export interface JobQueueStats {
 
 export interface EnqueueJobInput {
   workspaceId: string;
+  actorUid?: string;
+  actorIsAdmin?: boolean;
   type: BackgroundJobType;
   label?: string;
   payload:
@@ -241,21 +260,51 @@ function renderTemplateTokens(
   return rendered;
 }
 
-function isTransientEmailError(message?: string): boolean {
+function isSafePreDispatchTransientError(message?: string): boolean {
   const m = String(message || '').toLowerCase();
-  return (
+  // Never blindly auto-retry ambiguous post-dispatch timeouts or socket drops.
+  if (
     m.includes('timeout') ||
     m.includes('etimedout') ||
+    m.includes('esockettimedout') ||
     m.includes('econnreset') ||
+    m.includes('socket hang up') ||
+    m.includes('uncertain') ||
+    m.includes('delivery_unknown')
+  ) {
+    return false;
+  }
+  return (
     m.includes('eai_again') ||
     m.includes('rate limit') ||
     m.includes('429') ||
-    m.includes('502') ||
     m.includes('503') ||
-    m.includes('504') ||
-    m.includes('temporarily unavailable') ||
-    m.includes('network error')
+    m.includes('temporarily unavailable')
   );
+}
+
+function isAmbiguousDeliveryTimeout(message?: string, flag?: boolean): boolean {
+  if (flag) return true;
+  const m = String(message || '').toLowerCase();
+  return (
+    m.includes('delivery_timeout_unknown') ||
+    m.includes('delivery status uncertain') ||
+    m.includes('etimedout') ||
+    m.includes('esockettimedout') ||
+    m.includes('econnreset') ||
+    m.includes('socket hang up') ||
+    m.includes('socket timeout') ||
+    (m.includes('timeout') && !m.includes('connection timeout') && !m.includes('greeting timeout'))
+  );
+}
+
+function buildStableAttemptId(jobId: string, index: number, contactId: string): string {
+  const suffix = crypto
+    .createHash('sha256')
+    .update(`${jobId}:${index}:${contactId}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `att_${jobId}_${index}_${suffix}`;
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -268,11 +317,16 @@ export interface OutreachEmailSendResult {
   ok: boolean;
   messageId?: string;
   error?: string;
+  errorCode?: string;
+  deliveryUnknown?: boolean;
 }
 
 export type OutreachEmailSenderFn = (params: {
   workspaceId: string;
+  actorUid?: string;
+  actorIsAdmin?: boolean;
   senderAccountId?: string;
+  attemptId?: string;
   to: string;
   subject: string;
   body: string;
@@ -349,8 +403,226 @@ export class BackgroundJobProcessor {
     return `kestrel:jobs:active:${workspaceId}`;
   }
 
+  private jobPayloadRedisKey(jobId: string): string {
+    return `kestrel:job:payload:${jobId}`;
+  }
+
+  private jobAttemptsRedisKey(jobId: string): string {
+    return `kestrel:job:attempts:${jobId}`;
+  }
+
+  private readonly memoryPayloads = new Map<string, EnqueueJobInput['payload']>();
+  private readonly memoryAttempts = new Map<string, Map<string, RenderedOutreachItem>>();
+
   private pendingRedisQueueKey(): string {
     return 'kestrel:jobs:pending';
+  }
+
+  private async persistJobPayload(
+    jobId: string,
+    payload: EnqueueJobInput['payload']
+  ): Promise<void> {
+    this.memoryPayloads.set(jobId, structuredClone(payload));
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand([
+        'SET',
+        this.jobPayloadRedisKey(jobId),
+        JSON.stringify(payload),
+        'EX',
+        String(JOB_TTL_SECONDS),
+      ]);
+    } catch {
+      // Non-fatal fallback to in-memory payload during transient Redis outage
+    }
+  }
+
+  private async loadJobPayload(jobId: string): Promise<EnqueueJobInput['payload'] | null> {
+    const cached = this.memoryPayloads.get(jobId);
+    if (cached) return structuredClone(cached);
+    if (!this.redisPool?.isConfigured()) return null;
+    try {
+      const raw = await this.redisPool.executeCommand(['GET', this.jobPayloadRedisKey(jobId)]);
+      if (typeof raw === 'string' && raw) {
+        const parsed = JSON.parse(raw) as EnqueueJobInput['payload'];
+        this.memoryPayloads.set(jobId, parsed);
+        return structuredClone(parsed);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  private async clearJobPayload(jobId: string): Promise<void> {
+    this.memoryPayloads.delete(jobId);
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand(['DEL', this.jobPayloadRedisKey(jobId)]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private async saveAttemptState(jobId: string, item: RenderedOutreachItem): Promise<void> {
+    const key = item.attemptId || item.contactId;
+    let map = this.memoryAttempts.get(jobId);
+    if (!map) {
+      map = new Map<string, RenderedOutreachItem>();
+      this.memoryAttempts.set(jobId, map);
+    }
+    map.set(key, structuredClone(item));
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand([
+        'HSET',
+        this.jobAttemptsRedisKey(jobId),
+        key,
+        JSON.stringify(item),
+      ]);
+      await this.redisPool.executeCommand([
+        'EXPIRE',
+        this.jobAttemptsRedisKey(jobId),
+        String(JOB_TTL_SECONDS),
+      ]);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private async loadAttemptMap(jobId: string): Promise<Map<string, RenderedOutreachItem>> {
+    const map = new Map<string, RenderedOutreachItem>(this.memoryAttempts.get(jobId) || []);
+    if (!this.redisPool?.isConfigured()) return map;
+    try {
+      const raw = await this.redisPool.executeCommand([
+        'HGETALL',
+        this.jobAttemptsRedisKey(jobId),
+      ]);
+      if (Array.isArray(raw)) {
+        for (let i = 0; i + 1 < raw.length; i += 2) {
+          const field = String(raw[i]);
+          const val = String(raw[i + 1]);
+          try {
+            const parsed = JSON.parse(val) as RenderedOutreachItem;
+            if (!map.has(field)) map.set(field, parsed);
+          } catch {
+            // Skip malformed entry
+          }
+        }
+      } else if (raw && typeof raw === 'object') {
+        for (const [field, val] of Object.entries(raw as Record<string, unknown>)) {
+          if (typeof val !== 'string') continue;
+          try {
+            const parsed = JSON.parse(val) as RenderedOutreachItem;
+            if (!map.has(field)) map.set(field, parsed);
+          } catch {
+            // Skip malformed entry
+          }
+        }
+      }
+    } catch {
+      // Return in-memory snapshot
+    }
+    return map;
+  }
+
+  async markJobCommitted(
+    workspaceId: string,
+    jobId: string,
+    commitKey?: string
+  ): Promise<{ alreadyCommitted: boolean; job: BackgroundJobRecord | null }> {
+    const job = await this.getJob(workspaceId, jobId);
+    if (!job) return { alreadyCommitted: false, job: null };
+    if (job.committedAt) {
+      return { alreadyCommitted: true, job };
+    }
+    const nowIso = new Date().toISOString();
+    job.committedAt = nowIso;
+    job.commitKey = (commitKey || `commit_${jobId}`).slice(0, 160);
+    await this.persistJobState(job, { force: true });
+    return { alreadyCommitted: false, job: structuredClone(job) };
+  }
+
+  /**
+   * Reconciles durable queued and interrupted processing jobs after restart.
+   * Any recipient attempt stuck in 'sending' is conservatively classified as
+   * 'delivery_unknown' instead of blindly resending.
+   */
+  async recoverPendingJobs(): Promise<{ requeued: number; reconciledUnknown: number }> {
+    if (!this.redisPool?.isConfigured() || this.drained) {
+      return { requeued: 0, reconciledUnknown: 0 };
+    }
+    let requeued = 0;
+    let reconciledUnknown = 0;
+    try {
+      const pendingIds = await this.redisPool.executeCommand([
+        'LRANGE',
+        this.pendingRedisQueueKey(),
+        '0',
+        '200',
+      ]);
+      if (!Array.isArray(pendingIds)) {
+        return { requeued: 0, reconciledUnknown: 0 };
+      }
+      const seen = new Set<string>();
+      for (const rawId of pendingIds) {
+        const jobId = String(rawId || '').trim();
+        if (!jobId || seen.has(jobId)) continue;
+        seen.add(jobId);
+        if (this.pendingQueue.some((e) => e.job.id === jobId)) continue;
+
+        const rawJob = await this.redisPool.executeCommand(['GET', this.jobRedisKey(jobId)]);
+        if (typeof rawJob !== 'string' || !rawJob) continue;
+        const job = JSON.parse(rawJob) as BackgroundJobRecord;
+        if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
+          await this.removePendingJobFromRedis(jobId);
+          continue;
+        }
+        if (await this.isCancelledAnywhere(jobId)) {
+          await this.removePendingJobFromRedis(jobId);
+          continue;
+        }
+
+        const payload = await this.loadJobPayload(jobId);
+        if (!payload) {
+          job.status = 'failed';
+          job.completedAt = new Date().toISOString();
+          job.error = 'Job payload unavailable after server restart; please retry manually.';
+          job.progress.message = job.error;
+          await this.persistJobState(job, { force: true });
+          await this.removePendingJobFromRedis(jobId);
+          continue;
+        }
+
+        // Convert any in-flight 'sending' recipient attempt to 'delivery_unknown' before resuming.
+        if (job.type === 'outreach_campaign_batch') {
+          const attempts = await this.loadAttemptMap(jobId);
+          for (const item of attempts.values()) {
+            if (item.status === 'sending') {
+              item.status = 'delivery_unknown';
+              item.error =
+                'Interrupted while sending during server restart. Check Sent folder before retrying.';
+              await this.saveAttemptState(jobId, item);
+              reconciledUnknown++;
+            }
+          }
+        }
+
+        job.status = 'queued';
+        job.leaseExpiresAt = null;
+        job.attempts = (job.attempts || 0) + 1;
+        job.progress.message = 'Recovered after restart; resuming undispatched items...';
+        await this.persistJobState(job, { force: true });
+        this.pendingQueue.push({ job, payload });
+        requeued++;
+      }
+      if (requeued > 0) {
+        this.scheduleNextWorkers();
+      }
+    } catch {
+      // Non-fatal during startup if Redis is briefly unreachable
+    }
+    return { requeued, reconciledUnknown };
   }
 
   private async isCancelledAnywhere(jobId: string): Promise<boolean> {
@@ -599,6 +871,8 @@ export class BackgroundJobProcessor {
     const job: BackgroundJobRecord = {
       id: `job_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
       workspaceId: input.workspaceId,
+      ...(input.actorUid ? { actorUid: input.actorUid } : {}),
+      ...(typeof input.actorIsAdmin === 'boolean' ? { actorIsAdmin: input.actorIsAdmin } : {}),
       type: input.type,
       label: input.label?.trim().slice(0, 120) || defaultLabel,
       status: 'queued',
@@ -609,16 +883,22 @@ export class BackgroundJobProcessor {
         succeeded: 0,
         skipped: 0,
         failed: 0,
+        unknown: 0,
         message: 'Queued for background worker',
       },
       createdAt: new Date().toISOString(),
       startedAt: null,
       completedAt: null,
+      committedAt: null,
+      commitKey: null,
+      leaseExpiresAt: null,
+      attempts: 0,
       error: null,
       result: null,
     };
 
     await this.persistJobState(job, { force: true });
+    await this.persistJobPayload(job.id, input.payload);
     await this.registerWorkspaceJobInRedis(input.workspaceId, job.id);
     await this.markJobActiveInRedis(input.workspaceId, job.id);
 
@@ -817,7 +1097,7 @@ export class BackgroundJobProcessor {
 
   private async runEntry(entry: InternalQueuedEntry): Promise<void> {
     const { job, payload } = entry;
-    await this.removePendingJobFromRedis();
+    await this.removePendingJobFromRedis(job.id);
 
     if ((await this.isCancelledAnywhere(job.id)) || this.drained) {
       await this.unmarkJobActiveInRedis(job.workspaceId, job.id);
@@ -825,7 +1105,9 @@ export class BackgroundJobProcessor {
     }
 
     job.status = 'processing';
-    job.startedAt = new Date().toISOString();
+    job.startedAt = job.startedAt || new Date().toISOString();
+    job.leaseExpiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+    job.attempts = (job.attempts || 0) + 1;
     job.progress.message = 'Worker started';
     await this.persistJobState(job, { force: true });
 
@@ -1136,31 +1418,84 @@ export class BackgroundJobProcessor {
           const body = renderTemplateTokens(payload.bodyTemplate, r, tokenCtx).slice(0, 3000);
 
           if (this.executeOutreachEmail) {
+            const globalIndex = i + chunk.indexOf(r);
+            const attemptId = buildStableAttemptId(job.id, globalIndex, r.contactId);
+            const priorAttempts = await this.loadAttemptMap(job.id);
+            const prior =
+              priorAttempts.get(attemptId) ||
+              Array.from(priorAttempts.values()).find(
+                (item) => item.contactId === r.contactId && item.status !== 'queued'
+              );
+            if (prior && prior.status !== 'queued') {
+              // Never re-dispatch an item that was already sent, failed terminally, or left uncertain.
+              deliveries.push(prior);
+              if (prior.status === 'sent') job.progress.succeeded++;
+              else if (prior.status === 'failed') job.progress.failed++;
+              else if (prior.status === 'delivery_unknown') {
+                job.progress.unknown = (job.progress.unknown || 0) + 1;
+              } else if (prior.status === 'skipped') job.progress.skipped++;
+              continue;
+            }
+
+            // Persist 'sending' attempt BEFORE calling provider so crashes never trigger blind resend.
+            const contactName = `${r.firstName} ${r.lastName}`.trim() || r.email;
+            const sendingItem: RenderedOutreachItem = {
+              contactId: r.contactId,
+              contactName,
+              email: r.email,
+              channel: 'Email',
+              subject,
+              body,
+              status: 'sending',
+              attemptId,
+            };
+            await this.saveAttemptState(job.id, sendingItem);
+
             let lastError = '';
+            let lastErrorCode = '';
             let sendOk = false;
+            let deliveredMessageId: string | undefined;
+            let deliveryUnknown = false;
             const maxAttempts = 2;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               try {
                 const sendResult = await this.executeOutreachEmail({
                   workspaceId: job.workspaceId,
+                  actorUid: job.actorUid,
+                  actorIsAdmin: job.actorIsAdmin,
                   senderAccountId: payload.senderAccountId,
+                  attemptId,
                   to: r.email,
                   subject,
                   body,
                 });
                 if (sendResult.ok) {
                   sendOk = true;
+                  deliveredMessageId = sendResult.messageId;
                   break;
                 }
                 lastError = sendResult.error || 'Failed to send outreach email';
-                if (attempt < maxAttempts && isTransientEmailError(lastError)) {
+                lastErrorCode = sendResult.errorCode || '';
+                if (isAmbiguousDeliveryTimeout(lastError, sendResult.deliveryUnknown || lastErrorCode === 'DELIVERY_TIMEOUT_UNKNOWN')) {
+                  deliveryUnknown = true;
+                  break;
+                }
+                // Stop immediately if sender authorization was revoked mid-job.
+                if (lastErrorCode === 'SENDER_FORBIDDEN' || lastErrorCode === 'SENDER_DISCONNECTED' || lastErrorCode === 'SENDER_NOT_FOUND') {
+                  break;
+                }
+                if (attempt < maxAttempts && isSafePreDispatchTransientError(lastError)) {
                   await new Promise((res) => setTimeout(res, 250 * attempt));
                   continue;
                 }
                 break;
               } catch (err) {
                 lastError = err instanceof Error ? err.message : 'Unknown email send error';
-                if (attempt < maxAttempts && isTransientEmailError(lastError)) {
+                if (isAmbiguousDeliveryTimeout(lastError)) {
+                  deliveryUnknown = true;
+                  break;
+                }
+                if (attempt < maxAttempts && isSafePreDispatchTransientError(lastError)) {
                   await new Promise((res) => setTimeout(res, 250 * attempt));
                   continue;
                 }
@@ -1169,29 +1504,75 @@ export class BackgroundJobProcessor {
             }
 
             if (sendOk) {
-              deliveries.push({
+              const sentItem: RenderedOutreachItem = {
                 contactId: r.contactId,
-                contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                contactName,
                 email: r.email,
                 channel: 'Email',
                 subject,
                 body,
                 status: 'sent',
+                attemptId,
+                ...(deliveredMessageId ? { messageId: deliveredMessageId } : {}),
                 deliveredAt: new Date().toISOString(),
-              });
+              };
+              deliveries.push(sentItem);
+              await this.saveAttemptState(job.id, sentItem);
               job.progress.succeeded++;
-            } else {
-              deliveries.push({
+            } else if (deliveryUnknown) {
+              const unknownItem: RenderedOutreachItem = {
                 contactId: r.contactId,
-                contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                contactName,
+                email: r.email,
+                channel: 'Email',
+                subject,
+                body,
+                status: 'delivery_unknown',
+                attemptId,
+                error:
+                  lastError ||
+                  'Delivery status uncertain due to timeout after dispatch. Check Sent folder before retrying.',
+              };
+              deliveries.push(unknownItem);
+              await this.saveAttemptState(job.id, unknownItem);
+              job.progress.unknown = (job.progress.unknown || 0) + 1;
+            } else {
+              const failedItem: RenderedOutreachItem = {
+                contactId: r.contactId,
+                contactName,
                 email: r.email,
                 channel: 'Email',
                 subject,
                 body,
                 status: 'failed',
+                attemptId,
                 error: lastError || 'Failed to send outreach email',
-              });
+              };
+              deliveries.push(failedItem);
+              await this.saveAttemptState(job.id, failedItem);
               job.progress.failed++;
+              if (
+                lastErrorCode === 'SENDER_FORBIDDEN' ||
+                lastErrorCode === 'SENDER_DISCONNECTED' ||
+                lastErrorCode === 'SENDER_NOT_FOUND'
+              ) {
+                job.result = {
+                  kind: 'outreach_campaign_batch',
+                  campaignId: payload.campaignId,
+                  campaignName: payload.campaignName,
+                  channel: payload.channel,
+                  deliveries,
+                };
+                job.progress.processed = deliveries.length;
+                job.progress.percent = Math.min(
+                  100,
+                  Math.round((deliveries.length / Math.max(1, job.progress.total)) * 100)
+                );
+                await this.clearJobPayload(job.id);
+                throw new Error(
+                  lastError || 'Outreach stopped because sender authorization was revoked.'
+                );
+              }
             }
 
             const throttleMs = payload.throttleMs ?? 80;
@@ -1250,10 +1631,15 @@ export class BackgroundJobProcessor {
       }
     }
 
+    const unknownCount = job.progress.unknown || 0;
     job.status = 'completed';
     job.completedAt = new Date().toISOString();
+    job.leaseExpiresAt = null;
     job.progress.percent = 100;
-    job.progress.message = `Completed outreach batch (${job.progress.succeeded} succeeded, ${job.progress.failed} failed, ${job.progress.skipped} skipped)`;
+    job.progress.message =
+      unknownCount > 0
+        ? `Completed outreach batch (${job.progress.succeeded} sent, ${unknownCount} uncertain, ${job.progress.failed} failed, ${job.progress.skipped} skipped)`
+        : `Completed outreach batch (${job.progress.succeeded} succeeded, ${job.progress.failed} failed, ${job.progress.skipped} skipped)`;
     job.result = {
       kind: 'outreach_campaign_batch',
       campaignId: payload.campaignId,
@@ -1261,7 +1647,8 @@ export class BackgroundJobProcessor {
       channel: payload.channel,
       deliveries,
     };
-    await this.persistJobState(job);
+    await this.persistJobState(job, { force: true });
+    await this.clearJobPayload(job.id);
   }
 
   async drain(timeoutMs = 10_000): Promise<void> {

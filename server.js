@@ -7,12 +7,12 @@ import { z as z3 } from "zod";
 import { FieldValue as FieldValue6 } from "firebase-admin/firestore";
 import nodemailer from "nodemailer";
 import crypto21 from "node:crypto";
-import fs9 from "node:fs/promises";
+import fs11 from "node:fs/promises";
 import net4 from "node:net";
 import dns3 from "node:dns/promises";
 import { Readable, Transform } from "node:stream";
 import dotenv from "dotenv";
-import path9 from "path";
+import path11 from "path";
 import { fileURLToPath } from "url";
 
 // src/lib/firebaseServerConfig.ts
@@ -2398,6 +2398,40 @@ var DEFAULT_CUSTOM_FIELDS = [
     options: ["Email", "Phone", "WhatsApp", "SMS"]
   }
 ];
+var ALLOWED_CUSTOM_ROLE_PERMISSIONS = [
+  "create_leads",
+  "create_contacts",
+  "create_companies",
+  "manage_deals",
+  "share_records",
+  "accept_assignments",
+  "transfer_records",
+  "assign_leads",
+  "manage_sales_pipeline",
+  "view_team_performance",
+  "view_company_revenue",
+  "export_reports",
+  "invite_team_members",
+  "suspend_team_members",
+  "manage_custom_roles"
+];
+var ALLOWED_CUSTOM_ROLE_PERMISSION_SET = new Set(ALLOWED_CUSTOM_ROLE_PERMISSIONS);
+function normalizeCustomRolePermissions(raw) {
+  const kept = /* @__PURE__ */ new Set();
+  const removed = /* @__PURE__ */ new Set();
+  for (const item of raw || []) {
+    if (typeof item !== "string") continue;
+    if (ALLOWED_CUSTOM_ROLE_PERMISSION_SET.has(item)) {
+      kept.add(item);
+    } else {
+      removed.add(item);
+    }
+  }
+  return {
+    permissions: ALLOWED_CUSTOM_ROLE_PERMISSIONS.filter((k) => kept.has(k)),
+    removedLegacyPermissions: Array.from(removed)
+  };
+}
 
 // src/utils/csvImportSchema.ts
 function getSchemaCustomFields(entity, workspaceCustomFields) {
@@ -3106,9 +3140,21 @@ function renderTemplateTokens(template, r, ctx) {
   rendered = rendered.replace(/\{\{\s*custom\.[a-zA-Z0-9_-]+\s*\}\}/gi, "");
   return rendered;
 }
-function isTransientEmailError(message) {
+function isSafePreDispatchTransientError(message) {
   const m = String(message || "").toLowerCase();
-  return m.includes("timeout") || m.includes("etimedout") || m.includes("econnreset") || m.includes("eai_again") || m.includes("rate limit") || m.includes("429") || m.includes("502") || m.includes("503") || m.includes("504") || m.includes("temporarily unavailable") || m.includes("network error");
+  if (m.includes("timeout") || m.includes("etimedout") || m.includes("esockettimedout") || m.includes("econnreset") || m.includes("socket hang up") || m.includes("uncertain") || m.includes("delivery_unknown")) {
+    return false;
+  }
+  return m.includes("eai_again") || m.includes("rate limit") || m.includes("429") || m.includes("503") || m.includes("temporarily unavailable");
+}
+function isAmbiguousDeliveryTimeout(message, flag) {
+  if (flag) return true;
+  const m = String(message || "").toLowerCase();
+  return m.includes("delivery_timeout_unknown") || m.includes("delivery status uncertain") || m.includes("etimedout") || m.includes("esockettimedout") || m.includes("econnreset") || m.includes("socket hang up") || m.includes("socket timeout") || m.includes("timeout") && !m.includes("connection timeout") && !m.includes("greeting timeout");
+}
+function buildStableAttemptId(jobId, index, contactId) {
+  const suffix = crypto3.createHash("sha256").update(`${jobId}:${index}:${contactId}`).digest("hex").slice(0, 12);
+  return `att_${jobId}_${index}_${suffix}`;
 }
 function yieldToEventLoop() {
   return new Promise((resolve) => {
@@ -3127,6 +3173,8 @@ var BackgroundJobProcessor = class {
     this.totalProcessedJobs = 0;
     this.drained = false;
     this.PROGRESS_PERSIST_INTERVAL_MS = 250;
+    this.memoryPayloads = /* @__PURE__ */ new Map();
+    this.memoryAttempts = /* @__PURE__ */ new Map();
     this.redisPool = options.redisPool?.isConfigured() ? options.redisPool : null;
     this.maxConcurrentWorkers = Math.max(1, Math.min(16, options.maxConcurrentWorkers ?? 4));
     this.executeOutreachEmail = options.executeOutreachEmail;
@@ -3161,8 +3209,194 @@ var BackgroundJobProcessor = class {
   workspaceActiveKey(workspaceId) {
     return `kestrel:jobs:active:${workspaceId}`;
   }
+  jobPayloadRedisKey(jobId) {
+    return `kestrel:job:payload:${jobId}`;
+  }
+  jobAttemptsRedisKey(jobId) {
+    return `kestrel:job:attempts:${jobId}`;
+  }
   pendingRedisQueueKey() {
     return "kestrel:jobs:pending";
+  }
+  async persistJobPayload(jobId, payload) {
+    this.memoryPayloads.set(jobId, structuredClone(payload));
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand([
+        "SET",
+        this.jobPayloadRedisKey(jobId),
+        JSON.stringify(payload),
+        "EX",
+        String(JOB_TTL_SECONDS)
+      ]);
+    } catch {
+    }
+  }
+  async loadJobPayload(jobId) {
+    const cached = this.memoryPayloads.get(jobId);
+    if (cached) return structuredClone(cached);
+    if (!this.redisPool?.isConfigured()) return null;
+    try {
+      const raw = await this.redisPool.executeCommand(["GET", this.jobPayloadRedisKey(jobId)]);
+      if (typeof raw === "string" && raw) {
+        const parsed = JSON.parse(raw);
+        this.memoryPayloads.set(jobId, parsed);
+        return structuredClone(parsed);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  async clearJobPayload(jobId) {
+    this.memoryPayloads.delete(jobId);
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand(["DEL", this.jobPayloadRedisKey(jobId)]);
+    } catch {
+    }
+  }
+  async saveAttemptState(jobId, item) {
+    const key = item.attemptId || item.contactId;
+    let map = this.memoryAttempts.get(jobId);
+    if (!map) {
+      map = /* @__PURE__ */ new Map();
+      this.memoryAttempts.set(jobId, map);
+    }
+    map.set(key, structuredClone(item));
+    if (!this.redisPool?.isConfigured()) return;
+    try {
+      await this.redisPool.executeCommand([
+        "HSET",
+        this.jobAttemptsRedisKey(jobId),
+        key,
+        JSON.stringify(item)
+      ]);
+      await this.redisPool.executeCommand([
+        "EXPIRE",
+        this.jobAttemptsRedisKey(jobId),
+        String(JOB_TTL_SECONDS)
+      ]);
+    } catch {
+    }
+  }
+  async loadAttemptMap(jobId) {
+    const map = new Map(this.memoryAttempts.get(jobId) || []);
+    if (!this.redisPool?.isConfigured()) return map;
+    try {
+      const raw = await this.redisPool.executeCommand([
+        "HGETALL",
+        this.jobAttemptsRedisKey(jobId)
+      ]);
+      if (Array.isArray(raw)) {
+        for (let i = 0; i + 1 < raw.length; i += 2) {
+          const field = String(raw[i]);
+          const val = String(raw[i + 1]);
+          try {
+            const parsed = JSON.parse(val);
+            if (!map.has(field)) map.set(field, parsed);
+          } catch {
+          }
+        }
+      } else if (raw && typeof raw === "object") {
+        for (const [field, val] of Object.entries(raw)) {
+          if (typeof val !== "string") continue;
+          try {
+            const parsed = JSON.parse(val);
+            if (!map.has(field)) map.set(field, parsed);
+          } catch {
+          }
+        }
+      }
+    } catch {
+    }
+    return map;
+  }
+  async markJobCommitted(workspaceId, jobId, commitKey) {
+    const job = await this.getJob(workspaceId, jobId);
+    if (!job) return { alreadyCommitted: false, job: null };
+    if (job.committedAt) {
+      return { alreadyCommitted: true, job };
+    }
+    const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+    job.committedAt = nowIso2;
+    job.commitKey = (commitKey || `commit_${jobId}`).slice(0, 160);
+    await this.persistJobState(job, { force: true });
+    return { alreadyCommitted: false, job: structuredClone(job) };
+  }
+  /**
+   * Reconciles durable queued and interrupted processing jobs after restart.
+   * Any recipient attempt stuck in 'sending' is conservatively classified as
+   * 'delivery_unknown' instead of blindly resending.
+   */
+  async recoverPendingJobs() {
+    if (!this.redisPool?.isConfigured() || this.drained) {
+      return { requeued: 0, reconciledUnknown: 0 };
+    }
+    let requeued = 0;
+    let reconciledUnknown = 0;
+    try {
+      const pendingIds = await this.redisPool.executeCommand([
+        "LRANGE",
+        this.pendingRedisQueueKey(),
+        "0",
+        "200"
+      ]);
+      if (!Array.isArray(pendingIds)) {
+        return { requeued: 0, reconciledUnknown: 0 };
+      }
+      const seen = /* @__PURE__ */ new Set();
+      for (const rawId of pendingIds) {
+        const jobId = String(rawId || "").trim();
+        if (!jobId || seen.has(jobId)) continue;
+        seen.add(jobId);
+        if (this.pendingQueue.some((e) => e.job.id === jobId)) continue;
+        const rawJob = await this.redisPool.executeCommand(["GET", this.jobRedisKey(jobId)]);
+        if (typeof rawJob !== "string" || !rawJob) continue;
+        const job = JSON.parse(rawJob);
+        if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
+          await this.removePendingJobFromRedis(jobId);
+          continue;
+        }
+        if (await this.isCancelledAnywhere(jobId)) {
+          await this.removePendingJobFromRedis(jobId);
+          continue;
+        }
+        const payload = await this.loadJobPayload(jobId);
+        if (!payload) {
+          job.status = "failed";
+          job.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+          job.error = "Job payload unavailable after server restart; please retry manually.";
+          job.progress.message = job.error;
+          await this.persistJobState(job, { force: true });
+          await this.removePendingJobFromRedis(jobId);
+          continue;
+        }
+        if (job.type === "outreach_campaign_batch") {
+          const attempts = await this.loadAttemptMap(jobId);
+          for (const item of attempts.values()) {
+            if (item.status === "sending") {
+              item.status = "delivery_unknown";
+              item.error = "Interrupted while sending during server restart. Check Sent folder before retrying.";
+              await this.saveAttemptState(jobId, item);
+              reconciledUnknown++;
+            }
+          }
+        }
+        job.status = "queued";
+        job.leaseExpiresAt = null;
+        job.attempts = (job.attempts || 0) + 1;
+        job.progress.message = "Recovered after restart; resuming undispatched items...";
+        await this.persistJobState(job, { force: true });
+        this.pendingQueue.push({ job, payload });
+        requeued++;
+      }
+      if (requeued > 0) {
+        this.scheduleNextWorkers();
+      }
+    } catch {
+    }
+    return { requeued, reconciledUnknown };
   }
   async isCancelledAnywhere(jobId) {
     if (this.cancelledIds.has(jobId)) return true;
@@ -3348,6 +3582,8 @@ var BackgroundJobProcessor = class {
     const job = {
       id: `job_${Date.now().toString(36)}_${crypto3.randomBytes(4).toString("hex")}`,
       workspaceId: input.workspaceId,
+      ...input.actorUid ? { actorUid: input.actorUid } : {},
+      ...typeof input.actorIsAdmin === "boolean" ? { actorIsAdmin: input.actorIsAdmin } : {},
       type: input.type,
       label: input.label?.trim().slice(0, 120) || defaultLabel,
       status: "queued",
@@ -3358,15 +3594,21 @@ var BackgroundJobProcessor = class {
         succeeded: 0,
         skipped: 0,
         failed: 0,
+        unknown: 0,
         message: "Queued for background worker"
       },
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
       startedAt: null,
       completedAt: null,
+      committedAt: null,
+      commitKey: null,
+      leaseExpiresAt: null,
+      attempts: 0,
       error: null,
       result: null
     };
     await this.persistJobState(job, { force: true });
+    await this.persistJobPayload(job.id, input.payload);
     await this.registerWorkspaceJobInRedis(input.workspaceId, job.id);
     await this.markJobActiveInRedis(input.workspaceId, job.id);
     this.pendingQueue.push({ job, payload: input.payload });
@@ -3528,13 +3770,15 @@ var BackgroundJobProcessor = class {
   }
   async runEntry(entry) {
     const { job, payload } = entry;
-    await this.removePendingJobFromRedis();
+    await this.removePendingJobFromRedis(job.id);
     if (await this.isCancelledAnywhere(job.id) || this.drained) {
       await this.unmarkJobActiveInRedis(job.workspaceId, job.id);
       return;
     }
     job.status = "processing";
-    job.startedAt = (/* @__PURE__ */ new Date()).toISOString();
+    job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+    job.leaseExpiresAt = new Date(Date.now() + 5 * 6e4).toISOString();
+    job.attempts = (job.attempts || 0) + 1;
     job.progress.message = "Worker started";
     await this.persistJobState(job, { force: true });
     try {
@@ -3794,31 +4038,77 @@ var BackgroundJobProcessor = class {
           const subject = renderTemplateTokens(payload.subjectTemplate, r, tokenCtx).slice(0, 180);
           const body = renderTemplateTokens(payload.bodyTemplate, r, tokenCtx).slice(0, 3e3);
           if (this.executeOutreachEmail) {
+            const globalIndex = i + chunk.indexOf(r);
+            const attemptId = buildStableAttemptId(job.id, globalIndex, r.contactId);
+            const priorAttempts = await this.loadAttemptMap(job.id);
+            const prior = priorAttempts.get(attemptId) || Array.from(priorAttempts.values()).find(
+              (item) => item.contactId === r.contactId && item.status !== "queued"
+            );
+            if (prior && prior.status !== "queued") {
+              deliveries.push(prior);
+              if (prior.status === "sent") job.progress.succeeded++;
+              else if (prior.status === "failed") job.progress.failed++;
+              else if (prior.status === "delivery_unknown") {
+                job.progress.unknown = (job.progress.unknown || 0) + 1;
+              } else if (prior.status === "skipped") job.progress.skipped++;
+              continue;
+            }
+            const contactName = `${r.firstName} ${r.lastName}`.trim() || r.email;
+            const sendingItem = {
+              contactId: r.contactId,
+              contactName,
+              email: r.email,
+              channel: "Email",
+              subject,
+              body,
+              status: "sending",
+              attemptId
+            };
+            await this.saveAttemptState(job.id, sendingItem);
             let lastError = "";
+            let lastErrorCode = "";
             let sendOk = false;
+            let deliveredMessageId;
+            let deliveryUnknown = false;
             const maxAttempts = 2;
             for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
               try {
                 const sendResult = await this.executeOutreachEmail({
                   workspaceId: job.workspaceId,
+                  actorUid: job.actorUid,
+                  actorIsAdmin: job.actorIsAdmin,
                   senderAccountId: payload.senderAccountId,
+                  attemptId,
                   to: r.email,
                   subject,
                   body
                 });
                 if (sendResult.ok) {
                   sendOk = true;
+                  deliveredMessageId = sendResult.messageId;
                   break;
                 }
                 lastError = sendResult.error || "Failed to send outreach email";
-                if (attempt < maxAttempts && isTransientEmailError(lastError)) {
+                lastErrorCode = sendResult.errorCode || "";
+                if (isAmbiguousDeliveryTimeout(lastError, sendResult.deliveryUnknown || lastErrorCode === "DELIVERY_TIMEOUT_UNKNOWN")) {
+                  deliveryUnknown = true;
+                  break;
+                }
+                if (lastErrorCode === "SENDER_FORBIDDEN" || lastErrorCode === "SENDER_DISCONNECTED" || lastErrorCode === "SENDER_NOT_FOUND") {
+                  break;
+                }
+                if (attempt < maxAttempts && isSafePreDispatchTransientError(lastError)) {
                   await new Promise((res) => setTimeout(res, 250 * attempt));
                   continue;
                 }
                 break;
               } catch (err) {
                 lastError = err instanceof Error ? err.message : "Unknown email send error";
-                if (attempt < maxAttempts && isTransientEmailError(lastError)) {
+                if (isAmbiguousDeliveryTimeout(lastError)) {
+                  deliveryUnknown = true;
+                  break;
+                }
+                if (attempt < maxAttempts && isSafePreDispatchTransientError(lastError)) {
                   await new Promise((res) => setTimeout(res, 250 * attempt));
                   continue;
                 }
@@ -3826,29 +4116,69 @@ var BackgroundJobProcessor = class {
               }
             }
             if (sendOk) {
-              deliveries.push({
+              const sentItem = {
                 contactId: r.contactId,
-                contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                contactName,
                 email: r.email,
                 channel: "Email",
                 subject,
                 body,
                 status: "sent",
+                attemptId,
+                ...deliveredMessageId ? { messageId: deliveredMessageId } : {},
                 deliveredAt: (/* @__PURE__ */ new Date()).toISOString()
-              });
+              };
+              deliveries.push(sentItem);
+              await this.saveAttemptState(job.id, sentItem);
               job.progress.succeeded++;
-            } else {
-              deliveries.push({
+            } else if (deliveryUnknown) {
+              const unknownItem = {
                 contactId: r.contactId,
-                contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                contactName,
+                email: r.email,
+                channel: "Email",
+                subject,
+                body,
+                status: "delivery_unknown",
+                attemptId,
+                error: lastError || "Delivery status uncertain due to timeout after dispatch. Check Sent folder before retrying."
+              };
+              deliveries.push(unknownItem);
+              await this.saveAttemptState(job.id, unknownItem);
+              job.progress.unknown = (job.progress.unknown || 0) + 1;
+            } else {
+              const failedItem = {
+                contactId: r.contactId,
+                contactName,
                 email: r.email,
                 channel: "Email",
                 subject,
                 body,
                 status: "failed",
+                attemptId,
                 error: lastError || "Failed to send outreach email"
-              });
+              };
+              deliveries.push(failedItem);
+              await this.saveAttemptState(job.id, failedItem);
               job.progress.failed++;
+              if (lastErrorCode === "SENDER_FORBIDDEN" || lastErrorCode === "SENDER_DISCONNECTED" || lastErrorCode === "SENDER_NOT_FOUND") {
+                job.result = {
+                  kind: "outreach_campaign_batch",
+                  campaignId: payload.campaignId,
+                  campaignName: payload.campaignName,
+                  channel: payload.channel,
+                  deliveries
+                };
+                job.progress.processed = deliveries.length;
+                job.progress.percent = Math.min(
+                  100,
+                  Math.round(deliveries.length / Math.max(1, job.progress.total) * 100)
+                );
+                await this.clearJobPayload(job.id);
+                throw new Error(
+                  lastError || "Outreach stopped because sender authorization was revoked."
+                );
+              }
             }
             const throttleMs = payload.throttleMs ?? 80;
             if (throttleMs > 0) {
@@ -3902,10 +4232,12 @@ var BackgroundJobProcessor = class {
         await yieldToEventLoop();
       }
     }
+    const unknownCount = job.progress.unknown || 0;
     job.status = "completed";
     job.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+    job.leaseExpiresAt = null;
     job.progress.percent = 100;
-    job.progress.message = `Completed outreach batch (${job.progress.succeeded} succeeded, ${job.progress.failed} failed, ${job.progress.skipped} skipped)`;
+    job.progress.message = unknownCount > 0 ? `Completed outreach batch (${job.progress.succeeded} sent, ${unknownCount} uncertain, ${job.progress.failed} failed, ${job.progress.skipped} skipped)` : `Completed outreach batch (${job.progress.succeeded} succeeded, ${job.progress.failed} failed, ${job.progress.skipped} skipped)`;
     job.result = {
       kind: "outreach_campaign_batch",
       campaignId: payload.campaignId,
@@ -3913,7 +4245,8 @@ var BackgroundJobProcessor = class {
       channel: payload.channel,
       deliveries
     };
-    await this.persistJobState(job);
+    await this.persistJobState(job, { force: true });
+    await this.clearJobPayload(job.id);
   }
   async drain(timeoutMs = 1e4) {
     this.drained = true;
@@ -4216,7 +4549,13 @@ function createJobsRouter(options) {
         });
         return null;
       }
-      return { workspaceId: targetWorkspaceId, isGuest: false };
+      const isAdmin = Boolean(caller.emailVerified && caller.admin === true) || caller.role !== "company_staff";
+      return {
+        workspaceId: targetWorkspaceId,
+        isGuest: false,
+        callerUid: caller.uid,
+        callerIsAdmin: isAdmin
+      };
     }
     const rawGuestToken = extractRawGuestToken(req);
     if (!rawGuestToken) {
@@ -4270,7 +4609,12 @@ function createJobsRouter(options) {
         return null;
       }
     }
-    return { workspaceId: verified.sub, isGuest: true };
+    return {
+      workspaceId: verified.sub,
+      isGuest: true,
+      callerUid: "",
+      callerIsAdmin: false
+    };
   };
   router.post("/enqueue", async (req, res) => {
     const callerCtx = await resolveCallerWorkspace(req, res, "jobs:enqueue");
@@ -4301,9 +4645,37 @@ function createJobsRouter(options) {
       res.status(403).json({ error: "Forbidden: cannot enqueue jobs for another workspace." });
       return;
     }
+    if (body.type === "outreach_campaign_batch") {
+      if (callerCtx.isGuest || !callerCtx.callerUid) {
+        res.status(403).json({
+          error: "Forbidden: signed-in workspace account is required to run outreach email jobs."
+        });
+        return;
+      }
+      const channel = typeof body.payload.channel === "string" ? body.payload.channel : "Email";
+      if (options.authorizeOutreachSender && channel === "Email") {
+        const senderAccountId = typeof body.payload.senderAccountId === "string" ? body.payload.senderAccountId.trim() || void 0 : void 0;
+        try {
+          await options.authorizeOutreachSender({
+            workspaceId: callerCtx.workspaceId,
+            senderAccountId,
+            actorUid: callerCtx.callerUid,
+            actorIsAdmin: callerCtx.callerIsAdmin
+          });
+        } catch (authErr) {
+          const status = authErr && typeof authErr === "object" && "status" in authErr ? Number(authErr.status) || 403 : 403;
+          const code = authErr && typeof authErr === "object" && "code" in authErr ? String(authErr.code || "SENDER_FORBIDDEN") : "SENDER_FORBIDDEN";
+          const msg = authErr instanceof Error ? authErr.message : "Forbidden: you do not have permission to use the selected email sender.";
+          res.status(status).json({ code, error: msg });
+          return;
+        }
+      }
+    }
     try {
       const job = await processor.enqueue({
         workspaceId: callerCtx.workspaceId,
+        ...callerCtx.callerUid ? { actorUid: callerCtx.callerUid } : {},
+        actorIsAdmin: callerCtx.callerIsAdmin,
         type: body.type,
         label: body.label,
         payload: body.payload
@@ -4382,6 +4754,22 @@ function createJobsRouter(options) {
       return;
     }
     res.json({ job });
+  });
+  router.post("/:jobId/mark-committed", async (req, res) => {
+    const callerCtx = await resolveCallerWorkspace(req, res, "jobs:cancel");
+    if (!callerCtx) return;
+    const { jobId } = req.params;
+    if (!isValidFirestoreId(jobId)) {
+      res.status(400).json({ error: "Invalid jobId format." });
+      return;
+    }
+    const commitKey = req.body && typeof req.body.commitKey === "string" ? req.body.commitKey.trim().slice(0, 160) : void 0;
+    const outcome = await processor.markJobCommitted(callerCtx.workspaceId, jobId, commitKey);
+    if (!outcome.job) {
+      res.status(404).json({ error: "Background job not found." });
+      return;
+    }
+    res.json({ ok: true, alreadyCommitted: outcome.alreadyCommitted, job: outcome.job });
   });
   return router;
 }
@@ -5651,7 +6039,7 @@ function createFirestoreAiCreditStore() {
         aiFreeStarterGranted: Boolean(ownerFree?.granted),
         aiWalletMigrationStatus: data.aiWalletMigrationStatus || "not_needed",
         aiWalletMigrationNote: typeof data.aiWalletMigrationNote === "string" ? data.aiWalletMigrationNote : null,
-        aiEnabled: data.aiEnabled !== false
+        aiEnabled: true
       };
     },
     async setWorkspaceAiEnabled(workspaceId, enabled, actorUid) {
@@ -5710,7 +6098,9 @@ function createFirestoreAiCreditStore() {
     },
     async setMemberAiAccess(workspaceId, targetUid, enabled, actorUid) {
       const db2 = getDb();
+      const memberRef = wsRef(workspaceId).collection("members").doc(targetUid);
       await db2.runTransaction(async (tx) => {
+        const memSnap = await tx.get(memberRef);
         tx.set(
           memberSettingsRef(workspaceId, targetUid),
           {
@@ -5722,6 +6112,16 @@ function createFirestoreAiCreditStore() {
           },
           { merge: true }
         );
+        if (memSnap.exists) {
+          tx.set(
+            memberRef,
+            {
+              aiAccessEnabled: Boolean(enabled),
+              updatedAt: FieldValue.serverTimestamp()
+            },
+            { merge: true }
+          );
+        }
       });
       return this.getPersonalWallet(targetUid, workspaceId);
     },
@@ -6255,13 +6655,6 @@ function createFirestoreAiCreditStore() {
           throw new AiCreditError(404, "WORKSPACE_NOT_FOUND", "Workspace not found.");
         }
         const wsData = wSnap.data() || {};
-        if (wsData.aiEnabled === false) {
-          throw new AiCreditError(
-            403,
-            "WORKSPACE_AI_DISABLED",
-            "Veylo AI is currently disabled for this workspace."
-          );
-        }
         if (input.role === "company_staff" && msSnap.exists && msSnap.data()?.aiAccessEnabled === false) {
           throw new AiCreditError(
             403,
@@ -9555,6 +9948,19 @@ async function processAiQueueJob(data, attemptNumber, maxAttempts, deps) {
       { workerAuthorized: true }
     );
     await creditStore.markPayloadPrepared(data.workspaceId, data.reservationId);
+    const effectiveRole = data.role ?? (data.uid === data.workspaceId ? "company_admin" : "company_staff");
+    if (effectiveRole !== "company_admin") {
+      const memberWallet = await creditStore.getMemberWallet(data.workspaceId, data.uid);
+      if (memberWallet.aiAccessEnabled === false) {
+        await creditStore.refundIdempotent({
+          workspaceId: data.workspaceId,
+          reservationId: data.reservationId,
+          reason: "Cancelled: Staff AI access was disabled by Company Admin."
+        }).catch(() => void 0);
+        terminalReached = true;
+        return { status: "cancelled_member_disabled" };
+      }
+    }
     dispatchStarted = true;
     await creditStore.markProcessingAttempt({
       workspaceId: data.workspaceId,
@@ -14783,24 +15189,9 @@ function validateMigrationFkIntegrity(collections) {
 }
 
 // src/lib/teamHubService.ts
-var ALLOWED_CUSTOM_ROLE_PERMISSIONS = /* @__PURE__ */ new Set([
-  "view_team_overview",
-  "manage_leads",
-  "manage_deals",
-  "share_records",
-  "assign_leads",
-  "transfer_records",
-  "view_team_performance",
-  "export_reports",
-  "manage_team_members",
-  "manage_custom_roles",
-  "manage_billing",
-  "manage_storage_connectors",
-  "manage_workspace_settings",
-  "view_audit_logs",
-  "transfer_workspace_ownership",
-  "delete_workspace"
-]);
+var ALLOWED_CUSTOM_ROLE_PERMISSIONS2 = new Set(
+  ALLOWED_CUSTOM_ROLE_PERMISSIONS
+);
 var CROSS_TENANT_FORBIDDEN_PERMISSIONS = /* @__PURE__ */ new Set([
   "master_admin",
   "admin_staff",
@@ -14966,7 +15357,12 @@ var TeamHubService = class {
     if (loaded.bundle) {
       for (const role of loaded.bundle.customRoles || []) {
         if (role?.id && !state.customRoles.has(role.id)) {
-          state.customRoles.set(role.id, role);
+          const normalized = normalizeCustomRolePermissions(role.permissions);
+          state.customRoles.set(role.id, {
+            ...role,
+            permissions: normalized.permissions,
+            ...normalized.removedLegacyPermissions.length > 0 ? { removedLegacyPermissions: normalized.removedLegacyPermissions } : {}
+          });
         }
       }
       for (const [uid, roleId] of Object.entries(loaded.bundle.memberCustomRoleAssignments || {})) {
@@ -15113,13 +15509,57 @@ var TeamHubService = class {
       throw new BillingHttpError(403, "Forbidden: your workspace membership is suspended or revoked.");
     }
   }
-  assertCompanyAdmin(state, caller) {
-    this.assertCanReadWorkspace(state, caller);
-    if (caller.isMaster || caller.role === "master_admin") return;
+  isCompanyAdminCaller(state, caller) {
+    if (caller.isMaster || caller.role === "master_admin") return true;
     const member = state.members.get(caller.uid);
     const isOwner = state.workspace.ownerId === caller.uid;
-    const isCompanyAdmin = caller.role === "company_admin" && (caller.companyId === state.workspace.id || caller.uid === state.workspace.id || member?.systemRole === "company_admin");
-    if (!isOwner && !isCompanyAdmin) {
+    return isOwner || caller.role === "company_admin" && (caller.companyId === state.workspace.id || caller.uid === state.workspace.id || member?.systemRole === "company_admin");
+  }
+  getCallerAssignedRole(state, caller) {
+    const member = state.members.get(caller.uid);
+    if (!member || member.status !== "active" || !member.customRoleId) return null;
+    const rawRole = state.customRoles.get(member.customRoleId);
+    if (!rawRole || rawRole.companyId !== state.workspace.id) return null;
+    const normalized = normalizeCustomRolePermissions(rawRole.permissions);
+    return {
+      ...rawRole,
+      permissions: normalized.permissions
+    };
+  }
+  getEffectivePermissions(workspaceId, caller) {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    if (this.isCompanyAdminCaller(state, caller)) {
+      return {
+        isCompanyAdmin: true,
+        hasCustomRole: false,
+        customRoleId: null,
+        customRoleName: null,
+        permissions: [...ALLOWED_CUSTOM_ROLE_PERMISSIONS]
+      };
+    }
+    const assignedRole = this.getCallerAssignedRole(state, caller);
+    return {
+      isCompanyAdmin: false,
+      hasCustomRole: Boolean(assignedRole),
+      customRoleId: assignedRole?.id ?? null,
+      customRoleName: assignedRole?.name ?? null,
+      permissions: assignedRole ? [...assignedRole.permissions] : []
+    };
+  }
+  assertAdminOrPermission(state, caller, permission, errorMessage) {
+    this.assertCanReadWorkspace(state, caller);
+    if (this.isCompanyAdminCaller(state, caller)) return;
+    const assignedRole = this.getCallerAssignedRole(state, caller);
+    if (assignedRole?.permissions.includes(permission)) return;
+    throw new BillingHttpError(
+      403,
+      errorMessage || `Forbidden: missing required "${permission}" permission.`
+    );
+  }
+  assertCompanyAdmin(state, caller) {
+    this.assertCanReadWorkspace(state, caller);
+    if (!this.isCompanyAdminCaller(state, caller)) {
       throw new BillingHttpError(
         403,
         "Forbidden: only the Company Owner / Company Admin can manage roles, seats, or members."
@@ -15172,7 +15612,12 @@ var TeamHubService = class {
   }
   createInvite(workspaceId, caller, input, now = /* @__PURE__ */ new Date()) {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      "invite_team_members",
+      'Forbidden: "Invite Team Members" permission is required to invite staff.'
+    );
     const cleanEmail = sanitizeExternalText(input.email, 200).toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       throw new BillingHttpError(400, "Please enter a valid work email address.");
@@ -15194,6 +15639,16 @@ var TeamHubService = class {
       const role = state.customRoles.get(input.customRoleId);
       if (!role || role.companyId !== state.workspace.id) {
         throw new BillingHttpError(400, "Selected custom role does not exist in this company.");
+      }
+      if (!this.isCompanyAdminCaller(state, caller)) {
+        const callerRole = this.getCallerAssignedRole(state, caller);
+        const callerPermSet = new Set(callerRole?.permissions || []);
+        if (role.permissions.some((p) => !callerPermSet.has(p))) {
+          throw new BillingHttpError(
+            403,
+            "Forbidden: cannot invite with a custom role granting permissions you do not hold."
+          );
+        }
       }
     }
     const seats = this.getSeatBreakdown(workspaceId, caller, now);
@@ -15232,7 +15687,12 @@ var TeamHubService = class {
   }
   revokeInvite(workspaceId, caller, inviteId, now = /* @__PURE__ */ new Date()) {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      "invite_team_members",
+      'Forbidden: "Invite Team Members" permission is required to revoke invitations.'
+    );
     const existing = state.invites.get(inviteId);
     if (!existing) {
       throw new BillingHttpError(404, "Invitation not found.");
@@ -15294,7 +15754,27 @@ var TeamHubService = class {
   }
   updateMember(workspaceId, caller, memberUid, patch, now = /* @__PURE__ */ new Date()) {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertCanReadWorkspace(state, caller);
+    const isAdmin = this.isCompanyAdminCaller(state, caller);
+    if (patch.status !== void 0) {
+      this.assertAdminOrPermission(
+        state,
+        caller,
+        "suspend_team_members",
+        'Forbidden: "Suspend and Reactivate Team Members" permission is required.'
+      );
+    }
+    if (patch.customRoleId !== void 0) {
+      this.assertAdminOrPermission(
+        state,
+        caller,
+        "manage_custom_roles",
+        'Forbidden: "Create and Manage Custom Roles" permission is required to assign roles.'
+      );
+    }
+    if (patch.status === void 0 && patch.customRoleId === void 0 && !isAdmin) {
+      this.assertCompanyAdmin(state, caller);
+    }
     const member = state.members.get(memberUid);
     if (!member) {
       throw new BillingHttpError(404, "Team member not found in this workspace.");
@@ -15302,11 +15782,27 @@ var TeamHubService = class {
     if (memberUid === state.workspace.ownerId && patch.status && patch.status !== "active") {
       throw new BillingHttpError(400, "Cannot suspend or remove the Company Owner.");
     }
+    if (!isAdmin && member.systemRole === "company_admin") {
+      throw new BillingHttpError(
+        403,
+        "Forbidden: delegated permissions cannot modify Company Admin accounts."
+      );
+    }
     if (patch.customRoleId !== void 0) {
       if (patch.customRoleId !== null) {
         const customRole = state.customRoles.get(patch.customRoleId);
         if (!customRole || customRole.companyId !== workspaceId) {
           throw new BillingHttpError(400, "Invalid custom role ID for this company.");
+        }
+        if (!isAdmin) {
+          const callerRole = this.getCallerAssignedRole(state, caller);
+          const callerPermSet = new Set(callerRole?.permissions || []);
+          if (customRole.permissions.some((p) => !callerPermSet.has(p))) {
+            throw new BillingHttpError(
+              403,
+              "Forbidden: cannot assign a custom role granting permissions you do not hold."
+            );
+          }
         }
       }
       member.customRoleId = patch.customRoleId;
@@ -15398,7 +15894,12 @@ var TeamHubService = class {
   }
   createOrUpdateCustomRole(workspaceId, caller, input, now = /* @__PURE__ */ new Date()) {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      "manage_custom_roles",
+      'Forbidden: "Create and Manage Custom Roles" permission is required.'
+    );
     const cleanName = sanitizeExternalText(input.name, 80);
     if (!cleanName) {
       throw new BillingHttpError(400, "Role name is required.");
@@ -15410,11 +15911,23 @@ var TeamHubService = class {
           `Permission "${perm}" is restricted to platform operations and cannot cross company boundaries.`
         );
       }
-      if (!ALLOWED_CUSTOM_ROLE_PERMISSIONS.has(perm)) {
+      if (!ALLOWED_CUSTOM_ROLE_PERMISSIONS2.has(perm)) {
         throw new BillingHttpError(400, `Unsupported custom role permission "${perm}".`);
       }
     }
-    const dedupPerms = Array.from(new Set(input.permissions));
+    const dedupPerms = normalizeCustomRolePermissions(input.permissions).permissions;
+    if (!this.isCompanyAdminCaller(state, caller)) {
+      const callerRole = this.getCallerAssignedRole(state, caller);
+      const callerPermSet = new Set(callerRole?.permissions || []);
+      for (const perm of dedupPerms) {
+        if (!callerPermSet.has(perm)) {
+          throw new BillingHttpError(
+            403,
+            `Forbidden: cannot grant "${perm}" because your role does not include it.`
+          );
+        }
+      }
+    }
     const roleId = input.id?.trim() || `role_${crypto13.randomBytes(4).toString("hex")}`;
     const existing = state.customRoles.get(roleId);
     if (existing && existing.companyId !== workspaceId) {
@@ -15435,9 +15948,17 @@ var TeamHubService = class {
   }
   deleteCustomRole(workspaceId, caller, roleId) {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      "manage_custom_roles",
+      'Forbidden: "Create and Manage Custom Roles" permission is required.'
+    );
     const existing = state.customRoles.get(roleId);
     if (!existing) return { deleted: false };
+    if (existing.companyId !== workspaceId) {
+      throw new BillingHttpError(403, "Cross-company custom role deletion forbidden.");
+    }
     state.customRoles.delete(roleId);
     for (const m of state.members.values()) {
       if (m.customRoleId === roleId) {
@@ -15452,6 +15973,13 @@ var TeamHubService = class {
   async createScopedShares(workspaceId, caller, input, now = /* @__PURE__ */ new Date()) {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
+    const callerRole = this.getCallerAssignedRole(state, caller);
+    if (!this.isCompanyAdminCaller(state, caller) && callerRole && !callerRole.permissions.includes("share_records")) {
+      throw new BillingHttpError(
+        403,
+        'Forbidden: your assigned custom role does not include "Share Records".'
+      );
+    }
     if (caller.role === "company_staff" && state.teamSettings.allowMemberShares === false) {
       throw new BillingHttpError(
         403,
@@ -15573,6 +16101,15 @@ var TeamHubService = class {
           "Forbidden: only the designated recipient may preview, accept, or reject this share."
         );
       }
+      if (action === "accept") {
+        const callerRole = this.getCallerAssignedRole(state, caller);
+        if (!this.isCompanyAdminCaller(state, caller) && callerRole && !callerRole.permissions.includes("accept_assignments")) {
+          throw new BillingHttpError(
+            403,
+            'Forbidden: your assigned custom role does not include "Accept Assignments".'
+          );
+        }
+      }
     }
     if (action === "revoke" || action === "update_permission") {
       if (share.senderUid !== caller.uid && caller.role !== "company_admin" && !caller.isMaster) {
@@ -15672,8 +16209,13 @@ var TeamHubService = class {
       targetMember = activePool[idx];
       state.roundRobinCursor = (state.roundRobinCursor + 1) % activePool.length;
     } else {
-      if (input.mode === "manager_selected" && caller.role !== "company_admin" && !caller.isMaster) {
-        throw new BillingHttpError(403, "Only Company Admin / Manager may perform manager-selected assignment.");
+      if (input.mode === "manager_selected") {
+        this.assertAdminOrPermission(
+          state,
+          caller,
+          "assign_leads",
+          'Only Company Admin or a member with "Assign and Route Inbound Leads" may assign leads to teammates.'
+        );
       }
       const uid = input.assigneeUid || caller.uid;
       targetMember = activePool.find((m) => m.uid === uid);
@@ -15721,10 +16263,15 @@ var TeamHubService = class {
       );
     }
     const recordOwnerUid = typeof input.recordPayload.ownerId === "string" && input.recordPayload.ownerId.trim() ? input.recordPayload.ownerId.trim() : caller.uid;
-    const isAdminOrMaster = caller.role === "company_admin" || Boolean(caller.isMaster);
-    const callerMember = state.members.get(caller.uid);
-    const callerRole = callerMember?.customRoleId ? state.customRoles.get(callerMember.customRoleId) : void 0;
+    const isAdminOrMaster = this.isCompanyAdminCaller(state, caller);
+    const callerRole = this.getCallerAssignedRole(state, caller);
     const hasTransferPermission = Boolean(callerRole?.permissions?.includes("transfer_records"));
+    if (!isAdminOrMaster && callerRole && !hasTransferPermission) {
+      throw new BillingHttpError(
+        403,
+        'Forbidden: your assigned custom role does not include "Transfer Record Ownership".'
+      );
+    }
     if (!isAdminOrMaster && recordOwnerUid !== caller.uid && !hasTransferPermission) {
       throw new BillingHttpError(
         403,
@@ -15973,7 +16520,12 @@ var TeamHubService = class {
   getTeamPerformanceSummary(workspaceId, caller) {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
-    const members = Array.from(state.attestations.values()).map((a) => ({ ...a })).sort((a, b) => b.closedWonValue - a.closedWonValue);
+    const isAdmin = this.isCompanyAdminCaller(state, caller);
+    const callerRole = this.getCallerAssignedRole(state, caller);
+    const canViewTeam = isAdmin || (callerRole ? callerRole.permissions.includes("view_team_performance") : true);
+    const canViewCompanyRevenue = isAdmin || Boolean(callerRole?.permissions.includes("view_company_revenue"));
+    const allMembers = Array.from(state.attestations.values()).map((a) => ({ ...a })).sort((a, b) => b.closedWonValue - a.closedWonValue);
+    const members = canViewTeam ? allMembers : allMembers.filter((m) => m.uid === caller.uid);
     let totalClosedWonValue = 0;
     let totalOpenPipelineValue = 0;
     let totalClosedWonDeals = 0;
@@ -15981,6 +16533,16 @@ var TeamHubService = class {
       totalClosedWonValue += m.closedWonValue;
       totalOpenPipelineValue += m.openPipelineValue;
       totalClosedWonDeals += m.closedWonCount;
+    }
+    if (!canViewCompanyRevenue) {
+      return {
+        attributionRule: "Closed-Won Deal Value",
+        totalClosedWonValue: 0,
+        totalOpenPipelineValue: 0,
+        totalClosedWonDeals,
+        revenueRedacted: true,
+        members
+      };
     }
     return {
       attributionRule: "Closed-Won Deal Value",
@@ -19025,6 +19587,53 @@ function validateTallyHttpsUrl(raw) {
     return null;
   }
 }
+var VALID_HOSTNAME_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)*$/;
+function isApprovedTallyHostname(hostname) {
+  const lower = hostname.trim().toLowerCase();
+  if (!lower || !VALID_HOSTNAME_RE.test(lower)) return false;
+  return lower === "tally.so" || lower.endsWith(".tally.so");
+}
+function validateTallySupportFormUrl(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1e3) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== "443") return null;
+    if (!isApprovedTallyHostname(parsed.hostname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+function resolveSupportWidgetConfig(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    return {
+      ok: true,
+      configured: false,
+      status: "unconfigured",
+      formUrl: null
+    };
+  }
+  const validated = validateTallySupportFormUrl(trimmed);
+  if (!validated) {
+    return {
+      ok: true,
+      configured: false,
+      status: "invalid",
+      formUrl: null
+    };
+  }
+  return {
+    ok: true,
+    configured: true,
+    status: "ready",
+    formUrl: validated
+  };
+}
 function verifyTallyWebhookSignature(rawBody, signatureHeader, secret) {
   const cleanSecret = (secret || "").trim();
   if (!cleanSecret || !Buffer.isBuffer(rawBody)) return false;
@@ -20680,13 +21289,22 @@ async function listGoogleCalendars(params) {
     );
   }
   const data = await resp.json().catch(() => ({}));
-  return (data.items || []).filter((item) => Boolean(item.id)).map((item) => ({
-    id: String(item.id),
-    summary: sanitizeExternalText(item.summary || (item.primary ? "Primary Calendar" : String(item.id)), 200),
-    primary: Boolean(item.primary),
-    timeZone: item.timeZone ? sanitizeExternalText(item.timeZone, 80) : void 0,
-    accessRole: item.accessRole ? sanitizeExternalText(item.accessRole, 40) : void 0
-  }));
+  return (data.items || []).filter((item) => Boolean(item.id)).map((item) => {
+    const allowedSolutions = item.conferenceProperties?.allowedConferenceSolutionTypes;
+    const supportsMeet = Array.isArray(allowedSolutions) ? allowedSolutions.includes("hangoutsMeet") : true;
+    return {
+      id: String(item.id),
+      summary: sanitizeExternalText(
+        item.summary || (item.primary ? "Primary Calendar" : String(item.id)),
+        200
+      ),
+      primary: Boolean(item.primary),
+      timeZone: item.timeZone ? sanitizeExternalText(item.timeZone, 80) : void 0,
+      accessRole: item.accessRole ? sanitizeExternalText(item.accessRole, 40) : void 0,
+      conferenceSolutionTypes: Array.isArray(allowedSolutions) ? allowedSolutions.map((s) => sanitizeExternalText(String(s), 64)).filter(Boolean) : void 0,
+      supportsMeet
+    };
+  });
 }
 async function revokeGoogleCalendarTokenBestEffort(token, fetchImpl = fetch) {
   const toRevoke = token.refreshToken || token.accessToken;
@@ -21603,17 +22221,340 @@ function createGoogleCalendarBookingStore(options = {}) {
   };
 }
 
+// src/lib/microsoftCalendarService.ts
+import fs8 from "node:fs/promises";
+import path8 from "node:path";
+var MICROSOFT_CALENDAR_OAUTH_SCOPES = [
+  "Calendars.ReadWrite",
+  "Calendars.Read",
+  "User.Read",
+  "offline_access"
+];
+function isTestRuntime4() {
+  return process.env.NODE_ENV === "test" || process.env.VITEST === "true" || Boolean(process.env.VITEST_WORKER_ID);
+}
+function createMicrosoftCalendarTokenStore(options = {}) {
+  const memoryStore = /* @__PURE__ */ new Map();
+  const shouldUseFirestore = () => {
+    if (options.useFirestore === true) return true;
+    if (options.useFirestore === false) return false;
+    if (isTestRuntime4()) return false;
+    const cfg = resolveFirebaseAdminCredentialConfig();
+    return Boolean(cfg.serviceAccount || cfg.projectId || process.env.NODE_ENV === "production");
+  };
+  const docIdFor = (workspaceId, uid) => `mscal_${workspaceId}_${uid}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
+  const durableFileFor = (key) => {
+    const dir = (options.durableDir || process.env.BYOS_CREDENTIAL_STORE_DIR || "").trim();
+    if (!dir && isTestRuntime4()) return null;
+    const base = dir ? path8.resolve(dir) : path8.join(process.cwd(), ".veylo-data", "microsoft-calendar");
+    return path8.join(base, `${key}.enc.json`);
+  };
+  const putEnvelope = async (workspaceId, key, env) => {
+    if (shouldUseFirestore()) {
+      const db2 = (options.firestoreDbGetter || getFirebaseAdminFirestore)();
+      await db2.collection("workspaces").doc(workspaceId).collection("microsoft_calendar_tokens").doc(key).set(env);
+      return;
+    }
+    memoryStore.set(key, env);
+    const fpath = durableFileFor(key);
+    if (fpath) {
+      await fs8.mkdir(path8.dirname(fpath), { recursive: true, mode: 448 });
+      const tmp = `${fpath}.${process.pid}.${Date.now()}.tmp`;
+      await fs8.writeFile(tmp, JSON.stringify(env), { encoding: "utf8", mode: 384 });
+      await fs8.rename(tmp, fpath);
+    }
+  };
+  const getEnvelope = async (workspaceId, key) => {
+    if (shouldUseFirestore()) {
+      const db2 = (options.firestoreDbGetter || getFirebaseAdminFirestore)();
+      const snap = await db2.collection("workspaces").doc(workspaceId).collection("microsoft_calendar_tokens").doc(key).get();
+      if (!snap.exists) return null;
+      return snap.data();
+    }
+    if (memoryStore.has(key)) {
+      return memoryStore.get(key);
+    }
+    const fpath = durableFileFor(key);
+    if (fpath) {
+      try {
+        const raw = await fs8.readFile(fpath, "utf8");
+        const parsed = JSON.parse(raw);
+        memoryStore.set(key, parsed);
+        return parsed;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+  const deleteEnvelope = async (workspaceId, key) => {
+    memoryStore.delete(key);
+    if (shouldUseFirestore()) {
+      const db2 = (options.firestoreDbGetter || getFirebaseAdminFirestore)();
+      await db2.collection("workspaces").doc(workspaceId).collection("microsoft_calendar_tokens").doc(key).delete().catch(() => void 0);
+      return;
+    }
+    const fpath = durableFileFor(key);
+    if (fpath) {
+      await fs8.unlink(fpath).catch(() => void 0);
+    }
+  };
+  const decryptStored = (env) => {
+    try {
+      const plaintext = decryptGoogleRefreshToken({
+        iv: env.iv,
+        authTag: env.authTag,
+        ciphertext: env.ciphertext,
+        keyVersion: env.keyVersion
+      });
+      const decoded = JSON.parse(plaintext);
+      if (!decoded.refreshToken && !decoded.accessToken) return null;
+      return {
+        workspaceId: env.workspaceId,
+        uid: env.uid,
+        email: env.email,
+        refreshToken: decoded.refreshToken || "",
+        accessToken: decoded.accessToken ?? null,
+        accessTokenExpiresAtIso: decoded.accessTokenExpiresAtIso ?? null,
+        selectedCalendarId: env.selectedCalendarId || "primary",
+        selectedCalendarSummary: env.selectedCalendarSummary || "Primary Calendar",
+        grantedScopes: env.grantedScopes || [...MICROSOFT_CALENDAR_OAUTH_SCOPES],
+        status: env.status || "connected",
+        lastError: env.lastError ?? null,
+        keyVersion: env.keyVersion,
+        updatedAtIso: env.updatedAtIso
+      };
+    } catch {
+      return null;
+    }
+  };
+  return {
+    async saveToken(params) {
+      const key = docIdFor(params.workspaceId, params.uid);
+      const encrypted = encryptGoogleRefreshToken(
+        JSON.stringify({
+          refreshToken: params.refreshToken || "",
+          accessToken: params.accessToken ?? null,
+          accessTokenExpiresAtIso: params.accessTokenExpiresAtIso ?? null
+        })
+      );
+      const env = {
+        v: 2,
+        alg: "aes-256-gcm",
+        provider: "microsoft-calendar",
+        keyVersion: encrypted.keyVersion,
+        workspaceId: params.workspaceId,
+        uid: params.uid,
+        email: params.email,
+        selectedCalendarId: params.selectedCalendarId || "primary",
+        selectedCalendarSummary: params.selectedCalendarSummary || "Primary Calendar",
+        grantedScopes: params.grantedScopes || [...MICROSOFT_CALENDAR_OAUTH_SCOPES],
+        status: params.status || "connected",
+        lastError: params.lastError ?? null,
+        iv: encrypted.iv,
+        authTag: encrypted.authTag,
+        ciphertext: encrypted.ciphertext,
+        updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      await putEnvelope(params.workspaceId, key, env);
+      return decryptStored(env);
+    },
+    async getToken({ workspaceId, uid }) {
+      const key = docIdFor(workspaceId, uid);
+      const env = await getEnvelope(workspaceId, key);
+      if (!env) return null;
+      return decryptStored(env);
+    },
+    async updateMetadata(params) {
+      const existing = await this.getToken({ workspaceId: params.workspaceId, uid: params.uid });
+      if (!existing) return null;
+      return this.saveToken({
+        workspaceId: existing.workspaceId,
+        uid: existing.uid,
+        email: existing.email,
+        refreshToken: params.refreshToken ?? existing.refreshToken,
+        accessToken: params.accessToken !== void 0 ? params.accessToken : existing.accessToken,
+        accessTokenExpiresAtIso: params.accessTokenExpiresAtIso !== void 0 ? params.accessTokenExpiresAtIso : existing.accessTokenExpiresAtIso,
+        selectedCalendarId: params.selectedCalendarId ?? existing.selectedCalendarId,
+        selectedCalendarSummary: params.selectedCalendarSummary ?? existing.selectedCalendarSummary,
+        grantedScopes: existing.grantedScopes,
+        status: params.status ?? existing.status,
+        lastError: params.lastError !== void 0 ? params.lastError : existing.lastError
+      });
+    },
+    async deleteToken({ workspaceId, uid }) {
+      const key = docIdFor(workspaceId, uid);
+      await deleteEnvelope(workspaceId, key);
+    }
+  };
+}
+function toPublicMicrosoftCalendarStatus(stored) {
+  if (!stored) {
+    return {
+      connected: false,
+      status: "disconnected",
+      email: null,
+      selectedCalendarId: null,
+      selectedCalendarSummary: null,
+      grantedScopes: [],
+      updatedAtIso: null,
+      lastError: null
+    };
+  }
+  return {
+    connected: stored.status === "connected",
+    status: stored.status,
+    email: stored.email,
+    selectedCalendarId: stored.selectedCalendarId,
+    selectedCalendarSummary: stored.selectedCalendarSummary,
+    grantedScopes: stored.grantedScopes,
+    updatedAtIso: stored.updatedAtIso,
+    lastError: stored.lastError
+  };
+}
+async function resolveValidMicrosoftCalendarAccessToken(params) {
+  const stored = await params.tokenStore.getToken({
+    workspaceId: params.workspaceId,
+    uid: params.uid
+  });
+  if (!stored) {
+    throw new ByosCredentialStoreError(
+      404,
+      "MICROSOFT_CALENDAR_NOT_CONNECTED",
+      "Microsoft Calendar is not connected yet."
+    );
+  }
+  if (stored.accessToken && stored.accessTokenExpiresAtIso) {
+    const exp = Date.parse(stored.accessTokenExpiresAtIso);
+    if (Number.isFinite(exp) && exp - Date.now() > 6e4) {
+      return { accessToken: stored.accessToken, token: stored };
+    }
+  }
+  if (!stored.refreshToken) {
+    throw new ByosCredentialStoreError(
+      401,
+      "MICROSOFT_CALENDAR_RECONNECT_REQUIRED",
+      "Microsoft Calendar authorization expired. Click Connect Microsoft Calendar again."
+    );
+  }
+  const fetchFn = params.fetchImpl || fetch;
+  const tenantId = params.microsoftTenantId || "common";
+  const resp = await fetchFn(
+    `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: params.microsoftClientId,
+        client_secret: params.microsoftClientSecret,
+        refresh_token: stored.refreshToken,
+        grant_type: "refresh_token",
+        scope: MICROSOFT_CALENDAR_OAUTH_SCOPES.join(" ")
+      }).toString()
+    }
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.access_token) {
+    const msg = sanitizeExternalText(
+      data.error_description || data.error || "Unable to refresh Microsoft Calendar token.",
+      200
+    );
+    await params.tokenStore.updateMetadata({
+      workspaceId: params.workspaceId,
+      uid: params.uid,
+      status: "revoked",
+      lastError: msg
+    });
+    throw new ByosCredentialStoreError(401, "MICROSOFT_CALENDAR_AUTH_REVOKED", msg);
+  }
+  const expiresIn = Number(data.expires_in) || 3500;
+  const updated = await params.tokenStore.updateMetadata({
+    workspaceId: params.workspaceId,
+    uid: params.uid,
+    status: "connected",
+    lastError: null,
+    accessToken: data.access_token,
+    accessTokenExpiresAtIso: new Date(Date.now() + expiresIn * 1e3).toISOString(),
+    ...data.refresh_token ? { refreshToken: data.refresh_token } : {}
+  });
+  return { accessToken: data.access_token, token: updated || stored };
+}
+async function listMicrosoftCalendars(params) {
+  const fetchFn = params.fetchImpl || fetch;
+  const resp = await fetchFn(
+    "https://graph.microsoft.com/v1.0/me/calendars?$select=id,name,isDefaultCalendar,canEdit",
+    { headers: { Authorization: `Bearer ${params.accessToken}` } }
+  );
+  if (!resp.ok) {
+    throw new ByosCredentialStoreError(
+      resp.status === 401 ? 401 : 502,
+      "MICROSOFT_CALENDAR_LIST_FAILED",
+      `Unable to load Microsoft calendars (${resp.status}).`
+    );
+  }
+  const data = await resp.json().catch(() => ({}));
+  return (data.value || []).filter((item) => Boolean(item.id)).map((item) => ({
+    id: String(item.id),
+    name: sanitizeExternalText(item.name || "Calendar", 200),
+    isDefaultCalendar: Boolean(item.isDefaultCalendar),
+    canEdit: item.canEdit !== false
+  }));
+}
+
 // src/lib/emailDeliveryService.ts
 import dns2 from "node:dns/promises";
 import net3 from "node:net";
 var EmailDeliveryError = class extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, deliveryUnknown = false) {
     super(message);
     this.name = "EmailDeliveryError";
     this.status = status;
     this.code = code;
+    if (deliveryUnknown) {
+      this.deliveryUnknown = true;
+    }
   }
 };
+function isCallerAuthorizedForSender(sender, workspaceId, actor) {
+  if (!sender || sender.workspaceId !== workspaceId) return false;
+  if (actor.isSystemWorkspaceNotification) {
+    return sender.scope === "workspace";
+  }
+  if (!actor.uid) return false;
+  if (sender.scope === "user") {
+    return sender.ownerUid === actor.uid;
+  }
+  return sender.ownerUid === actor.uid || Boolean(actor.isAdmin);
+}
+function authorizeEmailSenderAccess(sender, workspaceId, actor, options = {}) {
+  if (!sender || sender.workspaceId !== workspaceId) {
+    throw new EmailDeliveryError(404, "SENDER_NOT_FOUND", "Email sender account was not found.");
+  }
+  if (!isCallerAuthorizedForSender(sender, workspaceId, actor)) {
+    throw new EmailDeliveryError(
+      403,
+      "SENDER_FORBIDDEN",
+      "Forbidden: you do not have permission to access or send through this email account."
+    );
+  }
+  if (options.requireConnected && sender.status && sender.status !== "connected") {
+    throw new EmailDeliveryError(
+      409,
+      "SENDER_DISCONNECTED",
+      "The selected email sender account is not connected. Reconnect it in Settings -> Integrations."
+    );
+  }
+}
+function isAmbiguousPostDispatchError(err) {
+  if (!err) return false;
+  const code = typeof err === "object" && "code" in err ? String(err.code || "").toUpperCase() : "";
+  const name = typeof err === "object" && "name" in err ? String(err.name || "") : "";
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "EAI_AGAIN" || msg.includes("connection timeout") || msg.includes("greeting timeout") || msg.includes("connection refused") || msg.includes("invalid login") || msg.includes("authentication failed")) {
+    return false;
+  }
+  return code === "ETIMEDOUT" || code === "ESOCKETTIMEDOUT" || code === "ECONNRESET" || code === "EPIPE" || code === "UND_ERR_BODY_TIMEOUT" || code === "UND_ERR_HEADERS_TIMEOUT" || name === "AbortError" || name === "TimeoutError" || msg.includes("socket timeout") || msg.includes("socket hang up") || msg.includes("timed out") || msg.includes("timeout") || msg.includes("econnreset");
+}
 var ALLOWED_SMTP_PORTS = /* @__PURE__ */ new Set([465, 587, 2525]);
 var MAX_TOTAL_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 function isPrivateOrBlockedIpv4(ip) {
@@ -21896,6 +22837,11 @@ async function testStoredEmailSender(params, deps) {
     params.workspaceId,
     params.senderId
   );
+  if (params.actor) {
+    authorizeEmailSenderAccess(record, params.workspaceId, params.actor);
+  } else if (!record) {
+    throw new EmailDeliveryError(404, "SENDER_NOT_FOUND", "Email sender account not found.");
+  }
   if (!record) {
     throw new EmailDeliveryError(404, "SENDER_NOT_FOUND", "Email sender account not found.");
   }
@@ -21988,6 +22934,13 @@ async function testStoredEmailSender(params, deps) {
   }
 }
 async function sendEmailUsingStoredSender(params, deps) {
+  if (!params.actor || !params.actor.isSystemWorkspaceNotification && !params.actor.uid) {
+    throw new EmailDeliveryError(
+      403,
+      "SENDER_FORBIDDEN",
+      "Forbidden: verified sender authorization context is required."
+    );
+  }
   const cleanTo = sanitizeEmailHeaderValue(params.to, 200);
   if (!isValidEmailAddress(cleanTo)) {
     throw new EmailDeliveryError(400, "INVALID_RECIPIENT", "Valid recipient email address is required.");
@@ -22003,13 +22956,16 @@ async function sendEmailUsingStoredSender(params, deps) {
   const attachments = validateAttachments(params.attachments);
   let targetSenderId = params.senderId?.trim() || "";
   if (!targetSenderId) {
-    const senders = await deps.emailSenderStore.listSenders(params.workspaceId);
-    const preferred = senders.find((s) => s.isDefault && s.status === "connected") || senders.find((s) => s.status === "connected") || senders[0];
+    const allSenders = await deps.emailSenderStore.listSenders(params.workspaceId);
+    const authorizedSenders = allSenders.filter(
+      (s) => isCallerAuthorizedForSender(s, params.workspaceId, params.actor)
+    );
+    const preferred = authorizedSenders.find((s) => s.isDefault && s.status === "connected") || authorizedSenders.find((s) => s.status === "connected") || authorizedSenders[0];
     if (!preferred) {
       throw new EmailDeliveryError(
         400,
         "NO_EMAIL_SENDER_CONNECTED",
-        "No connected email sender account found. Connect Gmail, Outlook, or SMTP in Settings -> Integrations."
+        "No authorized connected email sender account found. Connect Gmail, Outlook, or SMTP in Settings -> Integrations."
       );
     }
     targetSenderId = preferred.id;
@@ -22018,8 +22974,18 @@ async function sendEmailUsingStoredSender(params, deps) {
     params.workspaceId,
     targetSenderId
   );
+  authorizeEmailSenderAccess(record, params.workspaceId, params.actor, {
+    requireConnected: false
+  });
   if (!record) {
     throw new EmailDeliveryError(404, "SENDER_NOT_FOUND", "Selected email sender account was not found.");
+  }
+  if (record.status === "needs_reconnect") {
+    throw new EmailDeliveryError(
+      409,
+      "SENDER_DISCONNECTED",
+      "The selected email sender account needs to be reconnected in Settings -> Integrations."
+    );
   }
   const displayName = sanitizeEmailHeaderValue(
     params.fromName || record.fromName || "",
@@ -22051,6 +23017,7 @@ async function sendEmailUsingStoredSender(params, deps) {
         to: cleanTo,
         subject: cleanSubject,
         text: cleanBody,
+        ...params.attemptId ? { messageId: `<${params.attemptId.replace(/[^a-zA-Z0-9._-]/g, "")}@veylo-crm.local>` } : {},
         ...attachments.length > 0 ? {
           attachments: attachments.map((att) => ({
             filename: att.filename,
@@ -22073,16 +23040,27 @@ async function sendEmailUsingStoredSender(params, deps) {
         sentAt: (/* @__PURE__ */ new Date()).toISOString()
       };
     } catch (err) {
+      const uncertain = isAmbiguousPostDispatchError(err);
       const safeErr = sanitizeExternalText(
         err instanceof Error ? redactSecretsForLog(err.message) : "SMTP send failed.",
         240
       );
-      await deps.emailSenderStore.updateSenderStatus({
-        workspaceId: params.workspaceId,
-        senderId: record.id,
-        status: "error",
-        lastError: safeErr
-      });
+      if (!uncertain) {
+        await deps.emailSenderStore.updateSenderStatus({
+          workspaceId: params.workspaceId,
+          senderId: record.id,
+          status: "error",
+          lastError: safeErr
+        });
+      }
+      if (uncertain) {
+        throw new EmailDeliveryError(
+          504,
+          "DELIVERY_TIMEOUT_UNKNOWN",
+          `Delivery status uncertain for ${record.email}: connection timed out during send. Check Sent folder before retrying.`,
+          true
+        );
+      }
       throw new EmailDeliveryError(
         502,
         "SMTP_SEND_FAILED",
@@ -22101,17 +23079,30 @@ async function sendEmailUsingStoredSender(params, deps) {
       body: cleanBody,
       attachments
     });
-    let resp2 = await deps.oauthFetch(
-      "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ raw })
+    let resp2;
+    try {
+      resp2 = await deps.oauthFetch(
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ raw })
+        }
+      );
+    } catch (err) {
+      if (isAmbiguousPostDispatchError(err)) {
+        throw new EmailDeliveryError(
+          504,
+          "DELIVERY_TIMEOUT_UNKNOWN",
+          `Delivery status uncertain for ${record.email}: Gmail request timed out after dispatch. Check Sent folder before retrying.`,
+          true
+        );
       }
-    );
+      throw new EmailDeliveryError(502, "GMAIL_SEND_FAILED", `Gmail send failed for ${record.email}.`);
+    }
     if (resp2.status === 401) {
       token = await resolveValidOAuthAccessToken(record, deps, true);
       resp2 = await deps.oauthFetch(
@@ -22166,14 +23157,28 @@ async function sendEmailUsingStoredSender(params, deps) {
     },
     saveToSentItems: true
   };
-  let resp = await deps.oauthFetch("https://graph.microsoft.com/v1.0/me/sendMail", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(graphBody)
-  });
+  let resp;
+  try {
+    resp = await deps.oauthFetch("https://graph.microsoft.com/v1.0/me/sendMail", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        ...params.attemptId ? { "client-request-id": params.attemptId.slice(0, 64) } : {}
+      },
+      body: JSON.stringify(graphBody)
+    });
+  } catch (err) {
+    if (isAmbiguousPostDispatchError(err)) {
+      throw new EmailDeliveryError(
+        504,
+        "DELIVERY_TIMEOUT_UNKNOWN",
+        `Delivery status uncertain for ${record.email}: Outlook request timed out after dispatch. Check Sent folder before retrying.`,
+        true
+      );
+    }
+    throw new EmailDeliveryError(502, "OUTLOOK_SEND_FAILED", `Outlook send failed for ${record.email}.`);
+  }
   if (resp.status === 401) {
     token = await resolveValidOAuthAccessToken(record, deps, true);
     resp = await deps.oauthFetch("https://graph.microsoft.com/v1.0/me/sendMail", {
@@ -22200,11 +23205,12 @@ async function sendEmailUsingStoredSender(params, deps) {
       `Outlook send failed for ${record.email} (${resp.status}).`
     );
   }
+  const requestId = resp.headers?.get?.("request-id") || resp.headers?.get?.("client-request-id") || params.attemptId || `outlook_${Date.now()}`;
   return {
     provider: "outlook",
     senderId: record.id,
     senderEmail: record.email,
-    messageId: `outlook_${Date.now()}`,
+    messageId: requestId,
     sentAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
@@ -22215,6 +23221,11 @@ async function syncContactEmailsUsingStoredSender(params, deps) {
     params.workspaceId,
     params.senderId
   );
+  if (params.actor) {
+    authorizeEmailSenderAccess(record, params.workspaceId, params.actor);
+  } else if (!record) {
+    throw new EmailDeliveryError(404, "SENDER_NOT_FOUND", "Email sender account not found.");
+  }
   if (!record) {
     throw new EmailDeliveryError(404, "SENDER_NOT_FOUND", "Email sender account not found.");
   }
@@ -22305,8 +23316,8 @@ function buildStaffInvitationEmailContent(params) {
 
 // src/lib/legacyMigrationService.ts
 import crypto20 from "node:crypto";
-import fs8 from "node:fs/promises";
-import path8 from "node:path";
+import fs9 from "node:fs/promises";
+import path9 from "node:path";
 import { FieldValue as FieldValue5 } from "firebase-admin/firestore";
 
 // src/lib/googleWorkspaceAuth.ts
@@ -22547,7 +23558,7 @@ var MigrationHttpError = class extends Error {
     this.details = details;
   }
 };
-function isTestRuntime4() {
+function isTestRuntime5() {
   return process.env.NODE_ENV === "test" || process.env.VITEST === "true" || Boolean(process.env.VITEST_WORKER_ID);
 }
 function normalizeFirestoreValue(value) {
@@ -22705,9 +23716,9 @@ function createFirebaseMigrationSourceStore() {
 }
 function createMigrationInventoryStore(explicitDir) {
   const memoryMap = /* @__PURE__ */ new Map();
-  const resolvedDir = explicitDir || process.env.BYOS_MIGRATION_STORE_DIR?.trim() || (isTestRuntime4() ? null : path8.join(process.cwd(), ".veylo-data", "migrations"));
+  const resolvedDir = explicitDir || process.env.BYOS_MIGRATION_STORE_DIR?.trim() || (isTestRuntime5() ? null : path9.join(process.cwd(), ".veylo-data", "migrations"));
   const pageKey = (workspaceId, jobId, collection, pageNumber) => `${workspaceId}::${jobId}::${collection}::page-${String(pageNumber).padStart(4, "0")}`;
-  const pageFilePath = (baseDir, workspaceId, jobId, collection, pageNumber) => path8.join(
+  const pageFilePath = (baseDir, workspaceId, jobId, collection, pageNumber) => path9.join(
     baseDir,
     workspaceId.replace(/[^a-zA-Z0-9_-]/g, "_"),
     jobId.replace(/[^a-zA-Z0-9_-]/g, "_"),
@@ -22726,10 +23737,10 @@ function createMigrationInventoryStore(explicitDir) {
         page.collection,
         page.pageNumber
       );
-      await fs8.mkdir(path8.dirname(filePath), { recursive: true, mode: 448 });
+      await fs9.mkdir(path9.dirname(filePath), { recursive: true, mode: 448 });
       const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-      await fs8.writeFile(tmp, JSON.stringify(page), { encoding: "utf8", mode: 384 });
-      await fs8.rename(tmp, filePath);
+      await fs9.writeFile(tmp, JSON.stringify(page), { encoding: "utf8", mode: 384 });
+      await fs9.rename(tmp, filePath);
     },
     async listJobInventories(workspaceId, jobId) {
       const nowMs = Date.now();
@@ -22744,24 +23755,24 @@ function createMigrationInventoryStore(explicitDir) {
         }
       }
       if (resolvedDir) {
-        const jobDir = path8.join(
+        const jobDir = path9.join(
           resolvedDir,
           workspaceId.replace(/[^a-zA-Z0-9_-]/g, "_"),
           jobId.replace(/[^a-zA-Z0-9_-]/g, "_")
         );
         try {
-          const cols = await fs8.readdir(jobDir);
+          const cols = await fs9.readdir(jobDir);
           for (const col of cols) {
-            const colDir = path8.join(jobDir, col);
-            const files = await fs8.readdir(colDir).catch(() => []);
+            const colDir = path9.join(jobDir, col);
+            const files = await fs9.readdir(colDir).catch(() => []);
             for (const f of files) {
               if (!f.endsWith(".json")) continue;
-              const raw = await fs8.readFile(path8.join(colDir, f), "utf8").catch(() => null);
+              const raw = await fs9.readFile(path9.join(colDir, f), "utf8").catch(() => null);
               if (!raw) continue;
               try {
                 const parsed = JSON.parse(raw);
                 if (parsed.expiresAtMs <= nowMs) {
-                  await fs8.unlink(path8.join(colDir, f)).catch(() => void 0);
+                  await fs9.unlink(path9.join(colDir, f)).catch(() => void 0);
                   continue;
                 }
                 byKey.set(
@@ -22787,12 +23798,12 @@ function createMigrationInventoryStore(explicitDir) {
         }
       }
       if (resolvedDir) {
-        const jobDir = path8.join(
+        const jobDir = path9.join(
           resolvedDir,
           workspaceId.replace(/[^a-zA-Z0-9_-]/g, "_"),
           jobId.replace(/[^a-zA-Z0-9_-]/g, "_")
         );
-        await fs8.rm(jobDir, { recursive: true, force: true }).catch(() => void 0);
+        await fs9.rm(jobDir, { recursive: true, force: true }).catch(() => void 0);
       }
     }
   };
@@ -25078,8 +26089,21 @@ function createServerByosBroker(options) {
     }
   };
   const resolveActiveCloudConnection = async (workspaceId) => {
-    const providers = ["google-drive", "onedrive", "dropbox"];
-    for (const provider of providers) {
+    let orderedProviders = ["google-drive", "onedrive", "dropbox"];
+    if (options.byosCoordinator) {
+      const status = await options.byosCoordinator.getStatus(workspaceId).catch(() => null);
+      if (status) {
+        if (status.activeProvider === "local-folder") {
+          return null;
+        }
+        if (status.activeProvider === "google-drive" || status.activeProvider === "onedrive" || status.activeProvider === "dropbox") {
+          orderedProviders = [status.activeProvider];
+        } else if (status.activeProvider === "none" && !options.transportFactory) {
+          return null;
+        }
+      }
+    }
+    for (const provider of orderedProviders) {
       const stored = await options.tokenStore.getWorkspaceSharedToken({ workspaceId, provider }).catch(() => null);
       if (!stored) continue;
       if (options.transportFactory) {
@@ -25099,7 +26123,7 @@ function createServerByosBroker(options) {
       };
     }
     if (options.transportFactory) {
-      for (const provider of providers) {
+      for (const provider of orderedProviders) {
         const customTransport = await options.transportFactory(workspaceId, provider);
         if (customTransport) return { provider, transport: customTransport };
       }
@@ -25756,6 +26780,322 @@ function createServerByosBroker(options) {
   };
 }
 
+// src/lib/byosExclusivity.ts
+import fs10 from "node:fs/promises";
+import path10 from "node:path";
+var CLOUD_BYOS_PROVIDERS = [
+  "google-drive",
+  "onedrive",
+  "dropbox"
+];
+var BYOS_PROVIDER_LABELS = {
+  "google-drive": "Google Drive",
+  onedrive: "Microsoft OneDrive",
+  dropbox: "Dropbox",
+  "local-folder": "Local Folder"
+};
+function normalizeByosProviderId(raw) {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (val === "google-drive" || val === "onedrive" || val === "dropbox" || val === "local-folder") {
+    return val;
+  }
+  return "none";
+}
+var ByosExclusiveConflictError = class extends Error {
+  constructor(params) {
+    super(params.message);
+    this.name = "ByosExclusiveConflictError";
+    this.status = 409;
+    this.code = params.code || "BYOS_PROVIDER_ALREADY_ACTIVE";
+    this.activeProvider = params.activeProvider;
+    this.targetProvider = params.targetProvider;
+    this.accountEmail = params.accountEmail ?? null;
+  }
+};
+function isTestRuntime6() {
+  return process.env.NODE_ENV === "test" || process.env.VITEST === "true" || Boolean(process.env.VITEST_WORKER_ID);
+}
+function createByosWorkspaceCoordinator(options) {
+  const memoryState = /* @__PURE__ */ new Map();
+  const workspaceMutexes = /* @__PURE__ */ new Map();
+  const shouldUseFirestore = () => {
+    if (options.useFirestore === true) return true;
+    if (options.useFirestore === false) return false;
+    if (isTestRuntime6()) return false;
+    const cfg = resolveFirebaseAdminCredentialConfig();
+    return Boolean(cfg.serviceAccount || cfg.projectId || process.env.NODE_ENV === "production");
+  };
+  const withWorkspaceMutex = async (workspaceId, fn) => {
+    const prev = workspaceMutexes.get(workspaceId) ?? Promise.resolve();
+    const current = prev.catch(() => void 0).then(fn);
+    workspaceMutexes.set(workspaceId, current);
+    try {
+      return await current;
+    } finally {
+      if (workspaceMutexes.get(workspaceId) === current) {
+        workspaceMutexes.delete(workspaceId);
+      }
+    }
+  };
+  const durableFilePath = options.durableDir ? path10.join(path10.resolve(options.durableDir), "byos_workspace_state.json") : null;
+  const readLocalMeta = async (workspaceId) => {
+    if (memoryState.has(workspaceId)) {
+      return memoryState.get(workspaceId);
+    }
+    if (durableFilePath) {
+      try {
+        const raw = await fs10.readFile(durableFilePath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && parsed[workspaceId]) {
+          memoryState.set(workspaceId, parsed[workspaceId]);
+          return parsed[workspaceId];
+        }
+      } catch {
+      }
+    }
+    return null;
+  };
+  const writeLocalMeta = async (workspaceId, meta) => {
+    memoryState.set(workspaceId, meta);
+    if (durableFilePath) {
+      await fs10.mkdir(path10.dirname(durableFilePath), { recursive: true, mode: 448 });
+      let current = {};
+      try {
+        const raw = await fs10.readFile(durableFilePath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") current = parsed;
+      } catch {
+        current = {};
+      }
+      current[workspaceId] = meta;
+      const tmp = `${durableFilePath}.${process.pid}.${Date.now()}.tmp`;
+      await fs10.writeFile(tmp, JSON.stringify(current), { encoding: "utf8", mode: 384 });
+      await fs10.rename(tmp, durableFilePath);
+    }
+  };
+  const inspectCloudTokens = async (workspaceId) => {
+    const found = [];
+    for (const provider of CLOUD_BYOS_PROVIDERS) {
+      const token = await options.tokenStore.getWorkspaceSharedToken({ workspaceId, provider }).catch(() => null);
+      if (token) {
+        found.push({
+          provider,
+          email: token.email,
+          updatedAtIso: token.updatedAtIso
+        });
+      }
+    }
+    return {
+      connectedProviders: found.map((f) => f.provider),
+      primaryEmail: found[0]?.email ?? null,
+      latestUpdatedAtIso: found[0]?.updatedAtIso ?? null
+    };
+  };
+  const buildSnapshot = (workspaceId, meta, cloudInfo) => {
+    let activeProvider = meta?.activeProvider || "none";
+    let accountEmail = meta?.accountEmail ?? null;
+    const deviceLabel = meta?.deviceLabel ?? null;
+    let updatedAtIso = meta?.updatedAtIso ?? null;
+    if (activeProvider === "none" && cloudInfo.connectedProviders.length > 0) {
+      activeProvider = cloudInfo.connectedProviders[0];
+      accountEmail = accountEmail || cloudInfo.primaryEmail;
+      updatedAtIso = updatedAtIso || cloudInfo.latestUpdatedAtIso;
+    } else if (activeProvider !== "none" && activeProvider !== "local-folder" && !cloudInfo.connectedProviders.includes(activeProvider) && cloudInfo.connectedProviders.length > 0) {
+      activeProvider = cloudInfo.connectedProviders[0];
+      accountEmail = cloudInfo.primaryEmail;
+      updatedAtIso = cloudInfo.latestUpdatedAtIso;
+    }
+    const persistenceMode = activeProvider === "local-folder" ? "single_device_local_only" : activeProvider !== "none" ? "cloud_byos_server_brokered" : "byos_disconnected";
+    return {
+      workspaceId,
+      activeProvider,
+      accountEmail,
+      deviceLabel,
+      updatedAtIso,
+      connectedCloudProviders: cloudInfo.connectedProviders,
+      persistenceMode
+    };
+  };
+  const getStatusUnlocked = async (workspaceId) => {
+    const cloudInfo = await inspectCloudTokens(workspaceId);
+    if (shouldUseFirestore()) {
+      const db2 = (options.firestoreDbGetter || getFirebaseAdminFirestore)();
+      const snap = await db2.collection("workspaces").doc(workspaceId).get();
+      const data = snap.exists ? snap.data() : void 0;
+      const meta = data ? {
+        activeProvider: normalizeByosProviderId(data.activeByosProvider),
+        accountEmail: typeof data.activeByosAccountEmail === "string" ? data.activeByosAccountEmail : null,
+        deviceLabel: typeof data.activeByosDeviceLabel === "string" ? data.activeByosDeviceLabel : null,
+        updatedAtIso: typeof data.activeByosUpdatedAtIso === "string" ? data.activeByosUpdatedAtIso : null
+      } : null;
+      return buildSnapshot(workspaceId, meta, cloudInfo);
+    }
+    const localMeta = await readLocalMeta(workspaceId);
+    return buildSnapshot(workspaceId, localMeta, cloudInfo);
+  };
+  const buildConflictError = (active, target, accountEmail) => {
+    const activeLabel = BYOS_PROVIDER_LABELS[active];
+    const targetLabel = BYOS_PROVIDER_LABELS[target];
+    return new ByosExclusiveConflictError({
+      code: "BYOS_PROVIDER_ALREADY_ACTIVE",
+      activeProvider: active,
+      targetProvider: target,
+      accountEmail,
+      message: `${activeLabel} is currently connected as your workspace BYOS provider. Only one BYOS storage provider can be active at a time. Disconnect ${activeLabel} before connecting ${targetLabel}.`
+    });
+  };
+  return {
+    async getStatus(workspaceId) {
+      return withWorkspaceMutex(workspaceId, () => getStatusUnlocked(workspaceId));
+    },
+    async assertCanConnect(workspaceId, targetProvider) {
+      return withWorkspaceMutex(workspaceId, async () => {
+        const current = await getStatusUnlocked(workspaceId);
+        if (current.activeProvider !== "none" && current.activeProvider !== targetProvider) {
+          throw buildConflictError(
+            current.activeProvider,
+            targetProvider,
+            current.accountEmail
+          );
+        }
+        return current;
+      });
+    },
+    async commitConnection(workspaceId, provider, meta = {}) {
+      return withWorkspaceMutex(workspaceId, async () => {
+        const cloudInfo = await inspectCloudTokens(workspaceId);
+        const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+        if (shouldUseFirestore()) {
+          const db2 = (options.firestoreDbGetter || getFirebaseAdminFirestore)();
+          const docRef = db2.collection("workspaces").doc(workspaceId);
+          await db2.runTransaction(async (tx) => {
+            const snap = await tx.get(docRef);
+            const data = snap.exists ? snap.data() : void 0;
+            const firestoreActive = normalizeByosProviderId(data?.activeByosProvider);
+            const effective = buildSnapshot(
+              workspaceId,
+              data ? {
+                activeProvider: firestoreActive,
+                accountEmail: typeof data.activeByosAccountEmail === "string" ? data.activeByosAccountEmail : null,
+                deviceLabel: typeof data.activeByosDeviceLabel === "string" ? data.activeByosDeviceLabel : null,
+                updatedAtIso: typeof data.activeByosUpdatedAtIso === "string" ? data.activeByosUpdatedAtIso : null
+              } : null,
+              cloudInfo
+            );
+            if (effective.activeProvider !== "none" && effective.activeProvider !== provider) {
+              throw buildConflictError(
+                effective.activeProvider,
+                provider,
+                effective.accountEmail
+              );
+            }
+            if (meta.onExclusiveReady) {
+              await meta.onExclusiveReady();
+            }
+            tx.set(
+              docRef,
+              {
+                activeByosProvider: provider,
+                activeByosAccountEmail: meta.email ?? null,
+                activeByosDeviceLabel: meta.deviceLabel ?? null,
+                activeByosUpdatedAtIso: nowIso2,
+                storageProvider: provider,
+                storageConnected: true
+              },
+              { merge: true }
+            );
+          });
+          return getStatusUnlocked(workspaceId);
+        }
+        const current = await getStatusUnlocked(workspaceId);
+        if (current.activeProvider !== "none" && current.activeProvider !== provider) {
+          throw buildConflictError(current.activeProvider, provider, current.accountEmail);
+        }
+        if (meta.onExclusiveReady) {
+          await meta.onExclusiveReady();
+        }
+        await writeLocalMeta(workspaceId, {
+          activeProvider: provider,
+          accountEmail: meta.email ?? null,
+          deviceLabel: meta.deviceLabel ?? null,
+          updatedAtIso: nowIso2
+        });
+        return getStatusUnlocked(workspaceId);
+      });
+    },
+    async disconnectProvider(workspaceId, provider, meta = {}) {
+      return withWorkspaceMutex(workspaceId, async () => {
+        const cloudInfo = await inspectCloudTokens(workspaceId);
+        const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+        if (shouldUseFirestore()) {
+          const db2 = (options.firestoreDbGetter || getFirebaseAdminFirestore)();
+          const docRef = db2.collection("workspaces").doc(workspaceId);
+          await db2.runTransaction(async (tx) => {
+            const snap = await tx.get(docRef);
+            const data = snap.exists ? snap.data() : void 0;
+            const firestoreActive = normalizeByosProviderId(data?.activeByosProvider);
+            const effective = buildSnapshot(
+              workspaceId,
+              data ? {
+                activeProvider: firestoreActive,
+                accountEmail: typeof data.activeByosAccountEmail === "string" ? data.activeByosAccountEmail : null,
+                deviceLabel: typeof data.activeByosDeviceLabel === "string" ? data.activeByosDeviceLabel : null,
+                updatedAtIso: typeof data.activeByosUpdatedAtIso === "string" ? data.activeByosUpdatedAtIso : null
+              } : null,
+              cloudInfo
+            );
+            if (effective.activeProvider !== "none" && effective.activeProvider !== provider) {
+              throw new ByosExclusiveConflictError({
+                code: "BYOS_DISCONNECT_MISMATCH",
+                activeProvider: effective.activeProvider,
+                targetProvider: provider,
+                accountEmail: effective.accountEmail,
+                message: `Cannot disconnect ${BYOS_PROVIDER_LABELS[provider]} because ${BYOS_PROVIDER_LABELS[effective.activeProvider]} is currently active.`
+              });
+            }
+            if (meta.onDisconnectCleanup) {
+              await meta.onDisconnectCleanup();
+            }
+            tx.set(
+              docRef,
+              {
+                activeByosProvider: "none",
+                activeByosAccountEmail: null,
+                activeByosDeviceLabel: null,
+                activeByosUpdatedAtIso: nowIso2,
+                storageProvider: "none",
+                storageConnected: false
+              },
+              { merge: true }
+            );
+          });
+          return getStatusUnlocked(workspaceId);
+        }
+        const current = await getStatusUnlocked(workspaceId);
+        if (current.activeProvider !== "none" && current.activeProvider !== provider) {
+          throw new ByosExclusiveConflictError({
+            code: "BYOS_DISCONNECT_MISMATCH",
+            activeProvider: current.activeProvider,
+            targetProvider: provider,
+            accountEmail: current.accountEmail,
+            message: `Cannot disconnect ${BYOS_PROVIDER_LABELS[provider]} because ${BYOS_PROVIDER_LABELS[current.activeProvider]} is currently active.`
+          });
+        }
+        if (meta.onDisconnectCleanup) {
+          await meta.onDisconnectCleanup();
+        }
+        await writeLocalMeta(workspaceId, {
+          activeProvider: "none",
+          accountEmail: null,
+          deviceLabel: null,
+          updatedAtIso: nowIso2
+        });
+        return getStatusUnlocked(workspaceId);
+      });
+    }
+  };
+}
+
 // src/lib/dealLockSecurity.ts
 var DealLockError = class extends Error {
   constructor(status, code, message) {
@@ -26209,7 +27549,7 @@ function validateAndReconcileSnapshotDealSecurity(params) {
 // server.ts
 dotenv.config();
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path9.dirname(__filename);
+var __dirname = path11.dirname(__filename);
 var PORT = Number(process.env.PORT) || 3e3;
 var MAX_MEDIA_BASE64_CHARS = 85e5;
 var IS_PROD = process.env.NODE_ENV === "production";
@@ -26736,12 +28076,8 @@ async function createApp(options = {}) {
       "https://login.microsoftonline.com",
       "https://tally.so",
       "https://*.tally.so",
-      "https://cal.com",
-      "https://*.cal.com",
       "https://calendar.google.com",
-      "https://calendar.app.google",
-      "https://calendly.com",
-      "https://*.calendly.com"
+      "https://calendar.app.google"
     ],
     "object-src": ["'none'"],
     "base-uri": ["'self'"],
@@ -26812,7 +28148,7 @@ async function createApp(options = {}) {
     }
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
     res.setHeader("Pragma", "no-cache");
-    const isReadOrSyncEndpoint = !options.apiRateLimiter && (req.method === "GET" && (req.path === "/health" || req.path === "/ready" || req.path === "/runtime-config" || req.path === "/system/announcements" || req.path === "/ai/status" || req.path.startsWith("/ai/jobs/") || req.path === "/fx-rates" || req.path === "/feedback" || req.path.startsWith("/master/")) || req.method === "POST" && req.path === "/billing/sync-entitlements");
+    const isReadOrSyncEndpoint = !options.apiRateLimiter && (req.method === "GET" && (req.path === "/health" || req.path === "/ready" || req.path === "/runtime-config" || req.path === "/config/support-widget" || req.path === "/system/announcements" || req.path === "/ai/status" || req.path.startsWith("/ai/jobs/") || req.path === "/fx-rates" || req.path === "/feedback" || req.path.startsWith("/master/")) || req.method === "POST" && req.path === "/billing/sync-entitlements");
     const activeGlobalLimiter = isReadOrSyncEndpoint ? readStatusLimiter : apiLimiter;
     const clientIp = req.ip || req.socket.remoteAddress || "unknown";
     const apiCheck = await activeGlobalLimiter.check(clientIp);
@@ -27210,6 +28546,62 @@ async function createApp(options = {}) {
       });
     }
   });
+  const supportWidgetIpLimiter = options.supportWidgetIpRateLimiter || createRateLimiter({
+    namespace: "support-widget-ip",
+    windowMs: 6e4,
+    maxRequests: 60,
+    fallbackMaxRequests: 30,
+    maxMemoryBuckets: 1e4,
+    redisPool
+  });
+  const supportWidgetUidLimiter = options.supportWidgetUidRateLimiter || createRateLimiter({
+    namespace: "support-widget-uid",
+    windowMs: 6e4,
+    maxRequests: 30,
+    fallbackMaxRequests: 15,
+    maxMemoryBuckets: 1e4,
+    redisPool
+  });
+  app2.get("/api/config/support-widget", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("Pragma", "no-cache");
+    const rawIp = req.ip || req.socket.remoteAddress || "unknown";
+    const ipCheck = await supportWidgetIpLimiter.check(`ip:${ipKeyGenerator(rawIp)}`);
+    applyRateLimitHeaders(res, ipCheck);
+    if (!ipCheck.allowed) {
+      res.status(429).json({
+        error: `Too many support requests. Please wait ${ipCheck.retryAfterSec}s and try again.`
+      });
+      return;
+    }
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required. Please sign in to access support." });
+      return;
+    }
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller || !caller.uid) {
+      res.status(401).json({ error: "Your session expired. Please sign in again." });
+      return;
+    }
+    if (caller.status && caller.status !== "active" && !(caller.emailVerified && caller.admin === true)) {
+      res.status(403).json({ error: "Your account is currently suspended or inactive." });
+      return;
+    }
+    const uidCheck = await supportWidgetUidLimiter.check(`uid:${caller.uid}`);
+    applyRateLimitHeaders(res, uidCheck);
+    if (!uidCheck.allowed) {
+      res.status(429).json({
+        error: `Too many support requests. Please wait ${uidCheck.retryAfterSec}s and try again.`
+      });
+      return;
+    }
+    const rawSupportUrl = options.tallyConfig?.supportFormUrl ?? process.env.TALLY_SUPPORT_FORM_URL ?? "";
+    const payload = resolveSupportWidgetConfig(rawSupportUrl);
+    res.status(200).json(payload);
+  });
   app2.locals.isDraining = false;
   app2.get("/api/ready", async (_req, res) => {
     const isDraining = Boolean(app2.locals.isDraining);
@@ -27326,8 +28718,8 @@ async function createApp(options = {}) {
       rates: baselineRates
     });
   });
-  const isTestRuntime5 = process.env.NODE_ENV === "test" || process.env.VITEST === "true" || Boolean(process.env.VITEST_WORKER_ID);
-  const enforcePaidPassOnRoutes = options.requireAuthForPaidRoutes ?? !isTestRuntime5;
+  const isTestRuntime7 = process.env.NODE_ENV === "test" || process.env.VITEST === "true" || Boolean(process.env.VITEST_WORKER_ID);
+  const enforcePaidPassOnRoutes = options.requireAuthForPaidRoutes ?? !isTestRuntime7;
   const encryptedSpool = options.encryptedSpool ?? defaultEncryptedSpool;
   const oauthFetchImpl = options.oauthFetch || fetch;
   const getOAuthCreds = () => ({
@@ -27343,9 +28735,14 @@ async function createApp(options = {}) {
   const emailSenderStore = options.emailSenderStore ?? createEmailSenderStore();
   const googleCalendarTokenStore = options.googleCalendarTokenStore ?? createGoogleCalendarTokenStore();
   const googleCalendarBookingStore = options.googleCalendarBookingStore ?? createGoogleCalendarBookingStore();
+  const microsoftCalendarTokenStore = options.microsoftCalendarTokenStore ?? createMicrosoftCalendarTokenStore();
   const calendarFetchImpl = options.calendarFetch || oauthFetchImpl;
+  const byosCoordinator = options.byosCoordinator ?? createByosWorkspaceCoordinator({
+    tokenStore: googleByosTokenStore
+  });
   const serverByosBroker = options.byosBroker ?? createServerByosBroker({
     tokenStore: googleByosTokenStore,
+    byosCoordinator,
     oauthFetch: oauthFetchImpl,
     getOAuthCreds
   });
@@ -27536,9 +28933,36 @@ async function createApp(options = {}) {
       verifyToken: options.firestoreApi?.verifyToken || masterTokenVerifier,
       canAccessWorkspace: verifyWorkspaceMemberAccess,
       isWorkspaceSuspended: options.firestoreApi?.isWorkspaceSuspended ?? (enforcePaidPassOnRoutes ? async (wsId) => (await resolveWorkspaceAccessState(wsId)).suspended : void 0),
-      isWorkspacePassActive: options.firestoreApi?.isWorkspacePassActive ?? (enforcePaidPassOnRoutes || Boolean(options.firestoreApi?.isWorkspacePassActive) ? async (wsId, idToken) => (await resolveWorkspaceAccessState(wsId, idToken)).isPlanActive : void 0)
+      isWorkspacePassActive: options.firestoreApi?.isWorkspacePassActive ?? (enforcePaidPassOnRoutes || Boolean(options.firestoreApi?.isWorkspacePassActive) ? async (wsId, idToken) => (await resolveWorkspaceAccessState(wsId, idToken)).isPlanActive : void 0),
+      authorizeOutreachSender: async ({ workspaceId, senderAccountId, actorUid, actorIsAdmin }) => {
+        const actor = { uid: actorUid, isAdmin: actorIsAdmin };
+        if (senderAccountId) {
+          const sender = await emailSenderStore.getSenderWithSecret(workspaceId, senderAccountId);
+          authorizeEmailSenderAccess(sender, workspaceId, actor, { requireConnected: false });
+          return;
+        }
+        const allSenders = await emailSenderStore.listSenders(workspaceId);
+        if (allSenders.length === 0) {
+          return;
+        }
+        const authorized = allSenders.filter(
+          (s) => isCallerAuthorizedForSender(s, workspaceId, actor)
+        );
+        if (authorized.length === 0) {
+          throw new EmailDeliveryError(
+            403,
+            "NO_EMAIL_SENDER_CONNECTED",
+            "No authorized connected email sender account found for your account."
+          );
+        }
+      }
     })
   );
+  if (!isTestRuntime7) {
+    void jobProcessor.recoverPendingJobs().catch((err) => {
+      console.warn("Startup job recovery warning:", redactSecretsForLog(err));
+    });
+  }
   const purgeSeededFn = options.purgeWorkspaceSeeded || purgeWorkspaceSeededRecords;
   app2.post("/api/workspaces/:workspaceId/purge-seeded", async (req, res) => {
     const authHeader = req.headers.authorization || "";
@@ -27680,9 +29104,9 @@ async function createApp(options = {}) {
       const memberAccessEnabled = ctx.isAdmin ? true : memberSettings.aiAccessEnabled;
       res.json({
         brand: VEYLO_AI_BRAND_NAME,
-        available: !globalDisabled && wsSummary.aiEnabled && memberAccessEnabled && !personalWallet.aiRefundHold && wsSummary.aiWalletMigrationStatus !== "quarantined",
+        available: !globalDisabled && memberAccessEnabled && !personalWallet.aiRefundHold && wsSummary.aiWalletMigrationStatus !== "quarantined",
         globalPaused: globalDisabled,
-        workspaceAiEnabled: wsSummary.aiEnabled,
+        workspaceAiEnabled: true,
         memberAiAccessEnabled: memberAccessEnabled,
         sharedWorkspaceWallet: false,
         individualWallet: true,
@@ -27906,6 +29330,16 @@ async function createApp(options = {}) {
         });
         return;
       }
+      if (!ctx.isAdmin) {
+        const memberWallet = await aiCreditStore.getMemberWallet(ctx.workspaceId, ctx.caller.uid);
+        if (memberWallet.aiAccessEnabled === false) {
+          res.status(403).json({
+            code: "MEMBER_AI_DISABLED",
+            error: "Your Company Admin has disabled Veylo AI access for your account. No credit was deducted."
+          });
+          return;
+        }
+      }
     } catch {
       res.status(503).json({ error: "Veylo AI is temporarily unavailable. No credit was deducted." });
       return;
@@ -28025,6 +29459,7 @@ async function createApp(options = {}) {
         reservationId,
         workspaceId: ctx.workspaceId,
         uid: ctx.caller.uid,
+        role: ctx.role,
         taskType,
         inputSpoolId: staged.id,
         lockKey: lockHandle.key,
@@ -28360,7 +29795,7 @@ async function createApp(options = {}) {
         adminLots,
         walletMigrationStatus: wsSummary.aiWalletMigrationStatus || "not_needed",
         walletMigrationNote: wsSummary.aiWalletMigrationNote || null,
-        aiEnabled: wsSummary.aiEnabled,
+        aiEnabled: true,
         wallets,
         recentLedger: ledger
       });
@@ -28497,6 +29932,29 @@ async function createApp(options = {}) {
     if (!parsed.success) {
       res.status(400).json({ error: "Invalid access update payload." });
       return;
+    }
+    if (targetUid === workspaceId || targetUid === ctx.caller.uid) {
+      res.status(400).json({
+        error: "Company Admin AI access is always enabled and cannot be modified."
+      });
+      return;
+    }
+    if (options.checkWorkspaceMember) {
+      const memStatus = await options.checkWorkspaceMember(workspaceId, targetUid, ctx.idToken);
+      if (memStatus === "owner") {
+        res.status(400).json({
+          error: "Company Admin AI access is always enabled and cannot be modified."
+        });
+        return;
+      }
+    } else if (process.env.NODE_ENV !== "test") {
+      const memSnap = await getFirebaseAdminFirestore().collection("workspaces").doc(workspaceId).collection("members").doc(targetUid).get().catch(() => null);
+      if (memSnap?.exists && memSnap.data()?.role === "company_admin") {
+        res.status(400).json({
+          error: "Company Admin AI access is always enabled and cannot be modified."
+        });
+        return;
+      }
     }
     try {
       const wallet = await aiCreditStore.setMemberAiAccess(
@@ -28905,7 +30363,7 @@ async function createApp(options = {}) {
   });
   const masterDirectoryService = options.masterDirectoryService ?? createFirebaseMasterDirectoryService();
   const feedbackService = options.feedbackService ?? createFeedbackService({
-    useFirestore: !isTestRuntime5 && process.env.NODE_ENV !== "test"
+    useFirestore: !isTestRuntime7 && process.env.NODE_ENV !== "test"
   });
   const resolveMasterBearerCaller = async (req) => {
     const authHeader = req.headers.authorization || "";
@@ -29076,7 +30534,7 @@ async function createApp(options = {}) {
   const loadPersistedAnnouncements = async () => {
     if (announcementsStorePath) {
       try {
-        const rawFile = await fs9.readFile(announcementsStorePath, "utf8");
+        const rawFile = await fs11.readFile(announcementsStorePath, "utf8");
         if (rawFile.trim()) {
           return normalizeStoredAnnouncements(JSON.parse(rawFile));
         }
@@ -29089,16 +30547,16 @@ async function createApp(options = {}) {
     if (!announcementsStorePath) return;
     const serialized = JSON.stringify(items);
     try {
-      await fs9.mkdir(path9.dirname(announcementsStorePath), { recursive: true });
+      await fs11.mkdir(path11.dirname(announcementsStorePath), { recursive: true });
       const tmpFile = `${announcementsStorePath}.${process.pid}.${Date.now()}.tmp`;
-      await fs9.writeFile(tmpFile, serialized, "utf8");
-      await fs9.rename(tmpFile, announcementsStorePath);
+      await fs11.writeFile(tmpFile, serialized, "utf8");
+      await fs11.rename(tmpFile, announcementsStorePath);
     } catch {
     }
   };
   const activeAnnouncementsStore = await loadPersistedAnnouncements();
   const loadFirestoreActiveAnnouncements = async () => {
-    if (isTestRuntime5 || process.env.NODE_ENV === "test") return [];
+    if (isTestRuntime7 || process.env.NODE_ENV === "test") return [];
     try {
       const db2 = getAdminFirestore();
       const snap = await db2.collection("system_announcements").where("active", "==", true).limit(10).get();
@@ -30413,7 +31871,7 @@ async function createApp(options = {}) {
       if (activeAnnouncementsStore.length > 20) activeAnnouncementsStore.pop();
     }
     await persistAnnouncements(activeAnnouncementsStore);
-    if (!isTestRuntime5 && process.env.NODE_ENV !== "test") {
+    if (!isTestRuntime7 && process.env.NODE_ENV !== "test") {
       try {
         const db2 = getAdminFirestore();
         await db2.collection("system_announcements").doc(id).set(
@@ -30449,7 +31907,7 @@ async function createApp(options = {}) {
       activeAnnouncementsStore.splice(idx, 1);
       await persistAnnouncements(activeAnnouncementsStore);
     }
-    if (!isTestRuntime5 && process.env.NODE_ENV !== "test") {
+    if (!isTestRuntime7 && process.env.NODE_ENV !== "test") {
       try {
         const db2 = getAdminFirestore();
         await db2.collection("system_announcements").doc(targetId).delete();
@@ -30735,7 +32193,11 @@ async function createApp(options = {}) {
     const requestedLabel = typeof req.query.label === "string" ? sanitizeExternalText(req.query.label, 120) : void 0;
     let ownerUid;
     let ownerWorkspaceId;
-    if ((providerRaw === "onedrive" || providerRaw === "dropbox") && requestedWorkspaceId && bearerMatch?.[1]?.trim()) {
+    if ((providerRaw === "onedrive" || providerRaw === "dropbox") && (enforcePaidPassOnRoutes || Boolean(bearerMatch?.[1]?.trim()) || Boolean(requestedWorkspaceId))) {
+      if (!bearerMatch?.[1]?.trim()) {
+        res.status(401).json({ error: "Authentication required (verified workspace owner)." });
+        return;
+      }
       const idToken = bearerMatch[1].trim();
       const caller = await masterTokenVerifier(idToken);
       if (!caller || !caller.emailVerified) {
@@ -30746,14 +32208,33 @@ async function createApp(options = {}) {
         res.status(403).json({ error: "Forbidden: only the verified workspace owner may connect Cloud BYOS storage." });
         return;
       }
-      const wsAccess = await resolveWorkspaceAccessState(requestedWorkspaceId, idToken);
-      const isOwner = wsAccess.exists ? wsAccess.ownerId === caller.uid || Boolean(caller.emailVerified && caller.admin === true && requestedWorkspaceId === caller.uid) : requestedWorkspaceId === caller.uid;
+      const resolvedWsId = requestedWorkspaceId || (caller.role === "company_admin" && caller.companyId ? caller.companyId : caller.uid);
+      if (!isValidFirestoreId(resolvedWsId)) {
+        res.status(400).json({ error: "Invalid workspaceId format." });
+        return;
+      }
+      const wsAccess = await resolveWorkspaceAccessState(resolvedWsId, idToken);
+      const isOwner = wsAccess.exists ? wsAccess.ownerId === caller.uid || Boolean(caller.emailVerified && caller.admin === true && resolvedWsId === caller.uid) : resolvedWsId === caller.uid;
       if (!isOwner) {
         res.status(403).json({ error: "Forbidden: only the verified workspace owner may authorize workspace BYOS credentials." });
         return;
       }
+      try {
+        await byosCoordinator.assertCanConnect(resolvedWsId, providerRaw);
+      } catch (err) {
+        if (err instanceof ByosExclusiveConflictError) {
+          res.status(409).json({
+            code: err.code,
+            activeProvider: err.activeProvider,
+            accountEmail: err.accountEmail,
+            error: err.message
+          });
+          return;
+        }
+        throw err;
+      }
       ownerUid = caller.uid;
-      ownerWorkspaceId = requestedWorkspaceId;
+      ownerWorkspaceId = resolvedWsId;
     } else if (providerRaw === "outlook" && bearerMatch?.[1]?.trim()) {
       const idToken = bearerMatch[1].trim();
       const caller = await masterTokenVerifier(idToken);
@@ -30962,17 +32443,26 @@ async function createApp(options = {}) {
         });
         savedSenderId = saved.id;
       }
-      if ((providerRaw === "onedrive" || providerRaw === "dropbox") && pending.workspaceId && pending.ownerUid && (tokenData.refresh_token || tokenData.access_token)) {
+      if ((providerRaw === "onedrive" || providerRaw === "dropbox") && pending.workspaceId && pending.ownerUid) {
         const expiresInSec = Number(tokenData.expires_in) || 3500;
-        await googleByosTokenStore.saveToken({
-          workspaceId: pending.workspaceId,
-          uid: pending.ownerUid,
-          provider: providerRaw,
-          credentialScope: "owner_workspace_shared",
+        const wsId = pending.workspaceId;
+        const uid = pending.ownerUid;
+        await byosCoordinator.commitConnection(wsId, providerRaw, {
           email: accountEmail,
-          refreshToken: tokenData.refresh_token || tokenData.access_token,
-          accessToken: tokenData.access_token,
-          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString()
+          onExclusiveReady: async () => {
+            if (tokenData.refresh_token || tokenData.access_token) {
+              await googleByosTokenStore.saveToken({
+                workspaceId: wsId,
+                uid,
+                provider: providerRaw,
+                credentialScope: "owner_workspace_shared",
+                email: accountEmail,
+                refreshToken: tokenData.refresh_token || tokenData.access_token || "",
+                accessToken: tokenData.access_token,
+                accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString()
+              });
+            }
+          }
         });
       }
       res.status(200).type("text/html").send(
@@ -30990,12 +32480,25 @@ async function createApp(options = {}) {
         )
       );
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).type("text/html").send(
+          renderOAuthCallbackHtml(
+            {
+              type: "VEYLO_OAUTH_ERROR",
+              provider: providerRaw,
+              error: err.message
+            },
+            targetOrigin
+          )
+        );
+        return;
+      }
       const msg = err instanceof Error ? err.message : "Unable to complete OAuth connection.";
       console.warn("OAuth token exchange failed:", redactSecretsForLog(msg));
       res.status(502).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_ERROR",
+            type: "VEYLO_OAUTH_ERROR",
             provider: providerRaw,
             error: "Unable to complete OAuth token exchange with provider."
           },
@@ -31071,6 +32574,20 @@ async function createApp(options = {}) {
     }
     const uid = resolvedCaller.caller.uid;
     const workspaceId = resolvedCaller.workspaceId;
+    try {
+      await byosCoordinator.assertCanConnect(workspaceId, "google-drive");
+    } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          accountEmail: err.accountEmail,
+          error: err.message
+        });
+        return;
+      }
+      throw err;
+    }
     const now = Date.now();
     for (const [key, entry] of pendingGoogleByosStates.entries()) {
       if (entry.expiresAtMs <= now) pendingGoogleByosStates.delete(key);
@@ -31198,19 +32715,24 @@ async function createApp(options = {}) {
         }
       } catch {
       }
-      if (tokenData.refresh_token) {
-        const expiresInSec = Number(tokenData.expires_in) || 3500;
-        await googleByosTokenStore.saveToken({
-          workspaceId: pending.workspaceId,
-          uid: pending.uid,
-          provider: "google-drive",
-          credentialScope: "owner_workspace_shared",
-          email: accountEmail,
-          refreshToken: tokenData.refresh_token,
-          accessToken: tokenData.access_token,
-          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString()
-        });
-      }
+      const expiresInSec = Number(tokenData.expires_in) || 3500;
+      await byosCoordinator.commitConnection(pending.workspaceId, "google-drive", {
+        email: accountEmail,
+        onExclusiveReady: async () => {
+          if (tokenData.refresh_token) {
+            await googleByosTokenStore.saveToken({
+              workspaceId: pending.workspaceId,
+              uid: pending.uid,
+              provider: "google-drive",
+              credentialScope: "owner_workspace_shared",
+              email: accountEmail,
+              refreshToken: tokenData.refresh_token,
+              accessToken: tokenData.access_token,
+              accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString()
+            });
+          }
+        }
+      });
       res.status(200).type("text/html").send(
         renderOAuthCallbackHtml(
           {
@@ -31225,12 +32747,25 @@ async function createApp(options = {}) {
         )
       );
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).type("text/html").send(
+          renderOAuthCallbackHtml(
+            {
+              type: "VEYLO_OAUTH_ERROR",
+              provider: "google-drive",
+              error: err.message
+            },
+            targetOrigin
+          )
+        );
+        return;
+      }
       const msg = err instanceof Error ? err.message : "Unable to complete Google Drive connection.";
       console.warn("Google BYOS OAuth exchange failed:", redactSecretsForLog(msg));
       res.status(err instanceof ByosCredentialStoreError ? err.status : 502).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_ERROR",
+            type: "VEYLO_OAUTH_ERROR",
             provider: "google-drive",
             error: err instanceof ByosCredentialStoreError ? err.message : "Unable to complete Google Drive OAuth token exchange."
           },
@@ -31368,13 +32903,25 @@ async function createApp(options = {}) {
       return;
     }
     try {
-      await googleByosTokenStore.deleteToken({
-        workspaceId: resolvedCaller.workspaceId,
-        uid: resolvedCaller.caller.uid,
-        provider: "google-drive"
+      await byosCoordinator.disconnectProvider(resolvedCaller.workspaceId, "google-drive", {
+        onDisconnectCleanup: async () => {
+          await googleByosTokenStore.deleteToken({
+            workspaceId: resolvedCaller.workspaceId,
+            uid: resolvedCaller.caller.uid,
+            provider: "google-drive"
+          });
+        }
       });
-      res.status(200).json({ ok: true });
+      res.status(200).json({ ok: true, provider: "google-drive" });
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          error: err.message
+        });
+        return;
+      }
       if (err instanceof ByosCredentialStoreError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
@@ -31394,26 +32941,48 @@ async function createApp(options = {}) {
     smtpTransportFactory,
     dnsLookup
   };
-  jobProcessor.setOutreachEmailSender(async ({ workspaceId, senderAccountId, to, subject, body }) => {
-    try {
-      const res = await sendEmailUsingStoredSender(
-        {
-          workspaceId,
-          senderId: senderAccountId,
-          to,
-          subject,
-          body
-        },
-        emailDeliveryDeps
-      );
-      return { ok: true, messageId: res.messageId };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : "Failed to send outreach email"
-      };
+  jobProcessor.setOutreachEmailSender(
+    async ({ workspaceId, actorUid, actorIsAdmin, senderAccountId, attemptId, to, subject, body }) => {
+      if (!actorUid) {
+        return {
+          ok: false,
+          errorCode: "SENDER_FORBIDDEN",
+          error: "Forbidden: missing verified sender authorization context for background job."
+        };
+      }
+      try {
+        const res = await sendEmailUsingStoredSender(
+          {
+            workspaceId,
+            senderId: senderAccountId,
+            attemptId,
+            to,
+            subject,
+            body,
+            actor: {
+              uid: actorUid,
+              isAdmin: Boolean(actorIsAdmin)
+            }
+          },
+          emailDeliveryDeps
+        );
+        return { ok: true, messageId: res.messageId };
+      } catch (err) {
+        if (err instanceof EmailDeliveryError) {
+          return {
+            ok: false,
+            errorCode: err.code,
+            deliveryUnknown: Boolean(err.deliveryUnknown),
+            error: err.message
+          };
+        }
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to send outreach email"
+        };
+      }
     }
-  });
+  );
   const resolveEmailWorkspaceCaller = async (req, res, opts = {}) => {
     const authHeader = req.headers.authorization || "";
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -31472,8 +33041,9 @@ async function createApp(options = {}) {
     if (!ctx) return;
     try {
       const allSenders = await emailSenderStore.listSenders(ctx.workspaceId);
+      const actor = { uid: ctx.caller.uid, isAdmin: ctx.isAdmin };
       const visible = allSenders.filter(
-        (s) => s.scope === "workspace" || s.ownerUid === ctx.caller.uid || ctx.isAdmin
+        (s) => isCallerAuthorizedForSender(s, ctx.workspaceId, actor)
       );
       res.json({ ok: true, senders: visible });
     } catch (err) {
@@ -31696,9 +33266,11 @@ async function createApp(options = {}) {
       const cleanHost = await validatePublicSmtpHost(d.host, d.port, dnsLookup);
       if (d.senderId) {
         const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, d.senderId);
-        if (existing && existing.ownerUid !== ctx.caller.uid && !ctx.isAdmin) {
-          res.status(403).json({ error: "Forbidden: cannot update another user email sender." });
-          return;
+        if (existing) {
+          authorizeEmailSenderAccess(existing, ctx.workspaceId, {
+            uid: ctx.caller.uid,
+            isAdmin: ctx.isAdmin
+          });
         }
       }
       const saved = await emailSenderStore.saveSmtpSender({
@@ -31748,7 +33320,11 @@ async function createApp(options = {}) {
     if (!ctx) return;
     try {
       const result = await testStoredEmailSender(
-        { workspaceId: ctx.workspaceId, senderId },
+        {
+          workspaceId: ctx.workspaceId,
+          senderId,
+          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin }
+        },
         emailDeliveryDeps
       );
       if (!result.ok) {
@@ -31774,6 +33350,11 @@ async function createApp(options = {}) {
     const ctx = await resolveEmailWorkspaceCaller(req, res);
     if (!ctx) return;
     try {
+      const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, senderId);
+      authorizeEmailSenderAccess(existing, ctx.workspaceId, {
+        uid: ctx.caller.uid,
+        isAdmin: ctx.isAdmin
+      });
       const updated = await emailSenderStore.setDefaultSender(ctx.workspaceId, senderId);
       if (!updated) {
         res.status(404).json({ error: "Email sender account not found." });
@@ -31781,6 +33362,10 @@ async function createApp(options = {}) {
       }
       res.json({ ok: true, sender: updated });
     } catch (err) {
+      if (err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: "Unable to set default email sender." });
     }
   });
@@ -31794,17 +33379,17 @@ async function createApp(options = {}) {
     if (!ctx) return;
     try {
       const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, senderId);
-      if (!existing) {
-        res.status(404).json({ error: "Email sender account not found." });
-        return;
-      }
-      if (existing.ownerUid !== ctx.caller.uid && !ctx.isAdmin) {
-        res.status(403).json({ error: "Forbidden: only the sender owner or Company Admin may disconnect this account." });
-        return;
-      }
+      authorizeEmailSenderAccess(existing, ctx.workspaceId, {
+        uid: ctx.caller.uid,
+        isAdmin: ctx.isAdmin
+      });
       await emailSenderStore.deleteSender(ctx.workspaceId, senderId);
       res.json({ ok: true });
     } catch (err) {
+      if (err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: "Unable to disconnect email sender." });
     }
   });
@@ -31819,7 +33404,12 @@ async function createApp(options = {}) {
     if (!ctx) return;
     try {
       const items = await syncContactEmailsUsingStoredSender(
-        { workspaceId: ctx.workspaceId, senderId, contactEmail },
+        {
+          workspaceId: ctx.workspaceId,
+          senderId,
+          contactEmail,
+          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin }
+        },
         emailDeliveryDeps
       );
       res.json({ ok: true, items });
@@ -31848,7 +33438,11 @@ async function createApp(options = {}) {
           subject: parsed.data.subject,
           body: parsed.data.body,
           fromName: parsed.data.fromName,
-          attachments: parsed.data.attachments
+          attachments: parsed.data.attachments,
+          actor: {
+            uid: ctx.caller.uid,
+            isAdmin: ctx.isAdmin
+          }
         },
         emailDeliveryDeps
       );
@@ -31976,7 +33570,8 @@ Reschedule or cancel anytime: ${params.manageUrl}` : "",
           to: params.booking.guestEmail,
           subject,
           body: bodyLines.join("\n"),
-          fromName: params.booking.hostName || "Veylo Scheduler"
+          fromName: params.booking.hostName || "Veylo Scheduler",
+          actor: { uid: "system", isAdmin: false, isSystemWorkspaceNotification: true }
         },
         emailDeliveryDeps
       );
@@ -31989,7 +33584,8 @@ Reschedule or cancel anytime: ${params.manageUrl}` : "",
             body: `Guest: ${params.booking.guestName} <${params.booking.guestEmail}>
 
 ${bodyLines.join("\n")}`,
-            fromName: "Veylo Scheduler"
+            fromName: "Veylo Scheduler",
+            actor: { uid: "system", isAdmin: false, isSystemWorkspaceNotification: true }
           },
           emailDeliveryDeps
         ).catch(() => void 0);
@@ -32324,6 +33920,318 @@ ${bodyLines.join("\n")}`,
       res.json({ ok: true, connection: toPublicCalendarStatus(null) });
     } catch {
       res.status(500).json({ error: "Unable to disconnect Google Calendar." });
+    }
+  });
+  const pendingMicrosoftCalendarStates = /* @__PURE__ */ new Map();
+  const MSCAL_NONCE_COOKIE = "veylo_mscal_nonce";
+  app2.get("/api/calendar/microsoft/auth-url", authInviteRouteLimiter, async (req, res) => {
+    const creds = getOAuthCreds();
+    const baseUrl = resolveAppBaseUrl(req);
+    const redirectUri = `${baseUrl}/api/calendar/microsoft/callback`;
+    if (!creds.microsoftClientId || !creds.microsoftClientSecret) {
+      res.status(503).json({
+        setupRequired: true,
+        provider: "microsoft",
+        redirectUri,
+        requiredSecrets: ["MICROSOFT_CLIENT_ID", "MICROSOFT_CLIENT_SECRET"],
+        error: "Microsoft OAuth credentials are not configured. Set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in server environment."
+      });
+      return;
+    }
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const now = Date.now();
+    for (const [k, entry] of pendingMicrosoftCalendarStates.entries()) {
+      if (entry.expiresAtMs <= now) pendingMicrosoftCalendarStates.delete(k);
+    }
+    if (pendingMicrosoftCalendarStates.size > 250) {
+      const oldest = pendingMicrosoftCalendarStates.keys().next().value;
+      if (oldest) pendingMicrosoftCalendarStates.delete(oldest);
+    }
+    const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
+    const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
+    const state = crypto21.randomBytes(24).toString("hex");
+    const rawNonce = crypto21.randomBytes(24).toString("hex");
+    const nonceHash = crypto21.createHash("sha256").update(rawNonce).digest("hex");
+    const codeVerifier = crypto21.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto21.createHash("sha256").update(codeVerifier).digest("base64url");
+    pendingMicrosoftCalendarStates.set(state, {
+      uid: ctx.caller.uid,
+      workspaceId: ctx.workspaceId,
+      nonceHash,
+      codeVerifier,
+      redirectUri,
+      openerOrigin,
+      expiresAtMs: now + 10 * 6e4
+    });
+    const isHttps = baseUrl.startsWith("https://") || req.secure;
+    res.cookie(MSCAL_NONCE_COOKIE, rawNonce, {
+      httpOnly: true,
+      sameSite: isHttps ? "none" : "lax",
+      secure: isHttps,
+      maxAge: 10 * 6e4,
+      path: "/api/calendar/microsoft/callback"
+    });
+    const params = new URLSearchParams({
+      client_id: creds.microsoftClientId,
+      response_type: "code",
+      redirect_uri: redirectUri,
+      response_mode: "query",
+      scope: MICROSOFT_CALENDAR_OAUTH_SCOPES.join(" "),
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256",
+      prompt: "select_account"
+    });
+    res.json({
+      url: `https://login.microsoftonline.com/${encodeURIComponent(creds.microsoftTenantId || "common")}/oauth2/v2.0/authorize?${params.toString()}`,
+      redirectUri
+    });
+  });
+  app2.get(["/api/calendar/microsoft/callback", "/api/calendar/microsoft/callback/"], async (req, res) => {
+    const stateParam = typeof req.query.state === "string" ? req.query.state.trim() : "";
+    const pending = stateParam ? pendingMicrosoftCalendarStates.get(stateParam) : void 0;
+    if (stateParam) pendingMicrosoftCalendarStates.delete(stateParam);
+    const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
+    const oauthError = typeof req.query.error === "string" ? req.query.error.trim() : "";
+    if (oauthError) {
+      const desc = typeof req.query.error_description === "string" ? req.query.error_description : oauthError;
+      res.status(200).type("text/html").send(
+        renderOAuthCallbackHtml(
+          {
+            type: "VEYLO_OAUTH_ERROR",
+            provider: "microsoft-calendar",
+            error: sanitizeExternalText(desc, 260) || "Microsoft Calendar connection was cancelled."
+          },
+          targetOrigin
+        )
+      );
+      return;
+    }
+    if (!pending || pending.expiresAtMs <= Date.now()) {
+      res.status(400).type("text/html").send(
+        renderOAuthCallbackHtml(
+          {
+            type: "VEYLO_OAUTH_ERROR",
+            provider: "microsoft-calendar",
+            error: "OAuth session expired or invalid. Click Connect Microsoft Calendar again."
+          },
+          targetOrigin
+        )
+      );
+      return;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[MSCAL_NONCE_COOKIE];
+    if (cookieNonce) {
+      const actualHash = crypto21.createHash("sha256").update(cookieNonce).digest("hex");
+      if (actualHash !== pending.nonceHash) {
+        res.status(403).type("text/html").send(
+          renderOAuthCallbackHtml(
+            {
+              type: "VEYLO_OAUTH_ERROR",
+              provider: "microsoft-calendar",
+              error: "OAuth browser session mismatch (CSRF check failed)."
+            },
+            targetOrigin
+          )
+        );
+        return;
+      }
+      res.clearCookie(MSCAL_NONCE_COOKIE, { path: "/api/calendar/microsoft/callback" });
+    }
+    const code = typeof req.query.code === "string" ? req.query.code.trim() : "";
+    if (!code) {
+      res.status(400).type("text/html").send(
+        renderOAuthCallbackHtml(
+          {
+            type: "VEYLO_OAUTH_ERROR",
+            provider: "microsoft-calendar",
+            error: "Missing authorization code from Microsoft."
+          },
+          targetOrigin
+        )
+      );
+      return;
+    }
+    try {
+      const creds = getOAuthCreds();
+      const tenantId = creds.microsoftTenantId || "common";
+      const tokenResp = await calendarFetchImpl(
+        `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_id: creds.microsoftClientId,
+            client_secret: creds.microsoftClientSecret,
+            code,
+            redirect_uri: pending.redirectUri,
+            grant_type: "authorization_code",
+            code_verifier: pending.codeVerifier
+          }).toString()
+        }
+      );
+      const tokenData = await tokenResp.json().catch(() => ({}));
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(
+          tokenData.error_description || tokenData.error || `Microsoft token exchange failed (${tokenResp.status}).`
+        );
+      }
+      let accountEmail = "";
+      const meResp = await calendarFetchImpl(
+        "https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName",
+        { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
+      ).catch(() => null);
+      if (meResp && meResp.ok) {
+        const me = await meResp.json();
+        accountEmail = sanitizeExternalText(me.mail || me.userPrincipalName || "", 200);
+      }
+      let selectedCalendarId = "primary";
+      let selectedCalendarSummary = "Primary Calendar";
+      try {
+        const calendars = await listMicrosoftCalendars({
+          accessToken: tokenData.access_token,
+          fetchImpl: calendarFetchImpl
+        });
+        const defCal = calendars.find((c) => c.isDefaultCalendar) || calendars[0];
+        if (defCal) {
+          selectedCalendarId = defCal.id;
+          selectedCalendarSummary = defCal.name;
+        }
+      } catch {
+      }
+      const existing = await microsoftCalendarTokenStore.getToken({
+        workspaceId: pending.workspaceId,
+        uid: pending.uid
+      });
+      const expiresInSec = Number(tokenData.expires_in) || 3500;
+      const grantedScopes = tokenData.scope ? tokenData.scope.split(/\s+/).filter(Boolean) : [...MICROSOFT_CALENDAR_OAUTH_SCOPES];
+      await microsoftCalendarTokenStore.saveToken({
+        workspaceId: pending.workspaceId,
+        uid: pending.uid,
+        email: accountEmail || existing?.email || null,
+        refreshToken: (tokenData.refresh_token || existing?.refreshToken || "").trim(),
+        accessToken: tokenData.access_token,
+        accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString(),
+        selectedCalendarId: existing?.selectedCalendarId || selectedCalendarId,
+        selectedCalendarSummary: existing?.selectedCalendarSummary || selectedCalendarSummary,
+        grantedScopes,
+        status: "connected",
+        lastError: null
+      });
+      res.status(200).type("text/html").send(
+        renderOAuthCallbackHtml(
+          {
+            type: "VEYLO_OAUTH_SUCCESS",
+            provider: "microsoft-calendar",
+            accountEmail: accountEmail || null,
+            expiresIn: expiresInSec,
+            accessToken: "server_managed"
+          },
+          targetOrigin
+        )
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unable to connect Microsoft Calendar.";
+      console.warn("Microsoft Calendar OAuth failed:", redactSecretsForLog(msg));
+      res.status(err instanceof ByosCredentialStoreError ? err.status : 400).type("text/html").send(
+        renderOAuthCallbackHtml(
+          {
+            type: "VEYLO_OAUTH_ERROR",
+            provider: "microsoft-calendar",
+            error: sanitizeExternalText(msg, 240)
+          },
+          targetOrigin
+        )
+      );
+    }
+  });
+  app2.get("/api/calendar/microsoft/status", readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const stored = await microsoftCalendarTokenStore.getToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid
+      });
+      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(stored) });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: "Unable to check Microsoft Calendar connection." });
+    }
+  });
+  app2.get("/api/calendar/microsoft/calendars", readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const creds = getOAuthCreds();
+      const { accessToken, token } = await resolveValidMicrosoftCalendarAccessToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+        tokenStore: microsoftCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        microsoftClientId: creds.microsoftClientId,
+        microsoftClientSecret: creds.microsoftClientSecret,
+        microsoftTenantId: creds.microsoftTenantId
+      });
+      const calendars = await listMicrosoftCalendars({
+        accessToken,
+        fetchImpl: calendarFetchImpl
+      });
+      res.json({
+        ok: true,
+        calendars,
+        selectedCalendarId: token.selectedCalendarId
+      });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: "Unable to fetch Microsoft Calendar list." });
+    }
+  });
+  app2.post("/api/calendar/microsoft/select", authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const calendarId = typeof body.calendarId === "string" ? body.calendarId.trim() : "";
+    const calendarSummary = typeof body.calendarSummary === "string" ? body.calendarSummary.trim() : calendarId;
+    if (!calendarId || calendarId.length > 256) {
+      res.status(400).json({ error: "Valid calendarId is required." });
+      return;
+    }
+    try {
+      const updated = await microsoftCalendarTokenStore.updateMetadata({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+        selectedCalendarId: calendarId,
+        selectedCalendarSummary: calendarSummary || calendarId
+      });
+      if (!updated) {
+        res.status(404).json({ error: "Microsoft Calendar is not connected for your account." });
+        return;
+      }
+      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(updated) });
+    } catch {
+      res.status(500).json({ error: "Unable to update selected Microsoft Calendar." });
+    }
+  });
+  app2.post("/api/calendar/microsoft/disconnect", authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      await microsoftCalendarTokenStore.deleteToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid
+      });
+      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(null) });
+    } catch {
+      res.status(500).json({ error: "Unable to disconnect Microsoft Calendar." });
     }
   });
   app2.get("/api/calendar/links", readEndpointLimiter, async (req, res) => {
@@ -32891,9 +34799,24 @@ ${bodyLines.join("\n")}`,
           guestNotes ? `Notes: ${guestNotes}` : "",
           `Manage or reschedule: ${manageUrl}`
         ].filter(Boolean).join("\n");
+        const targetCalendarId = link.calendarId || hostToken.selectedCalendarId || "primary";
+        let effectiveEnableMeet = link.enableMeet;
+        if (effectiveEnableMeet) {
+          const calList = await listGoogleCalendars({
+            accessToken,
+            fetchImpl: calendarFetchImpl
+          }).catch(() => []);
+          const matchedCal = calList.find(
+            (c) => c.id === targetCalendarId || targetCalendarId === "primary" && c.primary
+          );
+          if (matchedCal && matchedCal.supportsMeet === false) {
+            effectiveEnableMeet = false;
+          }
+        }
+        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto21.randomBytes(12).toString("hex")}` : void 0;
         const eventResult = await createGoogleCalendarEventWithMeet({
           accessToken,
-          calendarId: link.calendarId || hostToken.selectedCalendarId || "primary",
+          calendarId: targetCalendarId,
           summary: eventSummary,
           description: eventDescription,
           startIso: canonicalStartIso,
@@ -32903,7 +34826,8 @@ ${bodyLines.join("\n")}`,
             { email: guestEmail, displayName: guestName },
             ...link.hostEmail ? [{ email: link.hostEmail, displayName: link.hostName }] : []
           ],
-          enableMeet: link.enableMeet,
+          enableMeet: effectiveEnableMeet,
+          conferenceRequestId: stableConferenceRequestId,
           sendUpdates: "all",
           fetchImpl: calendarFetchImpl,
           pollIntervalMs: options.calendarMeetPollMs ?? 250
@@ -33410,7 +35334,8 @@ ${bodyLines.join("\n")}`,
           to: targetEmail,
           subject,
           body,
-          fromName: workspaceName
+          fromName: workspaceName,
+          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin }
         },
         emailDeliveryDeps
       );
@@ -33476,11 +35401,54 @@ ${bodyLines.join("\n")}`,
     authInviteRouteLimiter,
     handleSendStaffInviteEmail
   );
+  app2.post("/api/byos/local-folder/connect", requirePaidWorkspaceAccess, async (req, res) => {
+    const resolvedCaller = await resolveGoogleByosCaller(req);
+    if (!resolvedCaller) {
+      res.status(401).json({ error: "Authentication required (verified workspace owner)." });
+      return;
+    }
+    const isOwner = await verifyWorkspaceOwnerCaller(
+      resolvedCaller.caller,
+      resolvedCaller.workspaceId,
+      resolvedCaller.idToken
+    );
+    if (!isOwner) {
+      res.status(403).json({
+        error: "Forbidden: only the verified workspace owner may configure BYOS storage."
+      });
+      return;
+    }
+    const rawLabel = req.body && typeof req.body === "object" && typeof req.body.deviceLabel === "string" ? sanitizeExternalText(String(req.body.deviceLabel), 100) : "Local Device Folder";
+    try {
+      const status = await byosCoordinator.commitConnection(
+        resolvedCaller.workspaceId,
+        "local-folder",
+        { deviceLabel: rawLabel || "Local Device Folder" }
+      );
+      res.status(200).json({
+        ok: true,
+        provider: "local-folder",
+        activeProvider: status.activeProvider,
+        persistenceMode: status.persistenceMode
+      });
+    } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          accountEmail: err.accountEmail,
+          error: err.message
+        });
+        return;
+      }
+      res.status(500).json({ error: "Unable to activate Local Folder storage." });
+    }
+  });
   app2.post("/api/byos/:provider/disconnect", async (req, res) => {
     const rawProvider = String(req.params.provider || "").trim().toLowerCase();
-    const provider = rawProvider === "google-drive" || rawProvider === "onedrive" || rawProvider === "dropbox" ? rawProvider : null;
+    const provider = rawProvider === "google-drive" || rawProvider === "onedrive" || rawProvider === "dropbox" || rawProvider === "local-folder" ? rawProvider : null;
     if (!provider) {
-      res.status(400).json({ error: "Unsupported Cloud BYOS provider." });
+      res.status(400).json({ error: "Unsupported BYOS storage provider." });
       return;
     }
     const resolvedCaller = await resolveGoogleByosCaller(req);
@@ -33498,18 +35466,32 @@ ${bodyLines.join("\n")}`,
       return;
     }
     try {
-      await googleByosTokenStore.deleteToken({
-        workspaceId: resolvedCaller.workspaceId,
-        uid: resolvedCaller.caller.uid,
-        provider
+      await byosCoordinator.disconnectProvider(resolvedCaller.workspaceId, provider, {
+        onDisconnectCleanup: async () => {
+          if (provider !== "local-folder") {
+            await googleByosTokenStore.deleteToken({
+              workspaceId: resolvedCaller.workspaceId,
+              uid: resolvedCaller.caller.uid,
+              provider
+            });
+          }
+        }
       });
-      res.status(200).json({ ok: true, provider });
+      res.status(200).json({ ok: true, provider, activeProvider: "none" });
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          error: err.message
+        });
+        return;
+      }
       if (err instanceof ByosCredentialStoreError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
-      res.status(500).json({ error: "Unable to clear Cloud BYOS connection." });
+      res.status(500).json({ error: "Unable to clear BYOS storage connection." });
     }
   });
   app2.get("/api/byos/:workspaceId/status", readEndpointLimiter, async (req, res) => {
@@ -33536,6 +35518,7 @@ ${bodyLines.join("\n")}`,
       return;
     }
     try {
+      const statusSnapshot = await byosCoordinator.getStatus(workspaceId);
       const providers = ["google-drive", "onedrive", "dropbox"];
       const connections = [];
       for (const provider of providers) {
@@ -33550,11 +35533,22 @@ ${bodyLines.join("\n")}`,
           });
         }
       }
+      if (statusSnapshot.activeProvider === "local-folder") {
+        connections.push({
+          provider: "local-folder",
+          connected: true,
+          credentialScope: "single_device_browser",
+          email: null,
+          updatedAtIso: statusSnapshot.updatedAtIso || (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
       res.json({
         workspaceId,
-        connected: connections.length > 0,
-        activeProvider: connections[0]?.provider ?? null,
-        persistenceMode: connections.length > 0 ? "cloud_byos_server_brokered" : "byos_disconnected",
+        connected: statusSnapshot.activeProvider !== "none",
+        activeProvider: statusSnapshot.activeProvider === "none" ? null : statusSnapshot.activeProvider,
+        accountEmail: statusSnapshot.accountEmail,
+        deviceLabel: statusSnapshot.deviceLabel,
+        persistenceMode: statusSnapshot.persistenceMode,
         connections
       });
     } catch (err) {
@@ -34642,7 +36636,8 @@ Timestamp: ${result.approvalEvent.timestamp}
 
 Notes: ${notes || "None"}
 
-View details in Veylo CRM.`
+View details in Veylo CRM.`,
+            actor: { uid: "system", isAdmin: false, isSystemWorkspaceNotification: true }
           },
           emailDeliveryDeps
         ).catch(() => void 0);
@@ -34741,15 +36736,39 @@ View details in Veylo CRM.`
       }
       const data = teamHubService.listMembersAndInvites(workspaceId, auth2.teamCaller);
       const customRoles = teamHubService.listCustomRoles(workspaceId, auth2.teamCaller);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth2.teamCaller
+      );
       res.json({
         ok: true,
         ...data,
         customRoles,
+        effectivePermissions,
         persistenceMode: persistence.mode,
         storageProvider: persistence.provider
       });
     } catch (err) {
       handleTeamRouteError(res, err, "Unable to load team members.");
+    }
+  });
+  app2.get("/api/workspaces/:workspaceId/team/my-permissions", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth2) return;
+    try {
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth2.teamCaller
+      );
+      res.json({ ok: true, ...effectivePermissions });
+    } catch (err) {
+      handleTeamRouteError(res, err, "Unable to load effective permissions.");
     }
   });
   app2.post("/api/workspaces/:workspaceId/team/invites", authInviteRouteLimiter, async (req, res) => {
@@ -35899,12 +37918,12 @@ ${html}`;
     try {
       res.setHeader("Cache-Control", "no-store");
       if (process.env.NODE_ENV === "production") {
-        const rawDistAdmin = await fs9.readFile(path9.join(__dirname, "dist", "admin.html"), "utf8");
+        const rawDistAdmin = await fs11.readFile(path11.join(__dirname, "dist", "admin.html"), "utf8");
         res.status(200).type("text/html").send(injectClientRuntimeConfig(rawDistAdmin));
         return;
       }
-      const adminHtmlPath = path9.join(__dirname, "admin.html");
-      const rawHtml = await fs9.readFile(adminHtmlPath, "utf8");
+      const adminHtmlPath = path11.join(__dirname, "admin.html");
+      const rawHtml = await fs11.readFile(adminHtmlPath, "utf8");
       if (vitePromise) {
         const vite = await vitePromise;
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
@@ -35953,12 +37972,12 @@ ${html}`;
     res.status(404).type("text/plain").send("Not Found");
   });
   if (process.env.NODE_ENV === "production") {
-    const distDir = path9.resolve(__dirname, "dist");
+    const distDir = path11.resolve(__dirname, "dist");
     app2.use(express3.static(distDir, { maxAge: "1y", immutable: true, index: false }));
     app2.get("*", async (_req, res, next) => {
       try {
         res.setHeader("Cache-Control", "no-store");
-        const rawDistIndex = await fs9.readFile(path9.join(distDir, "index.html"), "utf8");
+        const rawDistIndex = await fs11.readFile(path11.join(distDir, "index.html"), "utf8");
         res.status(200).type("text/html").send(injectClientRuntimeConfig(rawDistIndex));
       } catch (err) {
         next(err);
@@ -35971,7 +37990,7 @@ ${html}`;
         const reqPath = req.path || "/";
         const acceptsHtml = req.method === "GET" && !STATIC_OR_VITE_PREFIXES.some((p) => reqPath.startsWith(p)) && !STATIC_EXT_RE.test(reqPath) && req.headers.accept?.includes("text/html");
         if (acceptsHtml) {
-          const rawIndex = await fs9.readFile(path9.join(__dirname, "index.html"), "utf8");
+          const rawIndex = await fs11.readFile(path11.join(__dirname, "index.html"), "utf8");
           const transformed = await vite.transformIndexHtml(req.originalUrl, rawIndex);
           res.status(200).setHeader("Cache-Control", "no-store").type("text/html").send(injectClientRuntimeConfig(transformed));
           return;
@@ -36044,7 +38063,7 @@ async function startServer() {
   process.once("SIGTERM", () => void shutdown());
   process.once("SIGINT", () => void shutdown());
 }
-var isMainModule = process.argv[1] && path9.resolve(process.argv[1]) === __filename;
+var isMainModule = process.argv[1] && path11.resolve(process.argv[1]) === __filename;
 if (isMainModule) {
   startServer().catch((err) => {
     console.error("Failed to start server:", err);

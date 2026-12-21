@@ -100,18 +100,29 @@ describe('Form Config, Booking URL Validation & Smart Stale-Deal Sweep', () => {
     expect(embed).toContain('<iframe');
   });
 
-  it('validates external scheduling URLs and detects Cal.com / Google Calendar / Calendly providers', () => {
-    expect(detectBookingProvider('https://cal.com/alex/30min')).toBe('calcom');
+  it('allows only Google Calendar and Google Meet scheduling URLs and rejects Cal.com / Calendly', () => {
     expect(detectBookingProvider('https://calendar.app.google/abc123')).toBe('google_calendar');
-    expect(detectBookingProvider('https://calendly.com/team/demo')).toBe('calendly');
+    expect(detectBookingProvider('https://calendar.google.com/calendar/appointments/schedules/abc')).toBe(
+      'google_calendar'
+    );
+    expect(detectBookingProvider('https://meet.google.com/abc-defg-hij')).toBe('google_meet');
+    expect(detectBookingProvider('https://cal.com/alex/30min')).toBeNull();
+    expect(detectBookingProvider('https://calendly.com/team/demo')).toBeNull();
 
-    expect(validateExternalBookingUrl('http://cal.com/alex/30min').valid).toBe(false);
-    expect(validateExternalBookingUrl('https://user:pass@cal.com/alex').valid).toBe(false);
+    expect(validateExternalBookingUrl('https://cal.com/alex/30min').valid).toBe(false);
+    expect(validateExternalBookingUrl('https://calendly.com/team/demo').valid).toBe(false);
+    expect(validateExternalBookingUrl('http://calendar.app.google/abc123').valid).toBe(false);
+    expect(validateExternalBookingUrl('https://user:pass@calendar.app.google/abc123').valid).toBe(false);
 
-    const calOk = validateExternalBookingUrl('https://cal.com/alex/30min');
-    expect(calOk.valid).toBe(true);
-    expect(calOk.provider).toBe('calcom');
-    expect(calOk.embeddable).toBe(true);
+    const gcalOk = validateExternalBookingUrl('https://calendar.app.google/abc123');
+    expect(gcalOk.valid).toBe(true);
+    expect(gcalOk.provider).toBe('google_calendar');
+    expect(gcalOk.embeddable).toBe(true);
+
+    const meetOk = validateExternalBookingUrl('https://meet.google.com/abc-defg-hij');
+    expect(meetOk.valid).toBe(true);
+    expect(meetOk.provider).toBe('google_meet');
+    expect(meetOk.embeddable).toBe(false);
   });
 
   it('detects deals inactive for 5+ days and skips deals with open today/future follow-up tasks', () => {

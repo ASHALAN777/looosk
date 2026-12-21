@@ -17,65 +17,34 @@ import type {
   TeamHubByosPersistenceAdapter,
 } from './serverByosBroker.ts';
 import type { CloudByosProviderId } from './googleByosTokens.ts';
-import type { HandoverSagaStage, TeamNotificationItem, TeamSettingsDoc } from '../types/crm.ts';
+import type {
+  CompanyCustomRole,
+  CustomRolePermissionKey,
+  HandoverSagaStage,
+  TeamNotificationItem,
+  TeamSettingsDoc,
+} from '../types/crm.ts';
+import {
+  ALLOWED_CUSTOM_ROLE_PERMISSIONS as CANONICAL_CUSTOM_ROLE_PERMISSIONS,
+  normalizeCustomRolePermissions,
+} from '../types/crm.ts';
 import { getDefaultTeamSettings } from './byosPartitionEngine.ts';
 import type { AuthoritativeMemberRecord, HandoverOperationRecord, WorkspaceHandoverStateSnapshot } from './handoverPersistence.ts';
 
-export type CustomRolePermissionKey =
-  | 'view_team_overview'
-  | 'manage_leads'
-  | 'manage_deals'
-  | 'share_records'
-  | 'assign_leads'
-  | 'transfer_records'
-  | 'view_team_performance'
-  | 'export_reports'
-  | 'manage_team_members'
-  | 'manage_custom_roles'
-  | 'manage_billing'
-  | 'manage_storage_connectors'
-  | 'manage_workspace_settings'
-  | 'view_audit_logs'
-  | 'transfer_workspace_ownership'
-  | 'delete_workspace';
+export type { CompanyCustomRole, CustomRolePermissionKey };
 
-export const ALLOWED_CUSTOM_ROLE_PERMISSIONS = new Set<CustomRolePermissionKey>([
-  'view_team_overview',
-  'manage_leads',
-  'manage_deals',
-  'share_records',
-  'assign_leads',
-  'transfer_records',
-  'view_team_performance',
-  'export_reports',
-  'manage_team_members',
-  'manage_custom_roles',
-  'manage_billing',
-  'manage_storage_connectors',
-  'manage_workspace_settings',
-  'view_audit_logs',
-  'transfer_workspace_ownership',
-  'delete_workspace',
-]);
+export const ALLOWED_CUSTOM_ROLE_PERMISSIONS = new Set<CustomRolePermissionKey>(
+  CANONICAL_CUSTOM_ROLE_PERMISSIONS
+);
 
-// Tenant isolation guard: custom roles may configure any company/workspace permission freely,
-// but can never grant platform operator or cross-tenant capabilities.
+// Tenant isolation & admin-protected guard: custom roles may only enable the exact 15
+// delegated workspace permissions and can never grant platform, cross-tenant, or
+// Company Admin protected capabilities.
 export const CROSS_TENANT_FORBIDDEN_PERMISSIONS = new Set<string>([
   'master_admin',
   'admin_staff',
   'cross_company_access',
 ]);
-
-export interface CompanyCustomRole {
-  id: string;
-  companyId: string;
-  name: string;
-  description: string;
-  permissions: CustomRolePermissionKey[];
-  createdByUid: string;
-  createdAt: string;
-  updatedAt: string;
-}
 
 export interface TeamMemberDirectoryEntry {
   uid: string;
@@ -449,7 +418,14 @@ export class TeamHubService {
     if (loaded.bundle) {
       for (const role of loaded.bundle.customRoles || []) {
         if (role?.id && !state.customRoles.has(role.id)) {
-          state.customRoles.set(role.id, role);
+          const normalized = normalizeCustomRolePermissions(role.permissions);
+          state.customRoles.set(role.id, {
+            ...role,
+            permissions: normalized.permissions,
+            ...(normalized.removedLegacyPermissions.length > 0
+              ? { removedLegacyPermissions: normalized.removedLegacyPermissions }
+              : {}),
+          });
         }
       }
       for (const [uid, roleId] of Object.entries(loaded.bundle.memberCustomRoleAssignments || {})) {
@@ -624,15 +600,84 @@ export class TeamHubService {
     }
   }
 
-  private assertCompanyAdmin(state: WorkspaceTeamState, caller: TeamCallerContext): void {
-    this.assertCanReadWorkspace(state, caller);
-    if (caller.isMaster || caller.role === 'master_admin') return;
+  private isCompanyAdminCaller(state: WorkspaceTeamState, caller: TeamCallerContext): boolean {
+    if (caller.isMaster || caller.role === 'master_admin') return true;
     const member = state.members.get(caller.uid);
     const isOwner = state.workspace.ownerId === caller.uid;
-    const isCompanyAdmin =
-      caller.role === 'company_admin' &&
-      (caller.companyId === state.workspace.id || caller.uid === state.workspace.id || member?.systemRole === 'company_admin');
-    if (!isOwner && !isCompanyAdmin) {
+    return (
+      isOwner ||
+      (caller.role === 'company_admin' &&
+        (caller.companyId === state.workspace.id ||
+          caller.uid === state.workspace.id ||
+          member?.systemRole === 'company_admin'))
+    );
+  }
+
+  private getCallerAssignedRole(
+    state: WorkspaceTeamState,
+    caller: TeamCallerContext
+  ): CompanyCustomRole | null {
+    const member = state.members.get(caller.uid);
+    if (!member || member.status !== 'active' || !member.customRoleId) return null;
+    const rawRole = state.customRoles.get(member.customRoleId);
+    if (!rawRole || rawRole.companyId !== state.workspace.id) return null;
+    const normalized = normalizeCustomRolePermissions(rawRole.permissions);
+    return {
+      ...rawRole,
+      permissions: normalized.permissions,
+    };
+  }
+
+  public getEffectivePermissions(
+    workspaceId: string,
+    caller: TeamCallerContext
+  ): {
+    isCompanyAdmin: boolean;
+    hasCustomRole: boolean;
+    customRoleId: string | null;
+    customRoleName: string | null;
+    permissions: CustomRolePermissionKey[];
+  } {
+    const state = this.getOrSeedWorkspace(workspaceId);
+    this.assertCanReadWorkspace(state, caller);
+    if (this.isCompanyAdminCaller(state, caller)) {
+      return {
+        isCompanyAdmin: true,
+        hasCustomRole: false,
+        customRoleId: null,
+        customRoleName: null,
+        permissions: [...CANONICAL_CUSTOM_ROLE_PERMISSIONS],
+      };
+    }
+    const assignedRole = this.getCallerAssignedRole(state, caller);
+    return {
+      isCompanyAdmin: false,
+      hasCustomRole: Boolean(assignedRole),
+      customRoleId: assignedRole?.id ?? null,
+      customRoleName: assignedRole?.name ?? null,
+      permissions: assignedRole ? [...assignedRole.permissions] : [],
+    };
+  }
+
+  private assertAdminOrPermission(
+    state: WorkspaceTeamState,
+    caller: TeamCallerContext,
+    permission: CustomRolePermissionKey,
+    errorMessage?: string
+  ): void {
+    this.assertCanReadWorkspace(state, caller);
+    if (this.isCompanyAdminCaller(state, caller)) return;
+    const assignedRole = this.getCallerAssignedRole(state, caller);
+    if (assignedRole?.permissions.includes(permission)) return;
+    throw new BillingHttpError(
+      403,
+      errorMessage || `Forbidden: missing required "${permission}" permission.`
+    );
+  }
+
+  private assertCompanyAdmin(state: WorkspaceTeamState, caller: TeamCallerContext): void {
+    this.assertCanReadWorkspace(state, caller);
+    if (!this.isCompanyAdminCaller(state, caller)) {
       throw new BillingHttpError(
         403,
         'Forbidden: only the Company Owner / Company Admin can manage roles, seats, or members.'
@@ -707,7 +752,12 @@ export class TeamHubService {
     now = new Date()
   ): TeamInviteEntry {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      'invite_team_members',
+      'Forbidden: "Invite Team Members" permission is required to invite staff.'
+    );
 
     const cleanEmail = sanitizeExternalText(input.email, 200).toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
@@ -738,6 +788,16 @@ export class TeamHubService {
       const role = state.customRoles.get(input.customRoleId);
       if (!role || role.companyId !== state.workspace.id) {
         throw new BillingHttpError(400, 'Selected custom role does not exist in this company.');
+      }
+      if (!this.isCompanyAdminCaller(state, caller)) {
+        const callerRole = this.getCallerAssignedRole(state, caller);
+        const callerPermSet = new Set(callerRole?.permissions || []);
+        if (role.permissions.some((p) => !callerPermSet.has(p))) {
+          throw new BillingHttpError(
+            403,
+            'Forbidden: cannot invite with a custom role granting permissions you do not hold.'
+          );
+        }
       }
     }
 
@@ -784,7 +844,12 @@ export class TeamHubService {
     now = new Date()
   ): TeamInviteEntry {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      'invite_team_members',
+      'Forbidden: "Invite Team Members" permission is required to revoke invitations.'
+    );
     const existing = state.invites.get(inviteId);
     if (!existing) {
       throw new BillingHttpError(404, 'Invitation not found.');
@@ -861,7 +926,28 @@ export class TeamHubService {
     now = new Date()
   ): TeamMemberDirectoryEntry {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertCanReadWorkspace(state, caller);
+
+    const isAdmin = this.isCompanyAdminCaller(state, caller);
+    if (patch.status !== undefined) {
+      this.assertAdminOrPermission(
+        state,
+        caller,
+        'suspend_team_members',
+        'Forbidden: "Suspend and Reactivate Team Members" permission is required.'
+      );
+    }
+    if (patch.customRoleId !== undefined) {
+      this.assertAdminOrPermission(
+        state,
+        caller,
+        'manage_custom_roles',
+        'Forbidden: "Create and Manage Custom Roles" permission is required to assign roles.'
+      );
+    }
+    if (patch.status === undefined && patch.customRoleId === undefined && !isAdmin) {
+      this.assertCompanyAdmin(state, caller);
+    }
 
     const member = state.members.get(memberUid);
     if (!member) {
@@ -870,11 +956,27 @@ export class TeamHubService {
     if (memberUid === state.workspace.ownerId && patch.status && patch.status !== 'active') {
       throw new BillingHttpError(400, 'Cannot suspend or remove the Company Owner.');
     }
+    if (!isAdmin && member.systemRole === 'company_admin') {
+      throw new BillingHttpError(
+        403,
+        'Forbidden: delegated permissions cannot modify Company Admin accounts.'
+      );
+    }
     if (patch.customRoleId !== undefined) {
       if (patch.customRoleId !== null) {
         const customRole = state.customRoles.get(patch.customRoleId);
         if (!customRole || customRole.companyId !== workspaceId) {
           throw new BillingHttpError(400, 'Invalid custom role ID for this company.');
+        }
+        if (!isAdmin) {
+          const callerRole = this.getCallerAssignedRole(state, caller);
+          const callerPermSet = new Set(callerRole?.permissions || []);
+          if (customRole.permissions.some((p) => !callerPermSet.has(p))) {
+            throw new BillingHttpError(
+              403,
+              'Forbidden: cannot assign a custom role granting permissions you do not hold.'
+            );
+          }
         }
       }
       member.customRoleId = patch.customRoleId;
@@ -1014,7 +1116,12 @@ export class TeamHubService {
     now = new Date()
   ): CompanyCustomRole {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      'manage_custom_roles',
+      'Forbidden: "Create and Manage Custom Roles" permission is required.'
+    );
 
     const cleanName = sanitizeExternalText(input.name, 80);
     if (!cleanName) {
@@ -1033,7 +1140,20 @@ export class TeamHubService {
       }
     }
 
-    const dedupPerms = Array.from(new Set(input.permissions)) as CustomRolePermissionKey[];
+    const dedupPerms = normalizeCustomRolePermissions(input.permissions).permissions;
+    if (!this.isCompanyAdminCaller(state, caller)) {
+      const callerRole = this.getCallerAssignedRole(state, caller);
+      const callerPermSet = new Set(callerRole?.permissions || []);
+      for (const perm of dedupPerms) {
+        if (!callerPermSet.has(perm)) {
+          throw new BillingHttpError(
+            403,
+            `Forbidden: cannot grant "${perm}" because your role does not include it.`
+          );
+        }
+      }
+    }
+
     const roleId = input.id?.trim() || `role_${crypto.randomBytes(4).toString('hex')}`;
     const existing = state.customRoles.get(roleId);
     if (existing && existing.companyId !== workspaceId) {
@@ -1060,9 +1180,17 @@ export class TeamHubService {
     roleId: string
   ): { deleted: boolean } {
     const state = this.getOrSeedWorkspace(workspaceId);
-    this.assertCompanyAdmin(state, caller);
+    this.assertAdminOrPermission(
+      state,
+      caller,
+      'manage_custom_roles',
+      'Forbidden: "Create and Manage Custom Roles" permission is required.'
+    );
     const existing = state.customRoles.get(roleId);
     if (!existing) return { deleted: false };
+    if (existing.companyId !== workspaceId) {
+      throw new BillingHttpError(403, 'Cross-company custom role deletion forbidden.');
+    }
     state.customRoles.delete(roleId);
     for (const m of state.members.values()) {
       if (m.customRoleId === roleId) {
@@ -1093,6 +1221,13 @@ export class TeamHubService {
   ): Promise<ScopedShareCoordination[]> {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
+    const callerRole = this.getCallerAssignedRole(state, caller);
+    if (!this.isCompanyAdminCaller(state, caller) && callerRole && !callerRole.permissions.includes('share_records')) {
+      throw new BillingHttpError(
+        403,
+        'Forbidden: your assigned custom role does not include "Share Records".'
+      );
+    }
     if (caller.role === 'company_staff' && state.teamSettings.allowMemberShares === false) {
       throw new BillingHttpError(
         403,
@@ -1251,6 +1386,19 @@ export class TeamHubService {
           'Forbidden: only the designated recipient may preview, accept, or reject this share.'
         );
       }
+      if (action === 'accept') {
+        const callerRole = this.getCallerAssignedRole(state, caller);
+        if (
+          !this.isCompanyAdminCaller(state, caller) &&
+          callerRole &&
+          !callerRole.permissions.includes('accept_assignments')
+        ) {
+          throw new BillingHttpError(
+            403,
+            'Forbidden: your assigned custom role does not include "Accept Assignments".'
+          );
+        }
+      }
     }
     if (action === 'revoke' || action === 'update_permission') {
       if (share.senderUid !== caller.uid && caller.role !== 'company_admin' && !caller.isMaster) {
@@ -1382,8 +1530,13 @@ export class TeamHubService {
       targetMember = activePool[idx];
       state.roundRobinCursor = (state.roundRobinCursor + 1) % activePool.length;
     } else {
-      if (input.mode === 'manager_selected' && caller.role !== 'company_admin' && !caller.isMaster) {
-        throw new BillingHttpError(403, 'Only Company Admin / Manager may perform manager-selected assignment.');
+      if (input.mode === 'manager_selected') {
+        this.assertAdminOrPermission(
+          state,
+          caller,
+          'assign_leads',
+          'Only Company Admin or a member with "Assign and Route Inbound Leads" may assign leads to teammates.'
+        );
       }
       const uid = input.assigneeUid || caller.uid;
       targetMember = activePool.find((m) => m.uid === uid);
@@ -1461,10 +1614,16 @@ export class TeamHubService {
       typeof input.recordPayload.ownerId === 'string' && input.recordPayload.ownerId.trim()
         ? input.recordPayload.ownerId.trim()
         : caller.uid;
-    const isAdminOrMaster = caller.role === 'company_admin' || Boolean(caller.isMaster);
-    const callerMember = state.members.get(caller.uid);
-    const callerRole = callerMember?.customRoleId ? state.customRoles.get(callerMember.customRoleId) : undefined;
+    const isAdminOrMaster = this.isCompanyAdminCaller(state, caller);
+    const callerRole = this.getCallerAssignedRole(state, caller);
     const hasTransferPermission = Boolean(callerRole?.permissions?.includes('transfer_records'));
+    // Transfer Record Ownership is strictly separate from Share Records.
+    if (!isAdminOrMaster && callerRole && !hasTransferPermission) {
+      throw new BillingHttpError(
+        403,
+        'Forbidden: your assigned custom role does not include "Transfer Record Ownership".'
+      );
+    }
     if (!isAdminOrMaster && recordOwnerUid !== caller.uid && !hasTransferPermission) {
       throw new BillingHttpError(
         403,
@@ -1821,14 +1980,22 @@ export class TeamHubService {
     totalClosedWonValue: number;
     totalOpenPipelineValue: number;
     totalClosedWonDeals: number;
+    revenueRedacted?: boolean;
     members: MemberRevenueAttestation[];
   } {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
 
-    const members = Array.from(state.attestations.values())
+    const isAdmin = this.isCompanyAdminCaller(state, caller);
+    const callerRole = this.getCallerAssignedRole(state, caller);
+    const canViewTeam = isAdmin || (callerRole ? callerRole.permissions.includes('view_team_performance') : true);
+    const canViewCompanyRevenue = isAdmin || Boolean(callerRole?.permissions.includes('view_company_revenue'));
+
+    const allMembers = Array.from(state.attestations.values())
       .map((a) => ({ ...a }))
       .sort((a, b) => b.closedWonValue - a.closedWonValue);
+
+    const members = canViewTeam ? allMembers : allMembers.filter((m) => m.uid === caller.uid);
 
     let totalClosedWonValue = 0;
     let totalOpenPipelineValue = 0;
@@ -1837,6 +2004,17 @@ export class TeamHubService {
       totalClosedWonValue += m.closedWonValue;
       totalOpenPipelineValue += m.openPipelineValue;
       totalClosedWonDeals += m.closedWonCount;
+    }
+
+    if (!canViewCompanyRevenue) {
+      return {
+        attributionRule: 'Closed-Won Deal Value',
+        totalClosedWonValue: 0,
+        totalOpenPipelineValue: 0,
+        totalClosedWonDeals,
+        revenueRedacted: true,
+        members,
+      };
     }
 
     return {

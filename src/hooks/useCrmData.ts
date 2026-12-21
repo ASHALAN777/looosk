@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  buildLeadSubmissionMarker,
+  hasLeadSubmissionMarker,
+  verifyByosReadBackForLead,
+} from '../lib/publicLeadCommit';
+import {
   User,
   createUserWithEmailAndPassword,
   getRedirectResult,
@@ -174,6 +179,7 @@ import {
   sanitizeLeadFormConfig,
   validateExternalBookingUrl,
 } from '../lib/formConfig';
+import { applyDeterministicLeadScores, calculateLeadScore } from '../lib/leadScoring';
 import {
   ACCOUNT_TYPES,
   ACTIVITY_TYPES,
@@ -247,6 +253,7 @@ import {
   Workspace,
   WorkspaceBackupSnapshot,
   WorkspaceMember,
+  normalizeCustomRolePermissions,
 } from '../types/crm';
 import {
   clampString,
@@ -850,6 +857,7 @@ export interface CrmActions {
     id: string,
     patch: Partial<Omit<Contact, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
   ) => Promise<void>;
+  recalculateContactLeadScore: (contactId: string) => Promise<void>;
   deleteContact: (id: string) => Promise<void>;
   mergeDuplicateContacts: (primaryId: string, duplicateId: string) => Promise<void>;
   importContactsBulk: (
@@ -1001,6 +1009,7 @@ export interface CrmActions {
   connectStorageProvider: (id: StorageProviderId, options?: StorageConnectOptions) => Promise<void>;
   disconnectStorageProvider: (id: StorageProviderId) => Promise<void>;
   retryByosSync: () => Promise<void>;
+  flushByosSync: () => Promise<boolean>;
   setEmailProvider: (id: EmailProviderId) => void;
   startDodoCheckout: (params: {
     tier?: BillingTierId;
@@ -1604,8 +1613,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             name: 'Senior Account Executive',
             description: 'Can manage pipeline deals, share records, and view team performance.',
             permissions: [
-              'view_team_overview',
-              'manage_leads',
               'manage_deals',
               'share_records',
               'transfer_records',
@@ -1619,8 +1626,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             id: 'crole_demo_sdr',
             companyId: 'local',
             name: 'Lead Qualifier (SDR)',
-            description: 'Can qualify inbound leads, assign leads, and share warm intros.',
-            permissions: ['view_team_overview', 'manage_leads', 'share_records', 'assign_leads'],
+            description: 'Can add leads, assign inbound leads, and share warm intros.',
+            permissions: ['create_leads', 'share_records', 'assign_leads'],
             createdByUid: 'local',
             createdAt: new Date(Date.now() - 86_400_000).toISOString(),
             updatedAt: new Date(Date.now() - 86_400_000).toISOString(),
@@ -4744,23 +4751,51 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const nextCompanies = prevCompanies.map((c) =>
         c.id === id ? { ...c, ...updatedFields, updatedAt: new Date() } : c
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: nextCompanies };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const now = new Date();
+      const linkedIds = prevContacts
+        .filter((c) => !c.deletedAt && c.companyId === id)
+        .map((c) => c.id);
+      const nextContacts = linkedIds.length > 0
+        ? applyDeterministicLeadScores({
+            targetContactIds: linkedIds,
+            contacts: prevContacts,
+            companies: nextCompanies,
+            deals: latestCrmStateRef.current.deals,
+            activities: latestCrmStateRef.current.activities,
+            now,
+          })
+        : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        companies: nextCompanies,
+        contacts: nextContacts,
+      };
       setCompanies(nextCompanies);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'company',
           operation: 'update',
           recordId: id,
           payload: updatedFields,
-          snapshotOverride: buildSnapshotFromState({ companies: nextCompanies }),
+          snapshotOverride: buildSnapshotFromState({
+            companies: nextCompanies,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: prevCompanies };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              companies: prevCompanies,
+              contacts: prevContacts,
+            };
             setCompanies(prevCompanies);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
     },
-    [user, isDemoMode, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
+    [user, isDemoMode, accessContext, workspace?.staffVisibilityMode, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const deleteCompany = useCallback<CrmActions['deleteCompany']>(
@@ -4874,18 +4909,42 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const nextActivities = [{ id, ...payload, createdAt: now, updatedAt: now }, ...prevActivities].sort(
         (a, b) => a.dueDate.localeCompare(b.dueDate)
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: nextActivities };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const nextContacts = payload.contactId
+        ? applyDeterministicLeadScores({
+            targetContactIds: [payload.contactId],
+            contacts: prevContacts,
+            companies: latestCrmStateRef.current.companies,
+            deals: latestCrmStateRef.current.deals,
+            activities: nextActivities,
+            now,
+          })
+        : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        activities: nextActivities,
+        contacts: nextContacts,
+      };
       setActivities(nextActivities);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'activity',
           operation: 'create',
           recordId: id,
           payload,
-          snapshotOverride: buildSnapshotFromState({ activities: nextActivities }),
+          snapshotOverride: buildSnapshotFromState({
+            activities: nextActivities,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: prevActivities };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              activities: prevActivities,
+              contacts: prevContacts,
+            };
             setActivities(prevActivities);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -4937,9 +4996,21 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         lastContactedAt: clampString(patch.lastContactedAt ?? existing.lastContactedAt, 40),
         customValues: sanitizeCustomValues(patch.customValues ?? existing.customValues),
       };
-      const nextContacts = prevContacts.map((c) =>
-        c.id === id ? { ...c, ...updatedFields, updatedAt: new Date() } : c
-      );
+      const now = new Date();
+      const mergedContact: Contact = { ...existing, ...updatedFields, updatedAt: now };
+      const breakdown = calculateLeadScore({
+        contact: mergedContact,
+        companies: latestCrmStateRef.current.companies,
+        deals: latestCrmStateRef.current.deals,
+        activities: latestCrmStateRef.current.activities,
+        now,
+      });
+      const scoredContact: Contact = {
+        ...mergedContact,
+        leadScore: breakdown.totalScore,
+        leadScoreBreakdown: breakdown,
+      };
+      const nextContacts = prevContacts.map((c) => (c.id === id ? scoredContact : c));
       latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
       setContacts(nextContacts);
       if (user && !isDemoMode) {
@@ -4947,7 +5018,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           entityType: 'contact',
           operation: 'update',
           recordId: id,
-          payload: updatedFields,
+          payload: { ...updatedFields, leadScore: breakdown.totalScore, leadScoreBreakdown: breakdown },
           snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
           rollback: () => {
             latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: prevContacts };
@@ -4956,7 +5027,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         });
       }
     },
-    [user, isDemoMode, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
+    [user, isDemoMode, accessContext, workspace?.staffVisibilityMode, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const createQuote = useCallback<CrmActions['createQuote']>(
@@ -5063,8 +5134,21 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         customValues: sanitizeCustomValues(input.customValues),
       };
       const now = new Date();
+      const draftContact: Contact = { id, ...payload, createdAt: now, updatedAt: now };
+      const breakdown = calculateLeadScore({
+        contact: draftContact,
+        companies: latestCrmStateRef.current.companies,
+        deals: latestCrmStateRef.current.deals,
+        activities: latestCrmStateRef.current.activities,
+        now,
+      });
+      const createdContact: Contact = {
+        ...draftContact,
+        leadScore: breakdown.totalScore,
+        leadScoreBreakdown: breakdown,
+      };
       const prevContacts = latestCrmStateRef.current.contacts;
-      const nextContacts = [{ id, ...payload, createdAt: now, updatedAt: now }, ...prevContacts];
+      const nextContacts = [createdContact, ...prevContacts];
       latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
       setContacts(nextContacts);
       if (user && !isDemoMode) {
@@ -5072,7 +5156,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           entityType: 'contact',
           operation: 'create',
           recordId: id,
-          payload,
+          payload: { ...payload, leadScore: breakdown.totalScore, leadScoreBreakdown: breakdown },
           snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
           rollback: () => {
             latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: prevContacts };
@@ -5083,6 +5167,44 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       return id;
     },
     [user, isDemoMode, ownerName, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
+  );
+
+  const recalculateContactLeadScore = useCallback<CrmActions['recalculateContactLeadScore']>(
+    async (contactId) => {
+      assertActivePaidPlan('recalculate lead score');
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const target = prevContacts.find((c) => c.id === contactId && !c.deletedAt);
+      if (!target) return;
+      const now = new Date();
+      const nextContacts = applyDeterministicLeadScores({
+        targetContactIds: [contactId],
+        contacts: prevContacts,
+        companies: latestCrmStateRef.current.companies,
+        deals: latestCrmStateRef.current.deals,
+        activities: latestCrmStateRef.current.activities,
+        now,
+      });
+      const updated = nextContacts.find((c) => c.id === contactId);
+      latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
+      setContacts(nextContacts);
+      if (user && !isDemoMode && updated) {
+        await enqueueByosOperation({
+          entityType: 'contact',
+          operation: 'update',
+          recordId: contactId,
+          payload: {
+            leadScore: updated.leadScore,
+            leadScoreBreakdown: updated.leadScoreBreakdown,
+          },
+          snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
+          rollback: () => {
+            latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: prevContacts };
+            setContacts(prevContacts);
+          },
+        });
+      }
+    },
+    [user, isDemoMode, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const deleteContact = useCallback<CrmActions['deleteContact']>(
@@ -5165,12 +5287,21 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         };
         return { id, fields };
       });
-      const created: Contact[] = prepared.map(({ id, fields }) => ({
-        id,
-        ...fields,
-        createdAt: now,
-        updatedAt: now,
-      }));
+      const created: Contact[] = prepared.map(({ id, fields }) => {
+        const draft: Contact = { id, ...fields, createdAt: now, updatedAt: now };
+        const breakdown = calculateLeadScore({
+          contact: draft,
+          companies: latestCrmStateRef.current.companies,
+          deals: latestCrmStateRef.current.deals,
+          activities: latestCrmStateRef.current.activities,
+          now,
+        });
+        return {
+          ...draft,
+          leadScore: breakdown.totalScore,
+          leadScoreBreakdown: breakdown,
+        };
+      });
       const prevContacts = latestCrmStateRef.current.contacts;
       const nextContacts = [...created, ...prevContacts];
       latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
@@ -5337,18 +5468,42 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const now = new Date();
       const prevDeals = latestCrmStateRef.current.deals;
       const nextDeals = [{ id, ...payload, createdAt: now, updatedAt: now }, ...prevDeals];
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const nextContacts = payload.contactId
+        ? applyDeterministicLeadScores({
+            targetContactIds: [payload.contactId],
+            contacts: prevContacts,
+            companies: latestCrmStateRef.current.companies,
+            deals: nextDeals,
+            activities: latestCrmStateRef.current.activities,
+            now,
+          })
+        : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        deals: nextDeals,
+        contacts: nextContacts,
+      };
       setDeals(nextDeals);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'deal',
           operation: 'create',
           recordId: id,
           payload,
-          snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+          snapshotOverride: buildSnapshotFromState({
+            deals: nextDeals,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              deals: prevDeals,
+              contacts: prevContacts,
+            };
             setDeals(prevDeals);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -5496,18 +5651,43 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             }
           : d
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const affectedIds = [existing.contactId, String(updatedFields.contactId || '')].filter(Boolean);
+      const nextContacts =
+        affectedIds.length > 0
+          ? applyDeterministicLeadScores({
+              targetContactIds: affectedIds,
+              contacts: prevContacts,
+              companies: latestCrmStateRef.current.companies,
+              deals: nextDeals,
+              activities: latestCrmStateRef.current.activities,
+            })
+          : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        deals: nextDeals,
+        contacts: nextContacts,
+      };
       setDeals(nextDeals);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'deal',
           operation: 'update',
           recordId: id,
           payload: updatedFields,
-          snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+          snapshotOverride: buildSnapshotFromState({
+            deals: nextDeals,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              deals: prevDeals,
+              contacts: prevContacts,
+            };
             setDeals(prevDeals);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -5589,18 +5769,41 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             }
           : d
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const nextContacts = existing.contactId
+        ? applyDeterministicLeadScores({
+            targetContactIds: [existing.contactId],
+            contacts: prevContacts,
+            companies: latestCrmStateRef.current.companies,
+            deals: nextDeals,
+            activities: latestCrmStateRef.current.activities,
+          })
+        : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        deals: nextDeals,
+        contacts: nextContacts,
+      };
       setDeals(nextDeals);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'deal',
           operation: 'update',
           recordId: id,
           payload: dealPatch,
-          snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+          snapshotOverride: buildSnapshotFromState({
+            deals: nextDeals,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              deals: prevDeals,
+              contacts: prevContacts,
+            };
             setDeals(prevDeals);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -5775,18 +5978,41 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const nextDeals = prevDeals.map((d) =>
         d.id === id ? { ...d, deletedAt, updatedAt: new Date() } : d
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const nextContacts = target.contactId
+        ? applyDeterministicLeadScores({
+            targetContactIds: [target.contactId],
+            contacts: prevContacts,
+            companies: latestCrmStateRef.current.companies,
+            deals: nextDeals,
+            activities: latestCrmStateRef.current.activities,
+          })
+        : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        deals: nextDeals,
+        contacts: nextContacts,
+      };
       setDeals(nextDeals);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'deal',
           operation: 'delete',
           recordId: id,
           payload: { deletedAt },
-          snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+          snapshotOverride: buildSnapshotFromState({
+            deals: nextDeals,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              deals: prevDeals,
+              contacts: prevContacts,
+            };
             setDeals(prevDeals);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -5826,18 +6052,41 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           ? { ...a, status: 'Completed' as const, outcome: safeOutcome, updatedAt: new Date() }
           : a
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: nextActivities };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const nextContacts = existing.contactId
+        ? applyDeterministicLeadScores({
+            targetContactIds: [existing.contactId],
+            contacts: prevContacts,
+            companies: latestCrmStateRef.current.companies,
+            deals: latestCrmStateRef.current.deals,
+            activities: nextActivities,
+          })
+        : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        activities: nextActivities,
+        contacts: nextContacts,
+      };
       setActivities(nextActivities);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'activity',
           operation: 'update',
           recordId: id,
           payload: { status: 'Completed', outcome: safeOutcome },
-          snapshotOverride: buildSnapshotFromState({ activities: nextActivities }),
+          snapshotOverride: buildSnapshotFromState({
+            activities: nextActivities,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: prevActivities };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              activities: prevActivities,
+              contacts: prevContacts,
+            };
             setActivities(prevActivities);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -5886,18 +6135,43 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const nextActivities = prevActivities.map((a) =>
         a.id === id ? { ...a, ...updatedFields, updatedAt: new Date() } : a
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: nextActivities };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const affectedIds = [existing.contactId, updatedFields.contactId].filter(Boolean);
+      const nextContacts =
+        affectedIds.length > 0
+          ? applyDeterministicLeadScores({
+              targetContactIds: affectedIds,
+              contacts: prevContacts,
+              companies: latestCrmStateRef.current.companies,
+              deals: latestCrmStateRef.current.deals,
+              activities: nextActivities,
+            })
+          : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        activities: nextActivities,
+        contacts: nextContacts,
+      };
       setActivities(nextActivities);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'activity',
           operation: 'update',
           recordId: id,
           payload: updatedFields,
-          snapshotOverride: buildSnapshotFromState({ activities: nextActivities }),
+          snapshotOverride: buildSnapshotFromState({
+            activities: nextActivities,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: prevActivities };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              activities: prevActivities,
+              contacts: prevContacts,
+            };
             setActivities(prevActivities);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -5918,18 +6192,41 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const nextActivities = prevActivities.map((a) =>
         a.id === id ? { ...a, deletedAt, updatedAt: new Date() } : a
       );
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: nextActivities };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const nextContacts = existing.contactId
+        ? applyDeterministicLeadScores({
+            targetContactIds: [existing.contactId],
+            contacts: prevContacts,
+            companies: latestCrmStateRef.current.companies,
+            deals: latestCrmStateRef.current.deals,
+            activities: nextActivities,
+          })
+        : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        activities: nextActivities,
+        contacts: nextContacts,
+      };
       setActivities(nextActivities);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'activity',
           operation: 'delete',
           recordId: id,
           payload: { deletedAt },
-          snapshotOverride: buildSnapshotFromState({ activities: nextActivities }),
+          snapshotOverride: buildSnapshotFromState({
+            activities: nextActivities,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, activities: prevActivities };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              activities: prevActivities,
+              contacts: prevContacts,
+            };
             setActivities(prevActivities);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -6321,6 +6618,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     get contacts() { return contacts; },
     get quotes() { return quotes; },
     get deals() { return deals; },
+    get activities() { return activities; },
     get pipelines() { return pipelines; },
     get createCompany() { return createCompany; },
     get createContact() { return createContact; },
@@ -6401,6 +6699,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             }
 
             const ctx = spoolDrainerContextRef.current;
+            const activeProvider = storageProviderRef.current;
+            const autoSync = autoSyncRef.current;
+            if (!activeProvider || !activeProvider.isConnected() || !autoSync) {
+              throw new Error(
+                'Pending BYOS Sync: primary BYOS storage is not connected. Retaining inbound lead safely in encrypted spool.'
+              );
+            }
+
+            const marker = buildLeadSubmissionMarker(entry.id);
+            const existingMarkers = hasLeadSubmissionMarker(
+              {
+                contacts: ctx.contacts,
+                deals: ctx.deals,
+                activities: ctx.activities,
+              },
+              entry.id
+            );
+
             const item = entry.payload;
             const fullName = String(item.fullName || 'Inbound Lead').trim();
             const nameParts = fullName.split(/\s+/);
@@ -6440,40 +6756,45 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             );
 
             const cleanEmail = String(item.email || '').trim().toLowerCase();
-            let contactId = '';
-            const existingContact = cleanEmail
-              ? ctx.contacts.find((c) => c.email.trim().toLowerCase() === cleanEmail)
-              : null;
+            let contactId = existingMarkers.existingContactId || '';
+            if (!contactId) {
+              const existingContact = cleanEmail
+                ? ctx.contacts.find((c) => c.email.trim().toLowerCase() === cleanEmail)
+                : null;
 
-            if (existingContact) {
-              contactId = existingContact.id;
-              await ctx.updateContact(existingContact.id, {
-                lastContactedAt: todayISO(),
-                phone: existingContact.phone || String(item.phone || ''),
-                companyId: existingContact.companyId || companyId,
-                companyName: existingContact.companyName || cleanCompanyName,
-                notes: existingContact.notes
-                  ? `${existingContact.notes}\n\n[Inbound Form]: ${String(item.message || '')}`
-                  : String(item.message || ''),
-              });
-            } else {
-              contactId = await ctx.createContact({
-                firstName,
-                lastName,
-                email: String(item.email || ''),
-                phone: String(item.phone || ''),
-                jobTitle: '',
-                companyId,
-                companyName: cleanCompanyName,
-                lifecycleStage: 'Lead',
-                leadStatus: 'New',
-                leadScore: 55,
-                source: 'Inbound Form',
-                tags: ['Web Form', ...(item.formName ? [clampString(item.formName, 40)] : [])].slice(0, 10),
-                notes: String(item.message || ''),
-                lastContactedAt: todayISO(),
-                customValues: normalizedCustomFields,
-              });
+              if (existingContact) {
+                contactId = existingContact.id;
+                const alreadyMarked = (existingContact.notes || '').includes(marker);
+                if (!alreadyMarked) {
+                  await ctx.updateContact(existingContact.id, {
+                    lastContactedAt: todayISO(),
+                    phone: existingContact.phone || String(item.phone || ''),
+                    companyId: existingContact.companyId || companyId,
+                    companyName: existingContact.companyName || cleanCompanyName,
+                    notes: existingContact.notes
+                      ? `${existingContact.notes}\n\n[Inbound Form] ${marker}: ${String(item.message || '')}`
+                      : `[Inbound Form] ${marker}: ${String(item.message || '')}`,
+                  });
+                }
+              } else {
+                contactId = await ctx.createContact({
+                  firstName,
+                  lastName,
+                  email: String(item.email || ''),
+                  phone: String(item.phone || ''),
+                  jobTitle: '',
+                  companyId,
+                  companyName: cleanCompanyName,
+                  lifecycleStage: 'Lead',
+                  leadStatus: 'New',
+                  leadScore: 55,
+                  source: 'Inbound Form',
+                  tags: ['Web Form', ...(item.formName ? [clampString(item.formName, 40)] : [])].slice(0, 10),
+                  notes: `${String(item.message || '')}\n${marker}`.trim(),
+                  lastContactedAt: todayISO(),
+                  customValues: normalizedCustomFields,
+                });
+              }
             }
 
             const primaryPipeline = ctx.pipelines[0] || DEFAULT_PIPELINES[0];
@@ -6484,49 +6805,71 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               FIELD_LIMITS.title
             );
 
-            const dealId = await ctx.createDeal({
-              pipelineId: primaryPipeline.id,
-              title: dealTitle,
-              companyId,
-              companyName: cleanCompanyName,
-              contactId,
-              contactName: `${firstName} ${lastName}`.trim(),
-              value: 2500,
-              stage: firstOpenStage?.stage || 'Discovery',
-              probability: firstOpenStage?.defaultProbability ?? 15,
-              status: 'Open',
-              priority: 'High',
-              expectedCloseDate: offsetDaysISO(14),
-              source: 'Inbound Form',
-              lostReason: '',
-              notes: String(item.message || 'Submitted via public web form.'),
-              customValues: normalizedCustomFields,
-            });
+            let dealId = existingMarkers.existingDealId || '';
+            if (!dealId) {
+              dealId = await ctx.createDeal({
+                pipelineId: primaryPipeline.id,
+                title: dealTitle,
+                companyId,
+                companyName: cleanCompanyName,
+                contactId,
+                contactName: `${firstName} ${lastName}`.trim(),
+                value: 2500,
+                stage: firstOpenStage?.stage || 'Discovery',
+                probability: firstOpenStage?.defaultProbability ?? 15,
+                status: 'Open',
+                priority: 'High',
+                expectedCloseDate: offsetDaysISO(14),
+                source: 'Inbound Form',
+                lostReason: '',
+                notes: `${String(item.message || 'Submitted via public web form.')}\n${marker}`,
+                customValues: normalizedCustomFields,
+              });
+            }
 
-            await ctx.createActivity({
-              type: 'Task',
-              subject: `Follow up on web lead: ${fullName}`,
-              body: String(item.message || `Submitted via public form "${item.formName || item.formId}".`),
-              status: 'Open',
-              priority: 'High',
-              dueDate: todayISO(),
-              outcome: '',
-              contactId,
-              contactName: `${firstName} ${lastName}`.trim(),
-              companyId,
-              companyName: cleanCompanyName,
-              dealId,
-              dealTitle,
-            });
+            let activityId = existingMarkers.existingActivityId || '';
+            if (!activityId) {
+              activityId = await ctx.createActivity({
+                type: 'Task',
+                subject: `Follow up on web lead: ${fullName}`,
+                body: `${String(item.message || `Submitted via public form "${item.formName || item.formId}".`)}\n${marker}`,
+                status: 'Open',
+                priority: 'High',
+                dueDate: todayISO(),
+                outcome: '',
+                contactId,
+                contactName: `${firstName} ${lastName}`.trim(),
+                companyId,
+                companyName: cleanCompanyName,
+                dealId,
+                dealTitle,
+              });
+            }
 
-            if (matchedCampaign) {
+            if (matchedCampaign && !existingMarkers.existingContactId) {
               await ctx.updateCampaign(matchedCampaign.id, {
                 sentCount: matchedCampaign.sentCount + 1,
                 conversionCount: matchedCampaign.conversionCount + 1,
               });
             }
 
-            await fetch(
+            // Flush to customer BYOS and perform fresh read-back verification BEFORE acknowledging.
+            await autoSync.flushNow();
+            const readBack = await activeProvider.loadWorkspace();
+            const verification = verifyByosReadBackForLead(readBack?.snapshot, {
+              submissionId: entry.id,
+              contactId,
+              normalizedEmail: cleanEmail,
+              dealId,
+              activityId,
+            });
+            if (!verification.verified) {
+              throw new Error(
+                verification.reason || 'BYOS read-back verification failed; lead retained in spool.'
+              );
+            }
+
+            const ackResp = await fetch(
               `/api/public/leads/${encodeURIComponent(wsId)}/${encodeURIComponent(entry.id)}/ack`,
               {
                 method: 'POST',
@@ -6537,6 +6880,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 body: JSON.stringify({ verifiedSha256: computedSha }),
               }
             );
+            if (!ackResp.ok) {
+              throw new Error(`Lead ACK failed (HTTP ${ackResp.status}); will reconcile on next sync.`);
+            }
           } catch (err) {
             processingQueueIdsRef.current.delete(entry.id);
             await fetch(
@@ -7215,20 +7561,27 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       );
       if (targets.length === 0) return;
       const editableIdSet = new Set(targets.map((t) => t.id));
-
       const now = new Date();
-      const nextContacts = prevContacts.map((c) => {
-        if (!editableIdSet.has(c.id) || c.deletedAt) return c;
-        const nextTags = cleanTag
-          ? Array.from(new Set([...c.tags, cleanTag])).slice(0, FIELD_LIMITS.maxTags)
-          : c.tags;
-        return {
-          ...c,
-          ...(patch.lifecycleStage ? { lifecycleStage: patch.lifecycleStage } : {}),
-          ...(cleanOwner ? { ownerName: cleanOwner } : {}),
-          ...(cleanTag ? { tags: nextTags } : {}),
-          updatedAt: now,
-        };
+
+      const nextContacts = applyDeterministicLeadScores({
+        targetContactIds: targets.map((t) => t.id),
+        contacts: prevContacts.map((c) => {
+          if (!editableIdSet.has(c.id) || c.deletedAt) return c;
+          const nextTags = cleanTag
+            ? Array.from(new Set([...c.tags, cleanTag])).slice(0, FIELD_LIMITS.maxTags)
+            : c.tags;
+          return {
+            ...c,
+            ...(patch.lifecycleStage ? { lifecycleStage: patch.lifecycleStage } : {}),
+            ...(cleanOwner ? { ownerName: cleanOwner } : {}),
+            ...(cleanTag ? { tags: nextTags } : {}),
+            updatedAt: now,
+          };
+        }),
+        companies: latestCrmStateRef.current.companies,
+        deals: latestCrmStateRef.current.deals,
+        activities: latestCrmStateRef.current.activities,
+        now,
       });
       latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
       setContacts(nextContacts);
@@ -7331,18 +7684,44 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           updatedAt: now,
         };
       });
-      latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+      const prevContacts = latestCrmStateRef.current.contacts;
+      const affectedContactIds = targets.map((t) => t.contactId).filter(Boolean);
+      const nextContacts =
+        affectedContactIds.length > 0
+          ? applyDeterministicLeadScores({
+              targetContactIds: affectedContactIds,
+              contacts: prevContacts,
+              companies: latestCrmStateRef.current.companies,
+              deals: nextDeals,
+              activities: latestCrmStateRef.current.activities,
+              now,
+            })
+          : prevContacts;
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        deals: nextDeals,
+        contacts: nextContacts,
+      };
       setDeals(nextDeals);
+      if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
         await enqueueByosOperation({
           entityType: 'deal',
           operation: 'update',
           recordId: `bulk_update_${targets.length}`,
           payload: { ids: targets.map((t) => t.id) },
-          snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+          snapshotOverride: buildSnapshotFromState({
+            deals: nextDeals,
+            ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
+          }),
           rollback: () => {
-            latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: prevDeals };
+            latestCrmStateRef.current = {
+              ...latestCrmStateRef.current,
+              deals: prevDeals,
+              contacts: prevContacts,
+            };
             setDeals(prevDeals);
+            if (nextContacts !== prevContacts) setContacts(prevContacts);
           },
         });
       }
@@ -7510,11 +7889,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       assertActivePaidPlan('create booking links');
       const rawExternalUrl = typeof input.externalUrl === 'string' ? input.externalUrl.trim() : '';
       let normalizedExternalUrl = '';
-      let detectedProvider: BookingProvider = input.provider || 'calcom';
+      let detectedProvider: BookingProvider =
+        input.provider === 'google_meet' ? 'google_meet' : 'google_calendar';
       if (rawExternalUrl) {
         const urlCheck = validateExternalBookingUrl(rawExternalUrl);
-        if (!urlCheck.valid) {
-          throw new Error(urlCheck.reason || 'Invalid scheduling URL.');
+        if (!urlCheck.valid || !urlCheck.provider) {
+          throw new Error(
+            urlCheck.reason || 'Only Google Calendar and Google Meet links are supported.'
+          );
         }
         normalizedExternalUrl = urlCheck.normalizedUrl;
         detectedProvider = urlCheck.provider;
@@ -7567,13 +7949,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (!existing) return;
 
       let nextExternalUrl = existing.externalUrl || '';
-      let nextProvider: BookingProvider = patch.provider ?? existing.provider ?? 'calcom';
+      const fallbackExistingProvider: BookingProvider =
+        existing.provider === 'google_meet' ? 'google_meet' : 'google_calendar';
+      let nextProvider: BookingProvider = patch.provider ?? fallbackExistingProvider;
       if (patch.externalUrl !== undefined) {
         const trimmed = patch.externalUrl.trim();
         if (trimmed) {
           const urlCheck = validateExternalBookingUrl(trimmed);
-          if (!urlCheck.valid) {
-            throw new Error(urlCheck.reason || 'Invalid scheduling URL.');
+          if (!urlCheck.valid || !urlCheck.provider) {
+            throw new Error(
+              urlCheck.reason || 'Only Google Calendar and Google Meet links are supported.'
+            );
           }
           nextExternalUrl = urlCheck.normalizedUrl;
           if (!patch.provider) {
@@ -9115,6 +9501,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (!canManageStorageConnections(accessContext)) {
         throw new Error('Only Company Admins can switch the primary storage provider.');
       }
+      const existingConnected =
+        activeStorageProvider !== 'none' &&
+        (Boolean(workspace?.storageConnected) ||
+          Boolean(serverBrokerStatus.connected) ||
+          makePartitionedProvider(activeStorageProvider).isConnected());
+      if (existingConnected && id !== activeStorageProvider && id !== 'none') {
+        throw new Error(
+          `Disconnect ${activeStorageProvider} before switching to ${id}. Only one BYOS provider can be active at a time.`
+        );
+      }
       setActiveStorageProvider(id);
       const isNowConnected = id !== 'none' && makePartitionedProvider(id).isConnected();
       if (workspace) {
@@ -9124,7 +9520,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         });
       }
     },
-    [accessContext, workspace, updateWorkspace, makePartitionedProvider]
+    [
+      accessContext,
+      activeStorageProvider,
+      serverBrokerStatus.connected,
+      workspace,
+      updateWorkspace,
+      makePartitionedProvider,
+    ]
   );
 
   const handleMigrationOutcome = useCallback(
@@ -9173,14 +9576,62 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         throw new Error('Only Company Admins can connect primary storage providers.');
       }
       if (id === 'none') return;
+
+      const currentBrokerProvider =
+        serverBrokerStatus.provider && serverBrokerStatus.provider !== 'none'
+          ? serverBrokerStatus.provider
+          : null;
+      const currentActiveProvider =
+        activeStorageProvider !== 'none' &&
+        (Boolean(workspace?.storageConnected) ||
+          Boolean(serverBrokerStatus.connected) ||
+          makePartitionedProvider(activeStorageProvider).isConnected())
+          ? activeStorageProvider
+          : currentBrokerProvider;
+
+      if (currentActiveProvider && currentActiveProvider !== id) {
+        throw new Error(
+          `${currentActiveProvider} is currently connected as your workspace BYOS provider. Only one BYOS provider can be active at a time. Disconnect ${currentActiveProvider} first before connecting ${id}.`
+        );
+      }
+
       const provider =
         storageProviderRef.current?.id === id
           ? storageProviderRef.current
           : makePartitionedProvider(id);
       await provider.connect(options);
+
+      if (id === 'local-folder' && user && activeWorkspaceId) {
+        const authHeaders = await getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId }).catch(
+          (): Record<string, string> => ({})
+        );
+        if (authHeaders.Authorization || authHeaders.authorization) {
+          const resp = await fetch('/api/byos/local-folder/connect', {
+            method: 'POST',
+            headers: {
+              ...authHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              workspaceId: activeWorkspaceId,
+              deviceLabel: typeof navigator !== 'undefined' ? navigator.platform || 'Local Device' : 'Local Device',
+            }),
+          }).catch(() => null);
+          if (resp && !resp.ok) {
+            const payload = (await resp.json().catch(() => ({}))) as { error?: string };
+            await provider.disconnect().catch(() => undefined);
+            throw new Error(payload.error || 'Another BYOS storage provider is already active.');
+          }
+        }
+      }
+
       storageProviderRef.current = provider;
       hadConnectedByosRef.current = true;
       setActiveStorageProvider(id);
+      setServerBrokerStatus({
+        connected: id !== 'local-folder',
+        provider: id,
+      });
       setSyncStatus(provider.getSyncStatus());
       if (workspace) {
         await updateWorkspace({ storageProvider: id, storageConnected: true });
@@ -9213,7 +9664,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     },
     [
       accessContext,
+      activeStorageProvider,
+      activeWorkspaceId,
       assertActivePaidPlan,
+      serverBrokerStatus.connected,
+      serverBrokerStatus.provider,
+      user,
       workspace,
       updateWorkspace,
       workspaceKey,
@@ -9223,6 +9679,21 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       handleMigrationOutcome,
     ]
   );
+
+  const flushByosSync = useCallback<CrmActions['flushByosSync']>(async () => {
+    if (isDemoMode) return true;
+    try {
+      await autoSyncRef.current?.flushNow();
+      const remaining = await getPendingSyncOperations(workspaceKey).catch(() => []);
+      setPendingSyncCount(remaining.length);
+      if (remaining.length === 0) {
+        setHasByosUnsyncedChanges(false);
+      }
+      return remaining.length === 0;
+    } catch {
+      return false;
+    }
+  }, [isDemoMode, workspaceKey]);
 
   const retryByosSync = useCallback<CrmActions['retryByosSync']>(async () => {
     assertActivePaidPlan('retry BYOS cloud sync');
@@ -9286,18 +9757,41 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           ? storageProviderRef.current
           : makePartitionedProvider(id);
       await provider.disconnect();
+      if (id === 'local-folder' && user && activeWorkspaceId) {
+        const authHeaders = await getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId }).catch(
+          (): Record<string, string> => ({})
+        );
+        if (authHeaders.Authorization || authHeaders.authorization) {
+          await fetch('/api/byos/local-folder/disconnect', {
+            method: 'POST',
+            headers: {
+              ...authHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ workspaceId: activeWorkspaceId }),
+          }).catch(() => undefined);
+        }
+      }
       hadConnectedByosRef.current = false;
       byosSyncPausedRef.current = false;
       setByosSyncPaused(false);
       setByosSyncPausedReason(null);
       autoSyncRef.current?.setPaused(false);
+      setServerBrokerStatus({ connected: false, provider: null });
       setActiveStorageProvider('none');
       if (workspace) {
         await updateWorkspace({ storageProvider: 'none', storageConnected: false });
       }
       setSyncStatus('idle');
     },
-    [accessContext, workspace, updateWorkspace, makePartitionedProvider]
+    [
+      accessContext,
+      activeWorkspaceId,
+      user,
+      workspace,
+      updateWorkspace,
+      makePartitionedProvider,
+    ]
   );
 
   const runLegacyMigration = useCallback<CrmActions['runLegacyMigration']>(async () => {
@@ -9961,7 +10455,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       const nowIso = new Date().toISOString();
       if (isDemoMode || !user) {
-        const cleanPerms = Array.from(new Set(input.permissions));
+        const cleanPerms = normalizeCustomRolePermissions(input.permissions).permissions;
         const existing = input.id ? teamCustomRoles.find((r) => r.id === input.id) : undefined;
         const saved: CompanyCustomRole = {
           id: existing?.id || input.id || generateRecordId('crole'),
@@ -12398,6 +12892,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       mergeDuplicateContacts,
       importContactsBulk,
       importCompaniesBulk,
+      recalculateContactLeadScore,
       loadMoreCollection,
       createDeal,
       updateDeal,
@@ -12444,6 +12939,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       connectStorageProvider,
       disconnectStorageProvider,
       retryByosSync,
+      flushByosSync,
       setEmailProvider,
       startDodoCheckout,
       requestSelfServeRefund,
@@ -12520,6 +13016,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       mergeDuplicateContacts,
       importContactsBulk,
       importCompaniesBulk,
+      recalculateContactLeadScore,
       loadMoreCollection,
       createDeal,
       updateDeal,
@@ -12566,6 +13063,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       connectStorageProvider,
       disconnectStorageProvider,
       retryByosSync,
+      flushByosSync,
       setEmailProvider,
       startDodoCheckout,
       requestSelfServeRefund,

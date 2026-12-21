@@ -23,6 +23,7 @@ import {
   CloudByosProviderId,
   GoogleByosTokenStore,
 } from './googleByosTokens.ts';
+import type { ByosWorkspaceCoordinator } from './byosExclusivity.ts';
 import {
   DRIVE_FOLDER_NAME,
   parseSafeRelativePath,
@@ -115,6 +116,7 @@ export interface ServerCloudByosTransport extends ByosFileTransport {
 
 export interface ServerByosBrokerOptions {
   tokenStore: GoogleByosTokenStore;
+  byosCoordinator?: ByosWorkspaceCoordinator;
   oauthFetch?: typeof fetch;
   getOAuthCreds?: () => {
     googleClientId?: string;
@@ -1329,8 +1331,25 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
   const resolveActiveCloudConnection = async (
     workspaceId: string
   ): Promise<{ provider: CloudByosProviderId; transport: ByosFileTransport } | null> => {
-    const providers: CloudByosProviderId[] = ['google-drive', 'onedrive', 'dropbox'];
-    for (const provider of providers) {
+    let orderedProviders: CloudByosProviderId[] = ['google-drive', 'onedrive', 'dropbox'];
+    if (options.byosCoordinator) {
+      const status = await options.byosCoordinator.getStatus(workspaceId).catch(() => null);
+      if (status) {
+        if (status.activeProvider === 'local-folder') {
+          return null;
+        }
+        if (
+          status.activeProvider === 'google-drive' ||
+          status.activeProvider === 'onedrive' ||
+          status.activeProvider === 'dropbox'
+        ) {
+          orderedProviders = [status.activeProvider];
+        } else if (status.activeProvider === 'none' && !options.transportFactory) {
+          return null;
+        }
+      }
+    }
+    for (const provider of orderedProviders) {
       const stored = await options.tokenStore
         .getWorkspaceSharedToken({ workspaceId, provider })
         .catch(() => null);
@@ -1352,7 +1371,7 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       };
     }
     if (options.transportFactory) {
-      for (const provider of providers) {
+      for (const provider of orderedProviders) {
         const customTransport = await options.transportFactory(workspaceId, provider);
         if (customTransport) return { provider, transport: customTransport };
       }

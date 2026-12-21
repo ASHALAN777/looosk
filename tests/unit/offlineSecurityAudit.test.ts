@@ -208,9 +208,9 @@ describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readines
     expect(isAllowedOAuthMessageOrigin('http://localhost:4000', 'http://localhost:3000')).toBe(false);
   });
 
-  it('preserves Calendly GDPR cookie consent banners instead of injecting hide_gdpr_banner=1', () => {
-    const src = toCalendarEmbedSrc('https://calendly.com/acme/intro-call', 'calendly');
-    expect(src).toBe('https://calendly.com/acme/intro-call');
+  it('preserves Google Calendar scheduling URLs without injecting third-party embed banners', () => {
+    const src = toCalendarEmbedSrc('https://calendar.app.google/acme-intro-call', 'google_calendar');
+    expect(src).toBe('https://calendar.app.google/acme-intro-call');
     expect(src).not.toContain('hide_gdpr_banner=1');
   });
 

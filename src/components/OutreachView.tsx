@@ -8,6 +8,7 @@ import {
   History,
   Loader2,
   Mail,
+  MessageCircle,
   RotateCcw,
   Search,
   Send,
@@ -17,6 +18,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { WhatsAppOutreachView } from './WhatsAppOutreachView';
 import {
   OUTREACH_HISTORY_CAMPAIGN_NAME,
   type BackgroundJobRecord,
@@ -103,6 +105,24 @@ function getFriendlyStatus(status: string): {
         className:
           'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/70',
       };
+    case 'delivery_unknown':
+      return {
+        label: 'Needs Check',
+        className:
+          'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700',
+      };
+    case 'cancelled':
+      return {
+        label: 'Cancelled',
+        className:
+          'bg-slate-100 dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+      };
+    case 'queued':
+      return {
+        label: 'Queued',
+        className:
+          'bg-slate-100 dark:bg-slate-800/60 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+      };
     default:
       return {
         label: 'Sending',
@@ -132,6 +152,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
   onOpenEmailSettings,
 }) => {
   const [viewMode, setViewMode] = useState<'compose' | 'history'>('compose');
+  const [outreachTab, setOutreachTab] = useState<'email' | 'whatsapp'>('email');
 
   // Connected sender accounts (reuses Gmail, Outlook, SMTP backend)
   const [fetchedSenders, setFetchedSenders] = useState<EmailSenderAccountPublic[]>([]);
@@ -243,11 +264,39 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
     sentAt: string;
   } | null>(null);
   const [selectedHistoryRunId, setSelectedHistoryRunId] = useState<string | null>(null);
+  const [pendingRetry, setPendingRetry] = useState<{
+    sourceLabel: string;
+    targetRecipients: Contact[];
+    alreadySentCount: number;
+    skippedCount: number;
+    excludedOptOutCount: number;
+    unknownCount: number;
+    originalSubject?: string;
+    originalBody?: string;
+    originalSenderAccountId?: string;
+    originalSenderEmail?: string;
+    hasOriginalSnapshot: boolean;
+    useEditorContent: boolean;
+    acknowledgeDuplicateRisk: boolean;
+    includesUnknown: boolean;
+  } | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
   const confirmDialogRef = useAccessibleDialog<HTMLDivElement>({
     isOpen: confirmOpen,
     onClose: () => {
       if (!sendingSingle && !sendingBatch) setConfirmOpen(false);
+    },
+    returnFocusOnClose: true,
+  });
+
+  const retryDialogRef = useAccessibleDialog<HTMLDivElement>({
+    isOpen: pendingRetry !== null,
+    onClose: () => {
+      if (!sendingBatch) {
+        setPendingRetry(null);
+        setRetryError(null);
+      }
     },
     returnFocusOnClose: true,
   });
@@ -552,6 +601,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
       campaignId: targetId,
       campaignName: record.emailSubject || OUTREACH_HISTORY_CAMPAIGN_NAME,
       channel: 'Email',
+      subjectTemplate: subject,
+      bodyTemplate: body,
       senderAccountId: activeSender?.id,
       senderEmail: activeSender?.email,
       executedAt: record.sentAt,
@@ -559,6 +610,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
       sentCount: record.status === 'sent' ? 1 : 0,
       failedCount: record.status === 'failed' ? 1 : 0,
       skippedCount: 0,
+      unknownCount: 0,
       recipientResults: [
         {
           contactId: record.contact.id,
@@ -735,89 +787,252 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
     }
   };
 
-  const handleRetryFailedIds = async (failedIds: string[]) => {
-    const failedIdSet = new Set(failedIds);
-    const matching = contacts.filter((c) => failedIdSet.has(c.id) && !c.emailOptOut);
-    if (matching.length === 0) return;
-
-    setSelectionMode('select');
-    setSelectedContactIds(matching.map((c) => c.id));
-    setViewMode('compose');
+  const openRetryConfirmation = (options: {
+    failedIds: string[];
+    run?: OutreachCampaignRunRecord;
+    sourceLabel?: string;
+    includesUnknown?: boolean;
+  }) => {
+    setRetryError(null);
+    const { run, sourceLabel, includesUnknown = false } = options;
 
     if (isDemoMode) {
       onRequireAuth?.('Retrying Failed Emails');
       return;
     }
-    if (!activeSender || !subject.trim() || !body.trim()) {
-      setConfirmOpen(false);
-      return;
-    }
-    if (matching.length === 1) {
-      setConfirmOpen(true);
-      return;
-    }
-    if (onEnqueueOutreachBatch) {
-      setSendingBatch(true);
-      try {
-        await onEnqueueOutreachBatch(
-          {
-            campaignId:
-              campaigns.find(
-                (c) =>
-                  c.kind === 'Email Template' &&
-                  c.name.trim().toLowerCase() === OUTREACH_HISTORY_CAMPAIGN_NAME.toLowerCase()
-              )?.id || 'outreach-email-history',
-            campaignName: `Retry: ${subject.trim().slice(0, 50) || 'Outreach Email'}`,
-            channel: 'Email',
-            subjectTemplate: subject,
-            bodyTemplate: body,
-            senderAccountId: activeSender.id,
-            senderName: mergeContext.senderName || undefined,
-            bookingLink: mergeContext.bookingLink || undefined,
-            recipients: matching.map((c) => ({
-              contactId: c.id,
-              firstName: c.firstName,
-              lastName: c.lastName,
-              email: c.email,
-              phone: c.phone,
-              companyName: c.companyName,
-              customValues: c.customValues,
-              emailOptOut: Boolean(c.emailOptOut),
-            })),
-          },
-          `Retry: ${subject.trim().slice(0, 48)}`
-        );
-      } finally {
-        setSendingBatch(false);
+
+    // Never allow already-sent recipients from the run to be retried
+    const sentIdSet = new Set(
+      (run?.recipientResults || [])
+        .filter((r) => r.status === 'sent')
+        .map((r) => r.contactId)
+    );
+    const targetIdSet = new Set(
+      options.failedIds.filter((id) => Boolean(id) && !sentIdSet.has(id))
+    );
+
+    const eligible: Contact[] = [];
+    let excludedOptOutCount = 0;
+    const seenEmails = new Set<string>();
+    for (const c of contacts) {
+      if (!targetIdSet.has(c.id)) continue;
+      if (c.emailOptOut) {
+        excludedOptOutCount += 1;
+        continue;
       }
+      const normEmail = c.email?.trim().toLowerCase() || '';
+      if (!normEmail || !SIMPLE_EMAIL_REGEX.test(normEmail) || seenEmails.has(normEmail)) {
+        continue;
+      }
+      seenEmails.add(normEmail);
+      eligible.push(c);
     }
+
+    if (eligible.length === 0) {
+      return;
+    }
+
+    const originalSubject = run?.subjectTemplate?.trim() ? run.subjectTemplate : undefined;
+    const originalBody = run?.bodyTemplate?.trim() ? run.bodyTemplate : undefined;
+    const hasOriginalSnapshot = Boolean(originalSubject && originalBody);
+
+    setPendingRetry({
+      sourceLabel: sourceLabel || run?.campaignName || 'Previous Outreach Send',
+      targetRecipients: eligible,
+      alreadySentCount: run ? run.sentCount : 0,
+      skippedCount: run ? run.skippedCount : 0,
+      excludedOptOutCount,
+      unknownCount: run
+        ? run.unknownCount ?? run.recipientResults.filter((r) => r.status === 'delivery_unknown').length
+        : 0,
+      originalSubject,
+      originalBody,
+      originalSenderAccountId: run?.senderAccountId,
+      originalSenderEmail: run?.senderEmail,
+      hasOriginalSnapshot,
+      useEditorContent: !hasOriginalSnapshot,
+      acknowledgeDuplicateRisk: !includesUnknown,
+      includesUnknown,
+    });
+  };
+
+  const handleConfirmRetry = async () => {
+    if (!pendingRetry) return;
+    setRetryError(null);
+
+    if (pendingRetry.includesUnknown && !pendingRetry.acknowledgeDuplicateRisk) {
+      setRetryError('Please confirm that you understand the duplicate delivery risk before resending.');
+      return;
+    }
+
+    const effectiveSubject = pendingRetry.useEditorContent
+      ? subject
+      : pendingRetry.originalSubject || '';
+    const effectiveBody = pendingRetry.useEditorContent
+      ? body
+      : pendingRetry.originalBody || '';
+
+    if (!effectiveSubject.trim() || !effectiveBody.trim()) {
+      setRetryError('Subject and email body are required to retry.');
+      return;
+    }
+
+    const preferredSender =
+      !pendingRetry.useEditorContent && pendingRetry.originalSenderAccountId
+        ? connectedSenders.find((s) => s.id === pendingRetry.originalSenderAccountId)
+        : undefined;
+    const retrySender = preferredSender || activeSender;
+
+    if (!retrySender) {
+      setRetryError('Connect an authorized email sender account before retrying.');
+      return;
+    }
+
+    if (!onEnqueueOutreachBatch) {
+      setRetryError('Background email sending is unavailable right now.');
+      return;
+    }
+
+    setSendingBatch(true);
+    try {
+      const retryPrefix = pendingRetry.useEditorContent ? 'Modified Retry' : 'Retry';
+      await onEnqueueOutreachBatch(
+        {
+          campaignId:
+            campaigns.find(
+              (c) =>
+                c.kind === 'Email Template' &&
+                c.name.trim().toLowerCase() === OUTREACH_HISTORY_CAMPAIGN_NAME.toLowerCase()
+            )?.id || 'outreach-email-history',
+          campaignName: `${retryPrefix}: ${effectiveSubject.trim().slice(0, 50) || 'Outreach Email'}`,
+          channel: 'Email',
+          subjectTemplate: effectiveSubject,
+          bodyTemplate: effectiveBody,
+          senderAccountId: retrySender.id,
+          senderName: mergeContext.senderName || undefined,
+          bookingLink: mergeContext.bookingLink || undefined,
+          recipients: pendingRetry.targetRecipients.map((c) => ({
+            contactId: c.id,
+            firstName: c.firstName,
+            lastName: c.lastName,
+            email: c.email,
+            phone: c.phone,
+            companyName: c.companyName,
+            customValues: c.customValues,
+            emailOptOut: Boolean(c.emailOptOut),
+          })),
+        },
+        `${retryPrefix}: ${effectiveSubject.trim().slice(0, 48)}`
+      );
+      setPendingRetry(null);
+      setRetryError(null);
+    } catch (err) {
+      setRetryError(err instanceof Error ? err.message : 'Unable to start retry send.');
+    } finally {
+      setSendingBatch(false);
+    }
+  };
+
+  const handleRetryFailedIds = async (failedIds: string[]) => {
+    openRetryConfirmation({ failedIds });
   };
 
   const handleRetrySingleFailed = async () => {
     if (!latestSingleResult || latestSingleResult.status !== 'failed') return;
-    await handleRetryFailedIds([latestSingleResult.contactId]);
+    openRetryConfirmation({
+      failedIds: [latestSingleResult.contactId],
+      sourceLabel: latestSingleResult.subject || 'Failed Email',
+      run: {
+        id: 'single_latest',
+        campaignId: 'outreach-email-history',
+        campaignName: latestSingleResult.subject || 'Failed Email',
+        channel: 'Email',
+        subjectTemplate: subject,
+        bodyTemplate: body,
+        senderAccountId: activeSender?.id,
+        senderEmail: activeSender?.email,
+        executedAt: latestSingleResult.sentAt,
+        totalRecipients: 1,
+        sentCount: 0,
+        failedCount: 1,
+        skippedCount: 0,
+        unknownCount: 0,
+        recipientResults: [
+          {
+            contactId: latestSingleResult.contactId,
+            contactName: latestSingleResult.contactName,
+            email: latestSingleResult.email,
+            status: 'failed',
+            error: latestSingleResult.error,
+          },
+        ],
+      },
+    });
   };
 
   const showSenderNameInput = usedTokens.includes('sender_name');
   const showBookingLinkInput = usedTokens.includes('booking_link');
 
   return (
-    <div className="space-y-4 min-w-0">
-      {/* Compact Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-light-outline-variant dark:border-dark-outline-variant">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <Mail className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
-            <h2 className="text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate">
-              Email Outreach
-            </h2>
-          </div>
-          <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-            Select contacts, pick a template, personalize with CRM fields, and send.
-          </p>
-        </div>
+    <div className="space-y-4 min-w-0" data-testid="outreach-page">
+      {/* Unified Outreach Tabs */}
+      <div className="flex items-center gap-2 border-b border-light-outline-variant dark:border-dark-outline-variant pb-3">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={outreachTab === 'email'}
+          data-testid="outreach-tab-email"
+          onClick={() => setOutreachTab('email')}
+          className={`px-4 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-2 transition-colors cursor-pointer ${
+            outreachTab === 'email'
+              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-white'
+          }`}
+        >
+          <Mail className="w-4 h-4" />
+          <span>Email</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={outreachTab === 'whatsapp'}
+          data-testid="outreach-tab-whatsapp"
+          onClick={() => setOutreachTab('whatsapp')}
+          className={`px-4 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-2 transition-colors cursor-pointer ${
+            outreachTab === 'whatsapp'
+              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
+              : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-white'
+          }`}
+        >
+          <MessageCircle className="w-4 h-4" />
+          <span>WhatsApp</span>
+        </button>
+      </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+      {outreachTab === 'whatsapp' ? (
+        <WhatsAppOutreachView
+          contacts={contacts}
+          defaultSenderName={defaultSenderName}
+          actions={actions}
+          onJumpToContact={onJumpToContact}
+        />
+      ) : (
+        <div className="space-y-4 min-w-0">
+          {/* Compact Header Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-light-outline-variant dark:border-dark-outline-variant">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Mail className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
+                <h2 className="text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate">
+                  Email Outreach
+                </h2>
+              </div>
+              <p className="text-xs text-light-on-surface-variant dark:text-light-on-surface-variant/75 mt-0.5">
+                Select contacts, pick a template, personalize with CRM fields, and send.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
           {/* Sender Account Selector */}
           {connectedSenders.length > 0 ? (
             <label className="inline-flex items-center gap-1.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
@@ -954,7 +1169,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
               <p className="font-medium text-light-on-surface dark:text-dark-on-surface truncate">
                 {activeOutreachJob.status === 'queued' || activeOutreachJob.status === 'processing'
                   ? `Sending "${activeOutreachJob.label}" (${activeOutreachJob.progress.processed}/${activeOutreachJob.progress.total})`
-                  : `"${activeOutreachJob.label}" — ${activeOutreachJob.progress.succeeded} Sent, ${activeOutreachJob.progress.failed} Failed, ${activeOutreachJob.progress.skipped} Skipped`}
+                  : `"${activeOutreachJob.label}" — ${activeOutreachJob.progress.succeeded} Sent, ${activeOutreachJob.progress.failed} Failed${activeOutreachJob.progress.unknown ? `, ${activeOutreachJob.progress.unknown} Needs Check` : ''}, ${activeOutreachJob.progress.skipped} Skipped`}
               </p>
             </div>
           </div>
@@ -965,10 +1180,18 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                   type="button"
                   onClick={() => {
                     if (activeOutreachJob.result?.kind !== 'outreach_campaign_batch') return;
-                    const failedIds = activeOutreachJob.result.deliveries
+                    const deliveries = activeOutreachJob.result.deliveries;
+                    const failedIds = deliveries
                       .filter((d) => d.status === 'failed')
                       .map((d) => d.contactId);
-                    void handleRetryFailedIds(failedIds);
+                    const matchedHistory = historyRuns.find(
+                      (r) => r.sourceJobId === activeOutreachJob.id
+                    );
+                    openRetryConfirmation({
+                      failedIds,
+                      run: matchedHistory,
+                      sourceLabel: activeOutreachJob.label,
+                    });
                   }}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 font-medium cursor-pointer"
                 >
@@ -1061,7 +1284,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                               {failedIds.length > 0 && (
                                 <button
                                   type="button"
-                                  onClick={() => void handleRetryFailedIds(failedIds)}
+                                  onClick={() => openRetryConfirmation({ failedIds, run })}
                                   className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-[11px] font-medium cursor-pointer"
                                 >
                                   <RotateCcw className="w-3 h-3" />
@@ -1095,18 +1318,41 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
                     {selectedHistoryRun.campaignName}
                   </h4>
                   <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    {selectedHistoryRun.sentCount} Sent · {selectedHistoryRun.failedCount} Failed ·{' '}
-                    {selectedHistoryRun.skippedCount} Skipped
+                    {selectedHistoryRun.sentCount} Sent · {selectedHistoryRun.failedCount} Failed
+                    {(selectedHistoryRun.unknownCount || 0) > 0
+                      ? ` · ${selectedHistoryRun.unknownCount} Needs Check`
+                      : ''}{' '}
+                    · {selectedHistoryRun.skippedCount} Skipped
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedHistoryRunId(null)}
-                  className="p-1.5 rounded-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
-                  aria-label="Close run details"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-2">
+                  {selectedHistoryRun.recipientResults.some((r) => r.status === 'delivery_unknown') && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openRetryConfirmation({
+                          failedIds: selectedHistoryRun.recipientResults
+                            .filter((r) => r.status === 'delivery_unknown')
+                            .map((r) => r.contactId),
+                          run: selectedHistoryRun,
+                          includesUnknown: true,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-[11px] font-medium cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Resend Unconfirmed
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedHistoryRunId(null)}
+                    className="p-1.5 rounded-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
+                    aria-label="Close run details"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
               <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant max-h-80 overflow-y-auto">
                 {selectedHistoryRun.recipientResults.map((item, idx) => {
@@ -1787,6 +2033,193 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {/* Retry Confirmation Modal */}
+      {pendingRetry && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="outreach-retry-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+        >
+          <div
+            ref={retryDialogRef}
+            tabIndex={-1}
+            data-testid="outreach-retry-confirm-modal"
+            className="w-full max-w-lg rounded-xl border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest shadow-2xl overflow-hidden outline-none"
+          >
+            <div className="px-5 py-3.5 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-2">
+              <h3
+                id="outreach-retry-confirm-title"
+                className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface"
+              >
+                {pendingRetry.includesUnknown
+                  ? `Confirm Resend to ${pendingRetry.targetRecipients.length} Unconfirmed ${
+                      pendingRetry.targetRecipients.length === 1 ? 'Recipient' : 'Recipients'
+                    }`
+                  : `Confirm Retry for ${pendingRetry.targetRecipients.length} Failed ${
+                      pendingRetry.targetRecipients.length === 1 ? 'Recipient' : 'Recipients'
+                    }`}
+              </h3>
+              <button
+                type="button"
+                disabled={sendingBatch}
+                onClick={() => {
+                  setPendingRetry(null);
+                  setRetryError(null);
+                }}
+                className="p-1 rounded-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
+                aria-label="Close retry confirmation"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs">
+              <dl className="grid grid-cols-3 gap-2">
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Source Run
+                </dt>
+                <dd className="col-span-2 font-medium text-light-on-surface dark:text-dark-on-surface break-words">
+                  {pendingRetry.sourceLabel}
+                </dd>
+
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Will Retry
+                </dt>
+                <dd className="col-span-2 font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  {pendingRetry.targetRecipients.length}{' '}
+                  {pendingRetry.targetRecipients.length === 1 ? 'recipient' : 'recipients'}
+                </dd>
+
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Sender
+                </dt>
+                <dd className="col-span-2 text-light-on-surface dark:text-dark-on-surface truncate">
+                  {!pendingRetry.useEditorContent && pendingRetry.originalSenderEmail
+                    ? pendingRetry.originalSenderEmail
+                    : activeSender
+                      ? `${activeSender.email} (${activeSender.provider.toUpperCase()})`
+                      : 'No connected sender'}
+                </dd>
+
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Subject
+                </dt>
+                <dd className="col-span-2 font-medium text-light-on-surface dark:text-dark-on-surface break-words">
+                  {(pendingRetry.useEditorContent
+                    ? subject
+                    : pendingRetry.originalSubject) || '(empty)'}
+                </dd>
+              </dl>
+
+              <div className="p-2.5 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                Excluded from this retry: {pendingRetry.alreadySentCount} already sent ·{' '}
+                {pendingRetry.skippedCount} skipped · {pendingRetry.excludedOptOutCount} unsubscribed
+                {!pendingRetry.includesUnknown && pendingRetry.unknownCount > 0
+                  ? ` · ${pendingRetry.unknownCount} unconfirmed (requires separate check)`
+                  : ''}
+              </div>
+
+              {pendingRetry.includesUnknown && (
+                <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 space-y-2">
+                  <p className="text-[11px] font-medium text-amber-900 dark:text-amber-100">
+                    Possible duplicate delivery: these requests timed out after leaving Veylo. The
+                    recipient may have already received the original email. Check your Sent folder
+                    before resending.
+                  </p>
+                  <label className="flex items-start gap-2 text-[11px] text-amber-900 dark:text-amber-100 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={pendingRetry.acknowledgeDuplicateRisk}
+                      onChange={(e) =>
+                        setPendingRetry((prev) =>
+                          prev ? { ...prev, acknowledgeDuplicateRisk: e.target.checked } : prev
+                        )
+                      }
+                      className="mt-0.5 rounded border-amber-400"
+                    />
+                    <span>I understand this may send a duplicate email to these recipients.</span>
+                  </label>
+                </div>
+              )}
+
+              {pendingRetry.hasOriginalSnapshot ? (
+                <label className="flex items-start gap-2 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={pendingRetry.useEditorContent}
+                    onChange={(e) =>
+                      setPendingRetry((prev) =>
+                        prev ? { ...prev, useEditorContent: e.target.checked } : prev
+                      )
+                    }
+                    className="mt-0.5 rounded border-light-outline-variant dark:border-dark-outline-variant"
+                  />
+                  <span>
+                    Use current editor content instead of the original run snapshot (creates a
+                    modified retry)
+                  </span>
+                </label>
+              ) : (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Original run template snapshot was not recorded. Confirming will use the current
+                  subject and body from the composer editor.
+                </p>
+              )}
+
+              <div className="p-3 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-light-on-surface dark:text-dark-on-surface leading-relaxed">
+                {(pendingRetry.useEditorContent ? body : pendingRetry.originalBody) || '(empty)'}
+              </div>
+
+              {retryError && (
+                <p className="text-xs text-red-600 dark:text-red-400 font-medium">{retryError}</p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={sendingBatch}
+                onClick={() => {
+                  setPendingRetry(null);
+                  setRetryError(null);
+                }}
+                className="h-8 px-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant text-xs font-medium text-light-on-surface dark:text-dark-on-surface cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="outreach-retry-confirm-btn"
+                disabled={
+                  sendingBatch ||
+                  (pendingRetry.includesUnknown && !pendingRetry.acknowledgeDuplicateRisk)
+                }
+                onClick={() => void handleConfirmRetry()}
+                className="h-8 px-4 rounded-lg bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                {sendingBatch ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Starting Retry...</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>
+                      {pendingRetry.includesUnknown
+                        ? `Resend to ${pendingRetry.targetRecipients.length}`
+                        : `Retry ${pendingRetry.targetRecipients.length} Failed`}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
         </div>
       )}
     </div>

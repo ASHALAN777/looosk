@@ -3,11 +3,14 @@ import {
   AlertCircle,
   ArrowLeftRight,
   Award,
+  BarChart3,
   Bell,
+  Briefcase,
   Check,
   Copy,
   Edit3,
   Eye,
+  GitBranch,
   Lock,
   Mail,
   RefreshCw,
@@ -29,6 +32,7 @@ import { ReopenDealModal } from './ReopenDealModal';
 import type { SelectedRecord } from './RecordDetailDrawer';
 import type { CrmActions } from '../hooks/useCrmData';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
+import { getAuthRequestHeaders } from '../lib/authHeaders';
 import { canReopenDeal, isClosedDealStatus, resolveReopenStage } from '../lib/dealLockSecurity';
 import { listEmailSenders } from '../lib/emailSendersClient';
 import { canManageTeam, UserAccessContext } from '../lib/rbac';
@@ -37,12 +41,14 @@ import {
   Activity,
   ALLOWED_CUSTOM_ROLE_PERMISSIONS,
   AuthoritativeSeatBreakdown,
+  CUSTOM_ROLE_PERMISSION_GROUPS,
   CUSTOM_ROLE_PERMISSION_LABELS,
   Company,
   CompanyCustomRole,
   Contact,
   CrmFileLink,
   CurrencyCode,
+  CustomRolePermissionGroupId,
   CustomRolePermissionKey,
   Deal,
   EmailSenderAccountPublic,
@@ -61,6 +67,7 @@ import {
   TeamSettingsDoc,
   Workspace,
   WorkspaceMember,
+  normalizeCustomRolePermissions,
 } from '../types/crm';
 import { convertToBaseCurrency } from '../utils/currency';
 import { formatCurrency, formatShortDate } from '../utils/formatters';
@@ -131,6 +138,22 @@ const SECTION_TABS: {
 ];
 
 const SHAREABLE_FIELDS = ['title', 'firstName', 'lastName', 'email', 'phone', 'companyName', 'value', 'stage', 'status', 'notes'];
+
+const CUSTOM_ROLE_GROUP_ICONS: Record<
+  CustomRolePermissionGroupId,
+  React.ComponentType<{ className?: string }>
+> = {
+  crm_operations: Briefcase,
+  team_collaboration: Users,
+  sales_management: GitBranch,
+  analytics: BarChart3,
+  team_administration: ShieldCheck,
+};
+
+const DEFAULT_CUSTOM_ROLE_PERMISSIONS: CustomRolePermissionKey[] = [
+  'create_leads',
+  'share_records',
+];
 
 export const TeamHubView: React.FC<TeamHubViewProps> = ({
   activeSection,
@@ -231,11 +254,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const [editingRoleId, setEditingRoleId] = useState<string | null>(null);
   const [roleName, setRoleName] = useState('');
   const [roleDescription, setRoleDescription] = useState('');
-  const [rolePermissions, setRolePermissions] = useState<CustomRolePermissionKey[]>([
-    'view_team_overview',
-    'manage_leads',
-    'share_records',
-  ]);
+  const [rolePermissions, setRolePermissions] = useState<CustomRolePermissionKey[]>(
+    DEFAULT_CUSTOM_ROLE_PERMISSIONS
+  );
+  const [editingRemovedLegacy, setEditingRemovedLegacy] = useState<string[]>([]);
   const [savingRole, setSavingRole] = useState(false);
 
   // Collaboration: Share state
@@ -268,6 +290,11 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     payload: Record<string, unknown>;
   } | null>(null);
 
+  const [aiAccessByUid, setAiAccessByUid] = useState<Record<string, boolean>>({});
+  const [aiAccessLoading, setAiAccessLoading] = useState(false);
+  const [togglingAiUid, setTogglingAiUid] = useState<string | null>(null);
+  const [aiWalletRefreshTick, setAiWalletRefreshTick] = useState(0);
+
   const notify = (msg: string) => {
     setBannerError(null);
     setBannerNotice(msg);
@@ -275,6 +302,90 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const fail = (err: unknown, fallback: string) => {
     setBannerNotice(null);
     setBannerError(err instanceof Error ? err.message : fallback);
+  };
+
+  React.useEffect(() => {
+    if (!isCompanyAdmin || isDemoMode || !isAuthenticated || !workspace?.id || workspace.id === 'local') {
+      return;
+    }
+    let active = true;
+    setAiAccessLoading(true);
+    void (async () => {
+      try {
+        const headers = await getAuthRequestHeaders();
+        const memberUidsParam = workspaceMembers
+          .map((m) => m.uid)
+          .filter(Boolean)
+          .join(',');
+        const wsUrl = memberUidsParam
+          ? `/api/workspaces/${encodeURIComponent(workspace.id)}/ai-wallets?memberUids=${encodeURIComponent(memberUidsParam)}`
+          : `/api/workspaces/${encodeURIComponent(workspace.id)}/ai-wallets`;
+        const res = await fetch(wsUrl, { headers });
+        const data = await res.json().catch(() => ({}));
+        if (!active || !res.ok || !Array.isArray(data.wallets)) return;
+        const nextMap: Record<string, boolean> = {};
+        for (const row of data.wallets as Array<{ uid?: string; aiAccessEnabled?: boolean }>) {
+          if (row?.uid) {
+            nextMap[row.uid] = row.aiAccessEnabled !== false;
+          }
+        }
+        setAiAccessByUid(nextMap);
+      } catch {
+        // Non-fatal; individual panel can refresh explicitly
+      } finally {
+        if (active) setAiAccessLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isCompanyAdmin, isDemoMode, isAuthenticated, workspace?.id, workspaceMembers, aiWalletRefreshTick]);
+
+  const handleToggleMemberAiAccess = async (
+    member: TeamMemberDirectoryEntry,
+    nextEnabled: boolean
+  ) => {
+    if (!isCompanyAdmin || togglingAiUid) return;
+    if (isPlanLocked) {
+      fail(new Error('Workspace pass is inactive. Renew in Pricing & Billing first.'), 'Action blocked.');
+      return;
+    }
+    if (isDemoMode || !isAuthenticated || !workspace?.id || workspace.id === 'local') {
+      setAiAccessByUid((prev) => ({ ...prev, [member.uid]: nextEnabled }));
+      notify(
+        nextEnabled
+          ? `Enabled AI access for ${member.displayName} (Demo preview).`
+          : `Disabled AI access for ${member.displayName} (Demo preview). CRM, email, calendar, and wallet credits remain intact.`
+      );
+      return;
+    }
+    setTogglingAiUid(member.uid);
+    try {
+      const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+      const res = await fetch(
+        `/api/workspaces/${encodeURIComponent(workspace.id)}/ai-wallets/${encodeURIComponent(member.uid)}/access`,
+        {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ aiAccessEnabled: nextEnabled }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to update staff AI access.');
+      }
+      setAiAccessByUid((prev) => ({ ...prev, [member.uid]: nextEnabled }));
+      setAiWalletRefreshTick((t) => t + 1);
+      notify(
+        nextEnabled
+          ? `Enabled AI access for ${member.displayName}.`
+          : `Disabled AI access for ${member.displayName}. CRM, email, calendar, and wallet balance remain intact.`
+      );
+    } catch (err) {
+      fail(err, 'Unable to update staff AI access.');
+    } finally {
+      setTogglingAiUid(null);
+    }
   };
 
   // Unified Member Directory (API directory -> workspaceMembers -> Demo fallback from teamMembers)
@@ -732,11 +843,12 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         ...(editingRoleId ? { id: editingRoleId } : {}),
         name: roleName.trim(),
         description: roleDescription.trim(),
-        permissions: rolePermissions,
+        permissions: normalizeCustomRolePermissions(rolePermissions).permissions,
       });
       setEditingRoleId(null);
       setRoleName('');
       setRoleDescription('');
+      setEditingRemovedLegacy([]);
       notify(`Saved custom role "${created.name}".`);
     } catch (err) {
       fail(err, 'Unable to save custom role.');
@@ -749,6 +861,17 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     setRolePermissions((prev) =>
       prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
     );
+  };
+
+  const toggleGroupPermissions = (groupId: CustomRolePermissionGroupId, selectAll: boolean) => {
+    const group = CUSTOM_ROLE_PERMISSION_GROUPS.find((g) => g.id === groupId);
+    if (!group) return;
+    const groupKeys = group.permissions.map((p) => p.key);
+    const groupKeySet = new Set<CustomRolePermissionKey>(groupKeys);
+    setRolePermissions((prev) => {
+      const others = prev.filter((p) => !groupKeySet.has(p));
+      return selectAll ? [...others, ...groupKeys] : others;
+    });
   };
 
   const handleCreateShare = async (e: React.FormEvent) => {
@@ -1094,6 +1217,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             isAdmin={isCompanyAdmin}
             currentUid={currentUserUid}
             workspaceMembers={workspaceMembers}
+            refreshTrigger={aiWalletRefreshTick}
+            onAccessUpdated={() => setAiWalletRefreshTick((t) => t + 1)}
           />
         </div>
       )}
@@ -1816,6 +1941,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         >
                           {member.status}
                         </span>
+                        {isOwnerRow ? (
+                          <span className="px-2 py-0.5 text-[11px] rounded bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800/60">
+                            AI: Always on
+                          </span>
+                        ) : aiAccessByUid[member.uid] === false ? (
+                          <span className="px-2 py-0.5 text-[11px] rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant">
+                            AI Disabled
+                          </span>
+                        ) : null}
                       </div>
                       <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
                         {member.email}
@@ -1824,6 +1958,38 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
                     {isCompanyAdmin && !isOwnerRow && (
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {(() => {
+                          const aiOn = aiAccessByUid[member.uid] ?? true;
+                          const aiBusy = togglingAiUid === member.uid;
+                          return (
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={aiOn}
+                              aria-label={`AI access for ${member.displayName}`}
+                              data-testid={`team-member-ai-toggle-${member.uid}`}
+                              disabled={
+                                aiBusy ||
+                                (!isDemoMode && aiAccessLoading && aiAccessByUid[member.uid] === undefined)
+                              }
+                              onClick={() => void handleToggleMemberAiAccess(member, !aiOn)}
+                              title={
+                                aiOn
+                                  ? 'AI Access enabled — click to disable AI features for this staff member'
+                                  : 'AI Access disabled — CRM, email, calendar, and storage access remain active'
+                              }
+                              className={`h-8 px-2.5 text-xs font-medium rounded border inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 ${
+                                aiOn
+                                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                                  : 'border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                              }`}
+                            >
+                              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                              <span>{aiBusy ? 'Saving…' : aiOn ? 'AI: On' : 'AI: Off'}</span>
+                            </button>
+                          );
+                        })()}
+
                         <select
                           aria-label={`Custom role for ${member.displayName}`}
                           value={member.customRoleId || ''}
@@ -1885,21 +2051,21 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       )}
 
       {/* =====================================================================
-          3. ROLES & PERMISSIONS (Unlocked Company-Wide Custom Roles)
+          3. ROLES & PERMISSIONS (Company Custom Role Builder — 5 Groups / 15 Permissions)
          ===================================================================== */}
       {displayedSection === 'team-roles' && (
         <div data-testid="team-section-roles" className="space-y-5">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             {/* Custom Role Builder */}
-            <div className="lg:col-span-7 studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="lg:col-span-8 studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
-                    <Shield className="w-4 h-4 text-light-primary dark:text-dark-primary" />
+                    <Shield className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
                     <span>{editingRoleId ? 'Edit Custom Role' : 'Company Custom Role Builder'}</span>
                   </h3>
                   <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                    Configure any combination of company-scoped CRM, team, billing, and storage permissions with strict cross-tenant isolation.
+                    Choose optional permissions across 5 groups. Billing, storage, branding, and workspace ownership stay Company Admin only.
                   </p>
                 </div>
                 {editingRoleId && (
@@ -1909,9 +2075,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                       setEditingRoleId(null);
                       setRoleName('');
                       setRoleDescription('');
-                      setRolePermissions(['view_team_overview', 'manage_leads', 'share_records']);
+                      setRolePermissions(DEFAULT_CUSTOM_ROLE_PERMISSIONS);
+                      setEditingRemovedLegacy([]);
                     }}
-                    className="h-7 px-2.5 text-xs font-medium border border-light-outline-variant dark:border-dark-outline-variant rounded cursor-pointer"
+                    className="h-7 px-2.5 text-xs font-medium text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant rounded-md hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
                   >
                     New Role
                   </button>
@@ -1922,42 +2089,67 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 <form onSubmit={handleSaveCustomRole} className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                      <label
+                        htmlFor="custom-role-name-input"
+                        className="block text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1"
+                      >
                         Role Name
                       </label>
                       <input
+                        id="custom-role-name-input"
                         type="text"
                         required
                         value={roleName}
                         onChange={(e) => setRoleName(e.target.value)}
                         placeholder="e.g. Regional Team Lead"
                         data-testid="custom-role-name-input"
-                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface"
+                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-light-primary/35 dark:focus:ring-dark-primary/40"
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1">
+                      <label
+                        htmlFor="custom-role-description-input"
+                        className="block text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant mb-1"
+                      >
                         Description
                       </label>
                       <input
+                        id="custom-role-description-input"
                         type="text"
                         value={roleDescription}
                         onChange={(e) => setRoleDescription(e.target.value)}
                         placeholder="Scoped lead routing & reporting"
-                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface"
+                        className="w-full h-9 px-3 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md text-light-on-surface dark:text-dark-on-surface focus:outline-none focus:ring-2 focus:ring-light-primary/35 dark:focus:ring-dark-primary/40"
                       />
                     </div>
                   </div>
 
-                  <div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                      <p className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                        Workspace Permissions ({rolePermissions.length}/{ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} enabled)
+                  {editingRemovedLegacy.length > 0 && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-amber-300/70 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-2"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      <span>
+                        Legacy permissions removed automatically without widening access:{' '}
+                        <span className="font-mono">{editingRemovedLegacy.join(', ')}</span>.
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-light-outline-variant/60 dark:border-dark-outline-variant/60">
+                      <p
+                        data-testid="custom-role-selected-counter"
+                        className="text-xs font-medium text-light-on-surface dark:text-dark-on-surface tabular-nums"
+                      >
+                        {rolePermissions.length} of {ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} selected
                       </p>
-                      <div className="flex items-center gap-2 text-[11px]">
+                      <div className="flex items-center gap-3 text-[11px]">
                         <button
                           type="button"
                           onClick={() => setRolePermissions([...ALLOWED_CUSTOM_ROLE_PERMISSIONS])}
+                          data-testid="custom-role-select-all"
                           className="font-medium text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
                         >
                           Select All
@@ -1965,53 +2157,123 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setRolePermissions([])}
+                          data-testid="custom-role-clear-all"
                           className="font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant hover:underline cursor-pointer"
                         >
-                          Clear
+                          Clear All
                         </button>
                       </div>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {ALLOWED_CUSTOM_ROLE_PERMISSIONS.map((perm) => {
-                        const checked = rolePermissions.includes(perm);
+
+                    <div className="space-y-3">
+                      {CUSTOM_ROLE_PERMISSION_GROUPS.map((group) => {
+                        const GroupIcon = CUSTOM_ROLE_GROUP_ICONS[group.id];
+                        const groupKeys = group.permissions.map((p) => p.key);
+                        const selectedInGroup = groupKeys.filter((k) =>
+                          rolePermissions.includes(k)
+                        ).length;
+                        const allSelectedInGroup = selectedInGroup === group.permissions.length;
+
                         return (
-                          <label
-                            key={perm}
-                            className={`flex items-center gap-2 p-2.5 rounded-md border text-xs cursor-pointer transition-colors ${
-                              checked
-                                ? 'border-light-primary/40 dark:border-dark-primary/50 bg-light-primary-container/25 dark:bg-dark-primary-container/25 text-light-on-surface dark:text-dark-on-surface'
-                                : 'border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 text-light-on-surface dark:text-dark-on-surface'
-                            }`}
+                          <section
+                            key={group.id}
+                            data-testid={`role-group-${group.id}`}
+                            aria-labelledby={`role-group-title-${group.id}`}
+                            className="rounded-lg border border-light-outline-variant/80 dark:border-dark-outline-variant/80 bg-light-surface-container-low/40 dark:bg-dark-surface-container-low/40 p-3 space-y-2.5"
                           >
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleRolePermission(perm)}
-                              className="rounded"
-                            />
-                            <span className="truncate">
-                              {isSimple
-                                ? CUSTOM_ROLE_PERMISSION_LABELS[perm]
-                                : `${CUSTOM_ROLE_PERMISSION_LABELS[perm]} (${perm})`}
-                            </span>
-                          </label>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="w-6 h-6 rounded-md bg-light-surface-container dark:bg-dark-surface-container border border-light-outline-variant/60 dark:border-dark-outline-variant/60 flex items-center justify-center shrink-0">
+                                  <GroupIcon className="w-3.5 h-3.5 text-light-primary dark:text-dark-primary" />
+                                </span>
+                                <h4
+                                  id={`role-group-title-${group.id}`}
+                                  className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface truncate"
+                                >
+                                  {group.title}
+                                </h4>
+                                <span className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums shrink-0">
+                                  {selectedInGroup} of {group.permissions.length}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2.5 text-[11px] shrink-0">
+                                <button
+                                  type="button"
+                                  aria-label={`Select all permissions in ${group.title}`}
+                                  data-testid={`role-group-select-all-${group.id}`}
+                                  disabled={allSelectedInGroup}
+                                  onClick={() => toggleGroupPermissions(group.id, true)}
+                                  className="font-medium text-light-primary dark:text-dark-primary hover:underline disabled:opacity-40 disabled:no-underline cursor-pointer disabled:cursor-default"
+                                >
+                                  Select All
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Clear all permissions in ${group.title}`}
+                                  data-testid={`role-group-clear-all-${group.id}`}
+                                  disabled={selectedInGroup === 0}
+                                  onClick={() => toggleGroupPermissions(group.id, false)}
+                                  className="font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant hover:underline disabled:opacity-40 disabled:no-underline cursor-pointer disabled:cursor-default"
+                                >
+                                  Clear All
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              {group.permissions.map((perm) => {
+                                const checked = rolePermissions.includes(perm.key);
+                                return (
+                                  <label
+                                    key={perm.key}
+                                    data-testid={`role-perm-${perm.key}`}
+                                    className={`flex items-start gap-2.5 px-3 py-2.5 rounded-md border cursor-pointer transition-colors motion-reduce:transition-none focus-within:ring-2 focus-within:ring-light-primary/35 dark:focus-within:ring-dark-primary/40 ${
+                                      checked
+                                        ? 'border-light-primary/50 dark:border-dark-primary/55 bg-light-primary-container/20 dark:bg-dark-primary-container/20'
+                                        : 'border-light-outline-variant/75 dark:border-dark-outline-variant/75 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest hover:border-light-outline dark:hover:border-dark-outline'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleRolePermission(perm.key)}
+                                      className="mt-0.5 h-3.5 w-3.5 rounded accent-light-primary dark:accent-dark-primary shrink-0 focus:outline-none"
+                                    />
+                                    <span className="min-w-0 space-y-0.5">
+                                      <span className="block text-xs font-medium leading-snug text-light-on-surface dark:text-dark-on-surface">
+                                        {perm.label}
+                                      </span>
+                                      <span className="block text-[11px] leading-snug text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                                        {perm.description}
+                                      </span>
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </section>
                         );
                       })}
                     </div>
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={savingRole}
-                    data-testid="custom-role-submit-btn"
-                    className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded-md cursor-pointer"
-                  >
-                    {savingRole
-                      ? 'Saving Role...'
-                      : editingRoleId
-                        ? 'Update Custom Role'
-                        : 'Save Company Custom Role'}
-                  </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                      {rolePermissions.length} of {ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} permissions enabled
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={savingRole}
+                      data-testid="custom-role-submit-btn"
+                      className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded-md cursor-pointer"
+                    >
+                      {savingRole
+                        ? 'Saving Role...'
+                        : editingRoleId
+                          ? 'Update Custom Role'
+                          : 'Save Company Custom Role'}
+                    </button>
+                  </div>
                 </form>
               ) : (
                 <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
@@ -2021,84 +2283,104 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             </div>
 
             {/* Existing Custom Roles List */}
-            <div className="lg:col-span-5 studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-3">
-              <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
-                Custom Roles ({teamCustomRoles.length})
-              </h3>
+            <div className="lg:col-span-4 studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  Custom Roles ({teamCustomRoles.length})
+                </h3>
+              </div>
               {teamCustomRoles.length === 0 ? (
                 <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
                   No custom roles created yet. Create your first role on the left to tailor permissions for team members.
                 </p>
               ) : (
                 <div className="space-y-2.5">
-                  {teamCustomRoles.map((role) => (
-                    <div
-                      key={role.id}
-                      data-testid={`custom-role-card-${role.id}`}
-                      className="p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 space-y-2"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface truncate">
-                            {role.name}
-                          </p>
-                          {role.description && (
-                            <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                              {role.description}
+                  {teamCustomRoles.map((role) => {
+                    const normalized = normalizeCustomRolePermissions(role.permissions);
+                    const removedLegacy = [
+                      ...(role.removedLegacyPermissions || []),
+                      ...normalized.removedLegacyPermissions,
+                    ].filter((v, idx, arr) => arr.indexOf(v) === idx);
+                    return (
+                      <div
+                        key={role.id}
+                        data-testid={`custom-role-card-${role.id}`}
+                        className="p-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/50 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface truncate">
+                              {role.name}
                             </p>
+                            <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                              {normalized.permissions.length} of {ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} selected
+                            </p>
+                            {role.description && (
+                              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
+                                {role.description}
+                              </p>
+                            )}
+                          </div>
+                          {isCompanyAdmin && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                aria-label={`Edit role ${role.name}`}
+                                onClick={() => {
+                                  setEditingRoleId(role.id);
+                                  setRoleName(role.name);
+                                  setRoleDescription(role.description || '');
+                                  setRolePermissions(normalized.permissions);
+                                  setEditingRemovedLegacy(removedLegacy);
+                                }}
+                                className="p-1 text-light-on-surface-variant hover:text-light-primary dark:hover:text-dark-primary cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete role ${role.name}`}
+                                onClick={() => {
+                                  if (guardLockWrite()) return;
+                                  void actions
+                                    .deleteCustomRole(role.id)
+                                    .then(() => {
+                                      if (editingRoleId === role.id) {
+                                        setEditingRoleId(null);
+                                        setRoleName('');
+                                        setRoleDescription('');
+                                        setRolePermissions(DEFAULT_CUSTOM_ROLE_PERMISSIONS);
+                                        setEditingRemovedLegacy([]);
+                                      }
+                                      notify(`Deleted custom role "${role.name}".`);
+                                    })
+                                    .catch((err) => fail(err, 'Delete role failed.'));
+                                }}
+                                className="p-1 text-light-on-surface-variant hover:text-red-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           )}
                         </div>
-                        {isCompanyAdmin && (
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              aria-label={`Edit role ${role.name}`}
-                              onClick={() => {
-                                setEditingRoleId(role.id);
-                                setRoleName(role.name);
-                                setRoleDescription(role.description || '');
-                                setRolePermissions(role.permissions);
-                              }}
-                              className="p-1 text-light-on-surface-variant hover:text-light-primary dark:hover:text-dark-primary cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={`Delete role ${role.name}`}
-                              onClick={() => {
-                                if (guardLockWrite()) return;
-                                void actions
-                                  .deleteCustomRole(role.id)
-                                  .then(() => {
-                                    if (editingRoleId === role.id) {
-                                      setEditingRoleId(null);
-                                      setRoleName('');
-                                      setRoleDescription('');
-                                    }
-                                    notify(`Deleted custom role "${role.name}".`);
-                                  })
-                                  .catch((err) => fail(err, 'Delete role failed.'));
-                              }}
-                              className="p-1 text-light-on-surface-variant hover:text-red-600 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                        {removedLegacy.length > 0 && (
+                          <p className="text-[10px] text-amber-800 dark:text-amber-300">
+                            Migrated · removed legacy: {removedLegacy.join(', ')}
+                          </p>
                         )}
+                        <div className="flex flex-wrap gap-1">
+                          {normalized.permissions.map((p) => (
+                            <span
+                              key={p}
+                              className="px-1.5 py-0.5 text-[10px] rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                            >
+                              {CUSTOM_ROLE_PERMISSION_LABELS[p]}
+                            </span>
+                          ))}
+                        </div>
                       </div>
-                      <div className="flex flex-wrap gap-1">
-                        {role.permissions.map((p) => (
-                          <span
-                            key={p}
-                            className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant"
-                          >
-                            {isSimple ? CUSTOM_ROLE_PERMISSION_LABELS[p] || p : p}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

@@ -228,7 +228,8 @@ describe('Background Jobs Queue API (/api/jobs/*)', () => {
       })
       .expect(403);
 
-    const outreachRes = await request(app)
+    // Guests are strictly forbidden from enqueueing outreach email jobs (403)
+    const guestOutreachRes = await request(app)
       .post('/api/jobs/enqueue')
       .set({ 'X-Guest-Token': enqueueTokenA })
       .send({
@@ -250,23 +251,40 @@ describe('Background Jobs Queue API (/api/jobs/*)', () => {
           ],
         },
       });
+    expect(guestOutreachRes.status).toBe(403);
 
-    expect(outreachRes.status).toBe(202);
-    const jobId = outreachRes.body.job.id as string;
+    // Mint a fresh single-use enqueue token for Guest A to run an allowed guest CSV import job
+    const tokenResA2 = await request(app)
+      .post('/api/jobs/guest-token')
+      .send({ sessionToken: sessionTokenA, scope: ['jobs:enqueue'] })
+      .expect(200);
+    const csvEnqueueTokenA = tokenResA2.body.token as string;
+
+    const csvRes = await request(app)
+      .post('/api/jobs/enqueue')
+      .set({ 'X-Guest-Token': csvEnqueueTokenA })
+      .send({
+        type: 'bulk_csv_contacts_import',
+        payload: {
+          headers: ['First Name', 'Last Name', 'Email'],
+          rows: [['Elena', 'Vance', 'elena@testco.io']],
+          mappings: ['firstName', 'lastName', 'email'],
+        },
+      });
+
+    expect(csvRes.status).toBe(202);
+    const jobId = csvRes.body.job.id as string;
 
     // Replaying the same single-use enqueue token must fail with 401
     await request(app)
       .post('/api/jobs/enqueue')
-      .set({ 'X-Guest-Token': enqueueTokenA })
+      .set({ 'X-Guest-Token': csvEnqueueTokenA })
       .send({
-        type: 'outreach_campaign_batch',
+        type: 'bulk_csv_contacts_import',
         payload: {
-          campaignId: 'camp_replay',
-          campaignName: 'Replay',
-          channel: 'Email',
-          subjectTemplate: 'Hi',
-          bodyTemplate: 'Body',
-          recipients: [{ contactId: 'c1', firstName: 'A', lastName: 'B', email: 'a@b.co' }],
+          headers: ['Email'],
+          rows: [['a@b.co']],
+          mappings: ['email'],
         },
       })
       .expect(401);
@@ -303,7 +321,7 @@ describe('Background Jobs Queue API (/api/jobs/*)', () => {
         .set({ 'X-Guest-Token': nextTok.body.token });
     }
     expect(doneRes.body.job.status).toBe('completed');
-    expect(doneRes.body.job.result.deliveries[0].subject).toBe('Welcome Elena');
+    expect(doneRes.body.job.result.importedContacts[0].email).toBe('elena@testco.io');
 
     const readyRes = await request(app).get('/api/ready');
     expect(readyRes.status).toBe(200);

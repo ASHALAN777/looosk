@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -11,15 +12,17 @@ import {
   Eye,
   EyeOff,
   FileClock,
+  FolderOpen,
   GripVertical,
+  HardDrive,
   HelpCircle,
   History,
   KeyRound,
   Layers,
   Loader2,
   Lock,
+  LogIn,
   Mail,
-  MessageCircle,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -31,6 +34,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
+import { auth } from '../lib/firebase';
+import { getAuthRequestHeaders } from '../lib/authHeaders';
 import {
   AiStatusResponse,
   fetchAiStatus,
@@ -68,7 +73,21 @@ import {
   OAuthAvailabilityConfig,
   OAuthSetupRequiredError,
   fetchOAuthAvailability,
+  launchOAuthPopup,
 } from '../lib/oauthPopup';
+import {
+  GoogleCalendarOption,
+  MicrosoftCalendarConnectionStatus,
+  MicrosoftCalendarOption,
+  disconnectGoogleCalendar,
+  disconnectMicrosoftCalendar,
+  fetchGoogleCalendarStatus,
+  fetchGoogleCalendars,
+  fetchMicrosoftCalendarStatus,
+  fetchMicrosoftCalendars,
+  selectGoogleCalendar,
+  selectMicrosoftCalendar,
+} from '../lib/schedulerClient';
 import {
   UserAccessContext,
   canDeleteWorkspace,
@@ -99,6 +118,7 @@ import {
   EmailProviderId,
   EmailSenderAccountPublic,
   FIELD_LIMITS,
+  GoogleCalendarConnectionStatus,
   PipelineDefinition,
   PipelineStageConfig,
   Quote,
@@ -165,6 +185,7 @@ interface SettingsViewProps {
   onDeleteWorkspace?: (options?: { deleteAuthAccount?: boolean; scope?: 'self' | 'workspace' }) => Promise<void>;
   billingSummary?: WorkspaceBillingSummary;
   activeStaffCount?: number;
+  activeTransfersCount?: number;
   isPlanActive?: boolean;
   activeTab?: SettingsTabId;
   onTabChange?: (tab: SettingsTabId) => void;
@@ -195,7 +216,7 @@ const SETTINGS_TABS: Array<{
 }> = [
   { id: 'general', label: 'General & Workspace', icon: Building2 },
   { id: 'byos', label: 'BYOS Storage', icon: Cloud },
-  { id: 'byok', label: 'Veylo AI & Integrations', icon: Sparkles },
+  { id: 'byok', label: 'Integrations & AI Wallet', icon: Layers },
   { id: 'security', label: 'Security & Audit Log', icon: ShieldCheck },
   { id: 'trash', label: 'Recycle Bin', icon: Trash2 },
 ];
@@ -247,6 +268,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDeleteWorkspace,
   billingSummary,
   activeStaffCount: _activeStaffCount = 0,
+  activeTransfersCount = 0,
   isPlanActive,
   activeTab,
   onTabChange,
@@ -336,11 +358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     };
   }, [rawTab, isDemoMode]);
 
-  // BYOS Integrations, Email Adapters & WhatsApp Country Code State
-  const [defaultCountryCode, setDefaultCountryCode] = useState(
-    workspace?.defaultCountryCode || '+1'
-  );
-  const [savingCountryCode, setSavingCountryCode] = useState(false);
+  // BYOS Integrations & Email Adapters State
   const [integrationNotice, setIntegrationNotice] = useState<string | null>(null);
   const [integrationError, setIntegrationError] = useState<string | null>(null);
   const [connectingStorage, setConnectingStorage] = useState<StorageProviderId | null>(null);
@@ -418,8 +436,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [deleteFullAccount, setDeleteFullAccount] = useState(false);
   const [deleteForfeitAck, setDeleteForfeitAck] = useState(false);
-  const [togglingAi, setTogglingAi] = useState(false);
   const [conflictBusyId, setConflictBusyId] = useState<string | null>(null);
+
+  // Authoritative server BYOS exclusivity status + safety dialog state
+  const [serverByosStatus, setServerByosStatus] = useState<{
+    connected: boolean;
+    activeProvider: StorageProviderId | null;
+    accountEmail: string | null;
+    deviceLabel: string | null;
+    persistenceMode: string | null;
+  } | null>(null);
+  const [byosSwitchDialog, setByosSwitchDialog] = useState<{
+    mode: 'disconnect' | 'switch';
+    activeProvider: Exclude<StorageProviderId, 'none'>;
+    targetProvider?: Exclude<StorageProviderId, 'none'>;
+  } | null>(null);
+  const [byosSwitchConfirmed, setByosSwitchConfirmed] = useState(false);
+  const [byosSwitchBusy, setByosSwitchBusy] = useState(false);
+  const [byosFlushingSync, setByosFlushingSync] = useState(false);
+  const [byosSwitchError, setByosSwitchError] = useState<string | null>(null);
+
+  // Independent Calendar Integration States (Google Calendar + Microsoft Calendar)
+  const [googleCalStatus, setGoogleCalStatus] = useState<GoogleCalendarConnectionStatus | null>(null);
+  const [googleCalendars, setGoogleCalendars] = useState<GoogleCalendarOption[]>([]);
+  const [loadingGoogleCal, setLoadingGoogleCal] = useState(false);
+  const [microsoftCalStatus, setMicrosoftCalStatus] =
+    useState<MicrosoftCalendarConnectionStatus | null>(null);
+  const [microsoftCalendars, setMicrosoftCalendars] = useState<MicrosoftCalendarOption[]>([]);
+  const [loadingMicrosoftCal, setLoadingMicrosoftCal] = useState(false);
+  const [smtpExpanded, setSmtpExpanded] = useState(false);
 
   const unusedPersonalAiCredits = Math.max(
     0,
@@ -502,6 +547,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const refreshServerByosStatus = async () => {
+    if (isDemoMode || !workspace?.id) return;
+    try {
+      const headers = await getAuthRequestHeaders();
+      if (!headers.Authorization) return;
+      const resp = await fetch(`/api/byos/${encodeURIComponent(workspace.id)}/status`, {
+        headers,
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json().catch(() => null)) as {
+        connected?: boolean;
+        activeProvider?: StorageProviderId | null;
+        accountEmail?: string | null;
+        deviceLabel?: string | null;
+        persistenceMode?: string | null;
+      } | null;
+      if (data) {
+        setServerByosStatus({
+          connected: Boolean(data.connected),
+          activeProvider: data.activeProvider ?? null,
+          accountEmail: data.accountEmail ?? null,
+          deviceLabel: data.deviceLabel ?? null,
+          persistenceMode: data.persistenceMode ?? null,
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const refreshCalendarStatuses = async () => {
+    if (isDemoMode) return;
+    setLoadingGoogleCal(true);
+    setLoadingMicrosoftCal(true);
+    try {
+      const [gStatus, mStatus] = await Promise.all([
+        fetchGoogleCalendarStatus().catch(() => null),
+        fetchMicrosoftCalendarStatus().catch(() => null),
+      ]);
+      if (gStatus) {
+        setGoogleCalStatus(gStatus);
+        if (gStatus.connected) {
+          const listRes = await fetchGoogleCalendars().catch(() => null);
+          if (listRes?.calendars) setGoogleCalendars(listRes.calendars);
+        } else {
+          setGoogleCalendars([]);
+        }
+      }
+      if (mStatus) {
+        setMicrosoftCalStatus(mStatus);
+        if (mStatus.connected) {
+          const listRes = await fetchMicrosoftCalendars().catch(() => null);
+          if (listRes?.calendars) setMicrosoftCalendars(listRes.calendars);
+        } else {
+          setMicrosoftCalendars([]);
+        }
+      }
+    } finally {
+      setLoadingGoogleCal(false);
+      setLoadingMicrosoftCal(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isDemoMode || (rawTab !== 'byok' && rawTab !== 'byos')) return;
+    void refreshServerByosStatus();
+    if (rawTab === 'byok') {
+      void refreshCalendarStatuses();
+    }
+  }, [rawTab, isDemoMode, workspace?.id]);
+
   useEffect(() => {
     if (isDemoMode || rawTab !== 'byok' || propEmailSenders !== undefined || !workspace?.id) return;
     let active = true;
@@ -525,7 +641,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setIndustry(workspace.industry);
       setCurrency(workspace.baseCurrency || workspace.currency || 'USD');
       setMonthlyGoal(String(workspace.monthlyGoal));
-      setDefaultCountryCode(workspace.defaultCountryCode || '+1');
       const matched =
         (workspace.pipelines || DEFAULT_PIPELINES).find((p) => p.id === selectedPipelineId) ||
         (workspace.pipelines || DEFAULT_PIPELINES)[0];
@@ -838,22 +953,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleSaveCountryCode = async () => {
-    if (workspaceLocked) return;
-    const clean = defaultCountryCode.trim().startsWith('+')
-      ? defaultCountryCode.trim()
-      : `+${defaultCountryCode.trim().replace(/\D/g, '') || '1'}`;
-    setSavingCountryCode(true);
-    try {
-      await actions.updateWorkspace({ defaultCountryCode: clean });
-      setDefaultCountryCode(clean);
-      setIntegrationNotice(`Saved default WhatsApp country code (${clean}).`);
-      scheduleNoticeClear(() => setIntegrationNotice(null), 3000);
-    } finally {
-      setSavingCountryCode(false);
-    }
-  };
-
   const handleSaveSmtpInMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isDemoMode) {
@@ -903,6 +1002,179 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const BYOS_PROVIDER_CATALOG: Array<{
+    id: Exclude<StorageProviderId, 'none'>;
+    name: string;
+    description: string;
+    shortScope: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    {
+      id: 'google-drive',
+      name: 'Google Drive',
+      description: `Syncs CRM snapshots & attachments inside ${DRIVE_FOLDER_NAME}/${DRIVE_WORKSPACE_FILE_NAME} with least-privilege drive.file permission.`,
+      shortScope: 'drive.file · Multi-device team sync',
+      icon: Cloud,
+    },
+    {
+      id: 'onedrive',
+      name: 'Microsoft OneDrive',
+      description: `Syncs CRM snapshots & attachments inside your sandboxed Microsoft OneDrive App Folder (${DRIVE_FOLDER_NAME}).`,
+      shortScope: 'Files.ReadWrite.AppFolder · Multi-device team sync',
+      icon: Cloud,
+    },
+    {
+      id: 'dropbox',
+      name: 'Dropbox',
+      description: `Syncs CRM snapshots & attachments inside your isolated Dropbox App Folder (${DRIVE_FOLDER_NAME}).`,
+      shortScope: 'App Folder · Multi-device team sync',
+      icon: FolderOpen,
+    },
+    {
+      id: 'local-folder',
+      name: 'Local Folder',
+      description: `Single-device backup only — it does not share a workspace across team members or sync across other devices automatically. Browser/device-only storage.`,
+      shortScope: 'Single-device / browser only',
+      icon: HardDrive,
+    },
+  ];
+
+  const getByosProviderLabel = (id: StorageProviderId): string => {
+    const found = BYOS_PROVIDER_CATALOG.find((p) => p.id === id);
+    return found?.name || (id === 'none' ? 'None' : id);
+  };
+
+  const getByosAccountInfo = (id: Exclude<StorageProviderId, 'none'>): string | null => {
+    if (serverByosStatus?.activeProvider === id) {
+      if (serverByosStatus.accountEmail) return serverByosStatus.accountEmail;
+      if (id === 'local-folder' && serverByosStatus.deviceLabel) {
+        return `${serverByosStatus.deviceLabel} (This browser)`;
+      }
+    }
+    if (id === 'google-drive') return googleInfo.email;
+    if (id === 'onedrive') return externalTokenStore.getOneDriveAccountEmail();
+    if (id === 'dropbox') return externalTokenStore.getDropboxAccountEmail();
+    if (id === 'local-folder' && isByosProviderConnected('local-folder', workspace?.id)) {
+      return 'Local Folder linked on this device';
+    }
+    return null;
+  };
+
+  const effectiveActiveByosProvider: StorageProviderId = useMemo(() => {
+    if (isDemoMode) return 'none';
+    if (serverByosStatus?.connected && serverByosStatus.activeProvider && serverByosStatus.activeProvider !== 'none') {
+      return serverByosStatus.activeProvider;
+    }
+    if (
+      activeStorageProvider !== 'none' &&
+      (Boolean(workspace?.storageConnected) ||
+        isByosProviderConnected(activeStorageProvider, workspace?.id))
+    ) {
+      return activeStorageProvider;
+    }
+    return 'none';
+  }, [
+    isDemoMode,
+    serverByosStatus,
+    activeStorageProvider,
+    workspace?.storageConnected,
+    workspace?.id,
+  ]);
+
+  const byosSafetyChecks = useMemo(() => {
+    const pendingUploadsBlocked = syncStatus === 'syncing';
+    const unsyncedChangesBlocked = Boolean(hasUnsyncedChanges);
+    const offlineQueueBlocked = pendingSyncCount > 0;
+    const activeTransfersBlocked = activeTransfersCount > 0;
+    const conflictsBlocked = conflictCopies.length > 0;
+    const pausedSyncBlocked = Boolean(byosSyncPaused);
+    const hasBlocker =
+      pendingUploadsBlocked ||
+      unsyncedChangesBlocked ||
+      offlineQueueBlocked ||
+      activeTransfersBlocked ||
+      conflictsBlocked ||
+      pausedSyncBlocked;
+
+    return {
+      hasBlocker,
+      canTryFlush:
+        unsyncedChangesBlocked || offlineQueueBlocked || pausedSyncBlocked,
+      items: [
+        {
+          id: 'uploads',
+          label: 'Pending uploads / active sync',
+          blocked: pendingUploadsBlocked,
+          detail: pendingUploadsBlocked
+            ? 'An upload or synchronization write is currently running.'
+            : 'No active upload in progress.',
+        },
+        {
+          id: 'unsynced',
+          label: 'Unsynchronized CRM changes',
+          blocked: unsyncedChangesBlocked,
+          detail: unsyncedChangesBlocked
+            ? 'Local CRM edits have not yet been confirmed on your storage provider.'
+            : 'All recent CRM edits are synchronized.',
+        },
+        {
+          id: 'offline',
+          label: 'Pending offline queue',
+          blocked: offlineQueueBlocked,
+          detail: offlineQueueBlocked
+            ? `${pendingSyncCount} offline operation${pendingSyncCount === 1 ? '' : 's'} waiting to upload.`
+            : 'Offline queue is empty.',
+        },
+        {
+          id: 'transfers',
+          label: 'Active background jobs & transfers',
+          blocked: activeTransfersBlocked,
+          detail: activeTransfersBlocked
+            ? `${activeTransfersCount} background job${activeTransfersCount === 1 ? '' : 's'} currently queued or processing.`
+            : 'No active background transfers.',
+        },
+        {
+          id: 'conflicts',
+          label: 'Unresolved synchronization conflicts',
+          blocked: conflictsBlocked,
+          detail: conflictsBlocked
+            ? `${conflictCopies.length} sync conflict copy${conflictCopies.length === 1 ? '' : ' copies'} must be reviewed first.`
+            : 'No unresolved sync conflicts.',
+        },
+        {
+          id: 'paused',
+          label: 'Paused storage sync session',
+          blocked: pausedSyncBlocked,
+          detail: pausedSyncBlocked
+            ? byosSyncPausedReason || 'Storage sync is paused and must be retried or cleared first.'
+            : 'Sync session is healthy.',
+        },
+      ],
+    };
+  }, [
+    syncStatus,
+    hasUnsyncedChanges,
+    pendingSyncCount,
+    activeTransfersCount,
+    conflictCopies.length,
+    byosSyncPaused,
+    byosSyncPausedReason,
+  ]);
+
+  const openByosDisconnectOrSwitchDialog = (
+    mode: 'disconnect' | 'switch',
+    activeProvider: Exclude<StorageProviderId, 'none'>,
+    targetProvider?: Exclude<StorageProviderId, 'none'>
+  ) => {
+    if (isDemoMode) {
+      onRequireAuth?.('Cloud & Local Storage Sync (BYOS)');
+      return;
+    }
+    setByosSwitchError(null);
+    setByosSwitchConfirmed(false);
+    setByosSwitchDialog({ mode, activeProvider, targetProvider });
+  };
+
   const handleStorageAction = async (
     id: StorageProviderId,
     mode: 'connect' | 'disconnect'
@@ -911,30 +1183,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onRequireAuth?.('Cloud & Local Storage Sync (BYOS)');
       return;
     }
-    if (mode === 'connect' && workspaceLocked) return;
+    if (id === 'none') return;
+    if (mode === 'disconnect') {
+      openByosDisconnectOrSwitchDialog('disconnect', id);
+      return;
+    }
+    if (workspaceLocked) return;
+
+    if (effectiveActiveByosProvider !== 'none' && effectiveActiveByosProvider !== id) {
+      openByosDisconnectOrSwitchDialog('switch', effectiveActiveByosProvider, id);
+      return;
+    }
+
     setIntegrationError(null);
     setIntegrationNotice(null);
     setOauthSetupGuide(null);
     setConnectingStorage(id);
     try {
-      if (mode === 'connect') {
-        onChangeStorageProvider?.(id);
-        await onConnectStorage?.(id);
-        const acct =
-          id === 'onedrive'
-            ? externalTokenStore.getOneDriveAccountEmail()
-            : id === 'dropbox'
-              ? externalTokenStore.getDropboxAccountEmail()
-              : id === 'google-drive'
-                ? getGoogleWorkspaceConnectionInfo().email
-                : null;
-        setIntegrationNotice(
-          acct ? `Connected ${id} (${acct}).` : `Connected ${id} storage adapter.`
-        );
-      } else {
-        await onDisconnectStorage?.(id);
-        setIntegrationNotice(`Disconnected ${id} and wiped in-memory session tokens.`);
-      }
+      onChangeStorageProvider?.(id);
+      await onConnectStorage?.(id);
+      await refreshServerByosStatus();
+      const acct =
+        id === 'onedrive'
+          ? externalTokenStore.getOneDriveAccountEmail()
+          : id === 'dropbox'
+            ? externalTokenStore.getDropboxAccountEmail()
+            : id === 'google-drive'
+              ? getGoogleWorkspaceConnectionInfo().email
+              : null;
+      setIntegrationNotice(
+        acct
+          ? `Connected ${getByosProviderLabel(id)} (${acct}).`
+          : `Connected ${getByosProviderLabel(id)} storage.`
+      );
       scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
     } catch (err) {
       if (err instanceof OAuthSetupRequiredError) {
@@ -949,6 +1230,339 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setConnectingStorage(null);
     }
   };
+
+  const handleConfirmByosDisconnectOrSwitch = async () => {
+    if (!byosSwitchDialog || byosSafetyChecks.hasBlocker || !byosSwitchConfirmed) return;
+    const { mode, activeProvider, targetProvider } = byosSwitchDialog;
+    setByosSwitchBusy(true);
+    setByosSwitchError(null);
+    try {
+      await onDisconnectStorage?.(activeProvider);
+      await refreshServerByosStatus();
+      setByosSwitchDialog(null);
+      setByosSwitchConfirmed(false);
+
+      if (mode === 'switch' && targetProvider) {
+        setConnectingStorage(targetProvider);
+        try {
+          onChangeStorageProvider?.(targetProvider);
+          await onConnectStorage?.(targetProvider);
+          await refreshServerByosStatus();
+          setIntegrationNotice(
+            `Switched active BYOS storage from ${getByosProviderLabel(activeProvider)} to ${getByosProviderLabel(targetProvider)}.`
+          );
+        } finally {
+          setConnectingStorage(null);
+        }
+      } else {
+        setIntegrationNotice(
+          `Disconnected ${getByosProviderLabel(activeProvider)}. Your data remains intact inside your ${getByosProviderLabel(activeProvider)} account.`
+        );
+      }
+      scheduleNoticeClear(() => setIntegrationNotice(null), 5000);
+    } catch (err) {
+      if (err instanceof OAuthSetupRequiredError) {
+        setOauthSetupGuide({
+          provider: err.provider,
+          redirectUri: err.redirectUri,
+          requiredSecrets: err.requiredSecrets,
+        });
+      }
+      setByosSwitchError(
+        err instanceof Error ? err.message : 'Unable to complete storage disconnection.'
+      );
+    } finally {
+      setByosSwitchBusy(false);
+    }
+  };
+
+  const handleConnectGoogleCalendar = async () => {
+    if (isDemoMode) {
+      onRequireAuth?.('Google Calendar Integration');
+      return;
+    }
+    if (workspaceLocked) return;
+    setIntegrationError(null);
+    setIntegrationNotice(null);
+    setOauthSetupGuide(null);
+    setLoadingGoogleCal(true);
+    try {
+      const res = await launchOAuthPopup('google-calendar', { workspaceId: workspace?.id });
+      await refreshCalendarStatuses();
+      setIntegrationNotice(
+        res.accountEmail
+          ? `Connected Google Calendar (${res.accountEmail}).`
+          : 'Connected Google Calendar.'
+      );
+      scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
+    } catch (err) {
+      if (err instanceof OAuthSetupRequiredError) {
+        setOauthSetupGuide({
+          provider: err.provider,
+          redirectUri: err.redirectUri,
+          requiredSecrets: err.requiredSecrets,
+        });
+      }
+      setIntegrationError(
+        err instanceof Error ? err.message : 'Unable to connect Google Calendar.'
+      );
+    } finally {
+      setLoadingGoogleCal(false);
+    }
+  };
+
+  const handleDisconnectGoogleCalendar = async () => {
+    setIntegrationError(null);
+    setIntegrationNotice(null);
+    setLoadingGoogleCal(true);
+    try {
+      const status = await disconnectGoogleCalendar();
+      setGoogleCalStatus(status);
+      setGoogleCalendars([]);
+      setIntegrationNotice('Disconnected Google Calendar.');
+      scheduleNoticeClear(() => setIntegrationNotice(null), 3500);
+    } catch (err) {
+      setIntegrationError(
+        err instanceof Error ? err.message : 'Unable to disconnect Google Calendar.'
+      );
+    } finally {
+      setLoadingGoogleCal(false);
+    }
+  };
+
+  const handleConnectMicrosoftCalendar = async () => {
+    if (isDemoMode) {
+      onRequireAuth?.('Microsoft Calendar Integration');
+      return;
+    }
+    if (workspaceLocked) return;
+    setIntegrationError(null);
+    setIntegrationNotice(null);
+    setOauthSetupGuide(null);
+    setLoadingMicrosoftCal(true);
+    try {
+      const res = await launchOAuthPopup('microsoft-calendar', { workspaceId: workspace?.id });
+      await refreshCalendarStatuses();
+      setIntegrationNotice(
+        res.accountEmail
+          ? `Connected Microsoft Calendar (${res.accountEmail}).`
+          : 'Connected Microsoft Calendar.'
+      );
+      scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
+    } catch (err) {
+      if (err instanceof OAuthSetupRequiredError) {
+        setOauthSetupGuide({
+          provider: err.provider,
+          redirectUri: err.redirectUri,
+          requiredSecrets: err.requiredSecrets,
+        });
+      }
+      setIntegrationError(
+        err instanceof Error ? err.message : 'Unable to connect Microsoft Calendar.'
+      );
+    } finally {
+      setLoadingMicrosoftCal(false);
+    }
+  };
+
+  const handleDisconnectMicrosoftCalendar = async () => {
+    setIntegrationError(null);
+    setIntegrationNotice(null);
+    setLoadingMicrosoftCal(true);
+    try {
+      const status = await disconnectMicrosoftCalendar();
+      setMicrosoftCalStatus(status);
+      setMicrosoftCalendars([]);
+      setIntegrationNotice('Disconnected Microsoft Calendar.');
+      scheduleNoticeClear(() => setIntegrationNotice(null), 3500);
+    } catch (err) {
+      setIntegrationError(
+        err instanceof Error ? err.message : 'Unable to disconnect Microsoft Calendar.'
+      );
+    } finally {
+      setLoadingMicrosoftCal(false);
+    }
+  };
+
+  const renderByosRowsSection = () => (
+    <div
+      data-testid="integrations-section-byos"
+      className="space-y-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+            <Cloud className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+            <span>A. BYOS Storage</span>
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Exactly one active storage provider is permitted per workspace. Disconnect the active provider before switching.
+          </p>
+        </div>
+        {effectiveActiveByosProvider !== 'none' && (
+          <span
+            data-testid="active-byos-provider-badge"
+            className="text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 px-2.5 py-1 rounded-md"
+          >
+            Active: {getByosProviderLabel(effectiveActiveByosProvider)}
+          </span>
+        )}
+      </div>
+
+      <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl divide-y divide-slate-200 dark:divide-[#1E293B] bg-white dark:bg-[#0F1623] overflow-hidden">
+        {BYOS_PROVIDER_CATALOG.map((provider) => {
+          const Icon = provider.icon;
+          const isActive = effectiveActiveByosProvider === provider.id;
+          const anotherActive =
+            effectiveActiveByosProvider !== 'none' && effectiveActiveByosProvider !== provider.id;
+          const acct = getByosAccountInfo(provider.id);
+          const busy = connectingStorage === provider.id;
+          const needsLocalReauth =
+            provider.id === 'local-folder' &&
+            !isDemoMode &&
+            (byosConnectionState?.mode === 'local-reauth-needed' ||
+              (activeStorageProvider === 'local-folder' &&
+                (syncStatus === 'needs-reconnect' || syncStatus === 'read-only')));
+
+          return (
+            <div
+              key={provider.id}
+              data-testid={`byos-row-${provider.id}`}
+              className={`p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                isActive ? 'bg-blue-50/40 dark:bg-blue-950/20' : ''
+              }`}
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-lg border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#161F30] flex items-center justify-center shrink-0 mt-0.5">
+                  <Icon
+                    className={`w-4 h-4 ${
+                      isActive
+                        ? 'text-blue-600 dark:text-blue-400'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {provider.name}
+                    </span>
+                    {isActive ? (
+                      <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>{acct || 'Connected'}</span>
+                      </span>
+                    ) : anotherActive ? (
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        Inactive · {getByosProviderLabel(effectiveActiveByosProvider)} currently active
+                      </span>
+                    ) : (
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        Not connected · {provider.shortScope}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {provider.description}
+                  </p>
+                  {needsLocalReauth && (
+                    <div
+                      role="alert"
+                      data-testid="local-folder-permission-revoked-alert"
+                      className="mt-2 p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span>
+                        Folder access on this browser expired or was revoked. Reconnect your local folder to resume saving.
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="reconnect-local-folder-btn"
+                        disabled={workspaceLocked || busy}
+                        onClick={async () => {
+                          try {
+                            await actions.reconnectLocalFolder();
+                            setIntegrationNotice('Reconnected local folder.');
+                          } catch {
+                            await handleStorageAction('local-folder', 'connect');
+                          }
+                        }}
+                        className="h-8 px-3 bg-amber-900 hover:bg-amber-950 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-semibold rounded-md cursor-pointer"
+                      >
+                        Reconnect Local Folder
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {allowStorageManagement && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {isActive ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={workspaceLocked || busy || retryingByosSync}
+                        data-testid={`connect-${provider.id}-btn`}
+                        onClick={() =>
+                          void (onRetryByosSync ? onRetryByosSync() : handleStorageAction(provider.id, 'connect'))
+                        }
+                        className="h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {retryingByosSync || busy ? 'Syncing...' : 'Sync Now'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={workspaceLocked || busy}
+                        data-testid={`disconnect-${provider.id}-btn`}
+                        onClick={() => void handleStorageAction(provider.id, 'disconnect')}
+                        className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Disconnect
+                      </button>
+                    </>
+                  ) : anotherActive ? (
+                    <button
+                      type="button"
+                      disabled={workspaceLocked || busy}
+                      data-testid={`switch-${provider.id}-btn`}
+                      onClick={() => void handleStorageAction(provider.id, 'connect')}
+                      className="h-9 px-3.5 text-xs font-medium text-slate-900 dark:text-slate-100 bg-white dark:bg-[#161F30] border border-slate-300 dark:border-[#334155] hover:bg-slate-100 dark:hover:bg-[#1E293B] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Switch to {provider.name}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={workspaceLocked || busy}
+                      data-testid={`connect-${provider.id}-btn`}
+                      onClick={() => void handleStorageAction(provider.id, 'connect')}
+                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {busy
+                        ? 'Connecting...'
+                        : provider.id === 'local-folder'
+                          ? 'Choose Local Folder'
+                          : `Connect ${provider.name}`}
+                    </button>
+                  )}
+
+                  {provider.id === 'local-folder' && !workspaceLocked && (
+                    <button
+                      type="button"
+                      onClick={handleExportFullBackup}
+                      className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Download Backup
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
 
   const handleGmailEmailAction = async (
     mode: 'connect' | 'disconnect',
@@ -1960,7 +2574,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           : activeStorageProvider === 'dropbox'
                             ? 'Dropbox'
                             : activeStorageProvider === 'local-folder'
-                              ? 'Local / Other Drive'
+                              ? 'Local Folder'
                               : 'Not Connected (Local Cache)'}
                     </p>
                   </div>
@@ -1983,380 +2597,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             ) : (
               <>
-            {!allowStorageManagement && !isDemoMode && (
-              <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                <Lock className="w-3.5 h-3.5 shrink-0" />
-                <span>Only your workspace Company Admin can change BYOS storage connections.</span>
-              </div>
-            )}
-
-            {/* Selector Buttons */}
-            <div
-              role="radiogroup"
-              aria-label="Select storage method"
-              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5"
-            >
-              {(
-                [
-                  {
-                    id: 'google-drive',
-                    label: 'Google Drive',
-                    connected:
-                      !isDemoMode &&
-                      Boolean(
-                        workspace?.storageConnected &&
-                          activeStorageProvider === 'google-drive' &&
-                          googleInfo.connected
-                      ),
-                  },
-                  {
-                    id: 'onedrive',
-                    label: 'Microsoft OneDrive',
-                    connected:
-                      !isDemoMode &&
-                      Boolean(
-                        workspace?.storageConnected &&
-                          activeStorageProvider === 'onedrive' &&
-                          externalTokenStore.getOneDriveToken()
-                      ),
-                  },
-                  {
-                    id: 'dropbox',
-                    label: 'Dropbox',
-                    connected:
-                      !isDemoMode &&
-                      Boolean(
-                        workspace?.storageConnected &&
-                          activeStorageProvider === 'dropbox' &&
-                          externalTokenStore.getDropboxToken()
-                      ),
-                  },
-                  {
-                    id: 'local-folder',
-                    label: 'Local / Other Drive',
-                    connected:
-                      !isDemoMode &&
-                      Boolean(
-                        workspace?.storageConnected &&
-                          activeStorageProvider === 'local-folder' &&
-                          isByosProviderConnected('local-folder')
-                      ),
-                  },
-                ] as Array<{ id: StorageProviderId; label: string; connected: boolean }>
-              ).map((item) => {
-                const isSelected = !isDemoMode && activeStorageProvider === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={isSelected}
-                    disabled={!allowStorageManagement || workspaceLocked}
-                    data-testid={`storage-select-${item.id}`}
-                    onClick={() => {
-                      if (isDemoMode) {
-                        onRequireAuth?.('Cloud & Local Storage Sync (BYOS)');
-                        return;
-                      }
-                      onChangeStorageProvider?.(item.id);
-                    }}
-                    className={`px-3.5 py-2.5 text-left border rounded-lg transition-colors cursor-pointer disabled:opacity-60 ${
-                      isSelected
-                        ? 'border-blue-600 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100'
-                        : 'border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-[#1E293B]/70 text-slate-700 dark:text-slate-200'
-                    }`}
-                  >
-                    <p className="text-xs font-semibold truncate">{item.label}</p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                      {isSelected ? 'Selected' : 'Choose'} ·{' '}
-                      {item.connected ? 'Connected' : 'Not connected'}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Google Drive */}
-              <div
-                className={`p-4 border rounded-xl space-y-3 ${
-                  activeStorageProvider === 'google-drive'
-                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
-                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Google Drive (BYOS)</span>
-                  {workspace?.storageConnected &&
-                  activeStorageProvider === 'google-drive' &&
-                  googleInfo.connected ? (
-                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{googleInfo.email || 'Connected'}</span>
-                    </span>
-                  ) : (
-                    <span className="text-xs text-slate-500 dark:text-slate-400">Not connected · drive.file</span>
-                  )}
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Saves strictly to{' '}
-                  <span className="font-mono text-slate-800 dark:text-slate-200">
-                    {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
-                  </span>{' '}
-                  using least-privilege <span className="font-mono text-slate-800 dark:text-slate-200">drive.file</span> scope.
-                </p>
-                {allowStorageManagement && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || connectingStorage === 'google-drive'}
-                      data-testid="connect-google-drive-btn"
-                      onClick={() => void handleStorageAction('google-drive', 'connect')}
-                      className="h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {connectingStorage === 'google-drive'
-                        ? workspace?.storageConnected && activeStorageProvider === 'google-drive'
-                          ? 'Syncing...'
-                          : 'Connecting...'
-                        : workspace?.storageConnected &&
-                            activeStorageProvider === 'google-drive'
-                          ? 'Sync Google Drive Now'
-                          : 'Connect Google Drive'}
-                    </button>
-                    {workspace?.storageConnected &&
-                      activeStorageProvider === 'google-drive' && (
-                        <button
-                          type="button"
-                          onClick={() => void handleStorageAction('google-drive', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Disconnect
-                        </button>
-                      )}
+                {!allowStorageManagement && !isDemoMode && (
+                  <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                    <span>Only your workspace Company Admin can change BYOS storage connections.</span>
                   </div>
                 )}
-              </div>
 
-              {/* Microsoft OneDrive */}
-              <div
-                className={`p-4 border rounded-xl space-y-3 ${
-                  activeStorageProvider === 'onedrive'
-                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
-                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Microsoft OneDrive</span>
-                  {workspace?.storageConnected &&
-                  activeStorageProvider === 'onedrive' &&
-                  externalTokenStore.getOneDriveToken() ? (
-                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{externalTokenStore.getOneDriveAccountEmail() || 'Connected'}</span>
-                    </span>
-                  ) : (
-                    <span className="text-xs text-slate-500 dark:text-slate-400">
-                      {oauthAvailability?.microsoftConfigured
-                        ? 'Not connected · AppFolder'
-                        : 'AppFolder · OAuth'}
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Saves inside your sandboxed Microsoft OneDrive App Folder at{' '}
-                  <code className="font-mono text-slate-800 dark:text-slate-200">
-                    {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
-                  </code>
-                  .
-                </p>
-                {allowStorageManagement && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || connectingStorage === 'onedrive'}
-                      data-testid="connect-onedrive-btn"
-                      onClick={() => void handleStorageAction('onedrive', 'connect')}
-                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-[#0F1623] dark:hover:bg-[#1E293B] dark:border dark:border-[#334155] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {connectingStorage === 'onedrive'
-                        ? 'Connecting...'
-                        : workspace?.storageConnected &&
-                            activeStorageProvider === 'onedrive' &&
-                            externalTokenStore.getOneDriveToken()
-                          ? 'Sync OneDrive Now'
-                          : 'Connect Microsoft OneDrive'}
-                    </button>
-                    {workspace?.storageConnected &&
-                      activeStorageProvider === 'onedrive' &&
-                      externalTokenStore.getOneDriveToken() && (
-                        <button
-                          type="button"
-                          onClick={() => void handleStorageAction('onedrive', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Disconnect
-                        </button>
-                      )}
-                  </div>
-                )}
-              </div>
-
-              {/* Dropbox */}
-              <div
-                className={`p-4 border rounded-xl space-y-3 ${
-                  activeStorageProvider === 'dropbox'
-                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
-                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Dropbox (App Folder)</span>
-                  {workspace?.storageConnected &&
-                  activeStorageProvider === 'dropbox' &&
-                  externalTokenStore.getDropboxToken() ? (
-                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{externalTokenStore.getDropboxAccountEmail() || 'Connected'}</span>
-                    </span>
-                  ) : (
-                    <span className="text-xs text-slate-500 dark:text-slate-400">Not connected · AppFolder</span>
-                  )}
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Syncs strictly inside your isolated Dropbox App Folder at{' '}
-                  <code className="font-mono text-slate-800 dark:text-slate-200">
-                    {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
-                  </code>
-                  .
-                </p>
-                {allowStorageManagement && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || connectingStorage === 'dropbox'}
-                      data-testid="connect-dropbox-btn"
-                      onClick={() => void handleStorageAction('dropbox', 'connect')}
-                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-[#0F1623] dark:hover:bg-[#1E293B] dark:border dark:border-[#334155] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {connectingStorage === 'dropbox'
-                        ? 'Connecting...'
-                        : workspace?.storageConnected &&
-                            activeStorageProvider === 'dropbox' &&
-                            externalTokenStore.getDropboxToken()
-                          ? 'Sync Dropbox Now'
-                          : 'Connect Dropbox'}
-                    </button>
-                    {workspace?.storageConnected &&
-                      activeStorageProvider === 'dropbox' &&
-                      externalTokenStore.getDropboxToken() && (
-                        <button
-                          type="button"
-                          onClick={() => void handleStorageAction('dropbox', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Disconnect
-                        </button>
-                      )}
-                  </div>
-                )}
-              </div>
-
-              {/* Local Folder */}
-              <div
-                data-testid="storage-card-local-folder"
-                className={`p-4 border rounded-xl space-y-3 ${
-                  activeStorageProvider === 'local-folder'
-                    ? 'border-blue-400 dark:border-blue-500/70 bg-blue-50/30 dark:bg-blue-950/25'
-                    : 'border-slate-200 dark:border-[#1E293B] bg-slate-50/50 dark:bg-[#161F30]'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Local Folder (This Device)
-                  </span>
-                  {workspace?.storageConnected &&
-                  activeStorageProvider === 'local-folder' &&
-                  isByosProviderConnected('local-folder') ? (
-                    <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Connected (Single Device)</span>
-                    </span>
-                  ) : (
-                    <span className="text-xs text-slate-500 dark:text-slate-400">Single-device folder backup</span>
-                  )}
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Saves directly to a folder on this computer at{' '}
-                  <code className="font-mono text-slate-800 dark:text-slate-200">
-                    {DRIVE_FOLDER_NAME}/{DRIVE_WORKSPACE_FILE_NAME}
-                  </code>
-                  . Single-device backup only — it does not share a workspace across team members or sync across other devices automatically.
-                </p>
-                {!isDemoMode &&
-                  (byosConnectionState?.mode === 'local-reauth-needed' ||
-                    (activeStorageProvider === 'local-folder' &&
-                      (syncStatus === 'needs-reconnect' || syncStatus === 'read-only'))) && (
-                    <div
-                      role="alert"
-                      data-testid="local-folder-permission-revoked-alert"
-                      className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
-                    >
-                      <span>
-                        Folder access on this browser expired or was revoked. Reconnect your local folder to resume saving.
-                      </span>
-                      <button
-                        type="button"
-                        data-testid="reconnect-local-folder-btn"
-                        disabled={workspaceLocked || connectingStorage === 'local-folder'}
-                        onClick={async () => {
-                          try {
-                            await actions.reconnectLocalFolder();
-                            setIntegrationNotice('Reconnected local folder.');
-                          } catch {
-                            await handleStorageAction('local-folder', 'connect');
-                          }
-                        }}
-                        className="h-8 px-3 bg-amber-900 hover:bg-amber-950 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-semibold rounded-md cursor-pointer"
-                      >
-                        Reconnect Local Folder
-                      </button>
-                    </div>
-                  )}
-                {allowStorageManagement && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || connectingStorage === 'local-folder'}
-                      data-testid="connect-local-folder-btn"
-                      onClick={() => void handleStorageAction('local-folder', 'connect')}
-                      className="h-9 px-3.5 text-xs font-medium text-slate-900 dark:text-slate-100 bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-[#334155] hover:bg-slate-100 dark:hover:bg-[#1E293B] disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      Choose Local Folder
-                    </button>
-                    {workspace?.storageConnected &&
-                      activeStorageProvider === 'local-folder' &&
-                      isByosProviderConnected('local-folder') && (
-                        <button
-                          type="button"
-                          onClick={() => void handleStorageAction('local-folder', 'disconnect')}
-                          className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Disconnect
-                        </button>
-                      )}
-                    {!workspaceLocked && (
-                      <button
-                        type="button"
-                        onClick={handleExportFullBackup}
-                        className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Download Backup
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
+                {renderByosRowsSection()}
               </>
             )}
           </div>
@@ -2444,8 +2692,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E2E8F0] dark:border-[#1E293B]">
               <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
                 {accessContext.isCompanyAdmin
-                  ? 'Purchasing an eligible paid subscription grants the purchasing Company Admin 5 one-time lifetime free AI requests (Staff receive 0). Buy non-expiring packs for your own wallet or active Staff members.'
-                  : 'Every member has an isolated personal AI wallet. Ask your Company Admin to purchase or assign AI requests.'}
+                  ? 'Purchasing an eligible paid subscription grants the purchasing Company Admin 5 one-time lifetime free AI requests (Staff receive 0). Manage per-staff AI access individually in Team Hub.'
+                  : 'Every member has an isolated personal AI wallet. Your Company Admin controls per-staff AI access and credit allocation in Team Hub.'}
               </p>
               {accessContext.isCompanyAdmin && (
                 <button
@@ -2459,53 +2707,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </button>
               )}
             </div>
-
-            {accessContext.isCompanyAdmin && (
-              <div
-                data-testid="settings-ai-enabled-card"
-                className="p-4 border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F8FAFC] dark:bg-[#090D16] rounded-[8px] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="space-y-0.5">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-[#F8FAFC]">
-                    Enable {VEYLO_AI_BRAND_NAME} Across Workspace
-                  </p>
-                  <p className="text-xs text-[#475569] dark:text-[#94A3B8] leading-relaxed">
-                    When enabled, authorized workspace members can run Veylo AI tasks using their allocated request balance. All requests are processed server-side with temporary encrypted payload handling.
-                  </p>
-                </div>
-                <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    data-testid="settings-ai-enabled-toggle"
-                    disabled={workspaceLocked || togglingAi}
-                    checked={workspace?.aiEnabled !== false}
-                    onChange={async (e) => {
-                      if (isDemoMode) {
-                        onRequireAuth?.(VEYLO_AI_BRAND_NAME);
-                        return;
-                      }
-                      const nextVal = e.target.checked;
-                      setTogglingAi(true);
-                      try {
-                        await actions.updateWorkspace({ aiEnabled: nextVal });
-                        setAiSavedNotice(
-                          nextVal
-                            ? `${VEYLO_AI_BRAND_NAME} enabled for this workspace.`
-                            : `${VEYLO_AI_BRAND_NAME} paused for this workspace.`
-                        );
-                        scheduleNoticeClear(() => setAiSavedNotice(null), 4000);
-                      } finally {
-                        setTogglingAi(false);
-                      }
-                    }}
-                    className="h-4 w-4 rounded border-slate-300 text-[#2563EB] focus:ring-[#2563EB] cursor-pointer"
-                  />
-                  <span className="text-xs font-semibold text-slate-800 dark:text-[#F8FAFC]">
-                    {workspace?.aiEnabled !== false ? 'Enabled' : 'Disabled'}
-                  </span>
-                </label>
-              </div>
-            )}
           </div>
 
           {showAiTopUp && (
@@ -2519,8 +2720,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             />
           )}
 
-          {/* Email Provider Adapters + WhatsApp */}
-          <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-5">
+          {/* Service-Category Integrations Architecture */}
+          <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-8">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-[#1E293B]">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <span>Connected Services &amp; Integrations</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Each integration connects independently by service purpose with least-privilege permissions.
+                </p>
+              </div>
+              {oauthSetupGuide && (
+                <span className="text-xs font-medium text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 px-2.5 py-1 rounded-md border border-amber-200 dark:border-amber-800/60">
+                  OAuth Setup Needed
+                </span>
+              )}
+            </div>
+
             {integrationError && (
               <div className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-xs text-red-700 dark:text-red-300">
                 {integrationError}
@@ -2533,90 +2751,406 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             )}
 
-            <div className="space-y-3">
+            {oauthSetupGuide && (
+              <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl space-y-2 text-xs text-amber-950 dark:text-amber-200">
+                <p className="font-semibold">
+                  One-Time{' '}
+                  {oauthSetupGuide.provider === 'microsoft'
+                    ? 'Microsoft Entra ID'
+                    : oauthSetupGuide.provider === 'google'
+                      ? 'Google Cloud Console'
+                      : 'Dropbox App'}{' '}
+                  OAuth Setup Required
+                </p>
+                <p className="text-amber-900 dark:text-amber-200/85">
+                  Add{' '}
+                  <span className="font-mono font-semibold">
+                    {oauthSetupGuide.requiredSecrets.join(' + ')}
+                  </span>{' '}
+                  in environment secrets and register this exact Redirect URI:
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="px-2.5 py-1 bg-white dark:bg-[#0F1623] border border-amber-200 dark:border-amber-800/70 text-slate-900 dark:text-slate-100 rounded-md font-mono text-xs break-all">
+                    {oauthSetupGuide.redirectUri}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyCallbackUri(oauthSetupGuide.redirectUri)}
+                    className="h-8 px-2.5 bg-amber-900 hover:bg-amber-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white rounded-md font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{copiedCallbackUri ? 'Copied' : 'Copy URL'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* A. BYOS Storage */}
+            {renderByosRowsSection()}
+
+            {/* B. Email Connections */}
+            <div data-testid="integrations-section-email" className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                  <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                  <span>Email Sending &amp; Sync Provider</span>
-                </h3>
-                <span className="text-xs text-slate-500 dark:text-slate-400">Choose one provider</span>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                    <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                    <span>B. Email Connections</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Independent email sender accounts used for CRM Outreach. Separate from Google Drive and Calendar permissions.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={senderLabelInput}
+                    onChange={(e) => setSenderLabelInput(e.target.value)}
+                    placeholder="Optional label (e.g. Sales Inbox)"
+                    maxLength={80}
+                    className="h-8 w-52 px-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                  />
+                </div>
               </div>
 
-              <div
-                role="radiogroup"
-                aria-label="Select email provider"
-                className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
-              >
-                {(
-                  [
-                    {
-                      id: 'gmail',
-                      label: 'Gmail',
-                      status: (() => {
-                        const cnt = emailSenders.filter((s) => s.provider === 'gmail').length;
-                        return cnt > 0
-                          ? `${cnt} account${cnt === 1 ? '' : 's'} connected`
-                          : googleInfo.connected
-                            ? googleInfo.email || 'Connected'
-                            : 'Google OAuth';
-                      })(),
-                    },
-                    {
-                      id: 'outlook',
-                      label: 'Microsoft Outlook / 365',
-                      status: (() => {
-                        const cnt = emailSenders.filter((s) => s.provider === 'outlook').length;
-                        return cnt > 0
-                          ? `${cnt} account${cnt === 1 ? '' : 's'} connected`
-                          : outlookConnected
-                            ? outlookEmailLabel || 'Connected'
-                            : 'Microsoft OAuth';
-                      })(),
-                    },
-                    {
-                      id: 'smtp',
-                      label: 'Zoho Mail / Custom SMTP',
-                      status: (() => {
-                        const cnt = emailSenders.filter((s) => s.provider === 'smtp').length;
-                        return cnt > 0
-                          ? `${cnt} account${cnt === 1 ? '' : 's'} connected`
-                          : existingSmtp?.host
-                            ? `${existingSmtp.host}`
-                            : 'SMTP Relay';
-                      })(),
-                    },
-                  ] as Array<{ id: EmailProviderId; label: string; status: string }>
-                ).map((opt) => {
-                  const selected = activeEmailProvider === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      disabled={workspaceLocked}
-                      data-testid={`email-select-${opt.id}`}
-                      onClick={() => {
-                        if (isDemoMode) {
-                          onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
-                          return;
-                        }
-                        onChangeEmailProvider?.(opt.id);
-                      }}
-                      className={`px-3 py-2.5 text-left border rounded-lg transition-colors cursor-pointer disabled:opacity-60 ${
-                        selected
-                          ? 'border-blue-600 dark:border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-950 dark:text-blue-100'
-                          : 'border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-[#1E293B]/70 text-slate-700 dark:text-slate-200'
+              {(() => {
+                const gmailSenders = emailSenders.filter((s) => s.provider === 'gmail');
+                const outlookSenders = emailSenders.filter((s) => s.provider === 'outlook');
+                const smtpSenders = emailSenders.filter((s) => s.provider === 'smtp');
+                return (
+                  <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl divide-y divide-slate-200 dark:divide-[#1E293B] bg-white dark:bg-[#0F1623] overflow-hidden">
+                    {/* Gmail Row */}
+                    <div
+                      data-testid="email-row-gmail"
+                      className={`p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                        activeEmailProvider === 'gmail' ? 'bg-blue-50/30 dark:bg-blue-950/15' : ''
                       }`}
                     >
-                      <p className="text-xs font-semibold truncate">{opt.label}</p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                        {selected ? 'Active' : 'Select'} · {opt.status}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            Gmail
+                          </span>
+                          {gmailSenders.length > 0 ? (
+                            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>
+                                {gmailSenders.length} account{gmailSenders.length === 1 ? '' : 's'} connected ({gmailSenders[0].email})
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
+                              Not connected · gmail.send, gmail.readonly
+                            </span>
+                          )}
+                          {activeEmailProvider === 'gmail' && (
+                            <span className="text-[11px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-medium">
+                              Default Channel
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-300">
+                          Send and log CRM email outreach through Google Workspace / Gmail with email-only OAuth permissions.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {activeEmailProvider !== 'gmail' && (
+                          <button
+                            type="button"
+                            disabled={workspaceLocked}
+                            data-testid="email-select-gmail"
+                            onClick={() => onChangeEmailProvider?.('gmail')}
+                            className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B] rounded-lg cursor-pointer"
+                          >
+                            Use Gmail
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={workspaceLocked || connectingGmailSender}
+                          data-testid="connect-gmail-btn"
+                          onClick={() => void handleGmailEmailAction('connect')}
+                          className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {connectingGmailSender
+                            ? 'Connecting...'
+                            : gmailSenders.length > 0
+                              ? 'Add Gmail Account'
+                              : 'Connect Gmail'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Microsoft Outlook Row */}
+                    <div
+                      data-testid="email-row-outlook"
+                      className={`p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                        activeEmailProvider === 'outlook' ? 'bg-blue-50/30 dark:bg-blue-950/15' : ''
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            Microsoft Outlook / 365
+                          </span>
+                          {outlookSenders.length > 0 || outlookConnected ? (
+                            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>
+                                {outlookSenders.length > 0
+                                  ? `${outlookSenders.length} account${outlookSenders.length === 1 ? '' : 's'} connected (${outlookSenders[0].email})`
+                                  : outlookEmailLabel || 'Connected'}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
+                              Not connected · Mail.Send, Mail.Read, offline_access
+                            </span>
+                          )}
+                          {activeEmailProvider === 'outlook' && (
+                            <span className="text-[11px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-medium">
+                              Default Channel
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-300">
+                          Send CRM outreach via Microsoft 365 / Outlook mailboxes with server-encrypted OAuth credentials.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {activeEmailProvider !== 'outlook' && (
+                          <button
+                            type="button"
+                            disabled={workspaceLocked}
+                            data-testid="email-select-outlook"
+                            onClick={() => onChangeEmailProvider?.('outlook')}
+                            className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B] rounded-lg cursor-pointer"
+                          >
+                            Use Outlook
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={workspaceLocked || connectingOutlook}
+                          data-testid="connect-outlook-btn"
+                          onClick={() => void handleOutlookConnect()}
+                          className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {connectingOutlook
+                            ? 'Connecting...'
+                            : outlookSenders.length > 0
+                              ? 'Add Outlook Account'
+                              : 'Connect Outlook'}
+                        </button>
+                        {outlookConnected && (
+                          <button
+                            type="button"
+                            onClick={handleOutlookDisconnect}
+                            className="h-9 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Clear Browser Session
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* SMTP Row */}
+                    <div
+                      data-testid="email-row-smtp"
+                      className={`p-4 space-y-3 ${
+                        activeEmailProvider === 'smtp' ? 'bg-blue-50/30 dark:bg-blue-950/15' : ''
+                      }`}
+                    >
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              Custom SMTP / Zoho Mail
+                            </span>
+                            {smtpSenders.length > 0 ? (
+                              <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>
+                                  {smtpSenders.length} account{smtpSenders.length === 1 ? '' : 's'} configured
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="text-xs text-slate-500 dark:text-slate-400">
+                                {existingSmtp?.host ? existingSmtp.host : 'Server-encrypted SMTP credentials'}
+                              </span>
+                            )}
+                            {activeEmailProvider === 'smtp' && (
+                              <span className="text-[11px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-medium">
+                                Default Channel
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-600 dark:text-slate-300">
+                            Connect Zoho Mail or any TLS/STARTTLS SMTP server with server-side encrypted app password storage.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {activeEmailProvider !== 'smtp' && (
+                            <button
+                              type="button"
+                              disabled={workspaceLocked}
+                              data-testid="email-select-smtp"
+                              onClick={() => onChangeEmailProvider?.('smtp')}
+                              className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B] rounded-lg cursor-pointer"
+                            >
+                              Use SMTP
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={workspaceLocked}
+                            data-testid="toggle-smtp-form-btn"
+                            onClick={() => setSmtpExpanded((prev) => !prev)}
+                            className="h-9 px-3.5 text-xs font-medium text-slate-900 dark:text-slate-100 bg-white dark:bg-[#161F30] border border-slate-300 dark:border-[#334155] hover:bg-slate-100 dark:hover:bg-[#1E293B] rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            {smtpExpanded || smtpEditingSenderId ? 'Hide SMTP Setup' : 'Configure SMTP'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {(smtpExpanded || Boolean(smtpEditingSenderId)) && (
+                        <form
+                          onSubmit={handleSaveSmtpInMemory}
+                          className="p-4 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl space-y-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              {smtpEditingSenderId
+                                ? `Reconnect / Update SMTP Account (${smtpFromEmail})`
+                                : 'Add Custom SMTP / Zoho Account (Encrypted Server-Side)'}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {(['zoho-in', 'zoho-global', 'custom'] as const).map((presetKey) => (
+                                <button
+                                  key={presetKey}
+                                  type="button"
+                                  disabled={workspaceLocked}
+                                  onClick={() => {
+                                    setSmtpPreset(presetKey);
+                                    const p = SMTP_PRESETS[presetKey];
+                                    if (p.host) setSmtpHost(p.host);
+                                    setSmtpPort(p.port);
+                                  }}
+                                  className={`px-2 py-1 rounded border cursor-pointer ${
+                                    smtpPreset === presetKey
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B]'
+                                  }`}
+                                >
+                                  {SMTP_PRESETS[presetKey].label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            <input
+                              type="text"
+                              required
+                              disabled={workspaceLocked}
+                              value={smtpHost}
+                              onChange={(e) => setSmtpHost(e.target.value)}
+                              placeholder="SMTP Host (e.g. smtp.zoho.in)"
+                              className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                            />
+                            <select
+                              value={smtpPort}
+                              disabled={workspaceLocked}
+                              onChange={(e) => setSmtpPort(Number(e.target.value) as 465 | 587 | 2525)}
+                              className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                            >
+                              <option value={465}>Port 465 (TLS)</option>
+                              <option value={587}>Port 587 (STARTTLS)</option>
+                              <option value={2525}>Port 2525</option>
+                            </select>
+                            <input
+                              type="email"
+                              required
+                              disabled={workspaceLocked}
+                              value={smtpUsername}
+                              onChange={(e) => setSmtpUsername(e.target.value)}
+                              placeholder="SMTP Username / Email"
+                              className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                            />
+                            <input
+                              type="email"
+                              disabled={workspaceLocked}
+                              value={smtpFromEmail}
+                              onChange={(e) => setSmtpFromEmail(e.target.value)}
+                              placeholder="From Email (optional)"
+                              className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                            />
+                            <input
+                              type="text"
+                              disabled={workspaceLocked}
+                              value={smtpFromName}
+                              onChange={(e) => setSmtpFromName(e.target.value)}
+                              placeholder="From Display Name"
+                              className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                            />
+                            <input
+                              type="password"
+                              required={!smtpEditingSenderId}
+                              disabled={workspaceLocked}
+                              value={smtpAppPassword}
+                              onChange={(e) => setSmtpAppPassword(e.target.value)}
+                              placeholder={smtpEditingSenderId ? 'New App Password' : 'App Password'}
+                              className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                            />
+                            <input
+                              type="text"
+                              disabled={workspaceLocked}
+                              value={smtpLabel}
+                              onChange={(e) => setSmtpLabel(e.target.value)}
+                              placeholder="Sender Label (e.g. Founder Zoho)"
+                              className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md sm:col-span-2"
+                            />
+                            <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={smtpVerifyOnSave}
+                                onChange={(e) => setSmtpVerifyOnSave(e.target.checked)}
+                                className="rounded border-slate-300"
+                              />
+                              <span>Verify SMTP connection now</span>
+                            </label>
+                          </div>
+
+                          <div className="flex items-center justify-end gap-2">
+                            {smtpEditingSenderId && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSmtpEditingSenderId(null);
+                                  setSmtpAppPassword('');
+                                }}
+                                className="h-9 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-lg text-slate-700 dark:text-slate-300 cursor-pointer"
+                              >
+                                Cancel Edit
+                              </button>
+                            )}
+                            <button
+                              type="submit"
+                              disabled={workspaceLocked || savingSmtpSender}
+                              className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                            >
+                              {savingSmtpSender
+                                ? 'Saving & Verifying...'
+                                : smtpEditingSenderId
+                                  ? 'Update SMTP Sender'
+                                  : 'Save & Connect SMTP'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Connected Multi-Account Senders Roster */}
               {!isDemoMode && (
@@ -2640,7 +3174,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                   {emailSenders.length === 0 ? (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      No persistent email senders connected yet. Connect Gmail, Outlook, or SMTP below — you can connect multiple accounts and choose any sender per email.
+                      No persistent email senders connected yet. Connect Gmail, Outlook, or SMTP above to send outreach emails directly from Veylo.
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-200 dark:divide-[#1E293B]">
@@ -2737,250 +3271,267 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
                 </div>
               )}
-
-              {activeEmailProvider === 'gmail' && (
-                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                  <div className="space-y-1 flex-1 min-w-0">
-                    <p>
-                      Connect one or more Google Workspace / Gmail accounts with email-only scopes (<span className="font-mono">gmail.send</span>, <span className="font-mono">gmail.readonly</span>).
-                    </p>
-                    <input
-                      type="text"
-                      value={senderLabelInput}
-                      onChange={(e) => setSenderLabelInput(e.target.value)}
-                      placeholder="Optional account label (e.g. Sales Inbox)"
-                      maxLength={80}
-                      className="h-8 w-full sm:w-64 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    />
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || connectingGmailSender}
-                      data-testid="connect-gmail-btn"
-                      onClick={() => void handleGmailEmailAction('connect')}
-                      className="h-8 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {connectingGmailSender ? 'Connecting...' : 'Connect Gmail Account'}
-                    </button>
-                    {googleInfo.connected && (
-                      <button
-                        type="button"
-                        onClick={() => void handleGmailEmailAction('disconnect')}
-                        className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Disconnect Legacy Session
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {activeEmailProvider === 'outlook' && (
-                <div className="p-3.5 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs text-slate-600 dark:text-slate-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                  <div className="space-y-1 flex-1 min-w-0">
-                    <p>
-                      Connect Microsoft 365 / Outlook accounts (<span className="font-mono">Mail.Send</span>, <span className="font-mono">Mail.Read</span>, <span className="font-mono">offline_access</span>). Credentials are encrypted server-side.
-                    </p>
-                    <input
-                      type="text"
-                      value={senderLabelInput}
-                      onChange={(e) => setSenderLabelInput(e.target.value)}
-                      placeholder="Optional account label (e.g. Support M365)"
-                      maxLength={80}
-                      className="h-8 w-full sm:w-64 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    />
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || connectingOutlook}
-                      data-testid="connect-outlook-btn"
-                      onClick={() => void handleOutlookConnect()}
-                      className="h-8 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {connectingOutlook ? 'Connecting...' : 'Connect Outlook Account'}
-                    </button>
-                    {outlookConnected && (
-                      <button
-                        type="button"
-                        onClick={handleOutlookDisconnect}
-                        className="h-8 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium rounded-md whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Clear Browser Session
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {activeEmailProvider === 'smtp' && (
-                <form
-                  onSubmit={handleSaveSmtpInMemory}
-                  className="p-4 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-xl space-y-3 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-slate-800 dark:text-slate-200">
-                      {smtpEditingSenderId
-                        ? `Reconnect / Update SMTP Account (${smtpFromEmail})`
-                        : 'Add Custom SMTP / Zoho Account (Encrypted Server-Side — Never Stored in Browser)'}
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {(['zoho-in', 'zoho-global', 'custom'] as const).map((presetKey) => (
-                        <button
-                          key={presetKey}
-                          type="button"
-                          disabled={workspaceLocked}
-                          onClick={() => {
-                            setSmtpPreset(presetKey);
-                            const p = SMTP_PRESETS[presetKey];
-                            if (p.host) setSmtpHost(p.host);
-                            setSmtpPort(p.port);
-                          }}
-                          className={`px-2 py-1 rounded border cursor-pointer ${
-                            smtpPreset === presetKey
-                              ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B]'
-                          }`}
-                        >
-                          {SMTP_PRESETS[presetKey].label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <input
-                      type="text"
-                      required
-                      disabled={workspaceLocked}
-                      value={smtpHost}
-                      onChange={(e) => setSmtpHost(e.target.value)}
-                      placeholder="SMTP Host (e.g. smtp.zoho.in)"
-                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    />
-                    <select
-                      value={smtpPort}
-                      disabled={workspaceLocked}
-                      onChange={(e) => setSmtpPort(Number(e.target.value) as 465 | 587 | 2525)}
-                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    >
-                      <option value={465}>Port 465 (TLS)</option>
-                      <option value={587}>Port 587 (STARTTLS)</option>
-                      <option value={2525}>Port 2525</option>
-                    </select>
-                    <input
-                      type="email"
-                      required
-                      disabled={workspaceLocked}
-                      value={smtpUsername}
-                      onChange={(e) => setSmtpUsername(e.target.value)}
-                      placeholder="SMTP Username / Email"
-                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    />
-                    <input
-                      type="email"
-                      disabled={workspaceLocked}
-                      value={smtpFromEmail}
-                      onChange={(e) => setSmtpFromEmail(e.target.value)}
-                      placeholder="From Email (optional)"
-                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    />
-                    <input
-                      type="text"
-                      disabled={workspaceLocked}
-                      value={smtpFromName}
-                      onChange={(e) => setSmtpFromName(e.target.value)}
-                      placeholder="From Display Name"
-                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    />
-                    <input
-                      type="password"
-                      required={!smtpEditingSenderId}
-                      disabled={workspaceLocked}
-                      value={smtpAppPassword}
-                      onChange={(e) => setSmtpAppPassword(e.target.value)}
-                      placeholder={smtpEditingSenderId ? 'New App Password' : 'App Password'}
-                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                    />
-                    <input
-                      type="text"
-                      disabled={workspaceLocked}
-                      value={smtpLabel}
-                      onChange={(e) => setSmtpLabel(e.target.value)}
-                      placeholder="Sender Label (e.g. Founder Zoho)"
-                      className="h-9 px-2.5 bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-md sm:col-span-2"
-                    />
-                    <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={smtpVerifyOnSave}
-                        onChange={(e) => setSmtpVerifyOnSave(e.target.checked)}
-                        className="rounded border-slate-300"
-                      />
-                      <span>Verify SMTP connection now</span>
-                    </label>
-                  </div>
-
-                  <div className="flex items-center justify-end gap-2">
-                    {smtpEditingSenderId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSmtpEditingSenderId(null);
-                          setSmtpAppPassword('');
-                        }}
-                        className="h-9 px-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-lg text-slate-700 dark:text-slate-300 cursor-pointer"
-                      >
-                        Cancel Edit
-                      </button>
-                    )}
-                    <button
-                      type="submit"
-                      disabled={workspaceLocked || savingSmtpSender}
-                      className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {savingSmtpSender
-                        ? 'Saving & Verifying...'
-                        : smtpEditingSenderId
-                          ? 'Update SMTP Sender'
-                          : 'Save & Connect SMTP'}
-                    </button>
-                  </div>
-                </form>
-              )}
             </div>
 
-            {/* WhatsApp Country Code */}
-            <div className="pt-4 border-t border-slate-200 dark:border-[#1E293B] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            {/* C. Calendar Connections */}
+            <div data-testid="integrations-section-calendar" className="space-y-3">
               <div>
-                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  <span>Zero-Fee WhatsApp Default Country Code</span>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Calendar className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <span>C. Calendar Connections</span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Prepended automatically to contact numbers missing an international prefix when launching <span className="font-mono">wa.me</span>.
+                  Independent calendar availability and booking creation. Google Meet links are optionally generated through Google Calendar only when your selected calendar supports Meet.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  maxLength={8}
-                  disabled={workspaceLocked}
-                  value={defaultCountryCode}
-                  onChange={(e) => setDefaultCountryCode(e.target.value)}
-                  placeholder="+1"
-                  className="w-24 h-9 px-2.5 text-xs font-mono bg-[#F4F7FA] dark:bg-[#161F30] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-200 dark:border-[#1E293B] rounded-lg"
-                />
-                <button
-                  type="button"
-                  disabled={workspaceLocked || savingCountryCode}
-                  onClick={() => void handleSaveCountryCode()}
-                  className="h-9 px-3.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+
+              <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl divide-y divide-slate-200 dark:divide-[#1E293B] bg-white dark:bg-[#0F1623] overflow-hidden">
+                {/* Google Calendar */}
+                <div
+                  data-testid="calendar-row-google"
+                  className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
                 >
-                  {savingCountryCode ? 'Saving...' : 'Save Code'}
-                </button>
+                  <div className="space-y-1.5 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Google Calendar
+                      </span>
+                      {googleCalStatus?.connected ? (
+                        <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{googleCalStatus.email || 'Connected'}</span>
+                        </span>
+                      ) : (
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          Not connected · calendar.readonly, calendar.events
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      Checks free/busy slots, creates customer bookings, and attaches optional Google Meet links when supported by the chosen calendar.
+                    </p>
+                    {googleCalStatus?.connected && googleCalendars.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <label
+                          htmlFor="settings-google-calendar-select"
+                          className="text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                        >
+                          Booking calendar:
+                        </label>
+                        <select
+                          id="settings-google-calendar-select"
+                          value={googleCalStatus.selectedCalendarId || 'primary'}
+                          onChange={async (e) => {
+                            const nextId = e.target.value;
+                            const chosen = googleCalendars.find((c) => c.id === nextId);
+                            const updated = await selectGoogleCalendar(
+                              nextId,
+                              chosen?.summary || nextId
+                            ).catch(() => null);
+                            if (updated) setGoogleCalStatus(updated);
+                          }}
+                          className="h-8 px-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                        >
+                          {googleCalendars.map((cal) => (
+                            <option key={cal.id} value={cal.id}>
+                              {cal.summary}
+                              {cal.supportsMeet === false ? ' (No Meet support)' : ' (Meet supported)'}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={workspaceLocked || loadingGoogleCal}
+                      data-testid="connect-google-calendar-btn"
+                      onClick={() => void handleConnectGoogleCalendar()}
+                      className="h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {loadingGoogleCal
+                        ? 'Connecting...'
+                        : googleCalStatus?.connected
+                          ? 'Reconnect Google Calendar'
+                          : 'Connect Google Calendar'}
+                    </button>
+                    {googleCalStatus?.connected && (
+                      <button
+                        type="button"
+                        disabled={loadingGoogleCal}
+                        data-testid="disconnect-google-calendar-btn"
+                        onClick={() => void handleDisconnectGoogleCalendar()}
+                        className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Disconnect
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Microsoft Calendar */}
+                <div
+                  data-testid="calendar-row-microsoft"
+                  className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                >
+                  <div className="space-y-1.5 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Microsoft Calendar
+                      </span>
+                      {microsoftCalStatus?.connected ? (
+                        <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{microsoftCalStatus.email || 'Connected'}</span>
+                        </span>
+                      ) : (
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          Not connected · Calendars.ReadWrite, Calendars.Read, User.Read
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      Connect Microsoft 365 / Outlook Calendar with dedicated calendar permissions independent of OneDrive and Outlook Email.
+                    </p>
+                    {microsoftCalStatus?.connected && microsoftCalendars.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <label
+                          htmlFor="settings-microsoft-calendar-select"
+                          className="text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                        >
+                          Default calendar:
+                        </label>
+                        <select
+                          id="settings-microsoft-calendar-select"
+                          value={microsoftCalStatus.selectedCalendarId || ''}
+                          onChange={async (e) => {
+                            const nextId = e.target.value;
+                            const chosen = microsoftCalendars.find((c) => c.id === nextId);
+                            const updated = await selectMicrosoftCalendar(
+                              nextId,
+                              chosen?.name || nextId
+                            ).catch(() => null);
+                            if (updated) setMicrosoftCalStatus(updated);
+                          }}
+                          className="h-8 px-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
+                        >
+                          {microsoftCalendars.map((cal) => (
+                            <option key={cal.id} value={cal.id}>
+                              {cal.name}
+                              {cal.isDefaultCalendar ? ' (Default)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={workspaceLocked || loadingMicrosoftCal}
+                      data-testid="connect-microsoft-calendar-btn"
+                      onClick={() => void handleConnectMicrosoftCalendar()}
+                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {loadingMicrosoftCal
+                        ? 'Connecting...'
+                        : microsoftCalStatus?.connected
+                          ? 'Reconnect Microsoft Calendar'
+                          : 'Connect Microsoft Calendar'}
+                    </button>
+                    {microsoftCalStatus?.connected && (
+                      <button
+                        type="button"
+                        disabled={loadingMicrosoftCal}
+                        data-testid="disconnect-microsoft-calendar-btn"
+                        onClick={() => void handleDisconnectMicrosoftCalendar()}
+                        className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Disconnect
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
+            </div>
+
+            {/* D. Authentication */}
+            <div data-testid="integrations-section-auth" className="space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <LogIn className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <span>D. Authentication</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Sign-in providers verify your Veylo identity only (<span className="font-mono">openid</span>, <span className="font-mono">email</span>, <span className="font-mono">profile</span>) and never enable storage, email sending, or calendar access automatically.
+                </p>
+              </div>
+
+              {(() => {
+                const linkedProviderIds = new Set(
+                  (auth?.currentUser?.providerData || []).map((p) => p.providerId)
+                );
+                const authRows = [
+                  {
+                    id: 'google-signin',
+                    title: 'Google Sign-in',
+                    desc: 'Identity sign-in with openid, email, and profile only. Does not grant Google Drive, Gmail, or Calendar permissions.',
+                    linked: linkedProviderIds.has('google.com'),
+                  },
+                  {
+                    id: 'microsoft-signin',
+                    title: 'Microsoft Sign-in',
+                    desc: 'Identity sign-in via Microsoft account. Does not grant OneDrive, Outlook, or Microsoft Calendar permissions.',
+                    linked: linkedProviderIds.has('microsoft.com'),
+                  },
+                  {
+                    id: 'email-password',
+                    title: 'Email & Password',
+                    desc: 'Standard Firebase Authentication email and password login.',
+                    linked: linkedProviderIds.has('password'),
+                  },
+                ];
+                return (
+                  <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl divide-y divide-slate-200 dark:divide-[#1E293B] bg-white dark:bg-[#0F1623] overflow-hidden">
+                    {authRows.map((row) => (
+                      <div
+                        key={row.id}
+                        data-testid={`auth-row-${row.id}`}
+                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              {row.title}
+                            </span>
+                            {!isDemoMode && row.linked ? (
+                              <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Active Sign-in Method</span>
+                              </span>
+                            ) : (
+                              <span className="text-xs text-slate-500 dark:text-slate-400">
+                                Identity Only
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-600 dark:text-slate-300">
+                            {row.desc}
+                          </p>
+                        </div>
+                        <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                          {isDemoMode
+                            ? 'Available after sign-in'
+                            : row.linked
+                              ? auth?.currentUser?.email || 'Verified'
+                              : 'Available on login'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -3838,6 +4389,167 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {transferringOwnership ? 'Transferring...' : 'Confirm Transfer'}
               </button>
             </div>
+        </AccessibleDialog>
+      )}
+
+      {/* Exclusive BYOS Disconnect & Switch Pre-Flight Safety Dialog */}
+      {byosSwitchDialog && (
+        <AccessibleDialog
+          onClose={() => !byosSwitchBusy && setByosSwitchDialog(null)}
+          closeOnEscape={!byosSwitchBusy}
+          ariaLabel="BYOS Storage Safety Check"
+        >
+          <div className="shrink-0 px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2.5">
+            <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display">
+              {byosSwitchDialog.mode === 'switch' && byosSwitchDialog.targetProvider
+                ? `Switch Active BYOS Provider to ${getByosProviderLabel(byosSwitchDialog.targetProvider)}`
+                : `Disconnect ${getByosProviderLabel(byosSwitchDialog.activeProvider)}`}
+            </h3>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 text-xs text-slate-600 dark:text-slate-300 space-y-4">
+            <div className="p-3 bg-blue-50 dark:bg-blue-950/35 border border-blue-200 dark:border-blue-800/70 rounded-lg space-y-1 text-blue-950 dark:text-blue-100">
+              <p className="font-semibold">
+                Currently active: {getByosProviderLabel(byosSwitchDialog.activeProvider)}
+                {getByosAccountInfo(byosSwitchDialog.activeProvider)
+                  ? ` (${getByosAccountInfo(byosSwitchDialog.activeProvider)})`
+                  : ''}
+              </p>
+              <p className="text-blue-900 dark:text-blue-200/90 leading-relaxed">
+                {byosSwitchDialog.mode === 'switch' && byosSwitchDialog.targetProvider
+                  ? `Only one BYOS storage provider can be active per workspace at a time. To connect ${getByosProviderLabel(byosSwitchDialog.targetProvider)}, you must explicitly pass all safety checks and disconnect ${getByosProviderLabel(byosSwitchDialog.activeProvider)} first. Switching does not copy, migrate, or delete your existing CRM data.`
+                  : `Pass all safety checks below to disconnect ${getByosProviderLabel(byosSwitchDialog.activeProvider)}. Your files already saved inside your storage account will remain untouched.`}
+              </p>
+            </div>
+
+            <div className="space-y-2" data-testid="byos-safety-checks-list">
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Pre-Switch Synchronization &amp; Integrity Checks
+              </p>
+              <div className="border border-slate-200 dark:border-[#1E293B] rounded-lg divide-y divide-slate-200 dark:divide-[#1E293B]">
+                {byosSafetyChecks.items.map((item) => (
+                  <div
+                    key={item.id}
+                    data-testid={`byos-safety-item-${item.id}`}
+                    className="px-3 py-2 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium text-slate-800 dark:text-slate-200">
+                        {item.label}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {item.detail}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-[11px] font-semibold px-2 py-0.5 rounded shrink-0 ${
+                        item.blocked
+                          ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
+                          : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      }`}
+                    >
+                      {item.blocked ? 'Blocked' : 'Clear'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {byosSafetyChecks.hasBlocker && (
+              <div
+                role="alert"
+                data-testid="byos-switch-blocked-banner"
+                className="p-3 bg-amber-50 dark:bg-amber-950/45 border border-amber-300 dark:border-amber-800 rounded-lg space-y-2 text-amber-950 dark:text-amber-200"
+              >
+                <p className="font-semibold">
+                  Resolve pending operations before {byosSwitchDialog.mode === 'switch' ? 'switching providers' : 'disconnecting'}.
+                </p>
+                {byosSafetyChecks.canTryFlush && (
+                  <button
+                    type="button"
+                    data-testid="byos-flush-sync-btn"
+                    disabled={byosFlushingSync || retryingByosSync}
+                    onClick={async () => {
+                      setByosFlushingSync(true);
+                      setByosSwitchError(null);
+                      try {
+                        if (byosSyncPaused && onRetryByosSync) {
+                          await onRetryByosSync();
+                        } else {
+                          const flushed = await actions.flushByosSync();
+                          if (!flushed) {
+                            setByosSwitchError(
+                              'Some offline edits still remain queued. Verify network/storage connectivity and retry.'
+                            );
+                          }
+                        }
+                      } catch (err) {
+                        setByosSwitchError(
+                          err instanceof Error ? err.message : 'Unable to complete pending sync.'
+                        );
+                      } finally {
+                        setByosFlushingSync(false);
+                      }
+                    }}
+                    className="h-8 px-3 bg-amber-900 hover:bg-amber-950 dark:bg-amber-700 dark:hover:bg-amber-600 text-white font-semibold rounded-md inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${byosFlushingSync ? 'animate-spin' : ''}`} />
+                    <span>{byosFlushingSync ? 'Syncing Pending Changes...' : 'Sync Pending Changes Now'}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            <label className="flex items-start gap-2.5 p-3 border border-slate-200 dark:border-[#1E293B] rounded-lg bg-slate-50/70 dark:bg-[#161F30] cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="byos-switch-confirm-checkbox"
+                checked={byosSwitchConfirmed}
+                onChange={(e) => setByosSwitchConfirmed(e.target.checked)}
+                disabled={byosSafetyChecks.hasBlocker || byosSwitchBusy}
+                className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+              />
+              <span className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                {byosSwitchDialog.mode === 'switch' && byosSwitchDialog.targetProvider
+                  ? `I confirm disconnecting ${getByosProviderLabel(byosSwitchDialog.activeProvider)} first and connecting ${getByosProviderLabel(byosSwitchDialog.targetProvider)}. I understand Veylo will not automatically copy or delete existing CRM files.`
+                  : `I confirm disconnecting ${getByosProviderLabel(byosSwitchDialog.activeProvider)} from this workspace.`}
+              </span>
+            </label>
+
+            {byosSwitchError && (
+              <div
+                role="alert"
+                className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-300"
+              >
+                {byosSwitchError}
+              </div>
+            )}
+          </div>
+
+          <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={byosSwitchBusy}
+              onClick={() => setByosSwitchDialog(null)}
+              className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              data-testid="byos-confirm-disconnect-switch-btn"
+              disabled={byosSafetyChecks.hasBlocker || !byosSwitchConfirmed || byosSwitchBusy}
+              onClick={() => void handleConfirmByosDisconnectOrSwitch()}
+              className="h-8 px-3.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-40 rounded-lg cursor-pointer"
+            >
+              {byosSwitchBusy
+                ? 'Processing...'
+                : byosSwitchDialog.mode === 'switch' && byosSwitchDialog.targetProvider
+                  ? `Disconnect ${getByosProviderLabel(byosSwitchDialog.activeProvider)} & Connect ${getByosProviderLabel(byosSwitchDialog.targetProvider)}`
+                  : `Disconnect ${getByosProviderLabel(byosSwitchDialog.activeProvider)}`}
+            </button>
+          </div>
         </AccessibleDialog>
       )}
     </div>

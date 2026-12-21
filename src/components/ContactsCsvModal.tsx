@@ -270,7 +270,7 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
         companyName: r.companyName,
         lifecycleStage: r.lifecycleStage,
         leadStatus: 'New' as const,
-        leadScore: 45,
+        leadScore: 0,
         source: r.source,
         tags: ['CSV Import'],
         notes: r.notes,

@@ -89,6 +89,24 @@ export async function processAiQueueJob(
     );
     await creditStore.markPayloadPrepared(data.workspaceId, data.reservationId);
 
+    // 2b. Re-verify Staff AI access right before invoking Gemini; refund cleanly if disabled while queued
+    const effectiveRole =
+      data.role ?? (data.uid === data.workspaceId ? 'company_admin' : 'company_staff');
+    if (effectiveRole !== 'company_admin') {
+      const memberWallet = await creditStore.getMemberWallet(data.workspaceId, data.uid);
+      if (memberWallet.aiAccessEnabled === false) {
+        await creditStore
+          .refundIdempotent({
+            workspaceId: data.workspaceId,
+            reservationId: data.reservationId,
+            reason: 'Cancelled: Staff AI access was disabled by Company Admin.',
+          })
+          .catch(() => undefined);
+        terminalReached = true;
+        return { status: 'cancelled_member_disabled' };
+      }
+    }
+
     // 3. Transition to processing and checkpoint dispatch start BEFORE upstream call
     dispatchStarted = true;
     await creditStore.markProcessingAttempt({

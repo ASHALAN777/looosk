@@ -31,6 +31,7 @@ import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { canOperateMasterConsole } from '../lib/adminConfig';
 import { filterVisibleFileLinksForCaller } from '../lib/byosAttachmentPolicy';
 import { canManageTeam } from '../lib/rbac';
+import { fetchAiStatus } from '../lib/aiJobClient';
 import { listEmailSenders } from '../lib/emailSendersClient';
 import { DRIVE_FOLDER_NAME, DRIVE_WORKSPACE_FILE_NAME } from '../lib/storageProviders';
 import { downloadWorkspaceBackup } from '../utils/backup';
@@ -70,6 +71,9 @@ const ActivitiesView = lazyWithRetry(() =>
 );
 const OutreachView = lazyWithRetry(() =>
   import('./OutreachView').then((m) => ({ default: m.OutreachView }))
+);
+const WhatsAppOutreachView = lazyWithRetry(() =>
+  import('./WhatsAppOutreachView').then((m) => ({ default: m.WhatsAppOutreachView }))
 );
 const CampaignsView = lazyWithRetry(() =>
   import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
@@ -668,7 +672,35 @@ export function CrmWorkspace() {
     }
   }, [isPassLocked, settingsTab]);
 
-  const workspaceAiEnabled = demoEntryActive || workspace?.aiEnabled !== false;
+  const [memberAiAccessEnabled, setMemberAiAccessEnabled] = useState(true);
+  const isEffectiveAdminCaller = demoEntryActive || accessContext.isCompanyAdmin;
+
+  useEffect(() => {
+    if (
+      demoEntryActive ||
+      !authReady ||
+      !user ||
+      needsEmailVerification ||
+      !workspace?.id ||
+      isEffectiveAdminCaller
+    ) {
+      setMemberAiAccessEnabled(true);
+      return;
+    }
+    let active = true;
+    void fetchAiStatus()
+      .then((status) => {
+        if (active) setMemberAiAccessEnabled(status.memberAiAccessEnabled !== false);
+      })
+      .catch(() => {
+        // Leave optimistic until server enforces on call
+      });
+    return () => {
+      active = false;
+    };
+  }, [demoEntryActive, authReady, user, needsEmailVerification, workspace?.id, isEffectiveAdminCaller]);
+
+  const workspaceAiEnabled = demoEntryActive || isEffectiveAdminCaller ? true : memberAiAccessEnabled;
   const effectiveWorkspaceAiLocked = !demoEntryActive && !workspaceAiEnabled;
 
   useEffect(() => {
@@ -794,7 +826,6 @@ export function CrmWorkspace() {
 
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
   const interfaceMode: InterfaceMode = workspace?.interfaceMode || 'complete';
-  const defaultCountryCode = workspace?.defaultCountryCode || '+1';
   const customStages = workspace?.customStages || DEFAULT_PIPELINE_STAGES;
   const pipelines = workspace?.pipelines || DEFAULT_PIPELINES;
   const customFields = workspace?.customFields || DEFAULT_CUSTOM_FIELDS;
@@ -983,14 +1014,8 @@ export function CrmWorkspace() {
   );
 
   const isCompanyAdmin = canManageTeam(accessContext);
-  const hasBillingPermission = useMemo(() => {
-    if (isCompanyAdmin) return true;
-    if (!user?.uid) return false;
-    const selfMember = teamDirectoryMembers.find((m) => m.uid === user.uid);
-    if (!selfMember?.customRoleId) return false;
-    const assignedRole = teamCustomRoles.find((r) => r.id === selfMember.customRoleId);
-    return Boolean(assignedRole?.permissions?.includes('manage_billing'));
-  }, [isCompanyAdmin, user?.uid, teamDirectoryMembers, teamCustomRoles]);
+  // Billing, seats, and subscriptions are strictly Company Admin only and never grantable via custom roles.
+  const hasBillingPermission = isCompanyAdmin;
   const effectiveCurrentUid =
     accessContext.uid || user?.uid || (demoEntryActive ? 'local' : workspace?.ownerId || 'local');
   const effectiveIsAdmin = demoEntryActive || isCompanyAdmin;
@@ -1805,6 +1830,14 @@ export function CrmWorkspace() {
                   onDeleteWorkspace={actions.deleteWorkspace}
                   billingSummary={billingSummary}
                   activeStaffCount={activeStaffCount}
+                  activeTransfersCount={
+                    backgroundJobs.jobs.filter(
+                      (j) =>
+                        j.status === 'queued' ||
+                        j.status === 'processing' ||
+                        j.status === 'paused'
+                    ).length
+                  }
                   isPlanActive={!isPassLocked}
                   activeTab={settingsTab}
                   onTabChange={setSettingsTab}
@@ -1965,7 +1998,6 @@ export function CrmWorkspace() {
                         onSelectRecord={setSelectedRecord}
                         defaultDealIdToCreate={quoteDealIdToCreate}
                         onClearDefaultDeal={() => setQuoteDealIdToCreate(null)}
-                        defaultCountryCode={defaultCountryCode}
                         activeEmailProvider={activeEmailProvider}
                         workspaceId={workspace?.id}
                         emailSenders={emailSenders}
@@ -2288,7 +2320,6 @@ export function CrmWorkspace() {
               setQuoteDealIdToCreate(dealId);
               setActiveSection('quotes');
             }}
-            defaultCountryCode={defaultCountryCode}
             activeEmailProvider={activeEmailProvider}
             workspaceId={workspace?.id}
             emailSenders={emailSenders}
@@ -2701,12 +2732,12 @@ export function CrmWorkspace() {
         </AccessibleDialog>
       )}
 
-      {!demoEntryActive && (
+      {!demoEntryActive && Boolean(user) && !needsEmailVerification && (
         <SupportTallyWidget
+          userId={user?.uid || null}
           customerName={user?.displayName || user?.email?.split('@')[0] || null}
           customerEmail={user?.email || null}
-          workspace={workspace}
-          activeSection={effectiveSection}
+          getAuthToken={user ? (forceRefresh) => user.getIdToken(forceRefresh) : undefined}
           onOpenFeedback={() => handleSelectSection('feedback')}
         />
       )}

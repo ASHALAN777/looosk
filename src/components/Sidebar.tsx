@@ -14,10 +14,11 @@ import {
   LayoutDashboard,
   LogIn,
   LogOut,
+  Mail,
+  MessageCircle,
   MessageSquarePlus,
   PanelLeftClose,
   PanelLeftOpen,
-  Send,
   Sliders,
   Sparkles,
   Sun,
@@ -94,9 +95,14 @@ const COMPLETE_NAV_GROUPS: {
     ],
   },
   {
+    label: 'Outreach',
+    items: [
+      { id: 'outreach', label: 'Outreach', icon: Mail },
+    ],
+  },
+  {
     label: 'Growth & Insights',
     items: [
-      { id: 'outreach', label: 'Outreach', icon: Send },
       { id: 'campaigns', label: 'Lead Forms', icon: ClipboardList },
       { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
       { id: 'reports', label: 'Reports', icon: BarChart2 },
@@ -128,8 +134,13 @@ const SIMPLE_NAV_GROUPS: {
       { id: 'companies', label: 'Companies', icon: Building2 },
       { id: 'quotes', label: 'Quotes & Bills', icon: FileText },
       { id: 'activities', label: 'Tasks', icon: CheckSquare },
-      { id: 'outreach', label: 'Outreach', icon: Send },
       { id: 'campaigns', label: 'Lead Forms', icon: ClipboardList },
+    ],
+  },
+  {
+    label: 'Outreach',
+    items: [
+      { id: 'outreach', label: 'Outreach', icon: Mail },
     ],
   },
   {

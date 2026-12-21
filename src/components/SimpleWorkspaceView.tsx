@@ -24,6 +24,7 @@ import {
 } from '../lib/aiJobClient';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
 import { sanitizeMeetingUrl } from '../lib/dealLockSecurity';
+import { resolveContactLeadScoreDisplay } from '../lib/leadScoring';
 import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
 import {
@@ -418,10 +419,14 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
       }
     }
 
-    // 4. Hot leads untouched > 7 days
+    // 4. Hot/Warm leads untouched > 7 days
     for (const c of contacts) {
+      const scoreDisplay = resolveContactLeadScoreDisplay(c);
+      const isQualifiedHotOrWarm =
+        scoreDisplay.mode !== 'insufficient_data' &&
+        (scoreDisplay.classification === 'Hot' || scoreDisplay.totalScore >= 65);
       if (
-        c.leadScore >= 65 &&
+        isQualifiedHotOrWarm &&
         c.lastContactedAt &&
         c.lastContactedAt < sevenDaysAgoIso &&
         c.lifecycleStage !== 'Customer'
@@ -430,13 +435,13 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
           id: `lead_${c.id}`,
           kind: 'hot_lead',
           title: `High-score lead needs outreach: ${c.firstName} ${c.lastName}`,
-          detail: `Score ${c.leadScore}/100 · Last contacted ${formatShortDate(c.lastContactedAt)}`,
+          detail: `Score ${scoreDisplay.totalScore}/100 (${scoreDisplay.classification}) · Last contacted ${formatShortDate(c.lastContactedAt)}`,
           actionLabel: 'Schedule Call',
           onAction: async () => {
             await actions.createActivity({
               type: 'Call',
               subject: `Follow-up call with ${c.firstName} ${c.lastName}`,
-              body: `High-score lead (${c.leadScore}/100) untouched for 7+ days.`,
+              body: `High-score lead (${scoreDisplay.totalScore}/100 ${scoreDisplay.classification}) untouched for 7+ days.`,
               status: 'Open',
               priority: 'High',
               dueDate: todayISO(),
@@ -1933,16 +1938,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     </div>
                   ) : aiDisabledByOptIn ? (
                     <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                      <span>Veylo AI Wrap-Up is turned off in Settings.</span>
-                      {onOpenAiSettings && (
-                        <button
-                          type="button"
-                          onClick={onOpenAiSettings}
-                          className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
-                        >
-                          Manage in Settings
-                        </button>
-                      )}
+                      <span>AI access is disabled for your account by your Company Admin.</span>
                     </div>
                   ) : null}
 

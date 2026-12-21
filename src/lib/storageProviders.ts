@@ -14,6 +14,7 @@ import {
   refreshGoogleDriveAccessToken,
   setInMemoryGoogleToken,
 } from './googleWorkspaceAuth';
+import { getAuthRequestHeaders } from './authHeaders';
 import { ByosTransportError, sha256Hex } from './byosPartitionEngine';
 import {
   CachedWorkspaceRecord,
@@ -442,7 +443,7 @@ export function createGoogleDriveStorageProvider(
               throw new Error('Google Drive connection cancelled.');
             }
           }
-          await launchGoogleDriveOAuthPopup();
+          await launchGoogleDriveOAuthPopup(workspaceId);
         }
       }
       await withDriveTokenRetry(async (token) => {
@@ -456,7 +457,7 @@ export function createGoogleDriveStorageProvider(
       cachedWorkspaceFolderId = null;
       cachedFileId = null;
       subFolderIdCache.clear();
-      await disconnectGoogleDriveServerSession(fetchImpl);
+      await disconnectGoogleDriveServerSession(fetchImpl, workspaceId);
       syncStatus = 'needs-reconnect';
     },
     async loadWorkspace(): Promise<StorageLoadResult> {
@@ -880,7 +881,7 @@ export function createOneDriveStorageProvider(
       if (options?.accessToken) {
         externalTokenStore.setOneDriveToken(options.accessToken);
       } else if (!externalTokenStore.getOneDriveToken()) {
-        const result = await launchOAuthPopup('onedrive');
+        const result = await launchOAuthPopup('onedrive', workspaceId ? { workspaceId } : {});
         externalTokenStore.setOneDriveToken(result.accessToken, result.accountEmail);
       }
       const token = requireToken();
@@ -890,6 +891,21 @@ export function createOneDriveStorageProvider(
     async disconnect() {
       cachedWorkspaceItemId = null;
       externalTokenStore.setOneDriveToken(null, null);
+      if (typeof window !== 'undefined') {
+        const authHeaders = await getAuthRequestHeaders(
+          workspaceId ? { 'X-Workspace-Id': workspaceId } : {}
+        ).catch((): Record<string, string> => ({}));
+        if (authHeaders.Authorization || authHeaders.authorization) {
+          await fetchImpl('/api/byos/onedrive/disconnect', {
+            method: 'POST',
+            headers: {
+              ...authHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(workspaceId ? { workspaceId } : {}),
+          }).catch(() => undefined);
+        }
+      }
       syncStatus = 'needs-reconnect';
     },
     async loadWorkspace(): Promise<StorageLoadResult> {
@@ -1194,7 +1210,7 @@ export function createDropboxStorageProvider(
       if (options?.accessToken) {
         externalTokenStore.setDropboxToken(options.accessToken);
       } else if (!externalTokenStore.getDropboxToken()) {
-        const result = await launchOAuthPopup('dropbox');
+        const result = await launchOAuthPopup('dropbox', workspaceId ? { workspaceId } : {});
         externalTokenStore.setDropboxToken(result.accessToken, result.accountEmail);
       }
       const token = requireToken();
@@ -1203,6 +1219,21 @@ export function createDropboxStorageProvider(
     },
     async disconnect() {
       externalTokenStore.setDropboxToken(null, null);
+      if (typeof window !== 'undefined') {
+        const authHeaders = await getAuthRequestHeaders(
+          workspaceId ? { 'X-Workspace-Id': workspaceId } : {}
+        ).catch((): Record<string, string> => ({}));
+        if (authHeaders.Authorization || authHeaders.authorization) {
+          await fetchImpl('/api/byos/dropbox/disconnect', {
+            method: 'POST',
+            headers: {
+              ...authHeaders,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(workspaceId ? { workspaceId } : {}),
+          }).catch(() => undefined);
+        }
+      }
       syncStatus = 'needs-reconnect';
     },
     async loadWorkspace(): Promise<StorageLoadResult> {

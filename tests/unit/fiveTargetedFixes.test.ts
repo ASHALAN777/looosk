@@ -157,13 +157,14 @@ describe('Five Targeted Production Fixes', () => {
     expect(tokenSrc).not.toContain('credCfg.serviceAccount || process.env.K_SERVICE');
   });
 
-  it('2. hides TopBar billing shortcut for Staff lacking Company Admin or manage_billing permission', () => {
+  it('2. locks TopBar billing shortcut strictly to Company Admin (never grantable via custom role)', () => {
     const topBarSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/TopBar.tsx'), 'utf8');
     const workspaceSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/CrmWorkspace.tsx'), 'utf8');
 
     expect(topBarSrc).toContain('canManageBilling?: boolean;');
     expect(topBarSrc).toContain('const canAccessBilling = isDemo || isCompanyAdmin || canManageBilling;');
-    expect(workspaceSrc).toContain("assignedRole?.permissions?.includes('manage_billing')");
+    expect(workspaceSrc).toContain('const hasBillingPermission = isCompanyAdmin;');
+    expect(workspaceSrc).not.toContain("assignedRole?.permissions?.includes('manage_billing')");
     expect(workspaceSrc).toContain('canManageBilling={hasBillingPermission}');
   });
 

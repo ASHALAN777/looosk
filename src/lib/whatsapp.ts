@@ -75,7 +75,7 @@ export function buildWhatsAppLaunchUrl(params: {
 }
 
 export const WHATSAPP_MANUAL_SEND_NOTICE =
-  'Opens WhatsApp with your draft prefilled — click Send manually inside WhatsApp (Veylo never sends automated WhatsApp messages).';
+  'WhatsApp will open with your message prepared. Review and send it manually.';
 
 /**
  * Formats a phone number into clean international format (+...) for display & clipboard copy.

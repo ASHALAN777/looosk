@@ -270,7 +270,7 @@ export interface InboundLeadQueueItem {
   createdAt: Date;
 }
 
-export type BookingProvider = 'calcom' | 'google_calendar' | 'calendly' | 'custom';
+export type BookingProvider = 'google_calendar' | 'google_meet';
 
 export type WebhookEventType =
   | 'contact.created'
@@ -651,6 +651,7 @@ export interface WorkspaceMember {
   role: 'company_admin' | 'company_staff';
   status: 'active' | 'suspended' | 'revoked';
   seatAccessState?: 'active' | 'seat_locked';
+  aiAccessEnabled?: boolean;
   handoverPending?: boolean;
   handoverOperationId?: string | null;
   handoverStage?: HandoverSagaStage | null;
@@ -848,6 +849,41 @@ export interface Company {
   updatedAt: Date;
 }
 
+export type LeadScoreClassification =
+  | 'Hot'
+  | 'Warm'
+  | 'Moderate'
+  | 'Cold'
+  | 'Not enough data'
+  | 'Legacy Manual';
+
+export type LeadScoreMode = 'calculated' | 'legacy_manual' | 'insufficient_data';
+
+export interface LeadScoreCategoryBreakdown {
+  score: number;
+  max: number;
+  summary: string;
+}
+
+export interface LeadScoreBreakdown {
+  version: number;
+  mode: LeadScoreMode;
+  totalScore: number;
+  classification: LeadScoreClassification;
+  categories: {
+    contactCompleteness: LeadScoreCategoryBreakdown;
+    engagement: LeadScoreCategoryBreakdown;
+    salesQualification: LeadScoreCategoryBreakdown;
+    dealProgression: LeadScoreCategoryBreakdown;
+    activityFreshness: LeadScoreCategoryBreakdown;
+  };
+  positiveFactors: string[];
+  missingInfo: string[];
+  negativeFactors: string[];
+  evaluatedAtIso: string;
+  legacyManualScore?: number;
+}
+
 export interface Contact {
   id: string;
   ownerId: string;
@@ -867,6 +903,7 @@ export interface Contact {
   lifecycleStage: LifecycleStage;
   leadStatus: LeadStatus;
   leadScore: number;
+  leadScoreBreakdown?: LeadScoreBreakdown;
   source: LeadSource;
   tags: string[];
   notes: string;
@@ -964,7 +1001,9 @@ export interface OutreachCampaignRecipientResult {
   contactId: string;
   contactName?: string;
   email: string;
-  status: 'sent' | 'failed' | 'skipped' | 'rendered_only';
+  status: 'sent' | 'failed' | 'delivery_unknown' | 'cancelled' | 'skipped' | 'rendered_only';
+  attemptId?: string;
+  messageId?: string;
   error?: string;
   deliveredAt?: string;
   sentAt?: string;
@@ -972,9 +1011,12 @@ export interface OutreachCampaignRecipientResult {
 
 export interface OutreachCampaignRunRecord {
   id: string;
+  sourceJobId?: string;
   campaignId: string;
   campaignName: string;
   channel: 'Email' | 'WhatsApp' | 'SMS';
+  subjectTemplate?: string;
+  bodyTemplate?: string;
   senderAccountId?: string;
   senderEmail?: string;
   runAt?: string;
@@ -982,6 +1024,7 @@ export interface OutreachCampaignRunRecord {
   totalRecipients: number;
   sentCount: number;
   failedCount: number;
+  unknownCount?: number;
   skippedCount: number;
   recipientResults: OutreachCampaignRecipientResult[];
 }
@@ -1539,34 +1582,196 @@ export interface ByosMigrationState {
 }
 
 export type CustomRolePermissionKey =
-  | 'view_team_overview'
-  | 'manage_leads'
+  // Group 1 — CRM Operations (4)
+  | 'create_leads'
+  | 'create_contacts'
+  | 'create_companies'
   | 'manage_deals'
+  // Group 2 — Team Collaboration (3)
   | 'share_records'
-  | 'assign_leads'
+  | 'accept_assignments'
   | 'transfer_records'
+  // Group 3 — Sales Management (2)
+  | 'assign_leads'
+  | 'manage_sales_pipeline'
+  // Group 4 — Analytics (3)
   | 'view_team_performance'
+  | 'view_company_revenue'
   | 'export_reports'
-  | 'manage_team_members'
-  | 'manage_custom_roles'
-  | 'manage_billing'
-  | 'manage_storage_connectors'
-  | 'manage_workspace_settings'
-  | 'view_audit_logs'
-  | 'transfer_workspace_ownership'
-  | 'delete_workspace';
+  // Group 5 — Team Administration (3)
+  | 'invite_team_members'
+  | 'suspend_team_members'
+  | 'manage_custom_roles';
+
+export type CustomRolePermissionGroupId =
+  | 'crm_operations'
+  | 'team_collaboration'
+  | 'sales_management'
+  | 'analytics'
+  | 'team_administration';
+
+export interface CustomRolePermissionDefinition {
+  key: CustomRolePermissionKey;
+  label: string;
+  description: string;
+}
+
+export interface CustomRolePermissionGroup {
+  id: CustomRolePermissionGroupId;
+  title: string;
+  permissions: readonly CustomRolePermissionDefinition[];
+}
+
+export const CUSTOM_ROLE_PERMISSION_GROUPS: readonly CustomRolePermissionGroup[] = [
+  {
+    id: 'crm_operations',
+    title: 'CRM Operations',
+    permissions: [
+      {
+        key: 'create_leads',
+        label: 'Create Leads',
+        description: 'Add new lead records inside the workspace.',
+      },
+      {
+        key: 'create_contacts',
+        label: 'Create Contacts',
+        description: 'Create new contact records in the CRM directory.',
+      },
+      {
+        key: 'create_companies',
+        label: 'Create Companies',
+        description: 'Add new company and account records.',
+      },
+      {
+        key: 'manage_deals',
+        label: 'Create and Manage Deals',
+        description: 'Create, edit, and progress deals across stages.',
+      },
+    ],
+  },
+  {
+    id: 'team_collaboration',
+    title: 'Team Collaboration',
+    permissions: [
+      {
+        key: 'share_records',
+        label: 'Share Records',
+        description: 'Share leads, contacts, and deals for collaboration.',
+      },
+      {
+        key: 'accept_assignments',
+        label: 'Accept Assignments',
+        description: 'Preview, accept, or decline assigned records.',
+      },
+      {
+        key: 'transfer_records',
+        label: 'Transfer Record Ownership',
+        description: 'Hand off record ownership to another active member.',
+      },
+    ],
+  },
+  {
+    id: 'sales_management',
+    title: 'Sales Management',
+    permissions: [
+      {
+        key: 'assign_leads',
+        label: 'Assign and Route Inbound Leads',
+        description: 'Assign or route incoming leads to team members.',
+      },
+      {
+        key: 'manage_sales_pipeline',
+        label: 'Manage Sales Pipeline',
+        description: 'Create, rename, reorder, and configure pipeline stages.',
+      },
+    ],
+  },
+  {
+    id: 'analytics',
+    title: 'Analytics',
+    permissions: [
+      {
+        key: 'view_team_performance',
+        label: 'View Team Performance',
+        description: 'View team activity, conversion, and deal metrics.',
+      },
+      {
+        key: 'view_company_revenue',
+        label: 'View Company Revenue',
+        description: 'View workspace-wide revenue totals and forecasts.',
+      },
+      {
+        key: 'export_reports',
+        label: 'Export CRM Reports',
+        description: 'Download quote, invoice, and executive PDF exports.',
+      },
+    ],
+  },
+  {
+    id: 'team_administration',
+    title: 'Team Administration',
+    permissions: [
+      {
+        key: 'invite_team_members',
+        label: 'Invite Team Members',
+        description: 'Send and revoke invitations for available staff seats.',
+      },
+      {
+        key: 'suspend_team_members',
+        label: 'Suspend and Reactivate Team Members',
+        description: 'Pause or restore access for staff accounts.',
+      },
+      {
+        key: 'manage_custom_roles',
+        label: 'Create and Manage Custom Roles',
+        description: 'Create, edit, delete, and assign delegated custom roles.',
+      },
+    ],
+  },
+] as const;
 
 export const ALLOWED_CUSTOM_ROLE_PERMISSIONS: readonly CustomRolePermissionKey[] = [
-  'view_team_overview',
-  'manage_leads',
+  'create_leads',
+  'create_contacts',
+  'create_companies',
   'manage_deals',
   'share_records',
-  'assign_leads',
+  'accept_assignments',
   'transfer_records',
+  'assign_leads',
+  'manage_sales_pipeline',
   'view_team_performance',
+  'view_company_revenue',
   'export_reports',
-  'manage_team_members',
+  'invite_team_members',
+  'suspend_team_members',
   'manage_custom_roles',
+] as const;
+
+const ALLOWED_CUSTOM_ROLE_PERMISSION_SET = new Set<string>(ALLOWED_CUSTOM_ROLE_PERMISSIONS);
+
+export const CUSTOM_ROLE_PERMISSION_LABELS: Record<CustomRolePermissionKey, string> = {
+  create_leads: 'Create Leads',
+  create_contacts: 'Create Contacts',
+  create_companies: 'Create Companies',
+  manage_deals: 'Create and Manage Deals',
+  share_records: 'Share Records',
+  accept_assignments: 'Accept Assignments',
+  transfer_records: 'Transfer Record Ownership',
+  assign_leads: 'Assign and Route Inbound Leads',
+  manage_sales_pipeline: 'Manage Sales Pipeline',
+  view_team_performance: 'View Team Performance',
+  view_company_revenue: 'View Company Revenue',
+  export_reports: 'Export CRM Reports',
+  invite_team_members: 'Invite Team Members',
+  suspend_team_members: 'Suspend and Reactivate Team Members',
+  manage_custom_roles: 'Create and Manage Custom Roles',
+};
+
+export const LEGACY_REMOVED_CUSTOM_ROLE_PERMISSIONS: readonly string[] = [
+  'view_team_overview',
+  'manage_leads',
+  'manage_team_members',
   'manage_billing',
   'manage_storage_connectors',
   'manage_workspace_settings',
@@ -1575,24 +1780,30 @@ export const ALLOWED_CUSTOM_ROLE_PERMISSIONS: readonly CustomRolePermissionKey[]
   'delete_workspace',
 ] as const;
 
-export const CUSTOM_ROLE_PERMISSION_LABELS: Record<CustomRolePermissionKey, string> = {
-  view_team_overview: 'View Team Overview & Shared Tracker',
-  manage_leads: 'Create & Edit Leads / Contacts',
-  manage_deals: 'Create & Manage Deals Pipeline',
-  share_records: 'Share Leads & Deals with Collaborators',
-  assign_leads: 'Assign & Route Inbound Leads',
-  transfer_records: 'Transfer Lead & Deal Ownership',
-  view_team_performance: 'View Company & Individual Revenue Performance',
-  export_reports: 'Export CRM Reports & Backups',
-  manage_team_members: 'Invite, Suspend & Manage Team Members',
-  manage_custom_roles: 'Create & Configure Custom Roles',
-  manage_billing: 'Manage Plan Passes & Extra Seats',
-  manage_storage_connectors: 'Connect & Manage BYOS Storage',
-  manage_workspace_settings: 'Manage Workspace Settings & Fields',
-  view_audit_logs: 'View Security & Activity Audit Logs',
-  transfer_workspace_ownership: 'Transfer Company Admin Ownership',
-  delete_workspace: 'Delete Workspace & Purge Data',
-};
+/**
+ * Safely migrates persisted custom-role permission arrays to the exact 15-key catalog.
+ * Only exact 1-to-1 supported keys are kept; obsolete/removed keys are explicitly
+ * stripped without silently widening privileges.
+ */
+export function normalizeCustomRolePermissions(raw: readonly string[] | undefined): {
+  permissions: CustomRolePermissionKey[];
+  removedLegacyPermissions: string[];
+} {
+  const kept = new Set<CustomRolePermissionKey>();
+  const removed = new Set<string>();
+  for (const item of raw || []) {
+    if (typeof item !== 'string') continue;
+    if (ALLOWED_CUSTOM_ROLE_PERMISSION_SET.has(item)) {
+      kept.add(item as CustomRolePermissionKey);
+    } else {
+      removed.add(item);
+    }
+  }
+  return {
+    permissions: ALLOWED_CUSTOM_ROLE_PERMISSIONS.filter((k) => kept.has(k)),
+    removedLegacyPermissions: Array.from(removed),
+  };
+}
 
 export interface CompanyCustomRole {
   id: string;
@@ -1600,6 +1811,7 @@ export interface CompanyCustomRole {
   name: string;
   description: string;
   permissions: CustomRolePermissionKey[];
+  removedLegacyPermissions?: string[];
   createdByUid: string;
   createdAt: string;
   updatedAt: string;

@@ -73,10 +73,8 @@ interface SchedulerViewProps {
 const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 const PROVIDER_LABELS: Record<BookingProvider, string> = {
-  calcom: 'Cal.com',
   google_calendar: 'Google Calendar',
-  calendly: 'Calendly',
-  custom: 'Custom HTTPS URL',
+  google_meet: 'Google Meet',
 };
 
 type BookingFilterStatus = 'upcoming' | 'all' | 'past' | 'cancelled';
@@ -213,7 +211,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const [titleDraft, setTitleDraft] = useState('');
   const [slugDraft, setSlugDraft] = useState('');
   const [descriptionDraft, setDescriptionDraft] = useState('');
-  const [providerDraft, setProviderDraft] = useState<BookingProvider>('calcom');
+  const [providerDraft, setProviderDraft] = useState<BookingProvider>('google_calendar');
   const [externalUrlDraft, setExternalUrlDraft] = useState('');
   const [ownerDraft, setOwnerDraft] = useState('');
   const [durationDraft, setDurationDraft] = useState('30');
@@ -237,6 +235,12 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const [mappedFieldIdsDraft, setMappedFieldIdsDraft] = useState<string[]>([]);
   const [savingLink, setSavingLink] = useState(false);
   const [linkFormError, setLinkFormError] = useState<string | null>(null);
+
+  const selectedCalendarObj = useMemo(() => {
+    const id = calendarConn.selectedCalendarId || calendars[0]?.id || 'primary';
+    return calendars.find((c) => c.id === id || (id === 'primary' && c.primary)) || null;
+  }, [calendars, calendarConn.selectedCalendarId]);
+  const selectedCalendarSupportsMeet = selectedCalendarObj?.supportsMeet !== false;
 
   // External Embed Preview Modal (on-demand only)
   const [previewExternalLink, setPreviewExternalLink] = useState<BookingLink | null>(null);
@@ -597,7 +601,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     setTitleDraft('');
     setSlugDraft('');
     setDescriptionDraft('');
-    setProviderDraft('calcom');
+    setProviderDraft('google_calendar');
     setExternalUrlDraft('');
     setOwnerDraft('');
     setDurationDraft('30');
@@ -654,7 +658,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     setEditingExternalLinkId(link.id);
     setTitleDraft(link.title);
     setSlugDraft(link.slug);
-    setProviderDraft(link.provider || 'calcom');
+    setProviderDraft(link.provider === 'google_meet' ? 'google_meet' : 'google_calendar');
     setExternalUrlDraft(link.externalUrl || '');
     setOwnerDraft(link.ownerName || '');
     setDurationDraft(String(link.durationMinutes));
@@ -704,9 +708,12 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
           bufferAfterMinutes: Number(bufferAfterDraft) || 0,
           minNoticeMinutes: Number(minNoticeDraft) || 60,
           bookingWindowDays: Number(bookingWindowDraft) || 30,
-          enableMeet: enableMeetDraft,
+          enableMeet: selectedCalendarSupportsMeet ? enableMeetDraft : false,
           createLeadDeal: createLeadDealDraft,
-          locationOrUrl: enableMeetDraft ? 'Google Meet' : locationDraft.trim() || 'Phone / Custom',
+          locationOrUrl:
+            selectedCalendarSupportsMeet && enableMeetDraft
+              ? 'Google Meet'
+              : locationDraft.trim() || 'Phone / Custom',
           hostName: ownerDraft.trim() || undefined,
           calendarId: calendarConn.selectedCalendarId || 'primary',
           customFieldIds: mappedFieldIdsDraft,
@@ -728,8 +735,10 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
         let resolvedProvider: BookingProvider = providerDraft;
         if (externalUrlDraft.trim()) {
           const check = validateExternalBookingUrl(externalUrlDraft.trim());
-          if (!check.valid) {
-            setLinkFormError(check.reason || 'Please enter a valid HTTPS scheduling link.');
+          if (!check.valid || !check.provider) {
+            setLinkFormError(
+              check.reason || 'Only Google Calendar and Google Meet links are supported.'
+            );
             return;
           }
           normalizedExternal = check.normalizedUrl;
@@ -786,7 +795,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
     }
   };
 
-  // Manual CRM Meeting Logger (for Demo or external Cal.com/Calendly calls)
+  // Manual CRM Meeting Logger (for Demo or saved Google Calendar / Google Meet links)
   const selectedManualLink = useMemo(
     () => bookingLinks.find((b) => b.id === manualLinkId) || bookingLinks[0] || null,
     [bookingLinks, manualLinkId]
@@ -1630,7 +1639,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                             : 'text-[#64748B] dark:text-[#94A3B8]'
                         }`}
                       >
-                        External Link (Cal.com / Calendly)
+                        Google Calendar / Meet Link
                       </button>
                     </div>
                   )}
@@ -1760,14 +1769,27 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       </div>
 
                       <div className="space-y-2 pt-1">
-                        <label className="flex items-center gap-2 text-xs cursor-pointer">
+                        <label
+                          className={`flex items-center gap-2 text-xs ${
+                            selectedCalendarSupportsMeet ? 'cursor-pointer' : 'cursor-not-allowed opacity-70'
+                          }`}
+                        >
                           <input
                             type="checkbox"
-                            checked={enableMeetDraft}
+                            disabled={!selectedCalendarSupportsMeet}
+                            checked={selectedCalendarSupportsMeet && enableMeetDraft}
                             onChange={(e) => setEnableMeetDraft(e.target.checked)}
                           />
                           <span>Automatically generate a Google Meet video conference link</span>
                         </label>
+                        {!selectedCalendarSupportsMeet && (
+                          <p
+                            data-testid="scheduler-meet-unsupported-notice"
+                            className="text-[11px] text-amber-700 dark:text-amber-300"
+                          >
+                            Google Meet conference links are not supported by the selected Google Calendar.
+                          </p>
+                        )}
                         <label className="flex items-center gap-2 text-xs cursor-pointer">
                           <input
                             type="checkbox"
@@ -1791,10 +1813,8 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                             onChange={(e) => setProviderDraft(e.target.value as BookingProvider)}
                             className="studio-input w-full h-8 px-2 text-xs"
                           >
-                            <option value="calcom">Cal.com</option>
-                            <option value="calendly">Calendly</option>
-                            <option value="google_calendar">Google Calendar Schedule</option>
-                            <option value="custom">Custom HTTPS URL</option>
+                            <option value="google_calendar">Google Calendar</option>
+                            <option value="google_meet">Google Meet</option>
                           </select>
                         </div>
                         <div>
@@ -1810,7 +1830,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       </div>
                       <div>
                         <label className="block text-[11px] font-medium mb-1">
-                          External HTTPS Scheduling URL
+                          Google Calendar or Google Meet HTTPS URL
                         </label>
                         <input
                           type="url"
@@ -1818,10 +1838,11 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                           onChange={(e) => {
                             setExternalUrlDraft(e.target.value);
                             if (e.target.value.startsWith('https://')) {
-                              setProviderDraft(detectBookingProvider(e.target.value));
+                              const detected = detectBookingProvider(e.target.value);
+                              if (detected) setProviderDraft(detected);
                             }
                           }}
-                          placeholder="https://cal.com/acme/30min"
+                          placeholder="https://calendar.app.google/..."
                           className="studio-input w-full h-8 px-2.5 text-xs font-mono"
                         />
                       </div>
@@ -2038,10 +2059,13 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                   <div className="divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-xl overflow-hidden">
                     {bookingLinks.map((link) => {
                       const url = link.externalUrl?.trim() || '';
-                      const provLabel =
-                        PROVIDER_LABELS[
-                          link.provider || (url ? detectBookingProvider(url) : 'calcom')
-                        ];
+                      const resolvedProv: BookingProvider =
+                        link.provider === 'google_meet'
+                          ? 'google_meet'
+                          : link.provider === 'google_calendar'
+                            ? 'google_calendar'
+                            : (url ? detectBookingProvider(url) : null) || 'google_calendar';
+                      const provLabel = PROVIDER_LABELS[resolvedProv];
                       return (
                         <div key={link.id} className="p-3.5 bg-white dark:bg-[#0F1623] space-y-2">
                           <div className="flex items-start justify-between gap-2">

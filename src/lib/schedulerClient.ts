@@ -39,6 +39,26 @@ export interface GoogleCalendarOption {
   primary: boolean;
   timeZone?: string;
   accessRole?: string;
+  conferenceSolutionTypes?: string[];
+  supportsMeet?: boolean;
+}
+
+export interface MicrosoftCalendarConnectionStatus {
+  connected: boolean;
+  status: 'connected' | 'revoked' | 'error' | 'disconnected';
+  email: string | null;
+  selectedCalendarId: string | null;
+  selectedCalendarSummary: string | null;
+  grantedScopes: string[];
+  updatedAtIso: string | null;
+  lastError: string | null;
+}
+
+export interface MicrosoftCalendarOption {
+  id: string;
+  name: string;
+  isDefaultCalendar: boolean;
+  canEdit: boolean;
 }
 
 export interface CalendarSlotItem {
@@ -137,6 +157,56 @@ export async function disconnectGoogleCalendar(): Promise<GoogleCalendarConnecti
   const data = await readJsonOrThrow<{ ok: boolean; connection: GoogleCalendarConnectionStatus }>(
     resp,
     'Unable to disconnect Google Calendar.'
+  );
+  return data.connection;
+}
+
+export async function fetchMicrosoftCalendarStatus(): Promise<MicrosoftCalendarConnectionStatus> {
+  const headers = await getAuthRequestHeaders();
+  const resp = await fetch('/api/calendar/microsoft/status', { headers });
+  const data = await readJsonOrThrow<{ ok: boolean; connection: MicrosoftCalendarConnectionStatus }>(
+    resp,
+    'Unable to check Microsoft Calendar connection status.'
+  );
+  return data.connection;
+}
+
+export async function fetchMicrosoftCalendars(): Promise<{
+  calendars: MicrosoftCalendarOption[];
+  selectedCalendarId: string;
+}> {
+  const headers = await getAuthRequestHeaders();
+  const resp = await fetch('/api/calendar/microsoft/calendars', { headers });
+  return readJsonOrThrow(resp, 'Unable to load Microsoft calendars.');
+}
+
+export async function selectMicrosoftCalendar(
+  calendarId: string,
+  calendarSummary: string
+): Promise<MicrosoftCalendarConnectionStatus> {
+  const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+  const resp = await fetch('/api/calendar/microsoft/select', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ calendarId, calendarSummary }),
+  });
+  const data = await readJsonOrThrow<{ ok: boolean; connection: MicrosoftCalendarConnectionStatus }>(
+    resp,
+    'Unable to switch selected Microsoft Calendar.'
+  );
+  return data.connection;
+}
+
+export async function disconnectMicrosoftCalendar(): Promise<MicrosoftCalendarConnectionStatus> {
+  const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+  const resp = await fetch('/api/calendar/microsoft/disconnect', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  });
+  const data = await readJsonOrThrow<{ ok: boolean; connection: MicrosoftCalendarConnectionStatus }>(
+    resp,
+    'Unable to disconnect Microsoft Calendar.'
   );
   return data.connection;
 }

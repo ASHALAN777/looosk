@@ -45,15 +45,113 @@ export interface EmailDeliveryDeps {
   dnsLookup?: (host: string) => Promise<Array<{ address: string; family: number }>>;
 }
 
+export interface EmailSenderActor {
+  uid: string;
+  isAdmin: boolean;
+  /** True only for trusted server-initiated system notifications restricted to workspace-scoped senders. */
+  isSystemWorkspaceNotification?: boolean;
+}
+
 export class EmailDeliveryError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  deliveryUnknown?: boolean;
+  constructor(status: number, code: string, message: string, deliveryUnknown = false) {
     super(message);
     this.name = 'EmailDeliveryError';
     this.status = status;
     this.code = code;
+    if (deliveryUnknown) {
+      this.deliveryUnknown = true;
+    }
   }
+}
+
+export function isCallerAuthorizedForSender(
+  sender: { workspaceId: string; ownerUid: string; scope: 'workspace' | 'user' },
+  workspaceId: string,
+  actor: EmailSenderActor
+): boolean {
+  if (!sender || sender.workspaceId !== workspaceId) return false;
+  if (actor.isSystemWorkspaceNotification) {
+    return sender.scope === 'workspace';
+  }
+  if (!actor.uid) return false;
+  // Private (user-scoped) senders are strictly owner-only — even admins cannot access them.
+  if (sender.scope === 'user') {
+    return sender.ownerUid === actor.uid;
+  }
+  // Shared workspace senders are strictly owner OR workspace admin only.
+  return sender.ownerUid === actor.uid || Boolean(actor.isAdmin);
+}
+
+export function authorizeEmailSenderAccess(
+  sender: {
+    workspaceId: string;
+    ownerUid: string;
+    scope: 'workspace' | 'user';
+    status?: string;
+  } | null,
+  workspaceId: string,
+  actor: EmailSenderActor,
+  options: { requireConnected?: boolean } = {}
+): void {
+  if (!sender || sender.workspaceId !== workspaceId) {
+    throw new EmailDeliveryError(404, 'SENDER_NOT_FOUND', 'Email sender account was not found.');
+  }
+  if (!isCallerAuthorizedForSender(sender, workspaceId, actor)) {
+    throw new EmailDeliveryError(
+      403,
+      'SENDER_FORBIDDEN',
+      'Forbidden: you do not have permission to access or send through this email account.'
+    );
+  }
+  if (options.requireConnected && sender.status && sender.status !== 'connected') {
+    throw new EmailDeliveryError(
+      409,
+      'SENDER_DISCONNECTED',
+      'The selected email sender account is not connected. Reconnect it in Settings -> Integrations.'
+    );
+  }
+}
+
+export function isAmbiguousPostDispatchError(err: unknown): boolean {
+  if (!err) return false;
+  const code =
+    typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '').toUpperCase() : '';
+  const name =
+    typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name || '') : '';
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+
+  // Definite pre-dispatch failures are NOT uncertain.
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    msg.includes('connection timeout') ||
+    msg.includes('greeting timeout') ||
+    msg.includes('connection refused') ||
+    msg.includes('invalid login') ||
+    msg.includes('authentication failed')
+  ) {
+    return false;
+  }
+
+  return (
+    code === 'ETIMEDOUT' ||
+    code === 'ESOCKETTIMEDOUT' ||
+    code === 'ECONNRESET' ||
+    code === 'EPIPE' ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT' ||
+    name === 'AbortError' ||
+    name === 'TimeoutError' ||
+    msg.includes('socket timeout') ||
+    msg.includes('socket hang up') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset')
+  );
 }
 
 const ALLOWED_SMTP_PORTS = new Set([465, 587, 2525]);
@@ -404,13 +502,18 @@ async function resolveValidOAuthAccessToken(
 }
 
 export async function testStoredEmailSender(
-  params: { workspaceId: string; senderId: string },
+  params: { workspaceId: string; senderId: string; actor?: EmailSenderActor },
   deps: EmailDeliveryDeps
 ): Promise<{ ok: boolean; sender: EmailSenderAccountPublic; error?: string }> {
   const record = await deps.emailSenderStore.getSenderWithSecret(
     params.workspaceId,
     params.senderId
   );
+  if (params.actor) {
+    authorizeEmailSenderAccess(record, params.workspaceId, params.actor);
+  } else if (!record) {
+    throw new EmailDeliveryError(404, 'SENDER_NOT_FOUND', 'Email sender account not found.');
+  }
   if (!record) {
     throw new EmailDeliveryError(404, 'SENDER_NOT_FOUND', 'Email sender account not found.');
   }
@@ -525,6 +628,8 @@ export async function sendEmailUsingStoredSender(
     body: string;
     fromName?: string;
     attachments?: EmailAttachmentInput[];
+    actor: EmailSenderActor;
+    attemptId?: string;
   },
   deps: EmailDeliveryDeps
 ): Promise<{
@@ -534,6 +639,13 @@ export async function sendEmailUsingStoredSender(
   messageId: string;
   sentAt: string;
 }> {
+  if (!params.actor || (!params.actor.isSystemWorkspaceNotification && !params.actor.uid)) {
+    throw new EmailDeliveryError(
+      403,
+      'SENDER_FORBIDDEN',
+      'Forbidden: verified sender authorization context is required.'
+    );
+  }
   const cleanTo = sanitizeEmailHeaderValue(params.to, 200);
   if (!isValidEmailAddress(cleanTo)) {
     throw new EmailDeliveryError(400, 'INVALID_RECIPIENT', 'Valid recipient email address is required.');
@@ -550,16 +662,19 @@ export async function sendEmailUsingStoredSender(
 
   let targetSenderId = params.senderId?.trim() || '';
   if (!targetSenderId) {
-    const senders = await deps.emailSenderStore.listSenders(params.workspaceId);
+    const allSenders = await deps.emailSenderStore.listSenders(params.workspaceId);
+    const authorizedSenders = allSenders.filter((s) =>
+      isCallerAuthorizedForSender(s, params.workspaceId, params.actor)
+    );
     const preferred =
-      senders.find((s) => s.isDefault && s.status === 'connected') ||
-      senders.find((s) => s.status === 'connected') ||
-      senders[0];
+      authorizedSenders.find((s) => s.isDefault && s.status === 'connected') ||
+      authorizedSenders.find((s) => s.status === 'connected') ||
+      authorizedSenders[0];
     if (!preferred) {
       throw new EmailDeliveryError(
         400,
         'NO_EMAIL_SENDER_CONNECTED',
-        'No connected email sender account found. Connect Gmail, Outlook, or SMTP in Settings -> Integrations.'
+        'No authorized connected email sender account found. Connect Gmail, Outlook, or SMTP in Settings -> Integrations.'
       );
     }
     targetSenderId = preferred.id;
@@ -569,8 +684,18 @@ export async function sendEmailUsingStoredSender(
     params.workspaceId,
     targetSenderId
   );
+  authorizeEmailSenderAccess(record, params.workspaceId, params.actor, {
+    requireConnected: false,
+  });
   if (!record) {
     throw new EmailDeliveryError(404, 'SENDER_NOT_FOUND', 'Selected email sender account was not found.');
+  }
+  if (record.status === 'needs_reconnect') {
+    throw new EmailDeliveryError(
+      409,
+      'SENDER_DISCONNECTED',
+      'The selected email sender account needs to be reconnected in Settings -> Integrations.'
+    );
   }
 
   const displayName = sanitizeEmailHeaderValue(
@@ -604,6 +729,9 @@ export async function sendEmailUsingStoredSender(
         to: cleanTo,
         subject: cleanSubject,
         text: cleanBody,
+        ...(params.attemptId
+          ? { messageId: `<${params.attemptId.replace(/[^a-zA-Z0-9._-]/g, '')}@veylo-crm.local>` }
+          : {}),
         ...(attachments.length > 0
           ? {
               attachments: attachments.map((att) => ({
@@ -628,16 +756,27 @@ export async function sendEmailUsingStoredSender(
         sentAt: new Date().toISOString(),
       };
     } catch (err) {
+      const uncertain = isAmbiguousPostDispatchError(err);
       const safeErr = sanitizeExternalText(
         err instanceof Error ? redactSecretsForLog(err.message) : 'SMTP send failed.',
         240
       );
-      await deps.emailSenderStore.updateSenderStatus({
-        workspaceId: params.workspaceId,
-        senderId: record.id,
-        status: 'error',
-        lastError: safeErr,
-      });
+      if (!uncertain) {
+        await deps.emailSenderStore.updateSenderStatus({
+          workspaceId: params.workspaceId,
+          senderId: record.id,
+          status: 'error',
+          lastError: safeErr,
+        });
+      }
+      if (uncertain) {
+        throw new EmailDeliveryError(
+          504,
+          'DELIVERY_TIMEOUT_UNKNOWN',
+          `Delivery status uncertain for ${record.email}: connection timed out during send. Check Sent folder before retrying.`,
+          true
+        );
+      }
       throw new EmailDeliveryError(
         502,
         'SMTP_SEND_FAILED',
@@ -657,17 +796,30 @@ export async function sendEmailUsingStoredSender(
       body: cleanBody,
       attachments,
     });
-    let resp = await deps.oauthFetch(
-      'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ raw }),
+    let resp: Response;
+    try {
+      resp = await deps.oauthFetch(
+        'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ raw }),
+        }
+      );
+    } catch (err) {
+      if (isAmbiguousPostDispatchError(err)) {
+        throw new EmailDeliveryError(
+          504,
+          'DELIVERY_TIMEOUT_UNKNOWN',
+          `Delivery status uncertain for ${record.email}: Gmail request timed out after dispatch. Check Sent folder before retrying.`,
+          true
+        );
       }
-    );
+      throw new EmailDeliveryError(502, 'GMAIL_SEND_FAILED', `Gmail send failed for ${record.email}.`);
+    }
     if (resp.status === 401) {
       token = await resolveValidOAuthAccessToken(record, deps, true);
       resp = await deps.oauthFetch(
@@ -726,14 +878,28 @@ export async function sendEmailUsingStoredSender(
     },
     saveToSentItems: true,
   };
-  let resp = await deps.oauthFetch('https://graph.microsoft.com/v1.0/me/sendMail', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(graphBody),
-  });
+  let resp: Response;
+  try {
+    resp = await deps.oauthFetch('https://graph.microsoft.com/v1.0/me/sendMail', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        ...(params.attemptId ? { 'client-request-id': params.attemptId.slice(0, 64) } : {}),
+      },
+      body: JSON.stringify(graphBody),
+    });
+  } catch (err) {
+    if (isAmbiguousPostDispatchError(err)) {
+      throw new EmailDeliveryError(
+        504,
+        'DELIVERY_TIMEOUT_UNKNOWN',
+        `Delivery status uncertain for ${record.email}: Outlook request timed out after dispatch. Check Sent folder before retrying.`,
+        true
+      );
+    }
+    throw new EmailDeliveryError(502, 'OUTLOOK_SEND_FAILED', `Outlook send failed for ${record.email}.`);
+  }
   if (resp.status === 401) {
     token = await resolveValidOAuthAccessToken(record, deps, true);
     resp = await deps.oauthFetch('https://graph.microsoft.com/v1.0/me/sendMail', {
@@ -760,17 +926,22 @@ export async function sendEmailUsingStoredSender(
       `Outlook send failed for ${record.email} (${resp.status}).`
     );
   }
+  const requestId =
+    resp.headers?.get?.('request-id') ||
+    resp.headers?.get?.('client-request-id') ||
+    params.attemptId ||
+    `outlook_${Date.now()}`;
   return {
     provider: 'outlook',
     senderId: record.id,
     senderEmail: record.email,
-    messageId: `outlook_${Date.now()}`,
+    messageId: requestId,
     sentAt: new Date().toISOString(),
   };
 }
 
 export async function syncContactEmailsUsingStoredSender(
-  params: { workspaceId: string; senderId: string; contactEmail: string },
+  params: { workspaceId: string; senderId: string; contactEmail: string; actor?: EmailSenderActor },
   deps: EmailDeliveryDeps
 ) {
   const cleanEmail = sanitizeEmailHeaderValue(params.contactEmail, 200);
@@ -779,6 +950,11 @@ export async function syncContactEmailsUsingStoredSender(
     params.workspaceId,
     params.senderId
   );
+  if (params.actor) {
+    authorizeEmailSenderAccess(record, params.workspaceId, params.actor);
+  } else if (!record) {
+    throw new EmailDeliveryError(404, 'SENDER_NOT_FOUND', 'Email sender account not found.');
+  }
   if (!record) {
     throw new EmailDeliveryError(404, 'SENDER_NOT_FOUND', 'Email sender account not found.');
   }

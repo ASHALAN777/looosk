@@ -25,6 +25,7 @@ import {
 } from '../types/crm';
 import { CurrencySelector } from './CurrencySelector';
 import { FxSnapshotField } from './FxSnapshotField';
+import { resolveContactLeadScoreDisplay } from '../lib/leadScoring';
 import { UserAccessContext } from '../lib/rbac';
 import {
   getBaselineRateToBase,
@@ -180,7 +181,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({
   const [companyId, setCompanyId] = useState(initial?.companyId || '');
   const [lifecycleStage, setLifecycleStage] = useState(initial?.lifecycleStage || 'Lead');
   const [leadStatus, setLeadStatus] = useState(initial?.leadStatus || 'New');
-  const [leadScore, setLeadScore] = useState(String(initial?.leadScore ?? 40));
+  const initialScoreDisplay = initial ? resolveContactLeadScoreDisplay(initial) : null;
   const [source, setSource] = useState(initial?.source || 'Inbound Form');
   const [tagsText, setTagsText] = useState((initial?.tags || []).join(', '));
   const [notes, setNotes] = useState(initial?.notes || '');
@@ -215,7 +216,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({
         companyName: companyId ? matchedCompany?.name || initial?.companyName || '' : '',
         lifecycleStage,
         leadStatus,
-        leadScore: Math.max(0, Math.min(100, Number(leadScore) || 0)),
+        leadScore: initial?.leadScore ?? 0,
         source,
         tags,
         notes: notes.trim(),
@@ -346,15 +347,17 @@ export const ContactModal: React.FC<ContactModalProps> = ({
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-[#334155] mb-1">Lead Score (0–100)</label>
-            <input
-              type="number"
-              min={0}
-              max={100}
-              value={leadScore}
-              onChange={(e) => setLeadScore(e.target.value)}
-              className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
-            />
+            <span className="block text-xs font-medium text-[#334155] dark:text-slate-300 mb-1">Lead Score (Deterministic)</span>
+            <div className="w-full h-9 px-3 flex items-center justify-between text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300">
+              <span>Auto-calculated</span>
+              <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                {initialScoreDisplay
+                  ? initialScoreDisplay.mode === 'insufficient_data'
+                    ? 'Not enough data'
+                    : `${initialScoreDisplay.totalScore}/100 · ${initialScoreDisplay.classification}`
+                  : 'On save'}
+              </span>
+            </div>
           </div>
         </div>
 
