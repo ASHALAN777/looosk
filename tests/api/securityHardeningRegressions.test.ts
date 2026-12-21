@@ -204,7 +204,7 @@ describe('Backend Security Hardening Regressions (Spool, Feedback, TeamHub, Webh
         recordPayload: payloadFields,
       });
       expect(created).toHaveLength(1);
-      expect(created[0].shareFields).toEqual(['firstName']);
+      expect(created[0].shareFields).toEqual(['id', 'ownerId', 'ownerName', 'firstName']);
       const staged = await spool.readStagedTransfer('ws_team_1', created[0].id, 'uid_staff_1');
       const stagedRecord = staged.payload.record;
       expect(stagedRecord.firstName).toBe('Maya');

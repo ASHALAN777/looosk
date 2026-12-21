@@ -142,9 +142,64 @@ export function filterRecordsForStaffVisibility<
   );
 }
 
+export type RecordAccessLevel = 'owner' | 'admin' | 'edit' | 'view' | 'none';
+
+export interface ShareableRecordAccessFields {
+  ownerId?: string | null;
+  sharedWithUids?: string[] | null;
+  collaborators?: Array<{ uid: string; permission?: 'view' | 'edit' }> | null;
+}
+
+export function getRecordAccessLevel(
+  ctx: UserAccessContext,
+  record: ShareableRecordAccessFields | null | undefined,
+  staffVisibilityMode: 'all' | 'assigned' | undefined
+): RecordAccessLevel {
+  if (!record) return 'none';
+  if (!ctx.isCompanyStaff) return 'admin';
+  if (!ctx.uid) return 'none';
+  if (record.ownerId && record.ownerId === ctx.uid) return 'owner';
+
+  const collab = Array.isArray(record.collaborators)
+    ? record.collaborators.find((c) => c.uid === ctx.uid)
+    : undefined;
+  if (collab) {
+    return collab.permission === 'view' ? 'view' : 'edit';
+  }
+  const inSharedList = Array.isArray(record.sharedWithUids) && record.sharedWithUids.includes(ctx.uid);
+  if (inSharedList) {
+    return 'edit';
+  }
+  if (staffVisibilityMode !== 'assigned') {
+    return 'edit';
+  }
+  return 'none';
+}
+
+export function canEditSharedRecord(
+  ctx: UserAccessContext,
+  record: ShareableRecordAccessFields | null | undefined,
+  staffVisibilityMode: 'all' | 'assigned' | undefined
+): boolean {
+  const level = getRecordAccessLevel(ctx, record, staffVisibilityMode);
+  return level === 'admin' || level === 'owner' || level === 'edit';
+}
+
+export function canDeleteSharedRecord(
+  ctx: UserAccessContext,
+  record: ShareableRecordAccessFields | null | undefined,
+  staffVisibilityMode: 'all' | 'assigned' | undefined
+): boolean {
+  const level = getRecordAccessLevel(ctx, record, staffVisibilityMode);
+  if (level === 'admin' || level === 'owner') return true;
+  if (!ctx.isCompanyStaff) return true;
+  // View-only collaborators may never delete; in assigned mode only owner/admin may delete
+  if (level === 'view' || level === 'none') return false;
+  return staffVisibilityMode !== 'assigned';
+}
+
 export function canInviteOrDeleteAdminStaff(
   role: 'master_admin' | 'admin_staff' | null | undefined
 ): boolean {
   return role === 'master_admin';
 }
-

@@ -1,20 +1,30 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, ArrowRight, Building2, Check, Cloud, CreditCard } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Building2, Check, Cloud, CreditCard, Lock, User } from 'lucide-react';
 import { getClientPlanCatalog } from '../lib/billingPlans';
 import { StorageProviderId } from '../types/crm';
 
 export interface OnboardingSetupResult {
   workspaceName: string;
+  displayName?: string;
   storageProvider?: StorageProviderId;
+  skippedStorage?: boolean;
   selectedPlanTier?: string;
   goToBilling?: boolean;
 }
 
 interface OnboardingSetupModalProps {
   open: boolean;
+  mode?: 'admin' | 'staff';
   initialWorkspaceName: string;
+  initialDisplayName?: string;
+  initialEmail?: string;
   onComplete: (result: OnboardingSetupResult) => Promise<void>;
-  onSkip: (partial?: { workspaceName?: string; storageProvider?: StorageProviderId }) => Promise<void>;
+  onSkip: (partial?: {
+    workspaceName?: string;
+    displayName?: string;
+    storageProvider?: StorageProviderId;
+    skippedStorage?: boolean;
+  }) => Promise<void>;
 }
 
 const STORAGE_CHOICES: Array<{
@@ -51,12 +61,17 @@ const STORAGE_CHOICES: Array<{
 
 export function OnboardingSetupModal({
   open,
+  mode = 'admin',
   initialWorkspaceName,
+  initialDisplayName = '',
+  initialEmail = '',
   onComplete,
   onSkip,
 }: OnboardingSetupModalProps) {
+  const isStaffMode = mode === 'staff';
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [workspaceName, setWorkspaceName] = useState(initialWorkspaceName);
+  const [displayName, setDisplayName] = useState(initialDisplayName);
   const [storageChoice, setStorageChoice] = useState<StorageProviderId | 'later'>('later');
   const [selectedPlanTier, setSelectedPlanTier] = useState<string>('team');
   const [submitting, setSubmitting] = useState(false);
@@ -78,6 +93,24 @@ export function OnboardingSetupModal({
 
   const selectedProvider: StorageProviderId | undefined =
     storageChoice === 'later' ? undefined : storageChoice;
+
+  const handleFinishStaff = async () => {
+    if (submitting) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      await onComplete({
+        workspaceName: initialWorkspaceName,
+        displayName: displayName.trim() || initialDisplayName || undefined,
+        storageProvider: selectedProvider,
+        skippedStorage: !selectedProvider,
+        goToBilling: false,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save your profile.');
+      setSubmitting(false);
+    }
+  };
 
   const handleFinishToBilling = async () => {
     if (submitting) return;
@@ -102,8 +135,10 @@ export function OnboardingSetupModal({
     setSubmitting(true);
     try {
       await onSkip({
-        workspaceName: workspaceName.trim() || undefined,
+        workspaceName: isStaffMode ? initialWorkspaceName : workspaceName.trim() || undefined,
+        displayName: isStaffMode ? displayName.trim() || initialDisplayName || undefined : undefined,
         storageProvider: selectedProvider,
+        skippedStorage: isStaffMode ? !selectedProvider : undefined,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to skip setup.');
@@ -111,9 +146,11 @@ export function OnboardingSetupModal({
     }
   };
 
+  const totalSteps = isStaffMode ? 2 : 3;
+
   return (
     <div
-      data-testid="onboarding-setup-modal"
+      data-testid={isStaffMode ? 'staff-onboarding-modal' : 'onboarding-setup-modal'}
       className="min-h-screen w-full overflow-y-auto overflow-x-hidden bg-[#F8FAFC] dark:bg-[#090D16] py-6 px-4 sm:px-6 flex flex-col items-center justify-start sm:justify-center"
     >
       <div className="studio-card studio-animate-in my-auto w-full max-w-3xl bg-white dark:bg-[#0F1623] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-2xl overflow-hidden">
@@ -121,21 +158,29 @@ export function OnboardingSetupModal({
         <div className="px-5 sm:px-6 py-4 sm:py-5 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-xs font-mono tabular-nums text-[#2563EB] dark:text-blue-400 font-semibold">
-              Step {step} of 3 · 30-Second Workspace Setup
+              Step {step} of {totalSteps} · {isStaffMode ? 'Team Member Onboarding' : '30-Second Workspace Setup'}
             </p>
             <h1 className="text-xl font-semibold text-[#0F172A] dark:text-slate-100 font-display mt-0.5">
-              {step === 1
-                ? 'Name Your Workspace'
-                : step === 2
-                  ? 'Optional BYOS Storage Choice'
-                  : 'Choose Your Workspace Pass'}
+              {isStaffMode
+                ? step === 1
+                  ? 'Confirm Your Workspace & Profile'
+                  : 'Connect Your CRM Storage (Optional)'
+                : step === 1
+                  ? 'Name Your Workspace'
+                  : step === 2
+                    ? 'Optional BYOS Storage Choice'
+                    : 'Choose Your Workspace Pass'}
             </h1>
             <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
-              {step === 1
-                ? 'Give your team workspace a recognizable name, or skip directly to your dashboard.'
-                : step === 2
-                  ? 'Select where your CRM snapshots stay stored under your own account (optional).'
-                  : 'Compare our 30-Day Pass and 1–2 Year Multi-Year Passes — zero recurring lock-in.'}
+              {isStaffMode
+                ? step === 1
+                  ? 'You are joining your company workspace below. Confirm your display name to continue.'
+                  : 'Connect your own storage to accept transferred Leads, or skip for now and enter the CRM.'
+                : step === 1
+                  ? 'Give your team workspace a recognizable name, or skip directly to your dashboard.'
+                  : step === 2
+                    ? 'Select where your CRM snapshots stay stored under your own account (optional).'
+                    : 'Compare our 30-Day Pass and 1–2 Year Multi-Year Passes — zero recurring lock-in.'}
             </p>
           </div>
           <button
@@ -145,17 +190,25 @@ export function OnboardingSetupModal({
             onClick={() => void handleSkipToDashboard()}
             className="studio-press min-h-[40px] px-4 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] text-[#0F172A] dark:text-slate-100 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 transition-colors self-start sm:self-center"
           >
-            Skip to Dashboard
+            {isStaffMode ? 'Skip for now' : 'Skip to Dashboard'}
           </button>
         </div>
 
         {/* Step Progress Strip */}
-        <div className="px-5 sm:px-6 py-2.5 bg-[#F4F7FA] dark:bg-[#161F30] border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] grid grid-cols-3 gap-2 text-xs">
-          {[
-            { num: 1 as const, label: '01. Workspace Name' },
-            { num: 2 as const, label: '02. Optional Storage' },
-            { num: 3 as const, label: '03. Plan Showcase' },
-          ].map((item) => {
+        <div
+          className={`px-5 sm:px-6 py-2.5 bg-[#F4F7FA] dark:bg-[#161F30] border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] grid ${isStaffMode ? 'grid-cols-2' : 'grid-cols-3'} gap-2 text-xs`}
+        >
+          {(isStaffMode
+            ? [
+                { num: 1 as const, label: '01. Workspace & Profile' },
+                { num: 2 as const, label: '02. Optional Storage' },
+              ]
+            : [
+                { num: 1 as const, label: '01. Workspace Name' },
+                { num: 2 as const, label: '02. Optional Storage' },
+                { num: 3 as const, label: '03. Plan Showcase' },
+              ]
+          ).map((item) => {
             const active = step === item.num;
             const done = step > item.num;
             return (
@@ -188,8 +241,52 @@ export function OnboardingSetupModal({
             </div>
           )}
 
-          {/* STEP 1: Workspace Name */}
-          {step === 1 && (
+          {/* STEP 1: Workspace Name (Admin) or Locked Workspace & Profile (Staff) */}
+          {step === 1 && isStaffMode && (
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
+                  <span>Workspace (Managed by your Company Admin)</span>
+                </label>
+                <div
+                  data-testid="staff-onboarding-locked-workspace"
+                  className="w-full h-11 px-3.5 rounded-lg border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-sm font-medium text-[#0F172A] dark:text-slate-100 flex items-center justify-between gap-2"
+                >
+                  <span className="truncate">{initialWorkspaceName || 'Team Workspace'}</span>
+                  <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400 shrink-0">
+                    Read-only
+                  </span>
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="staff-display-name"
+                  className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5"
+                >
+                  <User className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
+                  <span>Your Display Name</span>
+                </label>
+                <input
+                  id="staff-display-name"
+                  data-testid="staff-onboarding-display-name"
+                  type="text"
+                  maxLength={120}
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="e.g. Jordan Rivera"
+                  className="studio-input w-full h-11 px-3.5 text-sm text-[#0F172A] dark:text-slate-100 dark:bg-[#161F30] dark:border-[#1E293B] dark:placeholder:text-slate-500"
+                />
+                {initialEmail && (
+                  <p className="text-xs text-[#64748B] dark:text-slate-400">
+                    Signed in as <span className="font-medium">{initialEmail}</span>
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {step === 1 && !isStaffMode && (
             <div className="space-y-4">
               <div className="space-y-1.5">
                 <label
@@ -265,8 +362,8 @@ export function OnboardingSetupModal({
             </div>
           )}
 
-          {/* STEP 3: Plan Showcase (30-Day Pass & 1–2 Year Multi-Year Passes) */}
-          {step === 3 && (
+          {/* STEP 3: Plan Showcase (Admin only — never shown to Staff) */}
+          {!isStaffMode && step === 3 && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B] dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
@@ -333,7 +430,30 @@ export function OnboardingSetupModal({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {step < 3 ? (
+              {isStaffMode ? (
+                step === 1 ? (
+                  <button
+                    type="button"
+                    data-testid="onboarding-setup-next"
+                    onClick={() => setStep(2)}
+                    className="studio-press h-10 px-5 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-500 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>Next: Optional Storage</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    data-testid="staff-onboarding-enter-crm"
+                    onClick={() => void handleFinishStaff()}
+                    className="studio-press h-10 px-5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>{submitting ? 'Saving...' : 'Enter CRM'}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                )
+              ) : step < 3 ? (
                 <button
                   type="button"
                   data-testid="onboarding-setup-next"

@@ -74,7 +74,7 @@ export class ByosCredentialStoreError extends Error {
 }
 
 export interface DurableCredentialBackend {
-  name: 'firestore' | 'gcp-secret-manager' | 'durable-directory' | 'test-memory';
+  name: 'firestore' | 'durable-directory' | 'test-memory';
   put: (storageKey: string, envelope: EncryptedCredentialEnvelope) => Promise<void>;
   get: (storageKey: string, workspaceId?: string) => Promise<EncryptedCredentialEnvelope | null>;
   delete: (storageKey: string, workspaceId?: string) => Promise<void>;
@@ -275,196 +275,6 @@ function createDurableDirectoryBackend(dirPath: string): DurableCredentialBacken
   };
 }
 
-function createSignedJwtForServiceAccount(
-  clientEmail: string,
-  privateKey: string,
-  scope: string
-): string {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
-  const claim = Buffer.from(
-    JSON.stringify({
-      iss: clientEmail,
-      scope,
-      aud: 'https://oauth2.googleapis.com/token',
-      exp: nowSec + 3600,
-      iat: nowSec,
-    })
-  ).toString('base64url');
-  const unsigned = `${header}.${claim}`;
-  const signer = crypto.createSign('RSA-SHA256');
-  signer.update(unsigned);
-  const signature = signer.sign(privateKey, 'base64url');
-  return `${unsigned}.${signature}`;
-}
-
-function createGcpSecretManagerBackend(
-  projectId: string,
-  fetchImpl: typeof fetch = fetch
-): DurableCredentialBackend {
-  let cachedToken: { token: string; expiresAtMs: number } | null = null;
-  const credCfg = resolveFirebaseAdminCredentialConfig();
-
-  const getAccessToken = async (): Promise<string> => {
-    if (cachedToken && cachedToken.expiresAtMs > Date.now() + 60_000) {
-      return cachedToken.token;
-    }
-    if (credCfg.serviceAccount?.clientEmail && credCfg.serviceAccount?.privateKey) {
-      const assertion = createSignedJwtForServiceAccount(
-        credCfg.serviceAccount.clientEmail,
-        credCfg.serviceAccount.privateKey,
-        'https://www.googleapis.com/auth/cloud-platform'
-      );
-      const resp = await fetchImpl('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-          assertion,
-        }).toString(),
-      });
-      if (!resp.ok) {
-        throw new ByosCredentialStoreError(
-          503,
-          'SECRET_MANAGER_AUTH_FAILED',
-          'Unable to authenticate with GCP Secret Manager.'
-        );
-      }
-      const json = (await resp.json()) as { access_token?: string; expires_in?: number };
-      if (!json.access_token) {
-        throw new ByosCredentialStoreError(
-          503,
-          'SECRET_MANAGER_AUTH_FAILED',
-          'GCP Secret Manager token missing.'
-        );
-      }
-      cachedToken = {
-        token: json.access_token,
-        expiresAtMs: Date.now() + (Number(json.expires_in) || 3500) * 1000,
-      };
-      return cachedToken.token;
-    }
-
-    // Cloud Run / GCE Metadata Server fallback
-    const metaResp = await fetchImpl(
-      'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
-      { headers: { 'Metadata-Flavor': 'Google' } }
-    ).catch(() => null);
-    if (!metaResp || !metaResp.ok) {
-      throw new ByosCredentialStoreError(
-        503,
-        'SECRET_MANAGER_UNAVAILABLE',
-        'Durable GCP Secret Manager credentials unavailable.'
-      );
-    }
-    const meta = (await metaResp.json()) as { access_token?: string; expires_in?: number };
-    if (!meta.access_token) {
-      throw new ByosCredentialStoreError(
-        503,
-        'SECRET_MANAGER_UNAVAILABLE',
-        'Metadata access token missing.'
-      );
-    }
-    cachedToken = {
-      token: meta.access_token,
-      expiresAtMs: Date.now() + (Number(meta.expires_in) || 3500) * 1000,
-    };
-    return cachedToken.token;
-  };
-
-  const baseUrl = `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(projectId)}`;
-
-  return {
-    name: 'gcp-secret-manager',
-    async put(storageKey, envelope) {
-      const token = await getAccessToken();
-      const secretUrl = `${baseUrl}/secrets/${encodeURIComponent(storageKey)}`;
-      const existsResp = await fetchImpl(secretUrl, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (existsResp.status === 404) {
-        const createResp = await fetchImpl(
-          `${baseUrl}/secrets?secretId=${encodeURIComponent(storageKey)}`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              replication: { automatic: {} },
-              labels: {
-                app: 'veylo-crm',
-                provider: envelope.provider.replace(/[^a-z0-9_-]/g, '-'),
-              },
-            }),
-          }
-        );
-        if (!createResp.ok && createResp.status !== 409) {
-          throw new ByosCredentialStoreError(
-            502,
-            'SECRET_MANAGER_WRITE_FAILED',
-            'Failed to initialize Secret Manager container for BYOS token.'
-          );
-        }
-      }
-      const addVerResp = await fetchImpl(`${secretUrl}:addVersion`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          payload: {
-            data: Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64'),
-          },
-        }),
-      });
-      if (!addVerResp.ok) {
-        throw new ByosCredentialStoreError(
-          502,
-          'SECRET_MANAGER_WRITE_FAILED',
-          'Failed to write encrypted BYOS token version to Secret Manager.'
-        );
-      }
-    },
-    async get(storageKey) {
-      const token = await getAccessToken();
-      const resp = await fetchImpl(
-        `${baseUrl}/secrets/${encodeURIComponent(storageKey)}/versions/latest:access`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (resp.status === 404) return null;
-      if (!resp.ok) {
-        throw new ByosCredentialStoreError(
-          502,
-          'SECRET_MANAGER_READ_FAILED',
-          'Failed to read encrypted BYOS token from Secret Manager.'
-        );
-      }
-      const json = (await resp.json()) as { payload?: { data?: string } };
-      const b64 = json.payload?.data;
-      if (!b64) return null;
-      const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as EncryptedCredentialEnvelope;
-      return parsed && typeof parsed.ciphertext === 'string' ? parsed : null;
-    },
-    async delete(storageKey) {
-      const token = await getAccessToken();
-      const resp = await fetchImpl(`${baseUrl}/secrets/${encodeURIComponent(storageKey)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!resp.ok && resp.status !== 404) {
-        throw new ByosCredentialStoreError(
-          502,
-          'SECRET_MANAGER_DELETE_FAILED',
-          'Failed to delete BYOS credential from Secret Manager.'
-        );
-      }
-    },
-  };
-}
-
 function createFirestoreCredentialBackend(
   getDb: () => ReturnType<typeof getFirebaseAdminFirestore> = getFirebaseAdminFirestore
 ): DurableCredentialBackend {
@@ -616,8 +426,6 @@ export interface CreateGoogleByosTokenStoreOptions {
   keyVersion?: number;
   durableStoreDir?: string;
   backend?: DurableCredentialBackend;
-  gcpProjectId?: string;
-  fetchImpl?: typeof fetch;
   /** Opt-in override for Firestore Admin SDK storage (`workspaces/{workspaceId}/byos_tokens/{docId}`). */
   useFirestore?: boolean;
   /** Optional custom Firestore Admin getter (useful for unit testing). */
@@ -629,7 +437,6 @@ export interface CreateGoogleByosTokenStoreOptions {
  * - Defaults to AES-256-GCM encrypted envelopes in Firestore at
  *   `workspaces/{workspaceId}/byos_tokens/{docId}` via Firebase Admin SDK
  *   (client SDK access is strictly locked via `allow read, write: if false;` in `firestore.rules`).
- * - GCP Secret Manager is strictly opt-in via `USE_GCP_SECRET_MANAGER === 'true'`.
  * - Legacy unencrypted/top-level `byos_google_tokens` collection remains deprecated and purged.
  */
 export function createGoogleByosTokenStore(
@@ -661,29 +468,12 @@ export function createGoogleByosTokenStore(
       return resolvedBackend;
     }
 
-    const credCfg = resolveFirebaseAdminCredentialConfig();
-    const projectId = (
-      options.gcpProjectId ||
-      process.env.GOOGLE_CLOUD_PROJECT ||
-      credCfg.projectId ||
-      ''
-    ).trim();
-    // GCP Secret Manager is strictly opt-in so deployments like Railway (which set
-    // Firebase Admin service-account credentials without Secret Manager IAM) use Firestore.
-    if (
-      !isTestRuntime() &&
-      projectId &&
-      process.env.USE_GCP_SECRET_MANAGER === 'true'
-    ) {
-      resolvedBackend = createGcpSecretManagerBackend(projectId, options.fetchImpl);
-      return resolvedBackend;
-    }
-
     if (isTestRuntime()) {
       resolvedBackend = createInMemoryTestBackend();
       return resolvedBackend;
     }
 
+    const credCfg = resolveFirebaseAdminCredentialConfig();
     if (
       options.useFirestore !== false &&
       (credCfg.serviceAccount || credCfg.projectId || process.env.NODE_ENV === 'production')

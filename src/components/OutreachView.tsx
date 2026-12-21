@@ -1,20 +1,39 @@
-import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
-  Copy,
-  ExternalLink,
-  Layers,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Eye,
+  FilePlus2,
+  History,
+  Loader2,
   Mail,
-  MessageSquare,
   RotateCcw,
   Search,
   Send,
-  UserCheck,
+  Settings2,
+  Sparkles,
+  Users,
+  X,
+  XCircle,
 } from 'lucide-react';
-import type { OutreachBatchJobPayload } from '../hooks/useBackgroundJobs';
+import {
+  OUTREACH_HISTORY_CAMPAIGN_NAME,
+  type BackgroundJobRecord,
+  type OutreachBatchJobPayload,
+} from '../hooks/useBackgroundJobs';
 import type { CrmActions } from '../hooks/useCrmData';
 import { listEmailSenders, sendEmailWithSender } from '../lib/emailSendersClient';
-import { lazyWithRetry } from '../utils/lazyWithRetry';
+import {
+  OUTREACH_EMAIL_CATEGORIES,
+  OUTREACH_EMAIL_TEMPLATES,
+  buildMergeFieldCatalog,
+  extractMergeTokens,
+  renderCanonicalMergeFields,
+  validateMergeFieldsForRecipients,
+  type EmailOutreachCategoryId,
+  type OutreachTemplate,
+} from '../lib/outreachTemplates';
 import {
   Campaign,
   Company,
@@ -22,28 +41,16 @@ import {
   CustomFieldDefinition,
   EmailProviderId,
   EmailSenderAccountPublic,
+  OutreachCampaignRunRecord,
 } from '../types/crm';
+import { todayISO } from '../utils/formatters';
 import {
-  OUTREACH_CATEGORIES,
-  OUTREACH_TEMPLATES,
-  OutreachCategoryId,
-  OutreachTemplate,
-  OutreachVariables,
-  interpolateOutreachText,
-} from '../lib/outreachTemplates';
-import {
-  WHATSAPP_MANUAL_SEND_NOTICE,
-  buildWhatsAppLaunchUrl,
-  formatWhatsAppContactDetails,
-  formatWhatsAppDisplayPhone,
-} from '../lib/whatsapp';
+  MergeFieldChipEditor,
+  type MergeFieldChipEditorHandle,
+} from './MergeFieldChipEditor';
+import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 
-const CampaignsView = lazyWithRetry(() =>
-  import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
-);
-import { BulkOutreachStudio } from './BulkOutreachStudio';
-
-export type OutreachHubTab = 'templates' | 'forms';
+type RecipientSelectionMode = 'all' | 'leads' | 'select' | 'filter';
 
 interface OutreachViewProps {
   contacts: Contact[];
@@ -54,18 +61,55 @@ interface OutreachViewProps {
   workspaceId?: string;
   defaultSenderName?: string;
   defaultBookingUrl?: string;
-  defaultCountryCode?: string;
   pendingBookingSnippet?: string | null;
   onConsumeBookingSnippet?: () => void;
+  outreachJobs?: BackgroundJobRecord[];
   onEnqueueOutreachBatch?: (payload: OutreachBatchJobPayload, label: string) => Promise<void>;
   onJumpToContact?: (contactId: string) => void;
-  onJumpToDeal?: (dealId: string) => void;
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
-  initialTab?: OutreachHubTab;
   activeEmailProvider?: EmailProviderId;
   emailSenders?: EmailSenderAccountPublic[];
   onOpenEmailSettings?: () => void;
+}
+
+const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function formatContactName(contact: Contact): string {
+  const full = `${contact.firstName} ${contact.lastName}`.trim();
+  return full || contact.email || 'Unnamed Contact';
+}
+
+function getFriendlyStatus(status: string): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case 'sent':
+      return {
+        label: 'Sent',
+        className:
+          'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70',
+      };
+    case 'failed':
+      return {
+        label: 'Failed',
+        className:
+          'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border-red-200 dark:border-red-800/70',
+      };
+    case 'skipped':
+      return {
+        label: 'Skipped',
+        className:
+          'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/70',
+      };
+    default:
+      return {
+        label: 'Sending',
+        className:
+          'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800/70',
+      };
+  }
 }
 
 export const OutreachView: React.FC<OutreachViewProps> = ({
@@ -77,1213 +121,1672 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
   workspaceId = 'demo-workspace',
   defaultSenderName = '',
   defaultBookingUrl = '',
-  defaultCountryCode = '+1',
   pendingBookingSnippet,
   onConsumeBookingSnippet,
+  outreachJobs = [],
   onEnqueueOutreachBatch,
   onJumpToContact,
-  onJumpToDeal,
   isDemoMode = false,
   onRequireAuth,
-  initialTab = 'templates',
-  activeEmailProvider = 'gmail',
   emailSenders: propEmailSenders,
   onOpenEmailSettings,
 }) => {
-  const [hubTab, setHubTab] = useState<OutreachHubTab>(initialTab);
-  const [outreachMode, setOutreachMode] = useState<'single' | 'multiple'>('single');
-  const [activeCategory, setActiveCategory] = useState<'all' | OutreachCategoryId>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(OUTREACH_TEMPLATES[0].id);
-  const [selectedContactId, setSelectedContactId] = useState<string>('');
-  const [prospectPhone, setProspectPhone] = useState<string>('');
-  const [copiedKey, setCopiedKey] = useState<'all' | 'subject' | 'phone' | 'details' | null>(null);
-  const [customSubjectMap, setCustomSubjectMap] = useState<Record<string, string>>({});
-  const [customBodyMap, setCustomBodyMap] = useState<Record<string, string>>({});
-  const [batchScope, setBatchScope] = useState<'all' | 'leads' | 'custom'>('all');
-  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
-  const [queueingBatch, setQueueingBatch] = useState(false);
-  const [batchFeedback, setBatchFeedback] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'compose' | 'history'>('compose');
+
+  // Connected sender accounts (reuses Gmail, Outlook, SMTP backend)
   const [fetchedSenders, setFetchedSenders] = useState<EmailSenderAccountPublic[]>([]);
-  const [selectedSenderId, setSelectedSenderId] = useState<string>('');
-  const [confirmSingleSend, setConfirmSingleSend] = useState(false);
-  const [sendingSingleEmail, setSendingSingleEmail] = useState(false);
-  const [singleSendNotice, setSingleSendNotice] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
-
-  useEffect(() => {
-    if (propEmailSenders || isDemoMode || !workspaceId || workspaceId === 'demo-workspace') return;
-    let active = true;
-    void listEmailSenders(workspaceId)
-      .then((rows) => {
-        if (active) setFetchedSenders(rows);
-      })
-      .catch(() => {
-        // Non-fatal fallback
-      });
-    return () => {
-      active = false;
-    };
-  }, [propEmailSenders, isDemoMode, workspaceId]);
-
+  const [loadingSenders, setLoadingSenders] = useState(false);
   const emailSenders = propEmailSenders ?? fetchedSenders;
-  const usableEmailSenders = useMemo(
+  const connectedSenders = useMemo(
     () => emailSenders.filter((s) => s.status === 'connected'),
     [emailSenders]
   );
+  const [selectedSenderId, setSelectedSenderId] = useState<string>('');
 
   useEffect(() => {
-    if (selectedSenderId && usableEmailSenders.some((s) => s.id === selectedSenderId)) return;
-    const def = usableEmailSenders.find((s) => s.isDefault) || usableEmailSenders[0];
-    setSelectedSenderId(def ? def.id : '');
-  }, [usableEmailSenders, selectedSenderId]);
+    if (propEmailSenders !== undefined || isDemoMode) return;
+    let cancelled = false;
+    setLoadingSenders(true);
+    listEmailSenders(workspaceId)
+      .then((list) => {
+        if (!cancelled) setFetchedSenders(list);
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedSenders([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSenders(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [propEmailSenders, workspaceId, isDemoMode]);
+
+  useEffect(() => {
+    if (connectedSenders.length === 0) {
+      setSelectedSenderId('');
+      return;
+    }
+    const stillValid = connectedSenders.some((s) => s.id === selectedSenderId);
+    if (!stillValid) {
+      const preferred = connectedSenders.find((s) => s.isDefault) || connectedSenders[0];
+      setSelectedSenderId(preferred.id);
+    }
+  }, [connectedSenders, selectedSenderId]);
 
   const activeSender = useMemo(
-    () => usableEmailSenders.find((s) => s.id === selectedSenderId) || null,
-    [usableEmailSenders, selectedSenderId]
+    () => connectedSenders.find((s) => s.id === selectedSenderId) || null,
+    [connectedSenders, selectedSenderId]
   );
 
-  const [vars, setVars] = useState<OutreachVariables>({
-    firstName: '',
-    company: '',
-    painPoint: 'manual pipeline follow-ups',
-    senderName: defaultSenderName,
-    bookingLink: defaultBookingUrl || 'https://cal.example.com/15min',
-    prospectEmail: '',
+  // Step 1 — Recipients
+  const [selectionMode, setSelectionMode] = useState<RecipientSelectionMode>('select');
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [selectedContactIds, setSelectedContactIds] = useState<string[]>([]);
+  const [deselectedContactIds, setDeselectedContactIds] = useState<string[]>([]);
+  const [filterLifecycle, setFilterLifecycle] = useState<string>('all');
+  const [filterLeadStatus, setFilterLeadStatus] = useState<string>('all');
+  const [filterCompany, setFilterCompany] = useState<string>('all');
+  const [filterTag, setFilterTag] = useState<string>('all');
+  const [filterOptStatus, setFilterOptStatus] = useState<'all' | 'subscribed' | 'opted_out'>('all');
+
+  // Step 2 — Template (Email-only)
+  const [templateCategory, setTemplateCategory] = useState<'all' | EmailOutreachCategoryId>('all');
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
+    OUTREACH_EMAIL_TEMPLATES[0]?.id || 'blank'
+  );
+  const [subject, setSubject] = useState<string>(OUTREACH_EMAIL_TEMPLATES[0]?.subject || '');
+  const [body, setBody] = useState<string>(OUTREACH_EMAIL_TEMPLATES[0]?.body || '');
+
+  // Step 3 — Personalize & Preview
+  const [senderName, setSenderName] = useState(defaultSenderName);
+  const [bookingLink, setBookingLink] = useState(defaultBookingUrl);
+  const [previewContactId, setPreviewContactId] = useState<string>('');
+  const [activeEditorTarget, setActiveEditorTarget] = useState<'subject' | 'body'>('body');
+  const subjectEditorRef = useRef<MergeFieldChipEditorHandle>(null);
+  const bodyEditorRef = useRef<MergeFieldChipEditorHandle>(null);
+
+  useEffect(() => {
+    if (!senderName && defaultSenderName) setSenderName(defaultSenderName);
+  }, [defaultSenderName, senderName]);
+
+  useEffect(() => {
+    if (!bookingLink && defaultBookingUrl) setBookingLink(defaultBookingUrl);
+  }, [defaultBookingUrl, bookingLink]);
+
+  useEffect(() => {
+    if (!pendingBookingSnippet) return;
+    setBookingLink(pendingBookingSnippet);
+    if (!body.includes('{{booking_link}}')) {
+      setBody((prev) =>
+        prev.trim()
+          ? `${prev.trim()}\n\nBook a time directly: {{booking_link}}`
+          : 'Book a time directly: {{booking_link}}'
+      );
+    }
+    onConsumeBookingSnippet?.();
+  }, [pendingBookingSnippet, body, onConsumeBookingSnippet]);
+
+  // Step 4 & 5 — Confirm, Send, Results
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [sendingSingle, setSendingSingle] = useState(false);
+  const [sendingBatch, setSendingBatch] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [latestSingleResult, setLatestSingleResult] = useState<{
+    contactId: string;
+    contactName: string;
+    email: string;
+    subject: string;
+    status: 'sent' | 'failed';
+    error?: string;
+    sentAt: string;
+  } | null>(null);
+  const [selectedHistoryRunId, setSelectedHistoryRunId] = useState<string | null>(null);
+
+  const confirmDialogRef = useAccessibleDialog<HTMLDivElement>({
+    isOpen: confirmOpen,
+    onClose: () => {
+      if (!sendingSingle && !sendingBatch) setConfirmOpen(false);
+    },
+    returnFocusOnClose: true,
   });
 
-  useEffect(() => {
-    setHubTab(initialTab);
-  }, [initialTab]);
-
-  useEffect(() => {
-    if (pendingBookingSnippet) {
-      setHubTab('templates');
-      setVars((prev) => ({ ...prev, bookingLink: pendingBookingSnippet }));
-      setBatchFeedback('Inserted booking link into your Outreach Templates.');
-      onConsumeBookingSnippet?.();
-      const timer = window.setTimeout(() => setBatchFeedback(null), 3500);
-      return () => window.clearTimeout(timer);
+  // Available filter values
+  const availableCompanies = useMemo(() => {
+    const names = new Set<string>();
+    for (const c of contacts) {
+      if (c.companyName?.trim()) names.add(c.companyName.trim());
     }
-    return undefined;
-  }, [pendingBookingSnippet, onConsumeBookingSnippet]);
-
-  const companyNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of companies) {
-      map.set(c.id, c.name);
+    for (const co of companies) {
+      if (co.name?.trim()) names.add(co.name.trim());
     }
-    return map;
-  }, [companies]);
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [contacts, companies]);
 
-  const getContactDisplayName = (c: Contact): string =>
-    [c.firstName, c.lastName].filter(Boolean).join(' ').trim() || c.email || 'Unnamed Contact';
-
-  const sortedContacts = useMemo(() => {
-    return [...contacts].sort((a, b) =>
-      getContactDisplayName(a).localeCompare(getContactDisplayName(b))
-    );
+  const availableTags = useMemo(() => {
+    const tags = new Set<string>();
+    for (const c of contacts) {
+      for (const t of c.tags || []) {
+        if (t.trim()) tags.add(t.trim());
+      }
+    }
+    return Array.from(tags).sort((a, b) => a.localeCompare(b));
   }, [contacts]);
 
-  const filteredTemplates = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return OUTREACH_TEMPLATES.filter((t) => {
-      if (activeCategory !== 'all' && t.category !== activeCategory) return false;
+  // Filtered candidate list according to mode + search
+  const candidateContacts = useMemo(() => {
+    const q = recipientSearch.trim().toLowerCase();
+    return contacts.filter((c) => {
+      if (selectionMode === 'leads' && c.lifecycleStage !== 'Lead') {
+        return false;
+      }
+      if (selectionMode === 'filter') {
+        if (filterLifecycle !== 'all' && c.lifecycleStage !== filterLifecycle) return false;
+        if (filterLeadStatus !== 'all' && c.leadStatus !== filterLeadStatus) return false;
+        if (
+          filterCompany !== 'all' &&
+          (c.companyName || '').trim().toLowerCase() !== filterCompany.toLowerCase()
+        ) {
+          return false;
+        }
+        if (filterTag !== 'all' && !(c.tags || []).includes(filterTag)) return false;
+        if (filterOptStatus === 'subscribed' && c.emailOptOut) return false;
+        if (filterOptStatus === 'opted_out' && !c.emailOptOut) return false;
+      }
       if (q) {
-        const hay = `${t.title} ${t.description} ${t.channel} ${t.subject || ''} ${t.body}`.toLowerCase();
+        const hay = `${c.firstName} ${c.lastName} ${c.email} ${c.companyName} ${(c.tags || []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [activeCategory, searchQuery]);
+  }, [
+    contacts,
+    selectionMode,
+    recipientSearch,
+    filterLifecycle,
+    filterLeadStatus,
+    filterCompany,
+    filterTag,
+    filterOptStatus,
+  ]);
 
-  const selectedTemplate: OutreachTemplate = useMemo(() => {
-    return (
-      filteredTemplates.find((t) => t.id === selectedTemplateId) ||
-      filteredTemplates[0] ||
-      OUTREACH_TEMPLATES.find((t) => t.id === selectedTemplateId) ||
-      OUTREACH_TEMPLATES[0]
-    );
-  }, [filteredTemplates, selectedTemplateId]);
-
-  const activeTemplateSubjectSource =
-    customSubjectMap[selectedTemplate.id] ?? selectedTemplate.subject ?? '';
-  const activeTemplateBodySource =
-    customBodyMap[selectedTemplate.id] ?? selectedTemplate.body;
-  const hasTemplateOverrides =
-    selectedTemplate.id in customSubjectMap || selectedTemplate.id in customBodyMap;
-
-  const renderedSubject = useMemo(() => {
-    return activeTemplateSubjectSource
-      ? interpolateOutreachText(activeTemplateSubjectSource, vars)
-      : '';
-  }, [activeTemplateSubjectSource, vars]);
-
-  const renderedBody = useMemo(() => {
-    return interpolateOutreachText(activeTemplateBodySource, vars);
-  }, [activeTemplateBodySource, vars]);
-
-  const bodyCharCount = renderedBody.length;
-  const isOverCharLimit =
-    typeof selectedTemplate.charLimit === 'number' && bodyCharCount > selectedTemplate.charLimit;
-
-  const handleSelectContact = (contactId: string) => {
-    setSelectedContactId(contactId);
-    if (!contactId) return;
-    const contact = contacts.find((c) => c.id === contactId);
-    if (!contact) return;
-    const fullName = getContactDisplayName(contact);
-    const firstName = contact.firstName?.trim() || fullName.split(/\s+/)[0] || fullName;
-    const companyName =
-      (contact.companyId ? companyNameById.get(contact.companyId) : '') ||
-      contact.companyName ||
-      '';
-    setVars((prev) => ({
-      ...prev,
-      firstName,
-      company: companyName || prev.company,
-      prospectEmail: contact.email || prev.prospectEmail,
-    }));
-    setProspectPhone(contact.phone || '');
-  };
-
-  const handleCopyFull = async () => {
-    const fullText = renderedSubject
-      ? `Subject: ${renderedSubject}\n\n${renderedBody}`
-      : renderedBody;
-    try {
-      await navigator.clipboard.writeText(fullText);
-      setCopiedKey('all');
-      window.setTimeout(() => setCopiedKey((curr) => (curr === 'all' ? null : curr)), 2200);
-    } catch {
-      // Fallback ignored silently if clipboard blocked
+  // Effective selected contacts before eligibility check
+  const rawSelectedContacts = useMemo(() => {
+    if (selectionMode === 'select') {
+      const idSet = new Set(selectedContactIds);
+      return contacts.filter((c) => idSet.has(c.id));
     }
-  };
+    const deselectedSet = new Set(deselectedContactIds);
+    return candidateContacts.filter((c) => !deselectedSet.has(c.id));
+  }, [selectionMode, selectedContactIds, deselectedContactIds, contacts, candidateContacts]);
 
-  const handleResetTemplateDraft = () => {
-    setCustomSubjectMap((prev) => {
-      if (!(selectedTemplate.id in prev)) return prev;
-      const next = { ...prev };
-      delete next[selectedTemplate.id];
-      return next;
-    });
-    setCustomBodyMap((prev) => {
-      if (!(selectedTemplate.id in prev)) return prev;
-      const next = { ...prev };
-      delete next[selectedTemplate.id];
-      return next;
-    });
-  };
+  // Deduplicate & exclude invalid / unsubscribed emails cleanly
+  const { eligibleRecipients, excludedRecipients } = useMemo(() => {
+    const eligible: Contact[] = [];
+    const excluded: Array<{ contact: Contact; reason: 'Missing email' | 'Invalid email' | 'Unsubscribed' | 'Duplicate email' }> = [];
+    const seenEmails = new Set<string>();
 
-  const mailtoHref = useMemo(() => {
-    const to = encodeURIComponent(vars.prospectEmail.trim());
-    const subject = encodeURIComponent(renderedSubject || selectedTemplate.title);
-    const body = encodeURIComponent(renderedBody);
-    return `mailto:${to}?subject=${subject}&body=${body}`;
-  }, [vars.prospectEmail, renderedSubject, renderedBody, selectedTemplate.title]);
-
-  const gmailHref = useMemo(() => {
-    const params = new URLSearchParams({
-      view: 'cm',
-      fs: '1',
-      ...(vars.prospectEmail.trim() ? { to: vars.prospectEmail.trim() } : {}),
-      su: renderedSubject || selectedTemplate.title,
-      body: renderedBody,
-    });
-    return `https://mail.google.com/mail/?${params.toString()}`;
-  }, [vars.prospectEmail, renderedSubject, renderedBody, selectedTemplate.title]);
-
-  const handleConfirmedSingleEmailSend = async () => {
-    if (isDemoMode) {
-      onRequireAuth?.('Live Email & WhatsApp Outreach');
-      return;
-    }
-    const to = vars.prospectEmail.trim();
-    if (!to || !activeSender) return;
-    setSendingSingleEmail(true);
-    setSingleSendNotice(null);
-    try {
-      const subjectLine = renderedSubject || selectedTemplate.title;
-      const sent = await sendEmailWithSender({
-        workspaceId: workspaceId === 'demo-workspace' ? undefined : workspaceId,
-        senderId: activeSender.id,
-        to,
-        subject: subjectLine,
-        body: renderedBody,
-        fromName: vars.senderName || defaultSenderName || undefined,
-      });
-      const matchedContact =
-        contacts.find((c) => c.id === selectedContactId) ||
-        contacts.find((c) => (c.email || '').trim().toLowerCase() === to.toLowerCase());
-      if (actions && matchedContact) {
-        await actions.createActivity({
-          type: 'Email',
-          subject: subjectLine,
-          body: renderedBody,
-          status: 'Completed',
-          priority: 'Medium',
-          dueDate: new Date().toISOString().slice(0, 10),
-          outcome: `Sent via ${activeSender.label} (${sent.senderEmail})`,
-          contactId: matchedContact.id,
-          contactName: `${matchedContact.firstName} ${matchedContact.lastName}`.trim(),
-          companyId: matchedContact.companyId,
-          companyName: matchedContact.companyName,
-          dealId: '',
-          dealTitle: '',
-        });
+    for (const contact of rawSelectedContacts) {
+      const email = String(contact.email || '').trim().toLowerCase();
+      if (!email) {
+        excluded.push({ contact, reason: 'Missing email' });
+        continue;
       }
-      setConfirmSingleSend(false);
-      setSingleSendNotice({
-        ok: true,
-        message: `Sent to ${to} via ${activeSender.label} (${sent.senderEmail}).`,
-      });
-    } catch (err) {
-      setSingleSendNotice({
-        ok: false,
-        message: err instanceof Error ? err.message : 'Unable to send email.',
-      });
-    } finally {
-      setSendingSingleEmail(false);
+      if (!SIMPLE_EMAIL_REGEX.test(email)) {
+        excluded.push({ contact, reason: 'Invalid email' });
+        continue;
+      }
+      if (contact.emailOptOut) {
+        excluded.push({ contact, reason: 'Unsubscribed' });
+        continue;
+      }
+      if (seenEmails.has(email)) {
+        excluded.push({ contact, reason: 'Duplicate email' });
+        continue;
+      }
+      seenEmails.add(email);
+      eligible.push(contact);
+    }
+
+    return { eligibleRecipients: eligible, excludedRecipients: excluded };
+  }, [rawSelectedContacts]);
+
+  // Keep preview recipient aligned
+  const previewContact = useMemo(() => {
+    const match = eligibleRecipients.find((c) => c.id === previewContactId);
+    if (match) return match;
+    if (eligibleRecipients.length > 0) return eligibleRecipients[0];
+    return contacts[0] || null;
+  }, [eligibleRecipients, previewContactId, contacts]);
+
+  const mergeFieldCatalog = useMemo(
+    () => buildMergeFieldCatalog(customFields),
+    [customFields]
+  );
+
+  const usedTokens = useMemo(
+    () => Array.from(new Set([...extractMergeTokens(subject), ...extractMergeTokens(body)])),
+    [subject, body]
+  );
+
+  const mergeContext = useMemo(
+    () => ({
+      senderName: senderName.trim() || activeSender?.label || '',
+      bookingLink: bookingLink.trim(),
+    }),
+    [senderName, bookingLink, activeSender]
+  );
+
+  const previewSubject = useMemo(
+    () => renderCanonicalMergeFields(subject, previewContact, mergeContext, customFields).text,
+    [subject, previewContact, mergeContext, customFields]
+  );
+
+  const previewBody = useMemo(
+    () => renderCanonicalMergeFields(body, previewContact, mergeContext, customFields).text,
+    [body, previewContact, mergeContext, customFields]
+  );
+
+  const missingFieldIssues = useMemo(
+    () =>
+      eligibleRecipients.length > 0
+        ? validateMergeFieldsForRecipients(
+            subject,
+            body,
+            eligibleRecipients,
+            mergeContext,
+            customFields
+          )
+        : [],
+    [subject, body, eligibleRecipients, mergeContext, customFields]
+  );
+
+  const filteredTemplates = useMemo(() => {
+    const q = templateSearch.trim().toLowerCase();
+    return OUTREACH_EMAIL_TEMPLATES.filter((t) => {
+      if (templateCategory !== 'all' && t.category !== templateCategory) return false;
+      if (q) {
+        const hay = `${t.title} ${t.description} ${t.subject || ''} ${t.body}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [templateCategory, templateSearch]);
+
+  // Sent history strictly from BYOS campaigns
+  const historyRuns = useMemo(() => {
+    const runs: OutreachCampaignRunRecord[] = [];
+    for (const c of campaigns) {
+      if (Array.isArray(c.outreachHistory)) {
+        for (const run of c.outreachHistory) {
+          if (run.channel === 'Email') runs.push(run);
+        }
+      }
+    }
+    return runs.sort(
+      (a, b) => new Date(b.executedAt).getTime() - new Date(a.executedAt).getTime()
+    );
+  }, [campaigns]);
+
+  const activeOutreachJob = useMemo(() => {
+    if (outreachJobs.length === 0) return null;
+    return outreachJobs[0];
+  }, [outreachJobs]);
+
+  const selectedHistoryRun = useMemo(
+    () => historyRuns.find((r) => r.id === selectedHistoryRunId) || null,
+    [historyRuns, selectedHistoryRunId]
+  );
+
+  const handleToggleRecipient = (contactId: string) => {
+    if (selectionMode === 'select') {
+      setSelectedContactIds((prev) =>
+        prev.includes(contactId) ? prev.filter((id) => id !== contactId) : [...prev, contactId]
+      );
+      return;
+    }
+    setDeselectedContactIds((prev) =>
+      prev.includes(contactId) ? prev.filter((id) => id !== contactId) : [...prev, contactId]
+    );
+  };
+
+  const handleModeChange = (mode: RecipientSelectionMode) => {
+    setSelectionMode(mode);
+    setDeselectedContactIds([]);
+    if (mode === 'select' && selectedContactIds.length === 0 && contacts.length > 0) {
+      // Keep selection empty until user checks contacts
+      setSelectedContactIds([]);
     }
   };
 
-  const batchTargetContacts = useMemo(() => {
-    if (batchScope === 'leads') {
-      return contacts
-        .filter(
-          (c) =>
-            c.lifecycleStage === 'Lead' ||
-            c.lifecycleStage === 'MQL' ||
-            c.lifecycleStage === 'SQL'
-        )
-        .slice(0, 500);
+  const handleSelectAllVisible = () => {
+    if (selectionMode === 'select') {
+      const visibleIds = candidateContacts.map((c) => c.id);
+      setSelectedContactIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+    } else {
+      setDeselectedContactIds([]);
     }
-    if (batchScope === 'custom') {
-      const idSet = new Set(selectedBatchIds);
-      return contacts.filter((c) => idSet.has(c.id)).slice(0, 500);
-    }
-    return contacts.slice(0, 500);
-  }, [contacts, batchScope, selectedBatchIds]);
+  };
 
-  const handleQueueBatchOutreach = async () => {
-    if (!onEnqueueOutreachBatch || batchTargetContacts.length === 0) return;
+  const handleClearSelection = () => {
+    if (selectionMode === 'select') {
+      setSelectedContactIds([]);
+    } else {
+      setDeselectedContactIds(candidateContacts.map((c) => c.id));
+    }
+  };
+
+  const handleApplyTemplate = (template: OutreachTemplate) => {
+    setSelectedTemplateId(template.id);
+    setSubject(template.subject || '');
+    setBody(template.body);
+  };
+
+  const handleStartBlank = () => {
+    setSelectedTemplateId('blank');
+    setSubject('');
+    setBody('');
+  };
+
+  const handleInsertField = (tokenKey: string) => {
+    if (activeEditorTarget === 'subject') {
+      subjectEditorRef.current?.insertToken(tokenKey);
+    } else {
+      bodyEditorRef.current?.insertToken(tokenKey);
+    }
+  };
+
+  const isRecipientChecked = (contactId: string): boolean => {
+    if (selectionMode === 'select') {
+      return selectedContactIds.includes(contactId);
+    }
+    return !deselectedContactIds.includes(contactId);
+  };
+
+  const isSingleSend = eligibleRecipients.length === 1;
+  const canOpenConfirm =
+    eligibleRecipients.length > 0 &&
+    subject.trim().length > 0 &&
+    body.trim().length > 0 &&
+    missingFieldIssues.length === 0 &&
+    Boolean(activeSender || isDemoMode);
+
+  const primaryCtaLabel =
+    eligibleRecipients.length === 0
+      ? 'Select Recipients to Send'
+      : isSingleSend
+        ? 'Send Email'
+        : `Send to ${eligibleRecipients.length} Contacts`;
+
+  // Persist single-send history into BYOS "Outreach Email History" container
+  const persistSingleRunToByos = async (record: {
+    contact: Contact;
+    emailSubject: string;
+    status: 'sent' | 'failed';
+    error?: string;
+    sentAt: string;
+  }) => {
+    if (!actions) return;
+    let targetCampaign = campaigns.find(
+      (c) =>
+        c.kind === 'Email Template' &&
+        c.name.trim().toLowerCase() === OUTREACH_HISTORY_CAMPAIGN_NAME.toLowerCase()
+    );
+    let targetId = targetCampaign?.id || '';
+    if (!targetCampaign) {
+      targetId = await actions.createCampaign({
+        kind: 'Email Template',
+        name: OUTREACH_HISTORY_CAMPAIGN_NAME,
+        subject: 'Sent Outreach Emails',
+        body: 'Automatic BYOS history of sent single and bulk outreach emails.',
+        status: 'Active',
+        sentCount: 0,
+        replyCount: 0,
+        conversionCount: 0,
+        mappedCustomFieldIds: [],
+      });
+    }
+    const runRecord: OutreachCampaignRunRecord = {
+      id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      campaignId: targetId,
+      campaignName: record.emailSubject || OUTREACH_HISTORY_CAMPAIGN_NAME,
+      channel: 'Email',
+      senderAccountId: activeSender?.id,
+      senderEmail: activeSender?.email,
+      executedAt: record.sentAt,
+      totalRecipients: 1,
+      sentCount: record.status === 'sent' ? 1 : 0,
+      failedCount: record.status === 'failed' ? 1 : 0,
+      skippedCount: 0,
+      recipientResults: [
+        {
+          contactId: record.contact.id,
+          contactName: formatContactName(record.contact),
+          email: record.contact.email,
+          status: record.status,
+          error: record.error,
+          deliveredAt: record.status === 'sent' ? record.sentAt : undefined,
+        },
+      ],
+    };
+    const existingHistory = Array.isArray(targetCampaign?.outreachHistory)
+      ? targetCampaign.outreachHistory
+      : [];
+    await actions.updateCampaign(targetId, {
+      sentCount: (targetCampaign?.sentCount || 0) + (record.status === 'sent' ? 1 : 0),
+      outreachHistory: [runRecord, ...existingHistory].slice(0, 100),
+    });
+  };
+
+  const handleConfirmSend = async () => {
+    setSendError(null);
     if (isDemoMode) {
-      onRequireAuth?.('Live Email & WhatsApp Outreach');
+      setConfirmOpen(false);
+      onRequireAuth?.('Sending Real Outreach Emails');
+      return;
+    }
+    if (!activeSender) {
+      setSendError('Connect an email account to start sending.');
+      return;
+    }
+    if (eligibleRecipients.length === 0) {
+      setSendError('Select at least one valid recipient.');
       return;
     }
 
-    const prepareBatchTokens = (raw: string): string => {
-      const partial = interpolateOutreachText(raw, {
-        ...vars,
-        firstName: '{{first_name}}',
-        company: '{{company_name}}',
-      });
-      return partial;
-    };
+    if (isSingleSend) {
+      const target = eligibleRecipients[0];
+      const renderedSubject = renderCanonicalMergeFields(
+        subject,
+        target,
+        mergeContext,
+        customFields
+      ).text;
+      const renderedBody = renderCanonicalMergeFields(
+        body,
+        target,
+        mergeContext,
+        customFields
+      ).text;
 
-    setQueueingBatch(true);
+      setSendingSingle(true);
+      try {
+        const res = await sendEmailWithSender({
+          workspaceId,
+          senderId: activeSender.id,
+          to: target.email.trim(),
+          subject: renderedSubject,
+          body: renderedBody,
+          fromName: mergeContext.senderName || undefined,
+        });
+        const sentAt = res.sentAt || new Date().toISOString();
+
+        // Log CRM activity strictly AFTER provider confirmed acceptance
+        if (actions) {
+          await actions.createActivity({
+            type: 'Email',
+            subject: renderedSubject,
+            body: renderedBody,
+            status: 'Completed',
+            priority: 'Medium',
+            dueDate: todayISO(),
+            outcome: `Email sent via ${activeSender.email}`,
+            contactId: target.id,
+            contactName: formatContactName(target),
+            companyId: target.companyId || '',
+            companyName: target.companyName || '',
+            dealId: '',
+            dealTitle: '',
+          });
+          await actions.updateContact(target.id, {
+            lastContactedAt: todayISO(),
+            leadStatus: target.leadStatus === 'New' ? 'Attempted' : target.leadStatus,
+          });
+          await persistSingleRunToByos({
+            contact: target,
+            emailSubject: renderedSubject,
+            status: 'sent',
+            sentAt,
+          });
+        }
+
+        setLatestSingleResult({
+          contactId: target.id,
+          contactName: formatContactName(target),
+          email: target.email,
+          subject: renderedSubject,
+          status: 'sent',
+          sentAt,
+        });
+        setConfirmOpen(false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to send email.';
+        setSendError(msg);
+        setLatestSingleResult({
+          contactId: target.id,
+          contactName: formatContactName(target),
+          email: target.email,
+          subject: renderedSubject,
+          status: 'failed',
+          error: msg,
+          sentAt: new Date().toISOString(),
+        });
+        if (actions) {
+          await persistSingleRunToByos({
+            contact: target,
+            emailSubject: renderedSubject,
+            status: 'failed',
+            error: msg,
+            sentAt: new Date().toISOString(),
+          }).catch(() => undefined);
+        }
+      } finally {
+        setSendingSingle(false);
+      }
+      return;
+    }
+
+    // Multiple recipients -> existing bulk personalized email path
+    if (!onEnqueueOutreachBatch) {
+      setSendError('Bulk email sending is unavailable right now.');
+      return;
+    }
+
+    setSendingBatch(true);
     try {
+      const existingHistoryCampaign = campaigns.find(
+        (c) =>
+          c.kind === 'Email Template' &&
+          c.name.trim().toLowerCase() === OUTREACH_HISTORY_CAMPAIGN_NAME.toLowerCase()
+      );
+      const campaignId = existingHistoryCampaign?.id || 'outreach-email-history';
+      const label = subject.trim().slice(0, 60) || 'Outreach Email';
+
       await onEnqueueOutreachBatch(
         {
-          campaignId: selectedTemplate.id,
-          campaignName: selectedTemplate.title,
+          campaignId,
+          campaignName: label,
           channel: 'Email',
-          subjectTemplate: prepareBatchTokens(activeTemplateSubjectSource || selectedTemplate.title),
-          bodyTemplate: prepareBatchTokens(activeTemplateBodySource),
-          recipients: batchTargetContacts.map((c) => ({
+          subjectTemplate: subject,
+          bodyTemplate: body,
+          senderAccountId: activeSender.id,
+          senderName: mergeContext.senderName || undefined,
+          bookingLink: mergeContext.bookingLink || undefined,
+          recipients: eligibleRecipients.map((c) => ({
             contactId: c.id,
             firstName: c.firstName,
             lastName: c.lastName,
             email: c.email,
             phone: c.phone,
             companyName: c.companyName,
+            customValues: c.customValues,
+            emailOptOut: Boolean(c.emailOptOut),
           })),
         },
-        `Email batch: ${selectedTemplate.title} (${batchTargetContacts.length})`
+        label
       );
-      setBatchFeedback(
-        `Queued ${batchTargetContacts.length} outreach messages in the background queue.`
-      );
-      window.setTimeout(() => setBatchFeedback(null), 4000);
+      setLatestSingleResult(null);
+      setConfirmOpen(false);
     } catch (err) {
-      setBatchFeedback(err instanceof Error ? err.message : 'Unable to queue outreach batch.');
+      setSendError(err instanceof Error ? err.message : 'Unable to start email send.');
     } finally {
-      setQueueingBatch(false);
+      setSendingBatch(false);
     }
   };
 
+  const handleRetryFailedIds = async (failedIds: string[]) => {
+    const failedIdSet = new Set(failedIds);
+    const matching = contacts.filter((c) => failedIdSet.has(c.id) && !c.emailOptOut);
+    if (matching.length === 0) return;
+
+    setSelectionMode('select');
+    setSelectedContactIds(matching.map((c) => c.id));
+    setViewMode('compose');
+
+    if (isDemoMode) {
+      onRequireAuth?.('Retrying Failed Emails');
+      return;
+    }
+    if (!activeSender || !subject.trim() || !body.trim()) {
+      setConfirmOpen(false);
+      return;
+    }
+    if (matching.length === 1) {
+      setConfirmOpen(true);
+      return;
+    }
+    if (onEnqueueOutreachBatch) {
+      setSendingBatch(true);
+      try {
+        await onEnqueueOutreachBatch(
+          {
+            campaignId:
+              campaigns.find(
+                (c) =>
+                  c.kind === 'Email Template' &&
+                  c.name.trim().toLowerCase() === OUTREACH_HISTORY_CAMPAIGN_NAME.toLowerCase()
+              )?.id || 'outreach-email-history',
+            campaignName: `Retry: ${subject.trim().slice(0, 50) || 'Outreach Email'}`,
+            channel: 'Email',
+            subjectTemplate: subject,
+            bodyTemplate: body,
+            senderAccountId: activeSender.id,
+            senderName: mergeContext.senderName || undefined,
+            bookingLink: mergeContext.bookingLink || undefined,
+            recipients: matching.map((c) => ({
+              contactId: c.id,
+              firstName: c.firstName,
+              lastName: c.lastName,
+              email: c.email,
+              phone: c.phone,
+              companyName: c.companyName,
+              customValues: c.customValues,
+              emailOptOut: Boolean(c.emailOptOut),
+            })),
+          },
+          `Retry: ${subject.trim().slice(0, 48)}`
+        );
+      } finally {
+        setSendingBatch(false);
+      }
+    }
+  };
+
+  const handleRetrySingleFailed = async () => {
+    if (!latestSingleResult || latestSingleResult.status !== 'failed') return;
+    await handleRetryFailedIds([latestSingleResult.contactId]);
+  };
+
+  const showSenderNameInput = usedTokens.includes('sender_name');
+  const showBookingLinkInput = usedTokens.includes('booking_link');
+
   return (
-    <div data-testid="outreach-unified-hub" className="space-y-4">
-      {/* Unified Outreach & Forms Header */}
-      <div className="bg-light-surface-container-lowest dark:bg-[#0F1623] border border-light-outline-variant dark:border-[#1E293B] rounded-xl px-4 py-3.5">
-        <h2 className="text-base font-semibold text-light-on-surface dark:text-slate-100 font-headline">
-          Outreach &amp; Forms Hub
-        </h2>
-        <p className="text-xs text-light-on-surface-variant dark:text-slate-400 mt-0.5 font-body">
-          Tweak outreach templates, queue bulk outreach, and configure website lead capture forms from one workspace.
-        </p>
-      </div>
-
-      {/* Flush Sticky Equal-Width Outreach & Forms Tabs */}
-      <div
-        role="tablist"
-        aria-label="Outreach and Forms sections"
-        className="sticky top-14 sm:top-16 z-20 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar bg-white dark:bg-[#0F1623] border-y border-slate-200 dark:border-[#1E293B]"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'templates'}
-          data-testid="outreach-tab-templates"
-          onClick={() => setHubTab('templates')}
-          className={`min-h-[44px] flex-1 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors inline-flex items-center justify-center text-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-            hubTab === 'templates'
-              ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
-              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
-          }`}
-        >
-          <Send className="w-3.5 h-3.5 shrink-0" />
-          <span>Outreach Templates</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={hubTab === 'forms'}
-          data-testid="outreach-tab-forms"
-          onClick={() => setHubTab('forms')}
-          className={`min-h-[44px] flex-1 px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors inline-flex items-center justify-center text-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-            hubTab === 'forms'
-              ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
-              : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5 shrink-0" />
-          <span>Lead Forms</span>
-        </button>
-      </div>
-
-      {hubTab === 'templates' ? (
-        <div data-testid="outreach-templates-view" className="space-y-4">
-          {/* Outreach Submode Toggle: Single Email vs Multiple Emails */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-3">
-            <div className="flex items-center gap-2">
-              <Send className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-              <div>
-                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
-                  Outreach Mode
-                </h3>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Switch between 1:1 direct message composing and bulk targeted email campaigns.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-[#161F30] rounded-lg">
-              <button
-                type="button"
-                onClick={() => setOutreachMode('single')}
-                data-testid="outreach-mode-single"
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
-                  outreachMode === 'single'
-                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                Single Email &amp; WhatsApp
-              </button>
-              <button
-                type="button"
-                onClick={() => setOutreachMode('multiple')}
-                data-testid="outreach-mode-multiple"
-                className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-all cursor-pointer ${
-                  outreachMode === 'multiple'
-                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                Multiple Emails (Bulk Campaign)
-              </button>
-            </div>
+    <div className="space-y-4 min-w-0">
+      {/* Compact Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-light-outline-variant dark:border-dark-outline-variant">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Mail className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
+            <h2 className="text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate">
+              Email Outreach
+            </h2>
           </div>
+          <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
+            Select contacts, pick a template, personalize with CRM fields, and send.
+          </p>
+        </div>
 
-          {outreachMode === 'multiple' ? (
-            <BulkOutreachStudio
-              contacts={contacts}
-              companies={companies}
-              campaigns={campaigns}
-              customFields={customFields}
-              usableEmailSenders={usableEmailSenders}
-              selectedSenderId={selectedSenderId}
-              onSelectSenderId={setSelectedSenderId}
-              onOpenEmailSettings={onOpenEmailSettings}
-              onEnqueueOutreachBatch={onEnqueueOutreachBatch}
-              actions={actions}
-              isDemoMode={isDemoMode}
-              onRequireAuth={onRequireAuth}
-              defaultTemplate={selectedTemplate}
-            />
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Sender Account Selector */}
+          {connectedSenders.length > 0 ? (
+            <label className="inline-flex items-center gap-1.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <span className="hidden sm:inline font-medium">From:</span>
+              <select
+                data-testid="outreach-sender-select"
+                value={selectedSenderId}
+                onChange={(e) => setSelectedSenderId(e.target.value)}
+                className="h-8 px-2.5 text-xs rounded-lg bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface max-w-[240px]"
+              >
+                {connectedSenders.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.email} ({s.provider.toUpperCase()})
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : loadingSenders ? (
+            <span className="inline-flex items-center gap-1.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant px-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Checking email accounts...
+            </span>
           ) : (
-            <>
-              {/* Category Filters & Search Header */}
-              <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 space-y-3">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface font-headline">
-                  Ready-to-Tweak B2B Outreach Templates
-                </h3>
-                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5 font-body">
-                  Personalize merge tags or edit copy inline for Cold Email, LinkedIn DM, Follow-Ups, and Proposals.
-                </p>
-              </div>
-
-              <div className="relative w-full lg:w-72">
-                <Search className="w-3.5 h-3.5 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  data-testid="outreach-template-search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search cold emails, LinkedIn, follow-ups..."
-                  className="w-full h-8 sm:h-9 pl-8 pr-3 text-xs text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/60 focus:outline-none focus:bg-light-surface-container-lowest dark:focus:bg-dark-surface-container-lowest focus:border-blue-500"
-                />
-              </div>
-            </div>
-
-            <div
-              role="tablist"
-              aria-label="Outreach template categories"
-              className="flex flex-wrap items-center gap-1 p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md"
-            >
-              {OUTREACH_CATEGORIES.map((cat) => (
+            <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-800 dark:text-amber-200">
+              <span>Connect an email account to start sending.</span>
+              {onOpenEmailSettings && (
                 <button
-                  key={cat.id}
                   type="button"
-                  role="tab"
-                  aria-selected={activeCategory === cat.id}
-                  data-testid={`outreach-category-${cat.id}`}
-                  onClick={() => setActiveCategory(cat.id)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    activeCategory === cat.id
-                      ? 'bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary shadow-xs'
-                      : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
-                  }`}
+                  onClick={onOpenEmailSettings}
+                  className="inline-flex items-center gap-1 font-semibold underline cursor-pointer whitespace-nowrap"
                 >
-                  {cat.label}
+                  <Settings2 className="w-3 h-3" />
+                  Connect
                 </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Main 2-Column Split: Template Library (Left) + Merge Form & Live Preview (Right) */}
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-            {/* Left: Template Picker List */}
-            <div className="xl:col-span-5 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md overflow-hidden">
-              <div className="px-4 py-3 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-2 bg-light-surface-container-low dark:bg-dark-surface-container-low">
-                <span className="text-xs font-semibold uppercase tracking-wide text-light-on-surface-variant dark:text-dark-on-surface-variant font-headline">
-                  Templates ({filteredTemplates.length})
-                </span>
-                <span className="text-[11px] font-mono tabular-nums text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                  Instant Merge Preview
-                </span>
-              </div>
-
-              {filteredTemplates.length === 0 ? (
-                <div className="p-8 text-center space-y-2">
-                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">No matching templates</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Try clearing the search query or switching to All Templates.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveCategory('all');
-                      setSearchQuery('');
-                    }}
-                    className="mt-2 px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
-                  >
-                    Reset Filters
-                  </button>
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-100 dark:divide-[#1E293B] max-h-[640px] overflow-y-auto">
-                  {filteredTemplates.map((tpl) => {
-                    const isSelected = tpl.id === selectedTemplate.id;
-                    return (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        data-testid={`outreach-template-item-${tpl.id}`}
-                        onClick={() => setSelectedTemplateId(tpl.id)}
-                        className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
-                          isSelected
-                            ? 'bg-blue-50/70 dark:bg-blue-950/40'
-                            : 'bg-transparent hover:bg-slate-50 dark:hover:bg-[#161F30]'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`text-sm font-semibold truncate ${
-                              isSelected
-                                ? 'text-blue-700 dark:text-blue-400'
-                                : 'text-slate-900 dark:text-slate-100'
-                            }`}
-                          >
-                            {tpl.title}
-                          </span>
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
-                            {tpl.channel === 'LinkedIn' ? (
-                              <MessageSquare className="w-3 h-3 text-blue-600 dark:text-blue-400" />
-                            ) : tpl.channel === 'WhatsApp' ? (
-                              <MessageSquare className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                            ) : (
-                              <Mail className="w-3 h-3 text-slate-400" />
-                            )}
-                            <span>{tpl.channel}</span>
-                            {tpl.charLimit ? (
-                              <span className="font-mono tabular-nums text-slate-400">
-                                · &le;{tpl.charLimit}c
-                              </span>
-                            ) : null}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">{tpl.description}</p>
-                      </button>
-                    );
-                  })}
-                </div>
               )}
             </div>
+          )}
 
-            {/* Right: Merge Form + Real-Time Message Preview & Actions */}
-            <div className="xl:col-span-7 space-y-4">
-              {/* Interactive Personalization Form */}
-              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <UserCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Personalization &amp; Merge Fields
-                    </h3>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedContactId('');
-                      setProspectPhone('');
-                      setVars({
-                        firstName: '',
-                        company: '',
-                        painPoint: 'manual pipeline follow-ups',
-                        senderName: defaultSenderName,
-                        bookingLink: defaultBookingUrl || 'https://cal.example.com/15min',
-                        prospectEmail: '',
-                      });
-                    }}
-                    className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Reset Fields</span>
-                  </button>
-                </div>
+          {/* Compose / Sent History Switch */}
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+            <button
+              type="button"
+              data-testid="outreach-tab-compose"
+              onClick={() => setViewMode('compose')}
+              className={`h-7 px-2.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'compose'
+                  ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
+                  : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
+              }`}
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>Compose</span>
+            </button>
+            <button
+              type="button"
+              data-testid="outreach-tab-history"
+              onClick={() => setViewMode('history')}
+              className={`h-7 px-2.5 text-xs font-medium rounded-md inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'history'
+                  ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest text-light-on-surface dark:text-dark-on-surface border border-light-outline-variant dark:border-dark-outline-variant'
+                  : 'text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
+              }`}
+            >
+              <History className="w-3.5 h-3.5" />
+              <span>History</span>
+              {historyRuns.length > 0 && (
+                <span className="font-mono text-[10px] opacity-75">{historyRuns.length}</span>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
 
-                {/* Optional Pre-fill from Loaded In-Memory CRM Contacts */}
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Optional Pre-fill from Loaded CRM Contacts ({sortedContacts.length} in memory)
-                  </label>
-                  <select
-                    aria-label="Pre-fill from CRM contact"
-                    data-testid="outreach-contact-prefill"
-                    value={selectedContactId}
-                    onChange={(e) => handleSelectContact(e.target.value)}
-                    className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                  >
-                    <option value="">Manual entry (select a loaded contact to pre-fill...)</option>
-                    {sortedContacts.map((c) => {
-                      const companyLabel =
-                        (c.companyId ? companyNameById.get(c.companyId) : '') || c.companyName || '';
+      {/* Live Single Send Outcome Banner */}
+      {viewMode === 'compose' && latestSingleResult && (
+        <div
+          data-testid="outreach-single-result"
+          className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-lg border text-xs ${
+            latestSingleResult.status === 'sent'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-200'
+              : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800/70 text-red-800 dark:text-red-200'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {latestSingleResult.status === 'sent' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <XCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span className="truncate">
+              <strong>{latestSingleResult.status === 'sent' ? 'Sent' : 'Failed'}:</strong>{' '}
+              {latestSingleResult.contactName} ({latestSingleResult.email})
+              {latestSingleResult.error ? ` — ${latestSingleResult.error}` : ''}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {latestSingleResult.status === 'failed' && (
+              <button
+                type="button"
+                onClick={handleRetrySingleFailed}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-300 dark:border-red-700 font-semibold hover:bg-red-100 dark:hover:bg-red-900/50 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLatestSingleResult(null)}
+              className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
+              aria-label="Dismiss result"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Live Multi-Recipient Status Banner */}
+      {viewMode === 'compose' && activeOutreachJob && (
+        <div
+          data-testid="outreach-live-job"
+          className="px-3.5 py-2.5 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {activeOutreachJob.status === 'queued' || activeOutreachJob.status === 'processing' ? (
+              <Loader2 className="w-4 h-4 animate-spin text-light-primary dark:text-dark-primary shrink-0" />
+            ) : activeOutreachJob.status === 'failed' ? (
+              <XCircle className="w-4 h-4 text-red-500 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+            )}
+            <div className="min-w-0">
+              <p className="font-medium text-light-on-surface dark:text-dark-on-surface truncate">
+                {activeOutreachJob.status === 'queued' || activeOutreachJob.status === 'processing'
+                  ? `Sending "${activeOutreachJob.label}" (${activeOutreachJob.progress.processed}/${activeOutreachJob.progress.total})`
+                  : `"${activeOutreachJob.label}" — ${activeOutreachJob.progress.succeeded} Sent, ${activeOutreachJob.progress.failed} Failed, ${activeOutreachJob.progress.skipped} Skipped`}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {activeOutreachJob.result?.kind === 'outreach_campaign_batch' &&
+              activeOutreachJob.result.deliveries.some((d) => d.status === 'failed') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeOutreachJob.result?.kind !== 'outreach_campaign_batch') return;
+                    const failedIds = activeOutreachJob.result.deliveries
+                      .filter((d) => d.status === 'failed')
+                      .map((d) => d.contactId);
+                    void handleRetryFailedIds(failedIds);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 font-medium cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Retry Failed
+                </button>
+              )}
+            <button
+              type="button"
+              onClick={() => setViewMode('history')}
+              className="text-light-primary dark:text-dark-primary font-medium hover:underline cursor-pointer"
+            >
+              View Results
+            </button>
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'history' ? (
+        <div className="space-y-4">
+          <div className="border border-light-outline-variant dark:border-dark-outline-variant rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest overflow-hidden">
+            <div className="px-4 py-3 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+                Sent Email History
+              </h3>
+              <span className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                {historyRuns.length} {historyRuns.length === 1 ? 'send' : 'sends'}
+              </span>
+            </div>
+
+            {historyRuns.length === 0 ? (
+              <div className="p-8 text-center space-y-2">
+                <Mail className="w-7 h-7 text-light-on-surface-variant/50 dark:text-dark-on-surface-variant/50 mx-auto" />
+                <p className="text-sm font-medium text-light-on-surface dark:text-dark-on-surface">
+                  No emails sent yet
+                </p>
+                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Sent single and bulk emails will appear here with individual delivery results.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant border-b border-light-outline-variant dark:border-dark-outline-variant">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium">Subject</th>
+                      <th className="py-2.5 px-3 font-medium whitespace-nowrap">Date Sent</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Recipients</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Sent</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Failed</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+                    {historyRuns.map((run) => {
+                      const failedIds = run.recipientResults
+                        .filter((r) => r.status === 'failed')
+                        .map((r) => r.contactId);
+                      const isSelected = selectedHistoryRunId === run.id;
                       return (
-                        <option key={c.id} value={c.id}>
-                          {getContactDisplayName(c)}
-                          {companyLabel ? ` — ${companyLabel}` : ''}
-                          {c.email ? ` (${c.email})` : ''}
-                        </option>
+                        <tr
+                          key={run.id}
+                          onClick={() => setSelectedHistoryRunId(isSelected ? null : run.id)}
+                          className={`cursor-pointer transition-colors ${
+                            isSelected
+                              ? 'bg-light-primary-container/30 dark:bg-dark-primary-container/25'
+                              : 'hover:bg-light-surface-container-low/60 dark:hover:bg-dark-surface-container-low/60'
+                          }`}
+                        >
+                          <td className="py-2.5 px-4 font-medium text-light-on-surface dark:text-dark-on-surface max-w-[260px] truncate">
+                            {run.campaignName}
+                          </td>
+                          <td className="py-2.5 px-3 text-light-on-surface-variant dark:text-dark-on-surface-variant whitespace-nowrap tabular-nums">
+                            {new Date(run.executedAt).toLocaleString()}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface">
+                            {run.totalRecipients}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
+                            {run.sentCount}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono tabular-nums text-red-700 dark:text-red-300">
+                            {run.failedCount}
+                          </td>
+                          <td
+                            className="py-2.5 px-4 text-right whitespace-nowrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="inline-flex items-center gap-2">
+                              {failedIds.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRetryFailedIds(failedIds)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-[11px] font-medium cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  Retry Failed
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setSelectedHistoryRunId(isSelected ? null : run.id)}
+                                className="text-light-primary dark:text-dark-primary font-medium hover:underline cursor-pointer"
+                              >
+                                {isSelected ? 'Hide' : 'Details'}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
                       );
                     })}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Prospect First Name <span className="font-mono text-slate-400">{'{{firstName}}'}</span>
-                    </label>
-                    <input
-                      type="text"
-                      data-testid="outreach-input-firstName"
-                      value={vars.firstName}
-                      onChange={(e) => setVars((prev) => ({ ...prev, firstName: e.target.value }))}
-                      placeholder="Alex"
-                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Company Name <span className="font-mono text-slate-400">{'{{company}}'}</span>
-                    </label>
-                    <input
-                      type="text"
-                      data-testid="outreach-input-company"
-                      value={vars.company}
-                      onChange={(e) => setVars((prev) => ({ ...prev, company: e.target.value }))}
-                      placeholder="Acme Logistics"
-                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Pain Point / Goal <span className="font-mono text-slate-400">{'{{painPoint}}'}</span>
-                    </label>
-                    <input
-                      type="text"
-                      data-testid="outreach-input-painPoint"
-                      value={vars.painPoint}
-                      onChange={(e) => setVars((prev) => ({ ...prev, painPoint: e.target.value }))}
-                      placeholder="slow quote turnarounds"
-                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Your Name / Role <span className="font-mono text-slate-400">{'{{senderName}}'}</span>
-                    </label>
-                    <input
-                      type="text"
-                      data-testid="outreach-input-senderName"
-                      value={vars.senderName}
-                      onChange={(e) => setVars((prev) => ({ ...prev, senderName: e.target.value }))}
-                      placeholder="Jordan, Head of Growth"
-                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Booking Link <span className="font-mono text-slate-400">{'{{bookingLink}}'}</span>
-                    </label>
-                    <input
-                      type="text"
-                      data-testid="outreach-input-bookingLink"
-                      value={vars.bookingLink}
-                      onChange={(e) => setVars((prev) => ({ ...prev, bookingLink: e.target.value }))}
-                      placeholder="https://cal.example.com/15min"
-                      className="w-full h-9 px-3 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Prospect Email <span className="text-slate-400">(for Mail / Gmail)</span>
-                    </label>
-                    <input
-                      type="email"
-                      data-testid="outreach-input-prospectEmail"
-                      value={vars.prospectEmail}
-                      onChange={(e) => setVars((prev) => ({ ...prev, prospectEmail: e.target.value }))}
-                      placeholder="alex@acme.com"
-                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Prospect Phone <span className="text-slate-400">(for WhatsApp)</span>
-                    </label>
-                    <input
-                      type="tel"
-                      data-testid="outreach-input-prospectPhone"
-                      value={prospectPhone}
-                      onChange={(e) => setProspectPhone(e.target.value)}
-                      placeholder="+91 98765 43210"
-                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-                </div>
+                  </tbody>
+                </table>
               </div>
+            )}
+          </div>
 
-              {/* Editable Template Source + Live Rendered Preview & 1-Click Actions */}
-              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Send className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {selectedTemplate.title}
-                    </h3>
-                  </div>
-
-                  <div className="flex items-center gap-3 font-mono tabular-nums text-xs">
-                    {hasTemplateOverrides && (
-                      <button
-                        type="button"
-                        onClick={handleResetTemplateDraft}
-                        className="text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-1 font-sans cursor-pointer"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        <span>Restore Original</span>
-                      </button>
-                    )}
-                    {selectedTemplate.charLimit ? (
-                      <span
-                        data-testid="outreach-char-counter"
-                        className={`font-semibold ${
-                          isOverCharLimit
-                            ? 'text-rose-700 dark:text-rose-400'
-                            : bodyCharCount >= selectedTemplate.charLimit - 30
-                              ? 'text-amber-700 dark:text-amber-400'
-                              : 'text-emerald-700 dark:text-emerald-400'
-                        }`}
-                      >
-                        {bodyCharCount} / {selectedTemplate.charLimit} chars
-                      </span>
-                    ) : (
-                      <span className="text-slate-500 dark:text-slate-400">{bodyCharCount} chars</span>
-                    )}
-                  </div>
-                </div>
-
-                {(selectedTemplate.subject !== undefined || activeTemplateSubjectSource) && (
-                  <div className="space-y-1">
-                    <label className="block font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px]">
-                      Customize Subject Template
-                    </label>
-                    <input
-                      type="text"
-                      value={activeTemplateSubjectSource}
-                      onChange={(e) =>
-                        setCustomSubjectMap((prev) => ({
-                          ...prev,
-                          [selectedTemplate.id]: e.target.value,
-                        }))
-                      }
-                      className="w-full h-9 px-3 text-xs text-slate-900 dark:text-slate-100 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600"
-                    />
-                  </div>
-                )}
-
-                <div className="space-y-1">
-                  <label className="block font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px]">
-                    Customize Message Template
-                  </label>
-                  <textarea
-                    rows={6}
-                    value={activeTemplateBodySource}
-                    onChange={(e) =>
-                      setCustomBodyMap((prev) => ({
-                        ...prev,
-                        [selectedTemplate.id]: e.target.value,
-                      }))
-                    }
-                    className="w-full p-3 text-xs text-slate-800 dark:text-slate-100 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#161F30] focus:border-blue-600 leading-relaxed"
-                  />
-                </div>
-
-                {renderedSubject && (
-                  <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg text-xs">
-                    <span className="font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px] block mb-0.5">
-                      Live Rendered Subject
-                    </span>
-                    <p data-testid="outreach-preview-subject" className="font-medium text-slate-900 dark:text-slate-100">
-                      {renderedSubject}
-                    </p>
-                  </div>
-                )}
-
-                <div className="p-4 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg">
-                  <span className="font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide text-[10px] block mb-1.5">
-                    Live Rendered Preview
-                  </span>
-                  <pre
-                    data-testid="outreach-preview-body"
-                    className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap font-sans leading-relaxed"
-                  >
-                    {renderedBody}
-                  </pre>
-                </div>
-
-                {isOverCharLimit && (
-                  <p className="text-xs font-medium text-rose-700 dark:text-rose-400">
-                    LinkedIn connection notes must be {selectedTemplate.charLimit} characters or fewer. Shorten your text or pain point above by {bodyCharCount - selectedTemplate.charLimit!} chars.
+          {/* Per-recipient results detail card */}
+          {selectedHistoryRun && (
+            <div className="border border-light-outline-variant dark:border-dark-outline-variant rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest overflow-hidden">
+              <div className="px-4 py-3 border-b border-light-outline-variant dark:border-dark-outline-variant flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+                    {selectedHistoryRun.campaignName}
+                  </h4>
+                  <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    {selectedHistoryRun.sentCount} Sent · {selectedHistoryRun.failedCount} Failed ·{' '}
+                    {selectedHistoryRun.skippedCount} Skipped
                   </p>
-                )}
-
-                <div className="space-y-2 pt-1">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        data-testid="outreach-copy-btn"
-                        onClick={() => void handleCopyFull()}
-                        className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        {copiedKey === 'all' ? (
-                          <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Copied Message</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>Copy {renderedSubject ? 'Subject & Body' : 'Message'}</span>
-                          </>
-                        )}
-                      </button>
-
-                      {selectedTemplate.channel === 'WhatsApp' && (() => {
-                        const formattedPhone = formatWhatsAppDisplayPhone(
-                          prospectPhone,
-                          defaultCountryCode
-                        );
-                        const selectedContact = contacts.find((c) => c.id === selectedContactId);
-                        const detailsText = formatWhatsAppContactDetails({
-                          firstName: selectedContact?.firstName || vars.firstName,
-                          lastName: selectedContact?.lastName || '',
-                          companyName: vars.company || selectedContact?.companyName,
-                          jobTitle: selectedContact?.jobTitle,
-                          email: vars.prospectEmail || selectedContact?.email,
-                          phone: prospectPhone,
-                          defaultCountryCode,
-                        });
-                        return (
-                          <>
-                            {formattedPhone && (
-                              <button
-                                type="button"
-                                data-testid="outreach-copy-phone-btn"
-                                onClick={async () => {
-                                  await navigator.clipboard?.writeText(formattedPhone);
-                                  setCopiedKey('phone');
-                                  window.setTimeout(
-                                    () => setCopiedKey((curr) => (curr === 'phone' ? null : curr)),
-                                    2000
-                                  );
-                                }}
-                                className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                {copiedKey === 'phone' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                                <span>{copiedKey === 'phone' ? 'Copied Phone' : `Copy Phone (${formattedPhone})`}</span>
-                              </button>
-                            )}
-                            {detailsText && (
-                              <button
-                                type="button"
-                                data-testid="outreach-copy-details-btn"
-                                onClick={async () => {
-                                  await navigator.clipboard?.writeText(detailsText);
-                                  setCopiedKey('details');
-                                  window.setTimeout(
-                                    () => setCopiedKey((curr) => (curr === 'details' ? null : curr)),
-                                    2000
-                                  );
-                                }}
-                                className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                {copiedKey === 'details' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                                <span>{copiedKey === 'details' ? 'Copied Contact' : 'Copy Contact Details'}</span>
-                              </button>
-                            )}
-                          </>
-                        );
-                      })()}
-                    </div>
-
-                    {selectedTemplate.channel === 'Email' && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        {usableEmailSenders.length > 0 && (
-                          <>
-                            <select
-                              aria-label="Outreach email sender account"
-                              data-testid="outreach-sender-select"
-                              value={selectedSenderId}
-                              onChange={(e) => setSelectedSenderId(e.target.value)}
-                              className="h-9 px-2.5 text-xs text-slate-800 dark:text-slate-100 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg max-w-[220px]"
-                            >
-                              {usableEmailSenders.map((s) => (
-                                <option key={s.id} value={s.id}>
-                                  {s.label} · {s.email}
-                                  {s.isDefault ? ' (Default)' : ''}
-                                </option>
-                              ))}
-                            </select>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedHistoryRunId(null)}
+                  className="p-1.5 rounded-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
+                  aria-label="Close run details"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant max-h-80 overflow-y-auto">
+                {selectedHistoryRun.recipientResults.map((item, idx) => {
+                  const badge = getFriendlyStatus(item.status);
+                  return (
+                    <div
+                      key={`${item.contactId}_${idx}`}
+                      className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          {onJumpToContact && item.contactId ? (
                             <button
                               type="button"
-                              disabled={!vars.prospectEmail.trim() || sendingSingleEmail}
-                              data-testid="outreach-send-direct-btn"
-                              onClick={() => {
-                                if (isDemoMode) {
-                                  onRequireAuth?.('Live Email & WhatsApp Outreach');
-                                  return;
-                                }
-                                setSingleSendNotice(null);
-                                setConfirmSingleSend(true);
-                              }}
-                              className="h-9 px-3.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                              onClick={() => onJumpToContact(item.contactId)}
+                              className="font-medium text-light-primary dark:text-dark-primary hover:underline truncate cursor-pointer"
                             >
-                              <Send className="w-3.5 h-3.5" />
-                              <span>Send Direct Email</span>
+                              {item.contactName || item.email}
                             </button>
-                          </>
-                        )}
-                        {usableEmailSenders.length === 0 && !isDemoMode && onOpenEmailSettings && (
-                          <button
-                            type="button"
-                            onClick={onOpenEmailSettings}
-                            className="h-9 px-3 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Mail className="w-3.5 h-3.5" />
-                            <span>Connect Sender ({activeEmailProvider.toUpperCase()})</span>
-                          </button>
-                        )}
-                        <a
-                          href={mailtoHref}
-                          data-testid="outreach-mailto-link"
-                          className="h-9 px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                        >
-                          <Mail className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-                          <span>Open in Mail</span>
-                        </a>
-                        <a
-                          href={gmailHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          data-testid="outreach-gmail-link"
-                          className="h-9 px-3.5 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 border border-blue-200 dark:border-blue-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Open in Gmail</span>
-                        </a>
-                      </div>
-                    )}
-
-                    {selectedTemplate.channel === 'WhatsApp' && (() => {
-                      const waUrl = buildWhatsAppLaunchUrl({
-                        phone: prospectPhone,
-                        message: renderedBody,
-                        defaultCountryCode,
-                      });
-                      return waUrl ? (
-                        <a
-                          href={isDemoMode ? '#demo-locked' : waUrl}
-                          target={isDemoMode ? undefined : '_blank'}
-                          rel="noopener noreferrer"
-                          data-testid="outreach-whatsapp-link"
-                          onClick={(e) => {
-                            if (isDemoMode) {
-                              e.preventDefault();
-                              onRequireAuth?.('Live Email & WhatsApp Outreach');
-                            }
-                          }}
-                          className="h-9 px-3.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-200 dark:border-emerald-800 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                        >
-                          <MessageSquare className="w-3.5 h-3.5" />
-                          <span>Open in WhatsApp (Manual)</span>
-                        </a>
-                      ) : (
-                        <span className="text-xs text-slate-500 dark:text-slate-400">
-                          Enter a phone number above to launch WhatsApp manually
-                        </span>
-                      );
-                    })()}
-                  </div>
-
-                  {confirmSingleSend && activeSender && vars.prospectEmail.trim() && (
-                    <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="text-emerald-900 dark:text-emerald-200 font-medium">
-                        Send this email to <span className="font-mono">{vars.prospectEmail.trim()}</span> via {activeSender.label} ({activeSender.email})?
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setConfirmSingleSend(false)}
-                          className="px-2.5 py-1 rounded border border-emerald-300 dark:border-emerald-700 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={sendingSingleEmail}
-                          onClick={() => void handleConfirmedSingleEmailSend()}
-                          className="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50 cursor-pointer"
-                        >
-                          {sendingSingleEmail ? 'Sending...' : 'Confirm & Send'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {singleSendNotice && (
-                    <div
-                      className={`p-2.5 rounded-lg border text-xs ${
-                        singleSendNotice.ok
-                          ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                          : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                      }`}
-                    >
-                      {singleSendNotice.message}
-                    </div>
-                  )}
-
-                  {selectedTemplate.channel === 'WhatsApp' && (
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {WHATSAPP_MANUAL_SEND_NOTICE}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {/* Async Batch Outreach Queue (in Outreach Templates tab) */}
-              {onEnqueueOutreachBatch && (
-                <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <div>
-                        <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          Async Batch Outreach Queue
-                        </h4>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                          Personalize and log this template across up to 500 contacts asynchronously in the background queue.
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="campaigns-queue-batch-outreach"
-                      disabled={queueingBatch || batchTargetContacts.length === 0}
-                      onClick={() => void handleQueueBatchOutreach()}
-                      className="h-9 px-3.5 text-xs font-semibold text-white bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Layers className="w-3.5 h-3.5" />
-                      <span>
-                        {queueingBatch
-                          ? 'Queueing...'
-                          : `Queue Batch (${batchTargetContacts.length} contacts)`}
-                      </span>
-                    </button>
-                  </div>
-
-                  {batchFeedback && (
-                    <div className="p-2.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-200">
-                      {batchFeedback}
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setBatchScope('all')}
-                      className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                        batchScope === 'all'
-                          ? 'bg-slate-50 dark:bg-blue-950/50 border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-300'
-                          : 'bg-white dark:bg-[#161F30] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                      }`}
-                    >
-                      All Contacts ({Math.min(contacts.length, 500)})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBatchScope('leads')}
-                      className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                        batchScope === 'leads'
-                          ? 'bg-slate-50 dark:bg-blue-950/50 border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-300'
-                          : 'bg-white dark:bg-[#161F30] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                      }`}
-                    >
-                      Leads &amp; Qualified Only
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBatchScope('custom')}
-                      className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                        batchScope === 'custom'
-                          ? 'bg-slate-50 dark:bg-blue-950/50 border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-300'
-                          : 'bg-white dark:bg-[#161F30] border-slate-200 dark:border-[#1E293B] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100'
-                      }`}
-                    >
-                      Select Contacts ({selectedBatchIds.length})
-                    </button>
-                  </div>
-
-                  {batchScope === 'custom' && (
-                    <div className="max-h-36 overflow-y-auto bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg divide-y divide-slate-100 dark:divide-[#1E293B]">
-                      {contacts.slice(0, 100).map((c) => {
-                        const checked = selectedBatchIds.includes(c.id);
-                        return (
-                          <label
-                            key={c.id}
-                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs hover:bg-white dark:hover:bg-[#0F1623] cursor-pointer"
-                          >
-                            <span className="flex items-center gap-2 min-w-0">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() =>
-                                  setSelectedBatchIds((prev) =>
-                                    checked
-                                      ? prev.filter((id) => id !== c.id)
-                                      : [...prev, c.id]
-                                  )
-                                }
-                                className="rounded border-slate-300 dark:border-slate-600"
-                              />
-                              <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
-                                {getContactDisplayName(c)}
-                              </span>
+                          ) : (
+                            <span className="font-medium text-light-on-surface dark:text-dark-on-surface truncate">
+                              {item.contactName || item.email}
                             </span>
-                            <span className="text-slate-500 dark:text-slate-400 truncate">{c.email}</span>
-                          </label>
-                        );
-                      })}
+                          )}
+                          <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">
+                            {item.email}
+                          </span>
+                        </div>
+                        {item.error && (
+                          <p className="text-[11px] text-red-600 dark:text-red-400 mt-0.5">
+                            {item.error}
+                          </p>
+                        )}
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded-md border text-[11px] font-medium shrink-0 ${badge.className}`}
+                      >
+                        {badge.label}
+                      </span>
                     </div>
-                  )}
-                </div>
-              )}
+                  );
+                })}
+              </div>
             </div>
-          </div>
-            </>
           )}
         </div>
       ) : (
-        <div data-testid="outreach-lead-forms-view">
-          {actions ? (
-            <Suspense
-              fallback={
-                <div className="h-64 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 text-xs text-slate-500 dark:text-slate-400">
-                  Loading Lead Forms...
-                </div>
-              }
-            >
-              <CampaignsView
-                campaigns={campaigns}
-                contacts={contacts}
-                customFields={customFields}
-                actions={actions}
-                workspaceId={workspaceId}
-                onJumpToContact={onJumpToContact || (() => undefined)}
-                onJumpToDeal={onJumpToDeal}
-                isDemoMode={isDemoMode}
-                onRequireAuth={onRequireAuth}
-              />
-            </Suspense>
-          ) : (
-            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-6 text-xs text-slate-600 dark:text-slate-400">
-              Lead Forms require an active workspace session.
+        /* COMPOSE WORKFLOW: 3 Clean Steps + Adaptive Review & Send */
+        <div className="space-y-4">
+          {/* STEP 1 — Choose Recipients */}
+          <section
+            aria-label="Step 1: Choose Recipients"
+            className="border border-light-outline-variant dark:border-dark-outline-variant rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-5 h-5 rounded-md bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary text-[11px] font-semibold inline-flex items-center justify-center shrink-0">
+                  1
+                </span>
+                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  Choose Recipients
+                </h3>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  data-testid="outreach-recipient-count"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container font-semibold tabular-nums"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  {eligibleRecipients.length}{' '}
+                  {eligibleRecipients.length === 1 ? 'person' : 'people'} selected
+                </span>
+                {excludedRecipients.length > 0 && (
+                  <span className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                    {excludedRecipients.length} excluded
+                  </span>
+                )}
+              </div>
             </div>
-          )}
+
+            {/* Recipient Mode Tabs */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: 'All Contacts' },
+                  { id: 'leads', label: 'Leads' },
+                  { id: 'select', label: 'Select Contacts' },
+                  { id: 'filter', label: 'Filter Contacts' },
+                ] as const
+              ).map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  data-testid={`outreach-mode-${mode.id}`}
+                  onClick={() => handleModeChange(mode.id)}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+                    selectionMode === mode.id
+                      ? 'bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary border-transparent'
+                      : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant hover:text-light-on-surface dark:hover:text-dark-on-surface'
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Simple Filters (when Filter Contacts is active) */}
+            {selectionMode === 'filter' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 p-2.5 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+                <select
+                  aria-label="Contact type"
+                  value={filterLifecycle}
+                  onChange={(e) => setFilterLifecycle(e.target.value)}
+                  className="h-8 px-2 text-xs rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                >
+                  <option value="all">All types</option>
+                  <option value="Lead">Lead</option>
+                  <option value="Qualified">Qualified</option>
+                  <option value="Customer">Customer</option>
+                  <option value="Subscriber">Subscriber</option>
+                </select>
+                <select
+                  aria-label="Lead status"
+                  value={filterLeadStatus}
+                  onChange={(e) => setFilterLeadStatus(e.target.value)}
+                  className="h-8 px-2 text-xs rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                >
+                  <option value="all">All lead statuses</option>
+                  <option value="New">New</option>
+                  <option value="Attempted">Attempted</option>
+                  <option value="Connected">Connected</option>
+                  <option value="Qualified">Qualified</option>
+                  <option value="Unqualified">Unqualified</option>
+                </select>
+                <select
+                  aria-label="Company"
+                  value={filterCompany}
+                  onChange={(e) => setFilterCompany(e.target.value)}
+                  className="h-8 px-2 text-xs rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                >
+                  <option value="all">All companies</option>
+                  {availableCompanies.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Tag"
+                  value={filterTag}
+                  onChange={(e) => setFilterTag(e.target.value)}
+                  className="h-8 px-2 text-xs rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                >
+                  <option value="all">All tags</option>
+                  {availableTags.map((tag) => (
+                    <option key={tag} value={tag}>
+                      {tag}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Contact status"
+                  value={filterOptStatus}
+                  onChange={(e) =>
+                    setFilterOptStatus(e.target.value as 'all' | 'subscribed' | 'opted_out')
+                  }
+                  className="h-8 px-2 text-xs rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                >
+                  <option value="all">All email statuses</option>
+                  <option value="subscribed">Subscribed only</option>
+                  <option value="opted_out">Unsubscribed</option>
+                </select>
+              </div>
+            )}
+
+            {/* Search + Select All / Clear */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[200px]">
+                <Search className="w-3.5 h-3.5 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={recipientSearch}
+                  onChange={(e) => setRecipientSearch(e.target.value)}
+                  placeholder="Search contacts by name, email, or company..."
+                  className="w-full h-8 pl-8 pr-3 text-xs rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleSelectAllVisible}
+                className="h-8 px-2.5 text-xs font-medium rounded-lg border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer whitespace-nowrap"
+              >
+                Select All
+              </button>
+              <button
+                type="button"
+                onClick={handleClearSelection}
+                className="h-8 px-2.5 text-xs font-medium rounded-lg border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer whitespace-nowrap"
+              >
+                Clear
+              </button>
+            </div>
+
+            {/* Compact Contact Checkbox List */}
+            <div className="max-h-48 overflow-y-auto border border-light-outline-variant dark:border-dark-outline-variant rounded-lg divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
+              {candidateContacts.length === 0 ? (
+                <div className="p-4 text-center text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  No contacts match this selection.
+                </div>
+              ) : (
+                candidateContacts.slice(0, 120).map((contact) => {
+                  const checked = isRecipientChecked(contact.id);
+                  const hasValidEmail = SIMPLE_EMAIL_REGEX.test((contact.email || '').trim());
+                  return (
+                    <label
+                      key={contact.id}
+                      className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-light-surface-container-low/70 dark:hover:bg-dark-surface-container-low/70 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleToggleRecipient(contact.id)}
+                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0"
+                        />
+                        <span className="min-w-0">
+                          <span className="font-medium text-light-on-surface dark:text-dark-on-surface block sm:inline truncate">
+                            {formatContactName(contact)}
+                          </span>
+                          <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant sm:ml-2 block sm:inline truncate">
+                            {contact.email || 'No email'}
+                            {contact.companyName ? ` · ${contact.companyName}` : ''}
+                          </span>
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[10px] font-medium">
+                        {contact.emailOptOut ? (
+                          <span className="text-amber-700 dark:text-amber-300">Unsubscribed</span>
+                        ) : !hasValidEmail ? (
+                          <span className="text-red-600 dark:text-red-400">No email</span>
+                        ) : (
+                          <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            {contact.lifecycleStage}
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+            {excludedRecipients.length > 0 && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                Excluded automatically before sending:{' '}
+                {excludedRecipients
+                  .slice(0, 3)
+                  .map((e) => `${formatContactName(e.contact)} (${e.reason})`)
+                  .join(', ')}
+                {excludedRecipients.length > 3
+                  ? ` and ${excludedRecipients.length - 3} more`
+                  : ''}
+                .
+              </p>
+            )}
+          </section>
+
+          {/* STEP 2 & 3 — Email Template + Personalize & Preview */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+            {/* Step 2: Template Picker (Email-only) */}
+            <section
+              aria-label="Step 2: Choose an Email Template"
+              className="xl:col-span-4 border border-light-outline-variant dark:border-dark-outline-variant rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest p-4 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="w-5 h-5 rounded-md bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary text-[11px] font-semibold inline-flex items-center justify-center shrink-0">
+                    2
+                  </span>
+                  <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+                    Choose Email Template
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  data-testid="outreach-start-blank"
+                  onClick={handleStartBlank}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-light-primary dark:text-dark-primary hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                  Start Blank
+                </button>
+              </div>
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-light-on-surface-variant dark:text-dark-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={templateSearch}
+                  onChange={(e) => setTemplateSearch(e.target.value)}
+                  placeholder="Search email templates..."
+                  className="w-full h-8 pl-8 pr-3 text-xs rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/60"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {OUTREACH_EMAIL_CATEGORIES.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => setTemplateCategory(cat.id)}
+                    className={`px-2 py-1 text-[11px] font-medium rounded-md border cursor-pointer transition-colors ${
+                      templateCategory === cat.id
+                        ? 'bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container border-light-primary/30'
+                        : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant border-light-outline-variant dark:border-dark-outline-variant'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="space-y-1.5 max-h-[380px] overflow-y-auto pr-0.5">
+                {filteredTemplates.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    No email templates match your search.
+                  </p>
+                ) : (
+                  filteredTemplates.map((template) => {
+                    const active = selectedTemplateId === template.id;
+                    return (
+                      <button
+                        key={template.id}
+                        type="button"
+                        data-testid={`outreach-template-${template.id}`}
+                        onClick={() => handleApplyTemplate(template)}
+                        className={`w-full text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                          active
+                            ? 'border-light-primary dark:border-dark-primary bg-light-primary-container/35 dark:bg-dark-primary-container/25'
+                            : 'border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low'
+                        }`}
+                      >
+                        <p className="text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                          {template.title}
+                        </p>
+                        <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5 line-clamp-2">
+                          {template.description}
+                        </p>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Step 3: Personalize & Live Preview */}
+            <section
+              aria-label="Step 3: Personalize and Preview"
+              className="xl:col-span-8 border border-light-outline-variant dark:border-dark-outline-variant rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest p-4 space-y-3 min-w-0"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="w-5 h-5 rounded-md bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary text-[11px] font-semibold inline-flex items-center justify-center shrink-0">
+                    3
+                  </span>
+                  <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
+                    Personalize &amp; Preview
+                  </h3>
+                </div>
+                <span className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  {eligibleRecipients.length > 1
+                    ? 'Sent individually to each contact'
+                    : 'Click a field below to insert'}
+                </span>
+              </div>
+
+              {/* One-click merge field insert buttons */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant mr-1">
+                  <Sparkles className="w-3 h-3 text-light-primary dark:text-dark-primary" />
+                  Insert:
+                </span>
+                {mergeFieldCatalog.map((field) => (
+                  <button
+                    key={field.key}
+                    type="button"
+                    data-testid={`outreach-insert-${field.key}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handleInsertField(field.key)}
+                    className="px-2 py-1 text-[11px] font-medium rounded-md border border-light-primary/25 dark:border-dark-primary/35 bg-light-primary-container/35 dark:bg-dark-primary-container/30 text-light-primary dark:text-dark-primary hover:bg-light-primary-container dark:hover:bg-dark-primary-container cursor-pointer transition-colors"
+                  >
+                    + {field.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Optional inline values only when Sender Name or Booking Link chip is used */}
+              {(showSenderNameInput || showBookingLinkInput) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-2.5 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+                  {showSenderNameInput && (
+                    <label className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant space-y-1">
+                      <span>Sender Name</span>
+                      <input
+                        type="text"
+                        value={senderName}
+                        onChange={(e) => setSenderName(e.target.value)}
+                        placeholder="Your name"
+                        className="w-full h-8 px-2.5 text-xs rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                      />
+                    </label>
+                  )}
+                  {showBookingLinkInput && (
+                    <label className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant space-y-1">
+                      <span>Booking Link</span>
+                      <input
+                        type="url"
+                        value={bookingLink}
+                        onChange={(e) => setBookingLink(e.target.value)}
+                        placeholder="https://..."
+                        className="w-full h-8 px-2.5 text-xs rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface"
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {/* Editor + Live Preview Side-by-Side */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 min-w-0">
+                <div className="space-y-2.5 min-w-0">
+                  <div>
+                    <label className="block text-xs font-medium text-light-on-surface dark:text-dark-on-surface mb-1">
+                      Subject
+                    </label>
+                    <MergeFieldChipEditor
+                      ref={subjectEditorRef}
+                      value={subject}
+                      onChange={setSubject}
+                      customFields={customFields}
+                      multiline={false}
+                      placeholder="Write a clear subject line..."
+                      ariaLabel="Email subject"
+                      testId="outreach-subject-editor"
+                      onFocus={() => setActiveEditorTarget('subject')}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-light-on-surface dark:text-dark-on-surface mb-1">
+                      Message
+                    </label>
+                    <MergeFieldChipEditor
+                      ref={bodyEditorRef}
+                      value={body}
+                      onChange={setBody}
+                      customFields={customFields}
+                      multiline
+                      placeholder="Write your email message..."
+                      ariaLabel="Email message body"
+                      testId="outreach-body-editor"
+                      className="min-h-[200px]"
+                      onFocus={() => setActiveEditorTarget('body')}
+                    />
+                  </div>
+                </div>
+
+                {/* Live Recipient Preview */}
+                <div className="border border-light-outline-variant dark:border-dark-outline-variant rounded-lg bg-light-surface-container-low/60 dark:bg-dark-surface-container-low/50 p-3 flex flex-col min-w-0">
+                  <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-light-outline-variant dark:border-dark-outline-variant">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-light-on-surface dark:text-dark-on-surface">
+                      <Eye className="w-3.5 h-3.5 text-light-primary dark:text-dark-primary" />
+                      Preview
+                    </span>
+                    {eligibleRecipients.length > 0 && (
+                      <select
+                        aria-label="Preview contact"
+                        value={previewContact?.id || ''}
+                        onChange={(e) => setPreviewContactId(e.target.value)}
+                        className="h-7 px-2 text-[11px] rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface max-w-[180px]"
+                      >
+                        {eligibleRecipients.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {formatContactName(c)}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <div className="space-y-2 text-xs flex-1 min-w-0">
+                    <div>
+                      <span className="text-[10px] uppercase tracking-wide font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        To:
+                      </span>{' '}
+                      <span className="text-light-on-surface dark:text-dark-on-surface">
+                        {previewContact
+                          ? `${formatContactName(previewContact)} <${previewContact.email || 'no email'}>`
+                          : 'No contact selected'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] uppercase tracking-wide font-semibold text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        Subject:
+                      </span>{' '}
+                      <span
+                        data-testid="outreach-preview-subject"
+                        className="font-semibold text-light-on-surface dark:text-dark-on-surface break-words"
+                      >
+                        {previewSubject || '(No subject)'}
+                      </span>
+                    </div>
+                    <div
+                      data-testid="outreach-preview-body"
+                      className="pt-2 border-t border-light-outline-variant/70 dark:border-dark-outline-variant/70 whitespace-pre-wrap break-words text-[13px] text-light-on-surface dark:text-dark-on-surface leading-relaxed max-h-[420px] overflow-y-auto"
+                    >
+                      {previewBody || '(Empty message)'}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Missing field warning before sending */}
+              {missingFieldIssues.length > 0 && (
+                <div
+                  data-testid="outreach-missing-fields-warning"
+                  className="p-2.5 rounded-lg border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">Missing information before sending:</p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                      {missingFieldIssues.map((issue) => (
+                        <li key={issue.key}>
+                          {issue.isSenderField
+                            ? `Fill in ${issue.label} above before sending.`
+                            : `${issue.label} is missing for ${issue.missingCount} ${issue.missingCount === 1 ? 'contact' : 'contacts'}${issue.sampleContactNames.length > 0 ? ` (${issue.sampleContactNames.join(', ')})` : ''}.`}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+
+              {/* Bottom Action Row */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-light-outline-variant dark:border-dark-outline-variant">
+                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  {eligibleRecipients.length === 0
+                    ? 'Choose at least one contact with a valid email.'
+                    : isSingleSend
+                      ? `Ready to send 1 email to ${formatContactName(eligibleRecipients[0])}.`
+                      : `Each of the ${eligibleRecipients.length} contacts will receive a separate personalized email.`}
+                </p>
+
+                <button
+                  type="button"
+                  data-testid="outreach-primary-send-btn"
+                  disabled={!canOpenConfirm}
+                  onClick={() => {
+                    setSendError(null);
+                    setConfirmOpen(true);
+                  }}
+                  className="h-9 px-4 rounded-lg bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{primaryCtaLabel}</span>
+                </button>
+              </div>
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal */}
+      {confirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="outreach-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+        >
+          <div
+            ref={confirmDialogRef}
+            tabIndex={-1}
+            data-testid="outreach-confirm-modal"
+            className="w-full max-w-lg rounded-xl border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest shadow-2xl overflow-hidden outline-none"
+          >
+            <div className="px-5 py-3.5 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-between gap-2">
+              <h3
+                id="outreach-confirm-title"
+                className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface"
+              >
+                {isSingleSend ? 'Confirm Email' : `Confirm Send to ${eligibleRecipients.length} Contacts`}
+              </h3>
+              <button
+                type="button"
+                disabled={sendingSingle || sendingBatch}
+                onClick={() => setConfirmOpen(false)}
+                className="p-1 rounded-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
+                aria-label="Close confirmation"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs">
+              <dl className="grid grid-cols-3 gap-2">
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Recipients
+                </dt>
+                <dd className="col-span-2 font-semibold text-light-on-surface dark:text-dark-on-surface">
+                  {eligibleRecipients.length}{' '}
+                  {eligibleRecipients.length === 1 ? 'contact' : 'contacts'}
+                  {eligibleRecipients.length > 1 && ' (sent individually)'}
+                </dd>
+
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Sender
+                </dt>
+                <dd className="col-span-2 text-light-on-surface dark:text-dark-on-surface truncate">
+                  {activeSender ? `${activeSender.email} (${activeSender.provider.toUpperCase()})` : 'Not connected'}
+                </dd>
+
+                <dt className="text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Subject
+                </dt>
+                <dd className="col-span-2 font-medium text-light-on-surface dark:text-dark-on-surface break-words">
+                  {previewSubject}
+                </dd>
+              </dl>
+
+              {excludedRecipients.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-[11px] text-amber-800 dark:text-amber-200">
+                  {excludedRecipients.length}{' '}
+                  {excludedRecipients.length === 1 ? 'contact' : 'contacts'} excluded (missing/invalid email, unsubscribed, or duplicate).
+                </div>
+              )}
+
+              <div className="p-3 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-light-on-surface dark:text-dark-on-surface leading-relaxed">
+                {previewBody}
+              </div>
+
+              {sendError && (
+                <p className="text-xs text-red-600 dark:text-red-400 font-medium">{sendError}</p>
+              )}
+
+              {!isSingleSend && (
+                <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  Recipient email addresses are never shared with other recipients.
+                </p>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={sendingSingle || sendingBatch}
+                onClick={() => setConfirmOpen(false)}
+                className="h-8 px-3 rounded-lg border border-light-outline-variant dark:border-dark-outline-variant text-xs font-medium text-light-on-surface dark:text-dark-on-surface cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="outreach-confirm-send-btn"
+                disabled={sendingSingle || sendingBatch}
+                onClick={() => void handleConfirmSend()}
+                className="h-8 px-4 rounded-lg bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                {sendingSingle || sendingBatch ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Sending...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{isSingleSend ? 'Send Email' : `Send to ${eligibleRecipients.length} Contacts`}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

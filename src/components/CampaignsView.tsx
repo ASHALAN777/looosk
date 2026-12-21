@@ -38,6 +38,8 @@ import {
   LeadFormConfig,
 } from '../types/crm';
 
+import type { ByosConnectionState } from '../lib/byosFiles';
+
 interface CampaignsViewProps {
   campaigns: Campaign[];
   contacts: Contact[];
@@ -48,10 +50,12 @@ interface CampaignsViewProps {
   onJumpToDeal?: (dealId: string) => void;
   isDemoMode?: boolean;
   onRequireAuth?: (featureName: string) => void;
+  byosConnectionState?: ByosConnectionState;
 }
 
 export const CampaignsView: React.FC<CampaignsViewProps> = ({
   campaigns,
+  contacts,
   customFields,
   actions,
   workspaceId = 'demo-workspace',
@@ -59,6 +63,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
   onJumpToDeal,
   isDemoMode = false,
   onRequireAuth,
+  byosConnectionState,
 }) => {
   const contactCustomFields = useMemo(
     () => customFields.filter((f) => f.entity === 'contact'),
@@ -1360,6 +1365,139 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* Submitted Enquiries (Inbound Form Contacts with honest BYOS save status) */}
+      {(() => {
+        const enquiryContacts = contacts
+          .filter((c) => {
+            const isInboundForm =
+              c.source === 'Inbound Form' ||
+              (c.tags || []).some((t) => t.toLowerCase() === 'web form');
+            if (!isInboundForm) return false;
+            if (!activeForm) return true;
+            const formNameLower = activeForm.name.trim().toLowerCase();
+            const hasFormTag = (c.tags || []).some(
+              (t) => t.trim().toLowerCase() === formNameLower
+            );
+            const hasFormNote = (c.notes || '').toLowerCase().includes(formNameLower);
+            return hasFormTag || hasFormNote || leadForms.length === 1;
+          })
+          .sort(
+            (a, b) =>
+              new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+          );
+
+        const isByosVerifiedSaved =
+          !isDemoMode &&
+          byosConnectionState &&
+          (byosConnectionState.mode === 'cloud-brokered' ||
+            byosConnectionState.mode === 'cloud-direct' ||
+            byosConnectionState.mode === 'local-folder');
+
+        const statusBadge = isDemoMode
+          ? {
+              label: 'Demo Preview',
+              className:
+                'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+            }
+          : isByosVerifiedSaved
+            ? {
+                label: 'Saved',
+                className:
+                  'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70',
+              }
+            : byosConnectionState?.mode === 'disconnected'
+              ? {
+                  label: 'Not Synced',
+                  className:
+                    'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border-red-200 dark:border-red-800/70',
+                }
+              : {
+                  label: 'Pending Sync',
+                  className:
+                    'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/70',
+                };
+
+        return (
+          <section
+            data-testid="lead-forms-enquiries"
+            className="studio-card overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-slate-100 dark:border-[#1E293B] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Submitted Enquiries
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {activeForm
+                    ? `Enquiries captured via "${activeForm.name}"`
+                    : 'Contacts captured from website enquiry forms'}
+                </p>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {enquiryContacts.length}{' '}
+                {enquiryContacts.length === 1 ? 'enquiry' : 'enquiries'}
+              </span>
+            </div>
+
+            {enquiryContacts.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                No enquiries submitted yet for this form. Share the public link or embed code above to start capturing leads.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-[#1E293B]">
+                    <tr>
+                      <th className="py-2.5 px-4 font-medium">Name</th>
+                      <th className="py-2.5 px-3 font-medium">Email</th>
+                      <th className="py-2.5 px-3 font-medium">Company</th>
+                      <th className="py-2.5 px-3 font-medium whitespace-nowrap">Submitted</th>
+                      <th className="py-2.5 px-4 font-medium text-right">Storage Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1E293B]">
+                    {enquiryContacts.slice(0, 50).map((contact) => (
+                      <tr
+                        key={contact.id}
+                        className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                      >
+                        <td className="py-2.5 px-4">
+                          <button
+                            type="button"
+                            onClick={() => onJumpToContact(contact.id)}
+                            className="font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                          >
+                            {`${contact.firstName} ${contact.lastName}`.trim() || 'Lead'}
+                          </button>
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">
+                          {contact.email || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600 dark:text-slate-400">
+                          {contact.companyName || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
+                          {contact.createdAt
+                            ? new Date(contact.createdAt).toLocaleDateString()
+                            : '—'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-medium ${statusBadge.className}`}
+                          >
+                            {statusBadge.label}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 };

@@ -121,6 +121,8 @@ export interface TeamInviteEntry {
 
 export type ShareStatus = 'pending' | 'accepted' | 'rejected' | 'revoked' | 'expired';
 
+export type SharePermissionLevel = 'view' | 'edit';
+
 export interface ScopedShareCoordination {
   id: string;
   workspaceId: string;
@@ -133,6 +135,7 @@ export interface ScopedShareCoordination {
   recipientUid: string;
   recipientEmail: string;
   scope: 'single' | 'selected' | 'all';
+  permission?: SharePermissionLevel;
   shareFields: string[];
   previewSummary: string;
   payloadSha256: string;
@@ -171,6 +174,7 @@ export type OwnershipTransferStatus =
 
 export interface OwnershipTransferCoordination {
   id: string;
+  operationId?: string;
   workspaceId: string;
   companyId: string;
   entityType: 'contact' | 'deal' | 'company';
@@ -178,14 +182,19 @@ export interface OwnershipTransferCoordination {
   entityLabel: string;
   originalOwnerUid: string;
   previousOwnerUid: string;
+  previousOwnerName?: string;
   newOwnerUid: string;
   newOwnerEmail: string;
+  newOwnerName?: string;
+  previousOwnerRetainedPermission?: 'view';
   initiatedByUid: string;
   status: OwnershipTransferStatus;
   stagedSha256: string;
   destinationVerifiedSha256?: string | null;
+  destinationReadBackVerified?: boolean;
   failureReason?: string | null;
   expiresAt: string;
+  completedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -464,7 +473,17 @@ export class TeamHubService {
           state.shares.set(shr.id, shr);
         }
       }
+      for (const shr of loaded.bundle.pendingShares || []) {
+        if (shr?.id && !state.shares.has(shr.id)) {
+          state.shares.set(shr.id, shr);
+        }
+      }
       for (const txf of loaded.bundle.completedTransferHistory || []) {
+        if (txf?.id && !state.transfers.has(txf.id)) {
+          state.transfers.set(txf.id, txf);
+        }
+      }
+      for (const txf of loaded.bundle.pendingTransfers || []) {
         if (txf?.id && !state.transfers.has(txf.id)) {
           state.transfers.set(txf.id, txf);
         }
@@ -514,12 +533,20 @@ export class TeamHubService {
       teamNotifications: state.teamNotifications.slice(0, 100),
       attestations: Array.from(state.attestations.values()),
       completedShareHistory: Array.from(state.shares.values()).filter((s) => s.status !== 'pending'),
+      pendingShares: Array.from(state.shares.values()).filter((s) => s.status === 'pending'),
       completedTransferHistory: Array.from(state.transfers.values()).filter(
         (t) =>
           t.status === 'completed' ||
           t.status === 'failed' ||
           t.status === 'cancelled' ||
           t.status === 'expired'
+      ),
+      pendingTransfers: Array.from(state.transfers.values()).filter(
+        (t) =>
+          t.status === 'initiated' ||
+          t.status === 'staged' ||
+          t.status === 'awaiting_destination_ack' ||
+          t.status === 'destination_verified'
       ),
       updatedAt: nowIso(),
     };
@@ -1057,6 +1084,7 @@ export class TeamHubService {
       entityId: string;
       entityLabel: string;
       scope: 'single' | 'selected' | 'all';
+      permission?: SharePermissionLevel;
       recipientUids?: string[];
       shareFields?: string[];
       recordPayload: Record<string, unknown>;
@@ -1106,9 +1134,16 @@ export class TeamHubService {
       'accessToken',
       'refreshToken',
     ]);
+    const permission: SharePermissionLevel = input.permission === 'view' ? 'view' : 'edit';
+    const defaultFields =
+      input.entityType === 'company'
+        ? ['id', 'ownerId', 'ownerName', 'name', 'domain', 'industry', 'size', 'annualRevenue', 'phone', 'city', 'country', 'accountType', 'notes', 'sharedWithUids', 'collaborators']
+        : input.entityType === 'contact'
+          ? ['id', 'ownerId', 'ownerName', 'firstName', 'lastName', 'email', 'phone', 'jobTitle', 'companyId', 'companyName', 'lifecycleStage', 'leadStatus', 'leadScore', 'source', 'tags', 'notes', 'lastContactedAt', 'sharedWithUids', 'collaborators']
+          : ['id', 'ownerId', 'ownerName', 'pipelineId', 'title', 'companyId', 'companyName', 'contactId', 'contactName', 'value', 'currencyCode', 'stage', 'probability', 'status', 'priority', 'expectedCloseDate', 'source', 'notes', 'sharedWithUids', 'collaborators'];
     const allowedFields = (input.shareFields && input.shareFields.length > 0
-      ? input.shareFields
-      : ['id', 'title', 'firstName', 'lastName', 'email', 'phone', 'companyName', 'value', 'stage', 'status']
+      ? Array.from(new Set(['id', 'ownerId', 'ownerName', ...input.shareFields]))
+      : defaultFields
     ).filter((f) => !forbiddenShareKeys.has(f));
 
     const filteredRecord: Record<string, unknown> = { id: input.entityId };
@@ -1116,6 +1151,12 @@ export class TeamHubService {
       if (Object.prototype.hasOwnProperty.call(input.recordPayload, key)) {
         filteredRecord[key] = input.recordPayload[key];
       }
+    }
+    if (!filteredRecord.ownerId && typeof input.recordPayload.ownerId === 'string') {
+      filteredRecord.ownerId = input.recordPayload.ownerId;
+    }
+    if (!filteredRecord.ownerName && typeof input.recordPayload.ownerName === 'string') {
+      filteredRecord.ownerName = input.recordPayload.ownerName;
     }
     const payloadSha256 = computeSha256Hex(JSON.stringify(filteredRecord));
     const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -1147,9 +1188,10 @@ export class TeamHubService {
         recipientUid: recipient.uid,
         recipientEmail: recipient.email.toLowerCase(),
         scope: input.scope,
+        permission,
         shareFields: allowedFields,
         previewSummary: sanitizeExternalText(
-          `${input.entityType.toUpperCase()}: ${input.entityLabel} (${allowedFields.length} fields shared)`,
+          `${input.entityType.toUpperCase()}: ${input.entityLabel} (${permission === 'view' ? 'View only' : 'Can edit'})`,
           200
         ),
         payloadSha256,
@@ -1190,8 +1232,9 @@ export class TeamHubService {
     workspaceId: string,
     caller: TeamCallerContext,
     shareId: string,
-    action: 'accept' | 'reject' | 'revoke' | 'preview',
-    now = new Date()
+    action: 'accept' | 'reject' | 'revoke' | 'preview' | 'update_permission',
+    now = new Date(),
+    permissionOverride?: SharePermissionLevel
   ): Promise<{ coordination: ScopedShareCoordination; record?: Record<string, unknown> }> {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
@@ -1209,9 +1252,12 @@ export class TeamHubService {
         );
       }
     }
-    if (action === 'revoke') {
+    if (action === 'revoke' || action === 'update_permission') {
       if (share.senderUid !== caller.uid && caller.role !== 'company_admin' && !caller.isMaster) {
-        throw new BillingHttpError(403, 'Forbidden: only the sender or Company Admin may revoke.');
+        throw new BillingHttpError(
+          403,
+          'Forbidden: only the sender or Company Admin may manage this share.'
+        );
       }
     }
 
@@ -1227,6 +1273,36 @@ export class TeamHubService {
       }
     }
 
+    if (action === 'update_permission') {
+      if (share.status !== 'pending' && share.status !== 'accepted') {
+        throw new BillingHttpError(409, `Cannot update permission on a ${share.status} share.`);
+      }
+      const nextPerm: SharePermissionLevel = permissionOverride === 'view' ? 'view' : 'edit';
+      share.permission = nextPerm;
+      share.previewSummary = sanitizeExternalText(
+        `${share.entityType.toUpperCase()}: ${share.entityLabel} (${nextPerm === 'view' ? 'View only' : 'Can edit'})`,
+        200
+      );
+      share.updatedAt = now.toISOString();
+      return { coordination: { ...share } };
+    }
+
+    if (action === 'revoke') {
+      if (share.status !== 'pending' && share.status !== 'accepted') {
+        throw new BillingHttpError(409, `Share is already in state "${share.status}".`);
+      }
+      if (share.status === 'pending') {
+        try {
+          await this.spool.ackAndDeleteTransfer(workspaceId, shareId);
+        } catch {
+          // Staged payload may already be expired or removed; still revoke coordination record.
+        }
+      }
+      share.status = 'revoked';
+      share.updatedAt = now.toISOString();
+      return { coordination: { ...share } };
+    }
+
     if (share.status !== 'pending') {
       throw new BillingHttpError(409, `Share is already in state "${share.status}".`);
     }
@@ -1240,7 +1316,7 @@ export class TeamHubService {
     }
 
     await this.spool.ackAndDeleteTransfer(workspaceId, shareId);
-    share.status = action === 'reject' ? 'rejected' : 'revoked';
+    share.status = 'rejected';
     share.updatedAt = now.toISOString();
     return { coordination: { ...share } };
   }
@@ -1367,6 +1443,7 @@ export class TeamHubService {
       entityLabel: string;
       originalOwnerUid?: string;
       newOwnerUid: string;
+      operationId?: string;
       recordPayload: Record<string, unknown>;
     },
     now = new Date()
@@ -1380,12 +1457,40 @@ export class TeamHubService {
       );
     }
 
+    const recordOwnerUid =
+      typeof input.recordPayload.ownerId === 'string' && input.recordPayload.ownerId.trim()
+        ? input.recordPayload.ownerId.trim()
+        : caller.uid;
+    const isAdminOrMaster = caller.role === 'company_admin' || Boolean(caller.isMaster);
+    const callerMember = state.members.get(caller.uid);
+    const callerRole = callerMember?.customRoleId ? state.customRoles.get(callerMember.customRoleId) : undefined;
+    const hasTransferPermission = Boolean(callerRole?.permissions?.includes('transfer_records'));
+    if (!isAdminOrMaster && recordOwnerUid !== caller.uid && !hasTransferPermission) {
+      throw new BillingHttpError(
+        403,
+        'Only the record owner, a Company Admin, or a member with transfer permission can transfer ownership.'
+      );
+    }
+
     const targetMember = state.members.get(input.newOwnerUid);
     if (!targetMember || targetMember.status !== 'active') {
       throw new BillingHttpError(400, 'Destination owner must be an active member of this company.');
     }
-    if (input.newOwnerUid === caller.uid) {
+    if (input.newOwnerUid === recordOwnerUid && input.newOwnerUid === caller.uid) {
       throw new BillingHttpError(400, 'Cannot transfer ownership to yourself.');
+    }
+
+    // Idempotent retry by operationId
+    if (input.operationId) {
+      for (const existing of state.transfers.values()) {
+        if (
+          existing.operationId === input.operationId &&
+          existing.entityId === input.entityId &&
+          existing.newOwnerUid === input.newOwnerUid
+        ) {
+          return { ...existing };
+        }
+      }
     }
 
     // Prevent duplicate concurrent active transfer for same record
@@ -1405,13 +1510,88 @@ export class TeamHubService {
     }
 
     const transferId = `txf_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`;
+    const operationId =
+      input.operationId && input.operationId.trim()
+        ? sanitizeExternalText(input.operationId.trim(), 120)
+        : `op_${transferId}`;
+    const prevOwnerMember = state.members.get(recordOwnerUid);
+    const previousOwnerName =
+      prevOwnerMember?.displayName ||
+      (typeof input.recordPayload.ownerName === 'string' && input.recordPayload.ownerName.trim()
+        ? input.recordPayload.ownerName.trim()
+        : caller.displayName || caller.email.split('@')[0]);
+    const previousOwnerEmail = prevOwnerMember?.email || caller.email.toLowerCase();
+
+    const existingCollabs = Array.isArray(input.recordPayload.collaborators)
+      ? (input.recordPayload.collaborators as Array<Record<string, unknown>>).filter(
+          (c) => c && typeof c.uid === 'string' && c.uid !== input.newOwnerUid
+        )
+      : [];
+    const hasPrevOwnerCollab = existingCollabs.some((c) => c.uid === recordOwnerUid);
+    const nextCollaborators = hasPrevOwnerCollab
+      ? existingCollabs.map((c) =>
+          c.uid === recordOwnerUid
+            ? {
+                ...c,
+                permission: 'view' as const,
+                grantedByUid: caller.uid,
+                grantedAt: now.toISOString(),
+              }
+            : c
+        )
+      : [
+          ...existingCollabs,
+          {
+            uid: recordOwnerUid,
+            email: previousOwnerEmail,
+            displayName: previousOwnerName,
+            permission: 'view' as const,
+            grantedByUid: caller.uid,
+            grantedAt: now.toISOString(),
+          },
+        ];
+    const existingSharedUids = Array.isArray(input.recordPayload.sharedWithUids)
+      ? (input.recordPayload.sharedWithUids as string[]).filter((u) => u && u !== input.newOwnerUid)
+      : [];
+    const nextSharedWithUids = Array.from(new Set([...existingSharedUids, recordOwnerUid]));
+
+    const existingHistory = Array.isArray(input.recordPayload.ownershipHistory)
+      ? (input.recordPayload.ownershipHistory as Array<Record<string, unknown>>)
+      : [];
+    const nextHistory = [
+      ...existingHistory,
+      {
+        id: `own_${transferId}`,
+        previousOwnerUid: recordOwnerUid,
+        previousOwnerName,
+        newOwnerUid: input.newOwnerUid,
+        newOwnerName: targetMember.displayName,
+        actorUid: caller.uid,
+        actorName: caller.displayName || caller.email.split('@')[0],
+        operationId,
+        timestamp: now.toISOString(),
+        note: 'Previous owner retained with View only access.',
+      },
+    ];
+
+    const originalOwnerId =
+      input.originalOwnerUid ||
+      (typeof input.recordPayload.originalOwnerId === 'string' && input.recordPayload.originalOwnerId) ||
+      recordOwnerUid;
     const transferRecord = {
       ...input.recordPayload,
       id: input.entityId,
-      originalOwnerId: input.originalOwnerUid || String(input.recordPayload.ownerId || caller.uid),
-      previousOwnerId: caller.uid,
+      originalOwnerId,
+      sourceWorkspaceId:
+        typeof input.recordPayload.sourceWorkspaceId === 'string' && input.recordPayload.sourceWorkspaceId
+          ? input.recordPayload.sourceWorkspaceId
+          : workspaceId,
+      previousOwnerId: recordOwnerUid,
       ownerId: input.newOwnerUid,
       ownerName: targetMember.displayName,
+      sharedWithUids: nextSharedWithUids,
+      collaborators: nextCollaborators,
+      ownershipHistory: nextHistory,
     };
     const stagedSha256 = computeSha256Hex(JSON.stringify(transferRecord));
     const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -1430,19 +1610,25 @@ export class TeamHubService {
 
     const coord: OwnershipTransferCoordination = {
       id: transferId,
+      operationId,
       workspaceId,
       companyId: workspaceId,
       entityType: input.entityType,
       entityId: input.entityId,
       entityLabel: sanitizeExternalText(input.entityLabel, 160) || input.entityId,
-      originalOwnerUid: input.originalOwnerUid || String(input.recordPayload.ownerId || caller.uid),
-      previousOwnerUid: caller.uid,
+      originalOwnerUid: originalOwnerId,
+      previousOwnerUid: recordOwnerUid,
+      previousOwnerName,
       newOwnerUid: input.newOwnerUid,
       newOwnerEmail: targetMember.email,
+      newOwnerName: targetMember.displayName,
+      previousOwnerRetainedPermission: 'view',
       initiatedByUid: caller.uid,
       status: 'awaiting_destination_ack',
       stagedSha256,
+      destinationReadBackVerified: false,
       expiresAt,
+      completedAt: null,
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
@@ -1474,6 +1660,8 @@ export class TeamHubService {
     transferId: string,
     input: {
       destinationChecksumSha256: string;
+      operationId?: string;
+      readBackVerified?: boolean;
       simulateFailureReason?: string;
     },
     now = new Date()
@@ -1490,7 +1678,26 @@ export class TeamHubService {
         'Only the destination owner workspace can attest BYOS receipt and commit this transfer.'
       );
     }
-    if (coord.status !== 'awaiting_destination_ack' && coord.status !== 'staged') {
+
+    // Re-check destination member is still active (reject revoked-mid-transfer)
+    const destMember = state.members.get(coord.newOwnerUid);
+    if (destMember && destMember.status !== 'active') {
+      throw new BillingHttpError(
+        403,
+        'Destination member access has been revoked. Transfer remains pending and cannot be committed.'
+      );
+    }
+
+    // Idempotent retry: if already completed, return the completed record cleanly
+    if (coord.status === 'completed') {
+      return { ...coord };
+    }
+
+    if (
+      coord.status !== 'awaiting_destination_ack' &&
+      coord.status !== 'staged' &&
+      coord.status !== 'destination_verified'
+    ) {
       throw new BillingHttpError(
         409,
         `Transfer cannot be committed from status "${coord.status}".`
@@ -1504,6 +1711,13 @@ export class TeamHubService {
       return { ...coord };
     }
 
+    if (input.readBackVerified === false) {
+      coord.failureReason =
+        'Destination storage read-back verification did not succeed. Transfer remains pending.';
+      coord.updatedAt = now.toISOString();
+      throw new BillingHttpError(409, coord.failureReason);
+    }
+
     if (input.destinationChecksumSha256.trim().toLowerCase() !== coord.stagedSha256.toLowerCase()) {
       coord.status = 'failed';
       coord.destinationVerifiedSha256 = input.destinationChecksumSha256.trim();
@@ -1514,10 +1728,17 @@ export class TeamHubService {
     }
 
     coord.destinationVerifiedSha256 = input.destinationChecksumSha256.trim();
+    coord.destinationReadBackVerified = true;
     coord.status = 'destination_verified';
-    await this.spool.ackAndDeleteTransfer(workspaceId, transferId, coord.stagedSha256);
+    try {
+      await this.spool.ackAndDeleteTransfer(workspaceId, transferId, coord.stagedSha256);
+    } catch {
+      // If a concurrent retry already deleted the spool entry after matching checksum, proceed idempotently
+    }
     coord.status = 'completed';
+    coord.previousOwnerRetainedPermission = 'view';
     coord.failureReason = null;
+    coord.completedAt = now.toISOString();
     coord.updatedAt = now.toISOString();
     return { ...coord };
   }

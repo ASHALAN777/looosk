@@ -357,6 +357,7 @@ export interface CreatedStaffInviteResult {
 export interface RedeemedStaffInviteResult {
   ok: true;
   workspaceId: string;
+  workspaceName?: string;
   code: string;
   role: 'company_staff';
   redeemedByUid: string;
@@ -2732,6 +2733,7 @@ export function createFirebaseBillingStore(deps?: {
             return {
               ok: true,
               workspaceId,
+              workspaceName: String(wsData.name || 'Team Workspace').slice(0, 120),
               code: normalizedCode,
               role: 'company_staff',
               redeemedByUid: callerUid,
@@ -2843,6 +2845,7 @@ export function createFirebaseBillingStore(deps?: {
           return {
             ok: true,
             workspaceId,
+            workspaceName: wsLabel,
             code: normalizedCode,
             role: 'company_staff',
             redeemedByUid: callerUid,

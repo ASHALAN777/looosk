@@ -37,6 +37,7 @@ import {
   History,
   KeyRound,
   LayoutDashboard,
+  LifeBuoy,
   Lock,
   LogOut,
   Megaphone,
@@ -107,6 +108,7 @@ import type { ClientFeedbackReport } from './FeedbackView';
 import { MasterAiOperationsTab } from './MasterAiOperationsTab';
 import { MasterFeedbackTab } from './MasterFeedbackTab';
 import { MasterRevenueSection } from './MasterRevenueSection';
+import { MasterTallyConfigTab } from './MasterTallyConfigTab';
 import { VirtualizedTable } from './VirtualizedTable';
 
 type AdminTab =
@@ -119,6 +121,7 @@ type AdminTab =
   | 'activity'
   | 'licenses'
   | 'team'
+  | 'integrations'
   | 'performance';
 type ActivityCategory = 'all' | 'auth' | 'exports' | 'imports' | 'deletions';
 type UserStatusFilter =
@@ -2010,6 +2013,7 @@ export const AdminConsole: React.FC = () => {
     { id: 'ai', label: 'Veylo AI Operations', icon: Sparkles },
     { id: 'licenses', label: 'Licenses', icon: KeyRound },
     { id: 'team', label: 'Admin Team', icon: UserPlus },
+    { id: 'integrations', label: 'Tally Support', icon: LifeBuoy },
     { id: 'performance', label: 'Performance', icon: ActivityIcon },
   ];
 
@@ -2049,6 +2053,10 @@ export const AdminConsole: React.FC = () => {
     team: {
       title: 'Admin Team & 2FA Access',
       subtitle: 'Restricted Master Console operator directory and legacy invitations',
+    },
+    integrations: {
+      title: 'Tally Support & Integrations',
+      subtitle: 'Edit runtime Tally Support form URL, prefill keys, and embed configuration without rebuilds',
     },
     performance: {
       title: 'Runtime Performance',
@@ -3366,6 +3374,12 @@ export const AdminConsole: React.FC = () => {
             onActionError={(message) => {
               setActionFeedback({ type: 'error', message });
             }}
+          />
+        ) : activeTab === 'integrations' ? (
+          <MasterTallyConfigTab
+            authUser={authUser}
+            onActionSuccess={(message) => setActionFeedback({ type: 'success', message })}
+            onActionError={(message) => setActionFeedback({ type: 'error', message })}
           />
         ) : (
           <div className="space-y-4" data-testid="admin-performance-panel">

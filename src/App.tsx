@@ -12,6 +12,9 @@ const PublicFormPage = lazyWithRetry(() =>
 const PublicQuotePage = lazyWithRetry(() =>
   import('./components/PublicQuotePage').then((m) => ({ default: m.PublicQuotePage }))
 );
+const PublicSchedulerPage = lazyWithRetry(() =>
+  import('./components/PublicSchedulerPage').then((m) => ({ default: m.PublicSchedulerPage }))
+);
 
 function parsePublicFormRoute(): { workspaceId: string; formId: string } | null {
   if (typeof window === 'undefined') return null;
@@ -37,9 +40,25 @@ function parsePublicQuoteRoute(): { workspaceId: string; token: string } | null 
   };
 }
 
+function parsePublicSchedulerRoute(): { mode: 'book' | 'manage'; token: string } | null {
+  if (typeof window === 'undefined') return null;
+  const bookMatch = window.location.pathname.match(/^\/book\/([a-zA-Z0-9_-]{1,160})\/?$/);
+  if (bookMatch) {
+    return { mode: 'book', token: decodeURIComponent(bookMatch[1]) };
+  }
+  const manageMatch = window.location.pathname.match(
+    /^\/booking\/manage\/([a-zA-Z0-9_-]{1,160})\/?$/
+  );
+  if (manageMatch) {
+    return { mode: 'manage', token: decodeURIComponent(manageMatch[1]) };
+  }
+  return null;
+}
+
 export default function App() {
   const publicFormRoute = parsePublicFormRoute();
   const publicQuoteRoute = parsePublicQuoteRoute();
+  const publicSchedulerRoute = parsePublicSchedulerRoute();
 
   return (
     <ErrorBoundary>
@@ -53,6 +72,11 @@ export default function App() {
           <PublicFormPage
             workspaceId={publicFormRoute.workspaceId}
             formId={publicFormRoute.formId}
+          />
+        ) : publicSchedulerRoute ? (
+          <PublicSchedulerPage
+            mode={publicSchedulerRoute.mode}
+            token={publicSchedulerRoute.token}
           />
         ) : (
           <CrmWorkspace />

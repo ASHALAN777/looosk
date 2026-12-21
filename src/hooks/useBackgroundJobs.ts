@@ -70,6 +70,8 @@ export interface OutreachBatchRecipient {
   emailOptOut?: boolean;
 }
 
+export const OUTREACH_HISTORY_CAMPAIGN_NAME = 'Outreach Email History';
+
 export interface OutreachBatchJobPayload {
   campaignId: string;
   campaignName: string;
@@ -77,6 +79,9 @@ export interface OutreachBatchJobPayload {
   subjectTemplate: string;
   bodyTemplate: string;
   senderAccountId?: string;
+  senderName?: string;
+  bookingLink?: string;
+  painPoint?: string;
   throttleMs?: number;
   recipients: OutreachBatchRecipient[];
 }
@@ -400,36 +405,56 @@ export function useBackgroundJobs({
         }
 
         // Campaign definitions, recipient snapshots, delivery results & history persisted permanently in customer BYOS!
-        const matchedCampaign = campaignsRef.current.find((c) => c.id === campaignId);
-        if (matchedCampaign) {
-          const runRecord: OutreachCampaignRunRecord = {
-            id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            campaignId,
-            campaignName,
-            channel,
-            executedAt: new Date().toISOString(),
-            totalRecipients: deliveries.length,
-            sentCount: sentItems.length,
-            failedCount: failedItems.length,
-            skippedCount: skippedItems.length,
-            recipientResults: deliveries.map((d) => ({
-              contactId: d.contactId,
-              contactName: d.contactName,
-              email: d.email,
-              status: d.status,
-              error: d.error,
-              deliveredAt: d.deliveredAt,
-            })),
-          };
+        let targetCampaign =
+          campaignsRef.current.find((c) => c.id === campaignId) ||
+          campaignsRef.current.find(
+            (c) =>
+              c.kind === 'Email Template' &&
+              c.name.trim().toLowerCase() === OUTREACH_HISTORY_CAMPAIGN_NAME.toLowerCase()
+          );
 
-          const existingHistory = Array.isArray(matchedCampaign.outreachHistory)
-            ? matchedCampaign.outreachHistory
-            : [];
-          await actionsRef.current.updateCampaign(matchedCampaign.id, {
-            sentCount: (matchedCampaign.sentCount || 0) + sentItems.length,
-            outreachHistory: [runRecord, ...existingHistory].slice(0, 50),
+        let targetCampaignId = targetCampaign?.id || '';
+        if (!targetCampaign) {
+          targetCampaignId = await actionsRef.current.createCampaign({
+            kind: 'Email Template',
+            name: OUTREACH_HISTORY_CAMPAIGN_NAME,
+            subject: 'Sent Outreach Emails',
+            body: 'Automatic BYOS history of sent single and bulk outreach emails.',
+            status: 'Active',
+            sentCount: 0,
+            replyCount: 0,
+            conversionCount: 0,
+            mappedCustomFieldIds: [],
           });
         }
+
+        const runRecord: OutreachCampaignRunRecord = {
+          id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          campaignId: targetCampaignId,
+          campaignName: campaignName || OUTREACH_HISTORY_CAMPAIGN_NAME,
+          channel,
+          executedAt: new Date().toISOString(),
+          totalRecipients: deliveries.length,
+          sentCount: sentItems.length,
+          failedCount: failedItems.length,
+          skippedCount: skippedItems.length,
+          recipientResults: deliveries.map((d) => ({
+            contactId: d.contactId,
+            contactName: d.contactName,
+            email: d.email,
+            status: d.status,
+            error: d.error,
+            deliveredAt: d.deliveredAt,
+          })),
+        };
+
+        const existingHistory = Array.isArray(targetCampaign?.outreachHistory)
+          ? targetCampaign.outreachHistory
+          : [];
+        await actionsRef.current.updateCampaign(targetCampaignId, {
+          sentCount: (targetCampaign?.sentCount || 0) + sentItems.length,
+          outreachHistory: [runRecord, ...existingHistory].slice(0, 100),
+        });
       }
 
       committedIdsRef.current.add(job.id);

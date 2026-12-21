@@ -24,6 +24,7 @@ import {
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
+import { UserAccessContext, getRecordAccessLevel } from '../lib/rbac';
 import {
   Company,
   Contact,
@@ -61,6 +62,9 @@ interface ContactsViewProps {
   customFields?: CustomFieldDefinition[];
   savedViews?: SavedCustomView[];
   teamMembers?: TeamMember[];
+  currentUid?: string;
+  accessContext?: UserAccessContext;
+  staffVisibilityMode?: 'all' | 'assigned';
   pageLimit?: number;
   interfaceMode?: InterfaceMode;
   actions: CrmActions;
@@ -96,6 +100,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   customFields,
   savedViews = [],
   teamMembers = [],
+  currentUid,
+  accessContext,
+  staffVisibilityMode,
   pageLimit = 200,
   interfaceMode = 'complete',
   actions,
@@ -786,9 +793,39 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     {getInitials(`${c.firstName} ${c.lastName}`)}
                   </div>
                   <div className="min-w-0">
-                    <p className="font-medium text-slate-900 dark:text-[#F8FAFC] truncate">
-                      {c.firstName} {c.lastName}
-                    </p>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <p className="font-medium text-slate-900 dark:text-[#F8FAFC] truncate">
+                        {c.firstName} {c.lastName}
+                      </p>
+                      {c.ownerName && (
+                        <span
+                          title={`Owner: ${c.ownerName}`}
+                          data-testid={`contact-owner-badge-${c.id}`}
+                          className="shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700"
+                        >
+                          {currentUid && c.ownerId === currentUid ? 'Owner: You' : c.ownerName}
+                        </span>
+                      )}
+                      {Array.isArray(c.collaborators) && c.collaborators.length > 0 && (
+                        <span
+                          title={c.collaborators
+                            .map((co) => `${co.displayName || co.email} (${co.permission === 'view' ? 'View only' : 'Can edit'})`)
+                            .join(', ')}
+                          data-testid={`contact-shared-badge-${c.id}`}
+                          className="shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800"
+                        >
+                          +{c.collaborators.length} shared
+                        </span>
+                      )}
+                      {accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view' && (
+                        <span
+                          data-testid={`contact-viewonly-badge-${c.id}`}
+                          className="shrink-0 px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+                        >
+                          View only
+                        </span>
+                      )}
+                    </div>
                     {editingCell?.id === c.id && editingCell.field === 'email' ? (
                       <input
                         type="email"
@@ -806,9 +843,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     ) : (
                       <button
                         type="button"
-                        onClick={(e) => startInlineEdit(e, c.id, 'email', c.email)}
-                        title="Click to edit email inline"
-                        className="text-xs text-slate-500 dark:text-[#94A3B8] hover:text-blue-700 dark:hover:text-[#3B82F6] hover:underline truncate block text-left cursor-text"
+                        disabled={Boolean(accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view')}
+                        onClick={(e) => {
+                          if (accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view') return;
+                          startInlineEdit(e, c.id, 'email', c.email);
+                        }}
+                        title={
+                          accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view'
+                            ? 'View-only access'
+                            : 'Click to edit email inline'
+                        }
+                        className="text-xs text-slate-500 dark:text-[#94A3B8] hover:text-blue-700 dark:hover:text-[#3B82F6] hover:underline truncate block text-left cursor-text disabled:cursor-default disabled:hover:no-underline"
                       >
                         {c.email}
                       </button>
@@ -837,9 +882,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={(e) => startInlineEdit(e, c.id, 'jobTitle', c.jobTitle)}
-                    title="Click to edit title inline"
-                    className="text-xs text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:underline truncate max-w-[200px] block text-left cursor-text"
+                    disabled={Boolean(accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view')}
+                    onClick={(e) => {
+                      if (accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view') return;
+                      startInlineEdit(e, c.id, 'jobTitle', c.jobTitle);
+                    }}
+                    title={
+                      accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view'
+                        ? 'View-only access'
+                        : 'Click to edit title inline'
+                    }
+                    className="text-xs text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 hover:underline truncate max-w-[200px] block text-left cursor-text disabled:cursor-default disabled:hover:no-underline"
                   >
                     {c.jobTitle || 'Add title...'}
                   </button>
@@ -865,9 +918,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     ) : (
                       <button
                         type="button"
-                        onClick={(e) => startInlineEdit(e, c.id, 'phone', c.phone)}
-                        title="Click to edit phone inline"
-                        className="hover:text-blue-700 dark:hover:text-blue-400 hover:underline cursor-text"
+                        disabled={Boolean(accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view')}
+                        onClick={(e) => {
+                          if (accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view') return;
+                          startInlineEdit(e, c.id, 'phone', c.phone);
+                        }}
+                        title={
+                          accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view'
+                            ? 'View-only access'
+                            : 'Click to edit phone inline'
+                        }
+                        className="hover:text-blue-700 dark:hover:text-blue-400 hover:underline cursor-text disabled:cursor-default disabled:hover:no-underline"
                       >
                         {c.phone || 'Add phone...'}
                       </button>
@@ -876,13 +937,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
                     <select
                       value={c.lifecycleStage}
+                      disabled={Boolean(accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view')}
                       onChange={(e) =>
                         actions.updateContact(c.id, {
                           lifecycleStage: e.target.value as LifecycleStage,
                         })
                       }
                       aria-label={`Stage for ${c.firstName}`}
-                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       {LIFECYCLE_STAGES.map((s) => (
                         <option key={s} value={s}>
@@ -900,13 +962,19 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
                     <select
                       value={c.lifecycleStage}
+                      disabled={Boolean(accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view')}
                       onChange={(e) =>
                         actions.updateContact(c.id, {
                           lifecycleStage: e.target.value as LifecycleStage,
                         })
                       }
                       aria-label={`Lifecycle stage for ${c.firstName}`}
-                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      title={
+                        accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view'
+                          ? 'View-only access'
+                          : undefined
+                      }
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       {LIFECYCLE_STAGES.map((s) => (
                         <option key={s} value={s}>
@@ -918,13 +986,19 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   <td className="py-2.5 px-4" onClick={(e) => e.stopPropagation()}>
                     <select
                       value={c.leadStatus}
+                      disabled={Boolean(accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view')}
                       onChange={(e) =>
                         actions.updateContact(c.id, {
                           leadStatus: e.target.value as Contact['leadStatus'],
                         })
                       }
                       aria-label={`Lead status for ${c.firstName}`}
-                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      title={
+                        accessContext && getRecordAccessLevel(accessContext, c, staffVisibilityMode) === 'view'
+                          ? 'View-only access'
+                          : undefined
+                      }
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       {LEAD_STATUSES.map((s) => (
                         <option key={s} value={s}>

@@ -7,6 +7,9 @@ export interface SupportTallyRuntimeConfig {
   tallyContactFormUrl: string | null;
   supportConfigured: boolean;
   appVersion: string;
+  nameFieldKey: string;
+  emailFieldKey: string;
+  embedHeightPx: number;
 }
 
 interface SupportTallyWidgetProps {
@@ -21,10 +24,13 @@ const TALLY_EMBED_SCRIPT_ID = 'veylo-tally-embed-js';
 const TALLY_EMBED_SCRIPT_SRC = 'https://tally.so/widgets/embed.js';
 
 let cachedRuntimeConfig: SupportTallyRuntimeConfig | null = null;
+let lastRuntimeFetchAt = 0;
 let runtimeConfigPromise: Promise<SupportTallyRuntimeConfig> | null = null;
 
-async function fetchSupportRuntimeConfig(): Promise<SupportTallyRuntimeConfig> {
-  if (cachedRuntimeConfig) return cachedRuntimeConfig;
+async function fetchSupportRuntimeConfig(forceRefresh = false): Promise<SupportTallyRuntimeConfig> {
+  if (!forceRefresh && cachedRuntimeConfig && Date.now() - lastRuntimeFetchAt < 60_000) {
+    return cachedRuntimeConfig;
+  }
   if (!runtimeConfigPromise) {
     runtimeConfigPromise = fetch('/api/runtime-config', { method: 'GET' })
       .then(async (resp) => {
@@ -34,6 +40,9 @@ async function fetchSupportRuntimeConfig(): Promise<SupportTallyRuntimeConfig> {
             tallyContactFormUrl: null,
             supportConfigured: false,
             appVersion: '1.0',
+            nameFieldKey: 'customer_name',
+            emailFieldKey: 'customer_email',
+            embedHeightPx: 400,
           };
         }
         const data = (await resp.json().catch(() => null)) as Partial<SupportTallyRuntimeConfig> | null;
@@ -51,6 +60,18 @@ async function fetchSupportRuntimeConfig(): Promise<SupportTallyRuntimeConfig> {
             typeof data?.appVersion === 'string' && data.appVersion.trim()
               ? data.appVersion.trim()
               : '1.0',
+          nameFieldKey:
+            typeof data?.nameFieldKey === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(data.nameFieldKey.trim())
+              ? data.nameFieldKey.trim()
+              : 'customer_name',
+          emailFieldKey:
+            typeof data?.emailFieldKey === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(data.emailFieldKey.trim())
+              ? data.emailFieldKey.trim()
+              : 'customer_email',
+          embedHeightPx:
+            typeof data?.embedHeightPx === 'number' && Number.isFinite(data.embedHeightPx)
+              ? Math.max(280, Math.min(680, Math.round(data.embedHeightPx)))
+              : 400,
         };
       })
       .catch(() => ({
@@ -58,6 +79,9 @@ async function fetchSupportRuntimeConfig(): Promise<SupportTallyRuntimeConfig> {
         tallyContactFormUrl: null,
         supportConfigured: false,
         appVersion: '1.0',
+        nameFieldKey: 'customer_name',
+        emailFieldKey: 'customer_email',
+        embedHeightPx: 400,
       }))
       .finally(() => {
         runtimeConfigPromise = null;
@@ -65,6 +89,7 @@ async function fetchSupportRuntimeConfig(): Promise<SupportTallyRuntimeConfig> {
   }
   const resolved = await runtimeConfigPromise;
   cachedRuntimeConfig = resolved;
+  lastRuntimeFetchAt = Date.now();
   return resolved;
 }
 
@@ -76,6 +101,8 @@ export function buildClientTallyPrefillUrl(params: {
   workspaceName?: string | null;
   originModule?: string | null;
   appVersion?: string | null;
+  nameFieldKey?: string | null;
+  emailFieldKey?: string | null;
 }): string | null {
   if (!params.baseUrl) return null;
   try {
@@ -89,8 +116,19 @@ export function buildClientTallyPrefillUrl(params: {
       url.searchParams.set(key, clean);
     };
 
+    const nameKey =
+      params.nameFieldKey && /^[a-zA-Z0-9_-]{1,64}$/.test(params.nameFieldKey.trim())
+        ? params.nameFieldKey.trim()
+        : 'customer_name';
+    const emailKey =
+      params.emailFieldKey && /^[a-zA-Z0-9_-]{1,64}$/.test(params.emailFieldKey.trim())
+        ? params.emailFieldKey.trim()
+        : 'customer_email';
+
     assign('customer_name', params.customerName, 120);
+    if (nameKey !== 'customer_name') assign(nameKey, params.customerName, 120);
     assign('customer_email', params.customerEmail, 200);
+    if (emailKey !== 'customer_email') assign(emailKey, params.customerEmail, 200);
     assign('company_name', params.companyName, 160);
     assign('workspace_name', params.workspaceName, 160);
     assign('origin_module', params.originModule, 80);
@@ -114,11 +152,12 @@ export const SupportTallyWidget: React.FC<SupportTallyWidgetProps> = ({
     () => cachedRuntimeConfig
   );
   const [loadingConfig, setLoadingConfig] = useState(false);
+  const [embedBlocked, setEmbedBlocked] = useState(false);
 
-  const loadConfig = useCallback(async () => {
+  const loadConfig = useCallback(async (forceRefresh = false) => {
     setLoadingConfig(true);
     try {
-      const cfg = await fetchSupportRuntimeConfig();
+      const cfg = await fetchSupportRuntimeConfig(forceRefresh);
       setRuntimeConfig(cfg);
     } finally {
       setLoadingConfig(false);
@@ -127,9 +166,8 @@ export const SupportTallyWidget: React.FC<SupportTallyWidgetProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    if (!runtimeConfig) {
-      void loadConfig();
-    }
+    setEmbedBlocked(false);
+    void loadConfig(!runtimeConfig || Date.now() - lastRuntimeFetchAt > 60_000);
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setOpen(false);
@@ -157,6 +195,8 @@ export const SupportTallyWidget: React.FC<SupportTallyWidgetProps> = ({
         workspaceName: workspace?.name,
         originModule: activeSection,
         appVersion: runtimeConfig?.appVersion || '1.0',
+        nameFieldKey: runtimeConfig?.nameFieldKey,
+        emailFieldKey: runtimeConfig?.emailFieldKey,
       }),
     [runtimeConfig, customerName, customerEmail, workspace?.name, activeSection]
   );
@@ -182,8 +222,11 @@ export const SupportTallyWidget: React.FC<SupportTallyWidgetProps> = ({
     script.src = TALLY_EMBED_SCRIPT_SRC;
     script.async = true;
     script.onload = loadTallyEmbeds;
+    script.onerror = () => setEmbedBlocked(true);
     document.body.appendChild(script);
   }, [open, prefilledUrl]);
+
+  const frameHeight = runtimeConfig?.embedHeightPx || 400;
 
   return (
     <div className="fixed bottom-16 lg:bottom-5 right-4 lg:right-5 z-40 flex flex-col items-end gap-2.5">
@@ -193,7 +236,7 @@ export const SupportTallyWidget: React.FC<SupportTallyWidgetProps> = ({
           aria-modal="false"
           aria-label="Customer Support"
           data-testid="tally-support-popover"
-          className="studio-modal studio-animate-in w-[calc(100vw-2rem)] sm:w-[420px] max-h-[min(78vh,620px)] bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+          className="studio-modal studio-animate-in w-[calc(100vw-2rem)] sm:w-[420px] max-h-[min(78vh,660px)] bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
         >
           <header className="shrink-0 px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/90 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
@@ -240,23 +283,49 @@ export const SupportTallyWidget: React.FC<SupportTallyWidgetProps> = ({
               </div>
             ) : prefilledUrl ? (
               <div className="space-y-2.5">
-                <iframe
-                  data-testid="tally-support-iframe"
-                  data-tally-src={prefilledUrl}
-                  src={prefilledUrl}
-                  title="Veylo Support Request Form"
-                  loading="lazy"
-                  className="w-full min-h-[380px] border-0 rounded-xl bg-transparent"
-                />
+                {embedBlocked ? (
+                  <div
+                    data-testid="tally-support-embed-blocked"
+                    className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 space-y-2.5 text-xs"
+                  >
+                    <p className="font-semibold text-slate-900 dark:text-slate-100">
+                      Embedded form blocked by browser settings
+                    </p>
+                    <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                      Open the pre-filled Tally Support form directly in a new browser tab.
+                    </p>
+                    <a
+                      href={prefilledUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2563EB] text-white font-medium hover:bg-[#1D4ED8]"
+                    >
+                      <span>Open External Support Form</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                ) : (
+                  <iframe
+                    data-testid="tally-support-iframe"
+                    data-tally-src={prefilledUrl}
+                    src={prefilledUrl}
+                    title="Veylo Support Request Form"
+                    loading="lazy"
+                    onError={() => setEmbedBlocked(true)}
+                    style={{ minHeight: `${frameHeight}px` }}
+                    className="w-full border-0 rounded-xl bg-transparent"
+                  />
+                )}
                 <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
                   <span>Powered by Tally Forms</span>
                   <a
                     href={prefilledUrl}
                     target="_blank"
                     rel="noopener noreferrer"
+                    data-testid="tally-support-external-link"
                     className="inline-flex items-center gap-1 font-medium text-[#2563EB] dark:text-blue-400 hover:underline"
                   >
-                    <span>Open in new tab</span>
+                    <span>Open external form</span>
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>
