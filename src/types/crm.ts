@@ -799,17 +799,37 @@ export interface FeedbackReport {
   updatedAt: string;
 }
 
+export type RecordCollaboratorPermission = 'view' | 'edit';
+
 export interface RecordCollaborator {
   uid: string;
   email: string;
   displayName: string;
+  permission?: RecordCollaboratorPermission;
+  grantedByUid?: string;
   grantedAt: string;
+}
+
+export interface OwnershipHistoryEntry {
+  id: string;
+  previousOwnerUid: string;
+  previousOwnerName: string;
+  newOwnerUid: string;
+  newOwnerName: string;
+  actorUid: string;
+  actorName: string;
+  operationId: string;
+  timestamp: string;
+  note?: string;
 }
 
 export interface Company {
   id: string;
   ownerId: string;
   ownerName: string;
+  originalOwnerId?: string;
+  sourceWorkspaceId?: string;
+  ownershipHistory?: OwnershipHistoryEntry[];
   sharedWithUids?: string[];
   collaborators?: RecordCollaborator[];
   name: string;
@@ -832,6 +852,9 @@ export interface Contact {
   id: string;
   ownerId: string;
   ownerName: string;
+  originalOwnerId?: string;
+  sourceWorkspaceId?: string;
+  ownershipHistory?: OwnershipHistoryEntry[];
   sharedWithUids?: string[];
   collaborators?: RecordCollaborator[];
   firstName: string;
@@ -873,6 +896,9 @@ export interface Deal {
   id: string;
   ownerId: string;
   ownerName: string;
+  originalOwnerId?: string;
+  sourceWorkspaceId?: string;
+  ownershipHistory?: OwnershipHistoryEntry[];
   sharedWithUids?: string[];
   collaborators?: RecordCollaborator[];
   pipelineId: string;
@@ -1061,15 +1087,83 @@ export interface AutomationRule {
   updatedAt: Date;
 }
 
+export type SchedulerBookingStatus = 'confirmed' | 'rescheduled' | 'cancelled';
+export type SchedulerMeetStatus = 'verified' | 'pending' | 'disabled' | 'failed';
+export type SchedulerCrmSyncState = 'verified_byos' | 'pending_spool' | 'failed';
+export type SchedulerEmailStatus = 'sent' | 'skipped_no_sender' | 'failed';
+
+export interface SchedulerBookingRecord {
+  id: string;
+  workspaceId: string;
+  bookingLinkId: string;
+  bookingLinkTitle: string;
+  hostUid: string;
+  hostName: string;
+  hostEmail: string;
+  calendarId: string;
+  googleEventId: string;
+  googleEventHtmlLink?: string | null;
+  meetUri?: string | null;
+  meetStatus: SchedulerMeetStatus;
+  conferenceRequestId?: string | null;
+  startIso: string;
+  endIso: string;
+  timezone: string;
+  guestName: string;
+  guestEmail: string;
+  guestCompany?: string;
+  guestPhone?: string;
+  guestNotes?: string;
+  guestCustomValues?: Record<string, string>;
+  status: SchedulerBookingStatus;
+  emailStatus: SchedulerEmailStatus;
+  emailError?: string | null;
+  crmSyncState: SchedulerCrmSyncState;
+  crmSyncError?: string | null;
+  linkedContactId?: string | null;
+  linkedActivityId?: string | null;
+  linkedDealId?: string | null;
+  manageTokenHash?: string;
+  rescheduledFromStartIso?: string | null;
+  cancelledAtIso?: string | null;
+  cancellationReason?: string | null;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export interface GoogleCalendarConnectionStatus {
+  connected: boolean;
+  status: 'connected' | 'revoked' | 'error' | 'disconnected';
+  email: string | null;
+  selectedCalendarId: string | null;
+  selectedCalendarSummary: string | null;
+  grantedScopes: string[];
+  updatedAtIso: string | null;
+  lastError?: string | null;
+}
+
 export interface BookingLink {
   id: string;
   ownerId: string;
   slug: string;
   title: string;
+  description?: string;
   durationMinutes: number;
   locationOrUrl: string;
   provider?: BookingProvider;
   externalUrl?: string;
+  mode?: 'native_google' | 'external';
+  publicToken?: string;
+  timezone?: string;
+  bufferBeforeMinutes?: number;
+  bufferAfterMinutes?: number;
+  minNoticeMinutes?: number;
+  bookingWindowDays?: number;
+  enableMeet?: boolean;
+  createLeadDeal?: boolean;
+  hostUid?: string;
+  hostEmail?: string;
+  calendarId?: string;
   ownerName?: string;
   availableDays: string[];
   startHour: number;
@@ -1567,6 +1661,7 @@ export interface ScopedShareCoordination {
   recipientUid: string;
   recipientEmail: string;
   scope: 'single' | 'selected' | 'all';
+  permission?: RecordCollaboratorPermission;
   shareFields: string[];
   previewSummary: string;
   payloadSha256: string;
@@ -1605,6 +1700,7 @@ export type OwnershipTransferStatus =
 
 export interface OwnershipTransferCoordination {
   id: string;
+  operationId?: string;
   workspaceId: string;
   companyId: string;
   entityType: 'contact' | 'deal' | 'company';
@@ -1612,14 +1708,19 @@ export interface OwnershipTransferCoordination {
   entityLabel: string;
   originalOwnerUid: string;
   previousOwnerUid: string;
+  previousOwnerName?: string;
   newOwnerUid: string;
   newOwnerEmail: string;
+  newOwnerName?: string;
+  previousOwnerRetainedPermission?: 'view';
   initiatedByUid: string;
   status: OwnershipTransferStatus;
   stagedSha256: string;
   destinationVerifiedSha256?: string | null;
+  destinationReadBackVerified?: boolean;
   failureReason?: string | null;
   expiresAt: string;
+  completedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

@@ -127,7 +127,9 @@ import { getDemoVaultInitialLinks } from '../lib/demoVault';
 import {
   UserAccessContext,
   canAccessAssignedRecord,
+  canDeleteSharedRecord,
   canDeleteWorkspace,
+  canEditSharedRecord,
   canManageBilling,
   canManageStorageConnections,
   canManageTeam,
@@ -1061,13 +1063,15 @@ export interface CrmActions {
     entityId: string;
     entityLabel: string;
     scope: 'single' | 'selected' | 'all';
+    permission?: 'view' | 'edit';
     recipientUids?: string[];
     shareFields?: string[];
     recordPayload: Record<string, unknown>;
   }) => Promise<ScopedShareCoordination[]>;
   actOnTeamShare: (
     shareId: string,
-    action: 'accept' | 'reject' | 'revoke' | 'preview'
+    action: 'accept' | 'reject' | 'revoke' | 'preview' | 'update_permission',
+    permissionOverride?: 'view' | 'edit'
   ) => Promise<{ share: ScopedShareCoordination; payload?: Record<string, unknown> }>;
   assignTeamLead: (input: {
     leadId: string;
@@ -1083,6 +1087,7 @@ export interface CrmActions {
     entityId: string;
     entityLabel: string;
     newOwnerUid: string;
+    operationId?: string;
     recordPayload: Record<string, unknown>;
   }) => Promise<OwnershipTransferCoordination>;
   pullAndVerifyTransfer: (transferId: string) => Promise<{
@@ -1093,7 +1098,12 @@ export interface CrmActions {
   commitOwnershipTransfer: (
     transferId: string,
     destinationChecksumSha256: string,
-    simulateFailureReason?: string
+    simulateFailureReason?: string,
+    options?: {
+      operationId?: string;
+      readBackVerified?: boolean;
+      recordPayload?: Record<string, unknown>;
+    }
   ) => Promise<OwnershipTransferCoordination>;
   cancelOwnershipTransfer: (transferId: string) => Promise<OwnershipTransferCoordination>;
   updateTeamSettings: (patch: Partial<TeamSettingsDoc>) => Promise<void>;
@@ -2144,16 +2154,19 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           }),
         });
         if (redeemRes.ok) {
+          const redeemOkBody = (await redeemRes.json().catch(() => ({}))) as {
+            workspaceName?: string;
+          };
           clearStoredPendingInviteCode();
           setPendingInviteCodeState('');
           setMembershipRole('company_staff');
           setActiveWorkspaceId(targetWsId);
           setInviteError(null);
-          const wsLabel =
-            clampString(
-              `${String(inviteData.invitedByEmail || 'Team').split('@')[0]} Workspace`,
-              FIELD_LIMITS.workspaceName
-            ) || 'Team Workspace';
+          const authoritativeName =
+            (typeof redeemOkBody.workspaceName === 'string' && redeemOkBody.workspaceName.trim()) ||
+            (typeof inviteData.workspaceName === 'string' && inviteData.workspaceName.trim()) ||
+            'Team Workspace';
+          const wsLabel = clampString(authoritativeName, FIELD_LIMITS.workspaceName) || 'Team Workspace';
           setInviteNotice(`Joined ${wsLabel} as Company Staff.`);
           return { ok: true, workspaceId: targetWsId };
         }
@@ -2169,11 +2182,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         // Only fall back when backend IAM is unavailable / unreachable
       }
 
-      const wsLabel =
-        clampString(
-          `${String(inviteData.invitedByEmail || 'Team').split('@')[0]} Workspace`,
-          FIELD_LIMITS.workspaceName
-        ) || 'Team Workspace';
+      const fallbackAuthoritativeName =
+        (typeof inviteData.workspaceName === 'string' && inviteData.workspaceName.trim()) ||
+        (inviteData.invitedByEmail
+          ? `${String(inviteData.invitedByEmail).split('@')[0]} Workspace`
+          : '') ||
+        'Team Workspace';
+      const wsLabel = clampString(fallbackAuthoritativeName, FIELD_LIMITS.workspaceName) || 'Team Workspace';
 
       try {
         const batch = writeBatch(db);
@@ -4705,6 +4720,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const prevCompanies = latestCrmStateRef.current.companies;
       const existing = prevCompanies.find((c) => c.id === id);
       if (!existing) return;
+      if (!canEditSharedRecord(accessContext, existing, workspace?.staffVisibilityMode)) {
+        throw new Error('You have view-only access to this company.');
+      }
       const updatedFields = {
         name: clampString(patch.name ?? existing.name, FIELD_LIMITS.companyName) || existing.name,
         domain: clampString(patch.domain ?? existing.domain, FIELD_LIMITS.domain),
@@ -4751,6 +4769,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const prevCompanies = latestCrmStateRef.current.companies;
       const target = prevCompanies.find((c) => c.id === id);
       if (!target || target.deletedAt) return;
+      if (!canDeleteSharedRecord(accessContext, target, workspace?.staffVisibilityMode)) {
+        throw new Error('Only the owner or a Company Admin can delete this company.');
+      }
       const companyName = target.name || id;
       const deletedAt = new Date().toISOString();
 
@@ -4879,6 +4900,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const prevContacts = latestCrmStateRef.current.contacts;
       const existing = prevContacts.find((c) => c.id === id);
       if (!existing) return;
+      if (!canEditSharedRecord(accessContext, existing, workspace?.staffVisibilityMode)) {
+        throw new Error('You have view-only access to this contact.');
+      }
       const tags = (patch.tags ?? existing.tags)
         .map((t) => clampString(t, FIELD_LIMITS.tag))
         .filter(Boolean)
@@ -5067,6 +5091,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const prevContacts = latestCrmStateRef.current.contacts;
       const target = prevContacts.find((c) => c.id === id);
       if (!target || target.deletedAt) return;
+      if (!canDeleteSharedRecord(accessContext, target, workspace?.staffVisibilityMode)) {
+        throw new Error('Only the owner or a Company Admin can delete this contact.');
+      }
       const fullName = `${target.firstName} ${target.lastName}`.trim() || id;
       const deletedAt = new Date().toISOString();
 
@@ -5353,6 +5380,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       ) {
         return;
       }
+      if (!canEditSharedRecord(accessContext, existing, workspace?.staffVisibilityMode)) {
+        throw new Error('You have view-only access to this deal.');
+      }
       const nextPipelineId = clampString(patch.pipelineId ?? existing.pipelineId, 128) || 'pipe_sales';
       const targetStages = getPipelineStages(nextPipelineId);
       const nextStage = clampString(patch.stage ?? existing.stage, 80) || existing.stage;
@@ -5507,6 +5537,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         !canAccessAssignedRecord(accessContext, existing.ownerId, workspace?.staffVisibilityMode, existing.sharedWithUids)
       ) {
         return;
+      }
+      if (!canEditSharedRecord(accessContext, existing, workspace?.staffVisibilityMode)) {
+        throw new Error('You have view-only access to this deal.');
       }
       const targetStages = getPipelineStages(existing.pipelineId);
       const safeStage = clampString(stage, 80) || existing.stage;
@@ -5732,6 +5765,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       if (!canAccessAssignedRecord(accessContext, target.ownerId, workspace?.staffVisibilityMode, target.sharedWithUids)) {
         return;
+      }
+      if (!canDeleteSharedRecord(accessContext, target, workspace?.staffVisibilityMode)) {
+        throw new Error('Only the owner or a Company Admin can delete this deal.');
       }
       const dealTitle = target.title || id;
       const deletedAt = new Date().toISOString();
@@ -6170,23 +6206,53 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         }
       }
 
-      const contactId = await createContact({
-        firstName: cleanFirstName,
-        lastName: cleanLastName,
-        email: cleanEmail,
-        phone: cleanPhone,
-        jobTitle: '',
-        companyId,
-        companyName: cleanCompanyName,
-        lifecycleStage: 'Lead',
-        leadStatus: 'New',
-        leadScore: 45,
-        source: 'Inbound Form',
-        tags: ['Web Form'],
-        notes: cleanNotes,
-        lastContactedAt: todayISO(),
-        customValues: cleanCustomValues,
-      });
+      const normalizedEmail = cleanEmail.toLowerCase();
+      const existingContact = normalizedEmail
+        ? contacts.find((c) => (c.email || '').trim().toLowerCase() === normalizedEmail)
+        : undefined;
+
+      const formTag = campaign.name.trim() ? campaign.name.trim().slice(0, 40) : '';
+      let contactId = '';
+      if (existingContact) {
+        contactId = existingContact.id;
+        const mergedTags = Array.from(
+          new Set([...(existingContact.tags || []), 'Web Form', ...(formTag ? [formTag] : [])])
+        );
+        const mergedNotes = cleanNotes
+          ? existingContact.notes
+            ? `${existingContact.notes}\n\n[Form: ${campaign.name}] ${cleanNotes}`
+            : `[Form: ${campaign.name}] ${cleanNotes}`
+          : existingContact.notes;
+        await updateContact(existingContact.id, {
+          firstName: existingContact.firstName || cleanFirstName,
+          lastName: existingContact.lastName || cleanLastName,
+          phone: existingContact.phone || cleanPhone,
+          companyId: existingContact.companyId || companyId,
+          companyName: existingContact.companyName || cleanCompanyName,
+          tags: mergedTags,
+          notes: mergedNotes,
+          lastContactedAt: todayISO(),
+          customValues: { ...(existingContact.customValues || {}), ...cleanCustomValues },
+        });
+      } else {
+        contactId = await createContact({
+          firstName: cleanFirstName,
+          lastName: cleanLastName,
+          email: cleanEmail,
+          phone: cleanPhone,
+          jobTitle: '',
+          companyId,
+          companyName: cleanCompanyName,
+          lifecycleStage: 'Lead',
+          leadStatus: 'New',
+          leadScore: 45,
+          source: 'Inbound Form',
+          tags: ['Web Form', ...(formTag ? [formTag] : [])],
+          notes: cleanNotes,
+          lastContactedAt: todayISO(),
+          customValues: cleanCustomValues,
+        });
+      }
 
       const primaryPipeline = pipelines[0] || DEFAULT_PIPELINES[0];
       const firstOpenStage =
@@ -6237,9 +6303,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     },
     [
       companies,
+      contacts,
       pipelines,
       createCompany,
       createContact,
+      updateContact,
       createDeal,
       createActivity,
       updateCampaign,
@@ -7139,12 +7207,18 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const cleanOwner = patch.ownerName ? clampString(patch.ownerName, FIELD_LIMITS.ownerName) : undefined;
       const cleanTag = patch.addTag ? clampString(patch.addTag, FIELD_LIMITS.tag) : undefined;
       const prevContacts = latestCrmStateRef.current.contacts;
-      const targets = prevContacts.filter((c) => idSet.has(c.id) && !c.deletedAt);
+      const targets = prevContacts.filter(
+        (c) =>
+          idSet.has(c.id) &&
+          !c.deletedAt &&
+          canEditSharedRecord(accessContext, c, workspace?.staffVisibilityMode)
+      );
       if (targets.length === 0) return;
+      const editableIdSet = new Set(targets.map((t) => t.id));
 
       const now = new Date();
       const nextContacts = prevContacts.map((c) => {
-        if (!idSet.has(c.id) || c.deletedAt) return c;
+        if (!editableIdSet.has(c.id) || c.deletedAt) return c;
         const nextTags = cleanTag
           ? Array.from(new Set([...c.tags, cleanTag])).slice(0, FIELD_LIMITS.maxTags)
           : c.tags;
@@ -10004,6 +10078,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           if (f in input.recordPayload) filteredPayload[f] = input.recordPayload[f];
         }
         const hash = await sha256Hex(JSON.stringify(filteredPayload));
+        const permission = input.permission === 'view' ? 'view' : 'edit';
         const created: ScopedShareCoordination[] = recipientIds.map((rid) => {
           const member = teamDirectoryMembers.find((m) => m.uid === rid);
           return {
@@ -10018,8 +10093,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             recipientUid: rid,
             recipientEmail: member?.email || `${rid}@veylo-crm.local`,
             scope: input.scope,
+            permission,
             shareFields: fields,
-            previewSummary: `${input.entityType.toUpperCase()}: ${input.entityLabel} (${fields.length} fields shared)`,
+            previewSummary: `${input.entityType.toUpperCase()}: ${input.entityLabel} (${permission === 'view' ? 'View only' : 'Can edit'})`,
             payloadSha256: hash,
             status: 'pending',
             expiresAt: new Date(Date.now() + 7 * 86400_000).toISOString(),
@@ -10032,13 +10108,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           pushTeamNotification({
             kind: 'share',
             title: 'Scoped Record Shared',
-            message: `Shared "${input.entityLabel}" (${input.scope}) for recipient preview.`,
+            message: `Shared "${input.entityLabel}" (${permission === 'view' ? 'View only' : 'Can edit'}) for recipient preview.`,
             entityId: created[0]?.id,
           });
         }
         recordTeamActivity({
           action: 'RECORD_SHARED',
-          summary: `Shared ${input.entityType} "${input.entityLabel}" (${input.scope})`,
+          summary: `Shared ${input.entityType} "${input.entityLabel}" (${permission === 'view' ? 'View only' : 'Can edit'})`,
           entityType: input.entityType,
           entityId: input.entityId,
         });
@@ -10065,7 +10141,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setTeamShares((prev) => [...data.shares!, ...prev]);
       recordTeamActivity({
         action: 'RECORD_SHARED',
-        summary: `Shared ${input.entityType} "${input.entityLabel}" (${input.scope})`,
+        summary: `Shared ${input.entityType} "${input.entityLabel}" (${input.permission === 'view' ? 'View only' : 'Can edit'})`,
         entityType: input.entityType,
         entityId: input.entityId,
       });
@@ -10075,9 +10151,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   );
 
   const applyShareCoAccessToRecord = useCallback(
-    async (share: ScopedShareCoordination) => {
+    async (share: ScopedShareCoordination, stagedRecord?: Record<string, unknown>) => {
       const member = teamDirectoryMembers.find((m) => m.uid === share.recipientUid);
       const displayName = member?.displayName || share.recipientEmail || share.recipientUid;
+      const permission: 'view' | 'edit' = share.permission === 'view' ? 'view' : 'edit';
       const nowIso = new Date().toISOString();
       const nowDate = new Date();
       const mergeCollab = (item: {
@@ -10087,30 +10164,30 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           uid: string;
           email: string;
           displayName: string;
+          permission?: 'view' | 'edit';
+          grantedByUid?: string;
           grantedAt: string;
         }>;
-      }): {
-        nextSharedWithUids: string[];
-        nextCollaborators: Array<{
-          uid: string;
-          email: string;
-          displayName: string;
-          grantedAt: string;
-        }>;
-      } => {
+      }) => {
         const nextSharedWithUids = Array.from(
           new Set([...(item.sharedWithUids || []), share.recipientUid])
         );
         const existingCollabs = item.collaborators || [];
         const hasCollab = existingCollabs.some((c) => c.uid === share.recipientUid);
         const nextCollaborators = hasCollab
-          ? existingCollabs
+          ? existingCollabs.map((c) =>
+              c.uid === share.recipientUid
+                ? { ...c, permission, grantedByUid: share.senderUid, grantedAt: nowIso }
+                : c
+            )
           : [
               ...existingCollabs,
               {
                 uid: share.recipientUid,
                 email: share.recipientEmail,
                 displayName,
+                permission,
+                grantedByUid: share.senderUid,
                 grantedAt: nowIso,
               },
             ];
@@ -10118,10 +10195,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       };
 
       if (share.entityType === 'deal') {
-        const existing = deals.find((d) => d.id === share.entityId);
+        const existing = latestCrmStateRef.current.deals.find((d) => d.id === share.entityId);
         const merged = mergeCollab(existing || { id: share.entityId });
-        setDeals((prev) =>
-          prev.map((d) =>
+        if (existing) {
+          const nextDeals = latestCrmStateRef.current.deals.map((d) =>
             d.id === share.entityId
               ? {
                   ...d,
@@ -10130,78 +10207,262 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                   updatedAt: nowDate,
                 }
               : d
-          )
-        );
-        if (user && !isDemoMode && existing) {
+          );
+          latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+          setDeals(nextDeals);
+          if (user && !isDemoMode) {
+            await enqueueByosOperation({
+              entityType: 'deal',
+              operation: 'update',
+              recordId: share.entityId,
+              payload: {
+                sharedWithUids: merged.nextSharedWithUids,
+                collaborators: merged.nextCollaborators,
+              },
+              snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+            });
+          }
+        } else if (stagedRecord) {
+          const hydrated: Deal = {
+            id: share.entityId,
+            ownerId: String(stagedRecord.ownerId || share.senderUid),
+            ownerName: String(stagedRecord.ownerName || share.senderEmail.split('@')[0]),
+            sourceWorkspaceId: share.workspaceId,
+            sharedWithUids: merged.nextSharedWithUids,
+            collaborators: merged.nextCollaborators,
+            pipelineId: String(stagedRecord.pipelineId || 'pipe_sales'),
+            title: String(stagedRecord.title || share.entityLabel),
+            companyId: String(stagedRecord.companyId || ''),
+            companyName: String(stagedRecord.companyName || ''),
+            contactId: String(stagedRecord.contactId || ''),
+            contactName: String(stagedRecord.contactName || ''),
+            value: Number(stagedRecord.value) || 0,
+            stage: (String(stagedRecord.stage || 'Discovery') as Deal['stage']),
+            probability: Number(stagedRecord.probability) || 25,
+            status: (String(stagedRecord.status || 'Open') as Deal['status']),
+            priority: (String(stagedRecord.priority || 'Medium') as Deal['priority']),
+            expectedCloseDate: String(stagedRecord.expectedCloseDate || todayISO()),
+            source: (String(stagedRecord.source || 'Referral') as Deal['source']),
+            lostReason: '',
+            notes: String(stagedRecord.notes || ''),
+            customValues: {},
+            createdAt: nowDate,
+            updatedAt: nowDate,
+          };
+          const nextDeals = [hydrated, ...latestCrmStateRef.current.deals];
+          latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+          setDeals(nextDeals);
+          if (user && !isDemoMode) {
+            await enqueueByosOperation({
+              entityType: 'deal',
+              operation: 'create',
+              recordId: hydrated.id,
+              payload: hydrated as unknown as Record<string, unknown>,
+              snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
+            });
+          }
+        }
+      } else if (share.entityType === 'contact') {
+        const existing = latestCrmStateRef.current.contacts.find((c) => c.id === share.entityId);
+        const merged = mergeCollab(existing || { id: share.entityId });
+        if (existing) {
+          const nextContacts = latestCrmStateRef.current.contacts.map((c) =>
+            c.id === share.entityId
+              ? {
+                  ...c,
+                  sharedWithUids: merged.nextSharedWithUids,
+                  collaborators: merged.nextCollaborators,
+                  updatedAt: nowDate,
+                }
+              : c
+          );
+          latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
+          setContacts(nextContacts);
+          if (user && !isDemoMode) {
+            await enqueueByosOperation({
+              entityType: 'contact',
+              operation: 'update',
+              recordId: share.entityId,
+              payload: {
+                sharedWithUids: merged.nextSharedWithUids,
+                collaborators: merged.nextCollaborators,
+              },
+              snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
+            });
+          }
+        } else if (stagedRecord) {
+          const nameParts = String(share.entityLabel || '').trim().split(/\s+/);
+          const hydrated: Contact = {
+            id: share.entityId,
+            ownerId: String(stagedRecord.ownerId || share.senderUid),
+            ownerName: String(stagedRecord.ownerName || share.senderEmail.split('@')[0]),
+            sourceWorkspaceId: share.workspaceId,
+            sharedWithUids: merged.nextSharedWithUids,
+            collaborators: merged.nextCollaborators,
+            firstName: String(stagedRecord.firstName || nameParts[0] || 'Shared'),
+            lastName: String(stagedRecord.lastName || nameParts.slice(1).join(' ') || 'Contact'),
+            email: String(stagedRecord.email || ''),
+            phone: String(stagedRecord.phone || ''),
+            jobTitle: String(stagedRecord.jobTitle || ''),
+            companyId: String(stagedRecord.companyId || ''),
+            companyName: String(stagedRecord.companyName || ''),
+            lifecycleStage: (String(stagedRecord.lifecycleStage || 'Lead') as Contact['lifecycleStage']),
+            leadStatus: (String(stagedRecord.leadStatus || 'New') as Contact['leadStatus']),
+            leadScore: Number(stagedRecord.leadScore) || 0,
+            source: (String(stagedRecord.source || 'Referral') as Contact['source']),
+            tags: Array.isArray(stagedRecord.tags) ? (stagedRecord.tags as string[]) : [],
+            notes: String(stagedRecord.notes || ''),
+            lastContactedAt: String(stagedRecord.lastContactedAt || nowIso),
+            customValues: {},
+            createdAt: nowDate,
+            updatedAt: nowDate,
+          };
+          const nextContacts = [hydrated, ...latestCrmStateRef.current.contacts];
+          latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
+          setContacts(nextContacts);
+          if (user && !isDemoMode) {
+            await enqueueByosOperation({
+              entityType: 'contact',
+              operation: 'create',
+              recordId: hydrated.id,
+              payload: hydrated as unknown as Record<string, unknown>,
+              snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
+            });
+          }
+        }
+      } else if (share.entityType === 'company') {
+        const existing = latestCrmStateRef.current.companies.find((c) => c.id === share.entityId);
+        const merged = mergeCollab(existing || { id: share.entityId });
+        if (existing) {
+          const nextCompanies = latestCrmStateRef.current.companies.map((c) =>
+            c.id === share.entityId
+              ? {
+                  ...c,
+                  sharedWithUids: merged.nextSharedWithUids,
+                  collaborators: merged.nextCollaborators,
+                  updatedAt: nowDate,
+                }
+              : c
+          );
+          latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: nextCompanies };
+          setCompanies(nextCompanies);
+          if (user && !isDemoMode) {
+            await enqueueByosOperation({
+              entityType: 'company',
+              operation: 'update',
+              recordId: share.entityId,
+              payload: {
+                sharedWithUids: merged.nextSharedWithUids,
+                collaborators: merged.nextCollaborators,
+              },
+              snapshotOverride: buildSnapshotFromState({ companies: nextCompanies }),
+            });
+          }
+        } else if (stagedRecord) {
+          const hydrated: Company = {
+            id: share.entityId,
+            ownerId: String(stagedRecord.ownerId || share.senderUid),
+            ownerName: String(stagedRecord.ownerName || share.senderEmail.split('@')[0]),
+            sourceWorkspaceId: share.workspaceId,
+            sharedWithUids: merged.nextSharedWithUids,
+            collaborators: merged.nextCollaborators,
+            name: String(stagedRecord.name || share.entityLabel),
+            domain: String(stagedRecord.domain || ''),
+            industry: String(stagedRecord.industry || 'Software'),
+            size: (String(stagedRecord.size || '11-50') as Company['size']),
+            annualRevenue: Number(stagedRecord.annualRevenue) || 0,
+            phone: String(stagedRecord.phone || ''),
+            city: String(stagedRecord.city || ''),
+            country: String(stagedRecord.country || ''),
+            accountType: (String(stagedRecord.accountType || 'Prospect') as Company['accountType']),
+            notes: String(stagedRecord.notes || ''),
+            customValues: {},
+            createdAt: nowDate,
+            updatedAt: nowDate,
+          };
+          const nextCompanies = [hydrated, ...latestCrmStateRef.current.companies];
+          latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: nextCompanies };
+          setCompanies(nextCompanies);
+          if (user && !isDemoMode) {
+            await enqueueByosOperation({
+              entityType: 'company',
+              operation: 'create',
+              recordId: hydrated.id,
+              payload: hydrated as unknown as Record<string, unknown>,
+              snapshotOverride: buildSnapshotFromState({ companies: nextCompanies }),
+            });
+          }
+        }
+      }
+    },
+    [teamDirectoryMembers, user, isDemoMode, enqueueByosOperation, buildSnapshotFromState]
+  );
+
+  const removeShareCoAccessFromRecord = useCallback(
+    async (share: ScopedShareCoordination) => {
+      const nowDate = new Date();
+      const strip = <T extends { id: string; sharedWithUids?: string[]; collaborators?: Array<{ uid: string; email: string; displayName: string; permission?: 'view' | 'edit'; grantedByUid?: string; grantedAt: string }> }>(item: T) => ({
+        ...item,
+        sharedWithUids: (item.sharedWithUids || []).filter((uid) => uid !== share.recipientUid),
+        collaborators: (item.collaborators || []).filter((c) => c.uid !== share.recipientUid),
+        updatedAt: nowDate,
+      });
+
+      if (share.entityType === 'deal') {
+        const existing = latestCrmStateRef.current.deals.find((d) => d.id === share.entityId);
+        if (!existing) return;
+        const nextDeals = latestCrmStateRef.current.deals.map((d) => (d.id === share.entityId ? strip(d) : d));
+        const updated = nextDeals.find((d) => d.id === share.entityId)!;
+        latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+        setDeals(nextDeals);
+        if (user && !isDemoMode) {
           await enqueueByosOperation({
             entityType: 'deal',
             operation: 'update',
             recordId: share.entityId,
-            payload: {
-              sharedWithUids: merged.nextSharedWithUids,
-              collaborators: merged.nextCollaborators,
-            },
+            payload: { sharedWithUids: updated.sharedWithUids, collaborators: updated.collaborators },
+            snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
           });
         }
       } else if (share.entityType === 'contact') {
-        const existing = contacts.find((c) => c.id === share.entityId);
-        const merged = mergeCollab(existing || { id: share.entityId });
-        setContacts((prev) =>
-          prev.map((c) =>
-            c.id === share.entityId
-              ? {
-                  ...c,
-                  sharedWithUids: merged.nextSharedWithUids,
-                  collaborators: merged.nextCollaborators,
-                  updatedAt: nowDate,
-                }
-              : c
-          )
-        );
-        if (user && !isDemoMode && existing) {
+        const existing = latestCrmStateRef.current.contacts.find((c) => c.id === share.entityId);
+        if (!existing) return;
+        const nextContacts = latestCrmStateRef.current.contacts.map((c) => (c.id === share.entityId ? strip(c) : c));
+        const updated = nextContacts.find((c) => c.id === share.entityId)!;
+        latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
+        setContacts(nextContacts);
+        if (user && !isDemoMode) {
           await enqueueByosOperation({
             entityType: 'contact',
             operation: 'update',
             recordId: share.entityId,
-            payload: {
-              sharedWithUids: merged.nextSharedWithUids,
-              collaborators: merged.nextCollaborators,
-            },
+            payload: { sharedWithUids: updated.sharedWithUids, collaborators: updated.collaborators },
+            snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
           });
         }
       } else if (share.entityType === 'company') {
-        const existing = companies.find((c) => c.id === share.entityId);
-        const merged = mergeCollab(existing || { id: share.entityId });
-        setCompanies((prev) =>
-          prev.map((c) =>
-            c.id === share.entityId
-              ? {
-                  ...c,
-                  sharedWithUids: merged.nextSharedWithUids,
-                  collaborators: merged.nextCollaborators,
-                  updatedAt: nowDate,
-                }
-              : c
-          )
-        );
-        if (user && !isDemoMode && existing) {
+        const existing = latestCrmStateRef.current.companies.find((c) => c.id === share.entityId);
+        if (!existing) return;
+        const nextCompanies = latestCrmStateRef.current.companies.map((c) => (c.id === share.entityId ? strip(c) : c));
+        const updated = nextCompanies.find((c) => c.id === share.entityId)!;
+        latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: nextCompanies };
+        setCompanies(nextCompanies);
+        if (user && !isDemoMode) {
           await enqueueByosOperation({
             entityType: 'company',
             operation: 'update',
             recordId: share.entityId,
-            payload: {
-              sharedWithUids: merged.nextSharedWithUids,
-              collaborators: merged.nextCollaborators,
-            },
+            payload: { sharedWithUids: updated.sharedWithUids, collaborators: updated.collaborators },
+            snapshotOverride: buildSnapshotFromState({ companies: nextCompanies }),
           });
         }
       }
     },
-    [teamDirectoryMembers, deals, contacts, companies, user, isDemoMode, enqueueByosOperation]
+    [user, isDemoMode, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const actOnTeamShare = useCallback<CrmActions['actOnTeamShare']>(
-    async (shareId, action) => {
+    async (shareId, action, permissionOverride) => {
       if (isDemoMode || !user) {
         const target = teamShares.find((s) => s.id === shareId);
         if (!target) throw new Error('Shared record not found.');
@@ -10215,6 +10476,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         if (action === 'preview') {
           return { share: target, payload };
         }
+        if (action === 'update_permission') {
+          const nextPerm = permissionOverride === 'view' ? 'view' : 'edit';
+          const updated: ScopedShareCoordination = {
+            ...target,
+            permission: nextPerm,
+            previewSummary: `${target.entityType.toUpperCase()}: ${target.entityLabel} (${nextPerm === 'view' ? 'View only' : 'Can edit'})`,
+            updatedAt: new Date().toISOString(),
+          };
+          setTeamShares((prev) => prev.map((s) => (s.id === shareId ? updated : s)));
+          await applyShareCoAccessToRecord(updated);
+          recordTeamActivity({
+            action: 'SHARE_PERMISSION_UPDATED',
+            summary: `Updated access for "${target.entityLabel}" to ${nextPerm === 'view' ? 'View only' : 'Can edit'}`,
+            entityType: target.entityType,
+            entityId: target.entityId,
+          });
+          return { share: updated };
+        }
         const nextStatus = action === 'accept' ? 'accepted' : action === 'reject' ? 'rejected' : 'revoked';
         const updated: ScopedShareCoordination = {
           ...target,
@@ -10223,7 +10502,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         };
         setTeamShares((prev) => prev.map((s) => (s.id === shareId ? updated : s)));
         if (action === 'accept') {
-          await applyShareCoAccessToRecord(updated);
+          await applyShareCoAccessToRecord(updated, payload);
+        } else if (action === 'revoke') {
+          await removeShareCoAccessFromRecord(updated);
         }
         recordTeamActivity({
           action: `SHARE_${nextStatus.toUpperCase()}`,
@@ -10243,7 +10524,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${idToken}`,
           },
-          body: JSON.stringify({ action }),
+          body: JSON.stringify({
+            action,
+            ...(permissionOverride ? { permission: permissionOverride } : {}),
+          }),
         }
       );
       const data = (await resp.json().catch(() => ({}))) as {
@@ -10256,8 +10540,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         throw new Error(data.error || 'Unable to process shared record action.');
       }
       setTeamShares((prev) => prev.map((s) => (s.id === shareId ? data.coordination! : s)));
-      if (action === 'accept') {
-        await applyShareCoAccessToRecord(data.coordination);
+      if (action === 'accept' || action === 'update_permission') {
+        await applyShareCoAccessToRecord(data.coordination, data.record);
+      } else if (action === 'revoke') {
+        await removeShareCoAccessFromRecord(data.coordination);
       }
       if (action !== 'preview') {
         recordTeamActivity({
@@ -10269,7 +10555,16 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       return { share: data.coordination, payload: data.record };
     },
-    [isDemoMode, user, teamShares, activeWorkspaceId, workspace?.id, recordTeamActivity, applyShareCoAccessToRecord]
+    [
+      isDemoMode,
+      user,
+      teamShares,
+      activeWorkspaceId,
+      workspace?.id,
+      recordTeamActivity,
+      applyShareCoAccessToRecord,
+      removeShareCoAccessFromRecord,
+    ]
   );
 
   const assignTeamLead = useCallback<CrmActions['assignTeamLead']>(
@@ -10507,73 +10802,262 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   );
 
   const applyCompletedTransferToRecord = useCallback(
-    async (transfer: OwnershipTransferCoordination) => {
-      if (transfer.status !== 'completed') return;
+    async (
+      transfer: OwnershipTransferCoordination,
+      stagedPayload?: Record<string, unknown>
+    ): Promise<boolean> => {
       const targetMember = teamDirectoryMembers.find((m) => m.uid === transfer.newOwnerUid);
+      const prevMember = teamDirectoryMembers.find((m) => m.uid === transfer.previousOwnerUid);
       const resolvedOwnerName =
-        targetMember?.displayName || transfer.newOwnerEmail || transfer.newOwnerUid;
+        transfer.newOwnerName || targetMember?.displayName || transfer.newOwnerEmail || transfer.newOwnerUid;
+      const resolvedPrevName =
+        transfer.previousOwnerName ||
+        prevMember?.displayName ||
+        transfer.previousOwnerUid;
+      const resolvedPrevEmail = prevMember?.email || '';
+      const nowIso = new Date().toISOString();
       const nowDate = new Date();
-      if (transfer.entityType === 'deal') {
-        const exists = deals.some((d) => d.id === transfer.entityId);
-        setDeals((prev) =>
-          prev.map((d) =>
-            d.id === transfer.entityId
-              ? { ...d, ownerId: transfer.newOwnerUid, ownerName: resolvedOwnerName, updatedAt: nowDate }
-              : d
-          )
+      const opId = transfer.operationId || `op_${transfer.id}`;
+
+      const buildOwnershipPatch = <
+        T extends {
+          id: string;
+          ownerId: string;
+          ownerName: string;
+          originalOwnerId?: string;
+          sourceWorkspaceId?: string;
+          sharedWithUids?: string[];
+          collaborators?: Array<{
+            uid: string;
+            email: string;
+            displayName: string;
+            permission?: 'view' | 'edit';
+            grantedByUid?: string;
+            grantedAt: string;
+          }>;
+          ownershipHistory?: Array<{
+            id: string;
+            previousOwnerUid: string;
+            previousOwnerName: string;
+            newOwnerUid: string;
+            newOwnerName: string;
+            actorUid: string;
+            actorName: string;
+            operationId: string;
+            timestamp: string;
+            note?: string;
+          }>;
+        },
+      >(
+        existing: T | undefined
+      ) => {
+        const baseCollabs = (existing?.collaborators || []).filter(
+          (c) => c.uid !== transfer.newOwnerUid
         );
-        if (user && !isDemoMode && exists) {
+        const hasPrev = baseCollabs.some((c) => c.uid === transfer.previousOwnerUid);
+        const nextCollaborators = hasPrev
+          ? baseCollabs.map((c) =>
+              c.uid === transfer.previousOwnerUid
+                ? { ...c, permission: 'view' as const, grantedByUid: transfer.initiatedByUid, grantedAt: nowIso }
+                : c
+            )
+          : [
+              ...baseCollabs,
+              {
+                uid: transfer.previousOwnerUid,
+                email: resolvedPrevEmail,
+                displayName: resolvedPrevName,
+                permission: 'view' as const,
+                grantedByUid: transfer.initiatedByUid,
+                grantedAt: nowIso,
+              },
+            ];
+        const nextSharedWithUids = Array.from(
+          new Set([
+            ...(existing?.sharedWithUids || []).filter((u) => u !== transfer.newOwnerUid),
+            transfer.previousOwnerUid,
+          ])
+        );
+        const baseHistory = existing?.ownershipHistory || [];
+        const hasOp = baseHistory.some((h) => h.operationId === opId);
+        const nextOwnershipHistory = hasOp
+          ? baseHistory
+          : [
+              ...baseHistory,
+              {
+                id: `own_${transfer.id}`,
+                previousOwnerUid: transfer.previousOwnerUid,
+                previousOwnerName: resolvedPrevName,
+                newOwnerUid: transfer.newOwnerUid,
+                newOwnerName: resolvedOwnerName,
+                actorUid: transfer.initiatedByUid,
+                actorName: resolvedPrevName,
+                operationId: opId,
+                timestamp: nowIso,
+                note: 'Previous owner retained with View only access.',
+              },
+            ];
+        return {
+          originalOwnerId: existing?.originalOwnerId || transfer.originalOwnerUid || transfer.previousOwnerUid,
+          sourceWorkspaceId: existing?.sourceWorkspaceId || transfer.workspaceId,
+          ownerId: transfer.newOwnerUid,
+          ownerName: resolvedOwnerName,
+          sharedWithUids: nextSharedWithUids,
+          collaborators: nextCollaborators,
+          ownershipHistory: nextOwnershipHistory,
+        };
+      };
+
+      if (transfer.entityType === 'deal') {
+        const existing = latestCrmStateRef.current.deals.find((d) => d.id === transfer.entityId);
+        const patch = buildOwnershipPatch(existing);
+        let nextDeals: Deal[];
+        if (existing) {
+          nextDeals = latestCrmStateRef.current.deals.map((d) =>
+            d.id === transfer.entityId ? { ...d, ...patch, updatedAt: nowDate } : d
+          );
+        } else {
+          const src = stagedPayload || {};
+          const hydrated: Deal = {
+            id: transfer.entityId,
+            ...patch,
+            pipelineId: String(src.pipelineId || 'pipe_sales'),
+            title: String(src.title || transfer.entityLabel),
+            companyId: String(src.companyId || ''),
+            companyName: String(src.companyName || ''),
+            contactId: String(src.contactId || ''),
+            contactName: String(src.contactName || ''),
+            value: Number(src.value) || 0,
+            stage: (String(src.stage || 'Discovery') as Deal['stage']),
+            probability: Number(src.probability) || 25,
+            status: (String(src.status || 'Open') as Deal['status']),
+            priority: (String(src.priority || 'Medium') as Deal['priority']),
+            expectedCloseDate: String(src.expectedCloseDate || todayISO()),
+            source: (String(src.source || 'Referral') as Deal['source']),
+            lostReason: String(src.lostReason || ''),
+            notes: String(src.notes || ''),
+            customValues: {},
+            createdAt: nowDate,
+            updatedAt: nowDate,
+          };
+          nextDeals = [hydrated, ...latestCrmStateRef.current.deals];
+        }
+        latestCrmStateRef.current = { ...latestCrmStateRef.current, deals: nextDeals };
+        setDeals(nextDeals);
+        if (user && !isDemoMode) {
           await enqueueByosOperation({
             entityType: 'deal',
-            operation: 'update',
+            operation: existing ? 'update' : 'create',
             recordId: transfer.entityId,
-            payload: { ownerId: transfer.newOwnerUid, ownerName: resolvedOwnerName },
+            payload: patch,
+            snapshotOverride: buildSnapshotFromState({ deals: nextDeals }),
           });
         }
-      } else if (transfer.entityType === 'contact') {
-        const exists = contacts.some((c) => c.id === transfer.entityId);
-        setContacts((prev) =>
-          prev.map((c) =>
-            c.id === transfer.entityId
-              ? { ...c, ownerId: transfer.newOwnerUid, ownerName: resolvedOwnerName, updatedAt: nowDate }
-              : c
-          )
+        return latestCrmStateRef.current.deals.some(
+          (d) => d.id === transfer.entityId && d.ownerId === transfer.newOwnerUid
         );
-        if (user && !isDemoMode && exists) {
+      } else if (transfer.entityType === 'contact') {
+        const existing = latestCrmStateRef.current.contacts.find((c) => c.id === transfer.entityId);
+        const patch = buildOwnershipPatch(existing);
+        let nextContacts: Contact[];
+        if (existing) {
+          nextContacts = latestCrmStateRef.current.contacts.map((c) =>
+            c.id === transfer.entityId ? { ...c, ...patch, updatedAt: nowDate } : c
+          );
+        } else {
+          const src = stagedPayload || {};
+          const parts = String(transfer.entityLabel || '').trim().split(/\s+/);
+          const hydrated: Contact = {
+            id: transfer.entityId,
+            ...patch,
+            firstName: String(src.firstName || parts[0] || 'Transferred'),
+            lastName: String(src.lastName || parts.slice(1).join(' ') || 'Lead'),
+            email: String(src.email || ''),
+            phone: String(src.phone || ''),
+            jobTitle: String(src.jobTitle || ''),
+            companyId: String(src.companyId || ''),
+            companyName: String(src.companyName || ''),
+            lifecycleStage: (String(src.lifecycleStage || 'Lead') as Contact['lifecycleStage']),
+            leadStatus: (String(src.leadStatus || 'New') as Contact['leadStatus']),
+            leadScore: Number(src.leadScore) || 0,
+            source: (String(src.source || 'Referral') as Contact['source']),
+            tags: Array.isArray(src.tags) ? (src.tags as string[]) : [],
+            notes: String(src.notes || ''),
+            lastContactedAt: String(src.lastContactedAt || nowIso),
+            customValues: {},
+            createdAt: nowDate,
+            updatedAt: nowDate,
+          };
+          nextContacts = [hydrated, ...latestCrmStateRef.current.contacts];
+        }
+        latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
+        setContacts(nextContacts);
+        if (user && !isDemoMode) {
           await enqueueByosOperation({
             entityType: 'contact',
-            operation: 'update',
+            operation: existing ? 'update' : 'create',
             recordId: transfer.entityId,
-            payload: { ownerId: transfer.newOwnerUid, ownerName: resolvedOwnerName },
+            payload: patch,
+            snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
           });
         }
-      } else if (transfer.entityType === 'company') {
-        const exists = companies.some((c) => c.id === transfer.entityId);
-        setCompanies((prev) =>
-          prev.map((c) =>
-            c.id === transfer.entityId
-              ? { ...c, ownerId: transfer.newOwnerUid, ownerName: resolvedOwnerName, updatedAt: nowDate }
-              : c
-          )
+        return latestCrmStateRef.current.contacts.some(
+          (c) => c.id === transfer.entityId && c.ownerId === transfer.newOwnerUid
         );
-        if (user && !isDemoMode && exists) {
+      } else {
+        const existing = latestCrmStateRef.current.companies.find((c) => c.id === transfer.entityId);
+        const patch = buildOwnershipPatch(existing);
+        let nextCompanies: Company[];
+        if (existing) {
+          nextCompanies = latestCrmStateRef.current.companies.map((c) =>
+            c.id === transfer.entityId ? { ...c, ...patch, updatedAt: nowDate } : c
+          );
+        } else {
+          const src = stagedPayload || {};
+          const hydrated: Company = {
+            id: transfer.entityId,
+            ...patch,
+            name: String(src.name || transfer.entityLabel),
+            domain: String(src.domain || ''),
+            industry: String(src.industry || 'Software'),
+            size: (String(src.size || '11-50') as Company['size']),
+            annualRevenue: Number(src.annualRevenue) || 0,
+            phone: String(src.phone || ''),
+            city: String(src.city || ''),
+            country: String(src.country || ''),
+            accountType: (String(src.accountType || 'Prospect') as Company['accountType']),
+            notes: String(src.notes || ''),
+            customValues: {},
+            createdAt: nowDate,
+            updatedAt: nowDate,
+          };
+          nextCompanies = [hydrated, ...latestCrmStateRef.current.companies];
+        }
+        latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: nextCompanies };
+        setCompanies(nextCompanies);
+        if (user && !isDemoMode) {
           await enqueueByosOperation({
             entityType: 'company',
-            operation: 'update',
+            operation: existing ? 'update' : 'create',
             recordId: transfer.entityId,
-            payload: { ownerId: transfer.newOwnerUid, ownerName: resolvedOwnerName },
+            payload: patch,
+            snapshotOverride: buildSnapshotFromState({ companies: nextCompanies }),
           });
         }
+        return latestCrmStateRef.current.companies.some(
+          (c) => c.id === transfer.entityId && c.ownerId === transfer.newOwnerUid
+        );
       }
     },
-    [teamDirectoryMembers, deals, contacts, companies, user, isDemoMode, enqueueByosOperation]
+    [teamDirectoryMembers, user, isDemoMode, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const commitOwnershipTransfer = useCallback<CrmActions['commitOwnershipTransfer']>(
-    async (transferId, destinationChecksumSha256, simulateFailureReason) => {
+    async (transferId, destinationChecksumSha256, simulateFailureReason, options) => {
       if (isDemoMode || !user) {
         const target = ownershipTransfers.find((t) => t.id === transferId);
         if (!target) throw new Error('Transfer not found.');
+        if (target.status === 'completed') return target;
         const nowIso = new Date().toISOString();
         if (simulateFailureReason) {
           const failed: OwnershipTransferCoordination = {
@@ -10599,20 +11083,44 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         const completed: OwnershipTransferCoordination = {
           ...target,
           status: 'completed',
+          previousOwnerRetainedPermission: 'view',
           destinationVerifiedSha256: destinationChecksumSha256,
+          destinationReadBackVerified: true,
           failureReason: null,
+          completedAt: nowIso,
           updatedAt: nowIso,
         };
+        await applyCompletedTransferToRecord(completed, options?.recordPayload);
         setOwnershipTransfers((prev) => prev.map((t) => (t.id === transferId ? completed : t)));
-        await applyCompletedTransferToRecord(completed);
         recordTeamActivity({
           action: 'TRANSFER_COMPLETED',
-          summary: `Verified & committed transfer for "${target.entityLabel}"`,
+          summary: `Verified & committed transfer for "${target.entityLabel}" (previous owner keeps View only access)`,
           entityType: target.entityType,
           entityId: target.entityId,
         });
         return completed;
       }
+
+      // BYOS Gate: require connected writable CRM storage before accepting/finalizing a transfer
+      if (!simulateFailureReason && !workspace?.storageConnected) {
+        throw new Error('Connect your CRM storage before accepting this Lead.');
+      }
+
+      const targetLocal = ownershipTransfers.find((t) => t.id === transferId);
+      let readBackVerified = options?.readBackVerified ?? false;
+      if (!simulateFailureReason && targetLocal && !readBackVerified) {
+        // Two-phase: write record to destination BYOS & verify read-back BEFORE committing on server
+        readBackVerified = await applyCompletedTransferToRecord(
+          targetLocal,
+          options?.recordPayload
+        );
+        if (!readBackVerified) {
+          throw new Error(
+            'Could not verify the Lead was saved to your CRM storage. Transfer remains pending.'
+          );
+        }
+      }
+
       const wsId = activeWorkspaceId || workspace?.id || user.uid;
       const idToken = await user.getIdToken();
       const resp = await fetch(
@@ -10625,6 +11133,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           },
           body: JSON.stringify({
             destinationChecksumSha256,
+            operationId: options?.operationId || targetLocal?.operationId,
+            readBackVerified: simulateFailureReason ? false : readBackVerified,
             ...(simulateFailureReason ? { simulateFailureReason } : {}),
           }),
         }
@@ -10639,8 +11149,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         throw new Error(data.error || 'Unable to verify and commit transfer.');
       }
       setOwnershipTransfers((prev) => prev.map((t) => (t.id === transferId ? data.transfer! : t)));
-      if (data.transfer.status === 'completed') {
-        await applyCompletedTransferToRecord(data.transfer);
+      if (data.transfer.status === 'completed' && !readBackVerified) {
+        await applyCompletedTransferToRecord(data.transfer, options?.recordPayload);
       }
       recordTeamActivity({
         action: data.transfer.status === 'completed' ? 'TRANSFER_COMPLETED' : 'TRANSFER_FAILED',
@@ -10657,6 +11167,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       recordTeamActivity,
       activeWorkspaceId,
       workspace?.id,
+      workspace?.storageConnected,
       refreshTeamHub,
       applyCompletedTransferToRecord,
     ]

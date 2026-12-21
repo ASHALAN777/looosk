@@ -77,6 +77,9 @@ export interface OutreachBatchJobPayload {
   subjectTemplate: string;
   bodyTemplate: string;
   senderAccountId?: string;
+  senderName?: string;
+  bookingLink?: string;
+  painPoint?: string;
   throttleMs?: number;
   recipients: OutreachBatchRecipient[];
 }
@@ -206,13 +209,20 @@ function isPlaceholderEmail(email: string): boolean {
   );
 }
 
-function renderTemplateTokens(template: string, r: OutreachBatchRecipient): string {
+function renderTemplateTokens(
+  template: string,
+  r: OutreachBatchRecipient,
+  ctx?: { senderName?: string; bookingLink?: string; painPoint?: string }
+): string {
   let rendered = template
-    .replace(/\{\{first_name\}\}/gi, r.firstName || 'there')
-    .replace(/\{\{last_name\}\}/gi, r.lastName || '')
-    .replace(/\{\{company_name\}\}/gi, r.companyName || 'your team')
-    .replace(/\{\{email\}\}/gi, r.email || '')
-    .replace(/\{\{phone\}\}/gi, r.phone || '');
+    .replace(/\{\{\s*(first_name|firstName)\s*\}\}/gi, r.firstName || 'there')
+    .replace(/\{\{\s*(last_name|lastName)\s*\}\}/gi, r.lastName || '')
+    .replace(/\{\{\s*(company_name|companyName|company)\s*\}\}/gi, r.companyName || 'your team')
+    .replace(/\{\{\s*(email|prospectEmail|prospect_email)\s*\}\}/gi, r.email || '')
+    .replace(/\{\{\s*phone\s*\}\}/gi, r.phone || '')
+    .replace(/\{\{\s*(sender_name|senderName)\s*\}\}/gi, ctx?.senderName || '')
+    .replace(/\{\{\s*(booking_link|bookingLink)\s*\}\}/gi, ctx?.bookingLink || '')
+    .replace(/\{\{\s*(pain_point|painPoint)\s*\}\}/gi, ctx?.painPoint || '');
 
   if (r.customValues && typeof r.customValues === 'object') {
     for (const [key, val] of Object.entries(r.customValues)) {
@@ -220,15 +230,32 @@ function renderTemplateTokens(template: string, r: OutreachBatchRecipient): stri
         const strVal = String(val);
         const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         rendered = rendered
-          .replace(new RegExp(`\\{\\{custom\\.${escapedKey}\\}\\}`, 'gi'), strVal)
-          .replace(new RegExp(`\\{\\{${escapedKey}\\}\\}`, 'gi'), strVal);
+          .replace(new RegExp(`\\{\\{\\s*custom\\.${escapedKey}\\s*\\}\\}`, 'gi'), strVal)
+          .replace(new RegExp(`\\{\\{\\s*${escapedKey}\\s*\\}\\}`, 'gi'), strVal);
       }
     }
   }
 
   // Clear unresolved custom tokens
-  rendered = rendered.replace(/\{\{custom\.[a-zA-Z0-9_-]+\}\}/gi, '');
+  rendered = rendered.replace(/\{\{\s*custom\.[a-zA-Z0-9_-]+\s*\}\}/gi, '');
   return rendered;
+}
+
+function isTransientEmailError(message?: string): boolean {
+  const m = String(message || '').toLowerCase();
+  return (
+    m.includes('timeout') ||
+    m.includes('etimedout') ||
+    m.includes('econnreset') ||
+    m.includes('eai_again') ||
+    m.includes('rate limit') ||
+    m.includes('429') ||
+    m.includes('502') ||
+    m.includes('503') ||
+    m.includes('504') ||
+    m.includes('temporarily unavailable') ||
+    m.includes('network error')
+  );
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -1100,45 +1127,60 @@ export class BackgroundJobProcessor {
           }
           seenEmails.add(normEmail);
 
-          const subject = renderTemplateTokens(payload.subjectTemplate, r).slice(0, 180);
-          const body = renderTemplateTokens(payload.bodyTemplate, r).slice(0, 3000);
+          const tokenCtx = {
+            senderName: payload.senderName,
+            bookingLink: payload.bookingLink,
+            painPoint: payload.painPoint,
+          };
+          const subject = renderTemplateTokens(payload.subjectTemplate, r, tokenCtx).slice(0, 180);
+          const body = renderTemplateTokens(payload.bodyTemplate, r, tokenCtx).slice(0, 3000);
 
           if (this.executeOutreachEmail) {
-            try {
-              const sendResult = await this.executeOutreachEmail({
-                workspaceId: job.workspaceId,
-                senderAccountId: payload.senderAccountId,
-                to: r.email,
+            let lastError = '';
+            let sendOk = false;
+            const maxAttempts = 2;
+            for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+              try {
+                const sendResult = await this.executeOutreachEmail({
+                  workspaceId: job.workspaceId,
+                  senderAccountId: payload.senderAccountId,
+                  to: r.email,
+                  subject,
+                  body,
+                });
+                if (sendResult.ok) {
+                  sendOk = true;
+                  break;
+                }
+                lastError = sendResult.error || 'Failed to send outreach email';
+                if (attempt < maxAttempts && isTransientEmailError(lastError)) {
+                  await new Promise((res) => setTimeout(res, 250 * attempt));
+                  continue;
+                }
+                break;
+              } catch (err) {
+                lastError = err instanceof Error ? err.message : 'Unknown email send error';
+                if (attempt < maxAttempts && isTransientEmailError(lastError)) {
+                  await new Promise((res) => setTimeout(res, 250 * attempt));
+                  continue;
+                }
+                break;
+              }
+            }
+
+            if (sendOk) {
+              deliveries.push({
+                contactId: r.contactId,
+                contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
+                email: r.email,
+                channel: 'Email',
                 subject,
                 body,
+                status: 'sent',
+                deliveredAt: new Date().toISOString(),
               });
-
-              if (sendResult.ok) {
-                deliveries.push({
-                  contactId: r.contactId,
-                  contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
-                  email: r.email,
-                  channel: 'Email',
-                  subject,
-                  body,
-                  status: 'sent',
-                  deliveredAt: new Date().toISOString(),
-                });
-                job.progress.succeeded++;
-              } else {
-                deliveries.push({
-                  contactId: r.contactId,
-                  contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
-                  email: r.email,
-                  channel: 'Email',
-                  subject,
-                  body,
-                  status: 'failed',
-                  error: sendResult.error || 'Failed to send outreach email',
-                });
-                job.progress.failed++;
-              }
-            } catch (err) {
+              job.progress.succeeded++;
+            } else {
               deliveries.push({
                 contactId: r.contactId,
                 contactName: `${r.firstName} ${r.lastName}`.trim() || r.email,
@@ -1147,7 +1189,7 @@ export class BackgroundJobProcessor {
                 subject,
                 body,
                 status: 'failed',
-                error: err instanceof Error ? err.message : 'Unknown email send error',
+                error: lastError || 'Failed to send outreach email',
               });
               job.progress.failed++;
             }

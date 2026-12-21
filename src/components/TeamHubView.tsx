@@ -107,6 +107,7 @@ interface TeamHubViewProps {
   emailSenders?: EmailSenderAccountPublic[];
   onNavigateBilling?: () => void;
   onNavigateEmailIntegrations?: () => void;
+  onNavigateStorage?: () => void;
   onOpenUpgradeModal?: () => void;
   onSelectRecord?: (record: SelectedRecord) => void;
 }
@@ -166,6 +167,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   emailSenders: propEmailSenders,
   onNavigateBilling,
   onNavigateEmailIntegrations,
+  onNavigateStorage,
   onOpenUpgradeModal,
   onSelectRecord,
 }) => {
@@ -240,6 +242,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const [shareEntityType, setShareEntityType] = useState<'deal' | 'contact' | 'company'>('deal');
   const [shareEntityId, setShareEntityId] = useState('');
   const [shareScope, setShareScope] = useState<'single' | 'selected' | 'all'>('single');
+  const [sharePermission, setSharePermission] = useState<'view' | 'edit'>('edit');
   const [shareRecipientUids, setShareRecipientUids] = useState<string[]>([]);
   const [shareFields, setShareFields] = useState<string[]>(['title', 'companyName', 'value', 'stage', 'email', 'phone']);
   const [sharingBusy, setSharingBusy] = useState(false);
@@ -773,11 +776,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
         entityId: targetEntity.id,
         entityLabel: targetEntity.label,
         scope: shareScope,
+        permission: sharePermission,
         recipientUids: recipients,
         shareFields: isSimple ? undefined : shareFields,
         recordPayload: targetEntity.payload,
       });
-      notify(`Staged ${created.length} scoped share${created.length === 1 ? '' : 's'} with SHA-256 verification.`);
+      notify(
+        `Granted ${sharePermission === 'view' ? 'View only' : 'Can edit'} access request (${created.length} recipient${created.length === 1 ? '' : 's'}). Ownership unchanged.`
+      );
     } catch (err) {
       fail(err, 'Unable to share record.');
     } finally {
@@ -787,16 +793,27 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
   const handleShareAction = async (
     shareId: string,
-    action: 'preview' | 'accept' | 'reject' | 'revoke'
+    action: 'preview' | 'accept' | 'reject' | 'revoke' | 'update_permission',
+    permissionOverride?: 'view' | 'edit'
   ) => {
     if (action !== 'preview' && guardLockWrite()) return;
     try {
-      const res = await actions.actOnTeamShare(shareId, action);
+      const res = await actions.actOnTeamShare(shareId, action, permissionOverride);
       if (action === 'preview') {
         setPreviewedShare(res);
+      } else if (action === 'update_permission') {
+        notify(
+          `Updated access to ${permissionOverride === 'view' ? 'View only' : 'Can edit'}. Ownership unchanged.`
+        );
       } else {
         setPreviewedShare(null);
-        notify(`Share ${action === 'accept' ? 'accepted & drained to your BYOS view' : action}.`);
+        notify(
+          action === 'accept'
+            ? 'Access accepted. Record is now visible in your Contacts & Leads.'
+            : action === 'revoke'
+              ? 'Access revoked. Record ownership was not changed.'
+              : 'Access request declined.'
+        );
       }
     } catch (err) {
       fail(err, `Unable to ${action} share.`);
@@ -886,14 +903,20 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       const updated = await actions.commitOwnershipTransfer(
         transferId,
         sha256,
-        simulateFailureReason
+        simulateFailureReason,
+        {
+          operationId: pulledTransferPreview?.transfer.operationId,
+          recordPayload: pulledTransferPreview?.payload,
+        }
       );
       setPulledTransferPreview(null);
       if (updated.status === 'completed') {
-        notify(`Ownership transfer "${updated.entityLabel}" verified & committed.`);
+        notify(
+          `Ownership transfer complete for "${updated.entityLabel}". Previous owner keeps View only access.`
+        );
       } else {
         fail(
-          new Error(updated.failureReason || 'Transfer marked failed; source record kept intact.'),
+          new Error(updated.failureReason || 'Transfer could not be completed; record kept intact.'),
           'Transfer failed.'
         );
       }
@@ -2094,15 +2117,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               <div>
                 <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
                   <Share2 className="w-4 h-4 text-light-primary dark:text-dark-primary" />
-                  <span>Scoped Record Sharing (Preview Before Accept)</span>
+                  <span>Grant Access (Does Not Change Ownership)</span>
                 </h3>
                 <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                  Share specific records with 1 member, selected members, or all team members via encrypted bounded-TTL staging.
+                  Share a Lead, Contact, Company, or Deal with teammates as View only or Can edit. Revoking access never changes who owns the record.
                 </p>
               </div>
             </div>
 
-            <form onSubmit={handleCreateShare} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+            <form onSubmit={handleCreateShare} className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
               <div>
                 <label className="block text-[11px] font-medium mb-1">Record Type</label>
                 <select
@@ -2140,7 +2163,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-[11px] font-medium mb-1">Recipient Scope</label>
+                <label className="block text-[11px] font-medium mb-1">Recipients</label>
                 <select
                   value={shareScope}
                   onChange={(e) => setShareScope(e.target.value as 'single' | 'selected' | 'all')}
@@ -2153,6 +2176,19 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 </select>
               </div>
 
+              <div>
+                <label className="block text-[11px] font-medium mb-1">Access Level</label>
+                <select
+                  value={sharePermission}
+                  onChange={(e) => setSharePermission(e.target.value === 'view' ? 'view' : 'edit')}
+                  data-testid="share-permission-select"
+                  className="w-full h-9 px-2.5 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md"
+                >
+                  <option value="view">View only</option>
+                  <option value="edit">Can edit</option>
+                </select>
+              </div>
+
               <button
                 type="submit"
                 disabled={sharingBusy || entityOptions.share.length === 0}
@@ -2160,7 +2196,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded-md inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>{sharingBusy ? 'Staging...' : 'Stage Scoped Share'}</span>
+                <span>{sharingBusy ? 'Granting...' : 'Grant Access'}</span>
               </button>
             </form>
 
@@ -2306,13 +2342,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-mono rounded bg-light-surface-container dark:bg-dark-surface-container capitalize">
                           {s.status}
                         </span>
+                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-medium rounded border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                          {s.permission === 'view' ? 'View only' : 'Can edit'}
+                        </span>
                       </p>
                       <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                        To: {s.recipientEmail} · Scope: {s.scope}
-                        {!isSimple && ` · SHA-256: ${s.payloadSha256.slice(0, 12)}…`}
+                        To: {s.recipientEmail} · Ownership unchanged
                       </p>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         data-testid={`share-preview-btn-${s.id}`}
@@ -2322,41 +2360,62 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         <Eye className="w-3 h-3" />
                         <span>Preview</span>
                       </button>
-                      {s.status === 'pending' && (() => {
+                      {(s.status === 'pending' || s.status === 'accepted') && (() => {
                         const recipientLabel =
                           memberNameByUid.get(s.recipientUid)?.displayName || s.recipientEmail;
                         const isRecipient = isDemoMode || currentUserUid === s.recipientUid;
-                        const isSender = currentUserUid === s.senderUid;
-                        return isRecipient ? (
+                        const canManageShare = isDemoMode || isCompanyAdmin || currentUserUid === s.senderUid;
+                        return (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => void handleShareAction(s.id, 'accept')}
-                              className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 text-white rounded cursor-pointer"
-                            >
-                              Accept
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => void handleShareAction(s.id, 'reject')}
-                              className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
-                            >
-                              Decline
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
-                              Pending acceptance by {recipientLabel}
-                            </span>
-                            {isSender && (
-                              <button
-                                type="button"
-                                onClick={() => void handleShareAction(s.id, 'revoke')}
-                                className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
-                              >
-                                Cancel Request
-                              </button>
+                            {s.status === 'pending' && isRecipient && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareAction(s.id, 'accept')}
+                                  className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 text-white rounded cursor-pointer"
+                                >
+                                  Accept
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareAction(s.id, 'reject')}
+                                  className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                >
+                                  Decline
+                                </button>
+                              </>
+                            )}
+                            {s.status === 'pending' && !isRecipient && (
+                              <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
+                                Pending {recipientLabel}
+                              </span>
+                            )}
+                            {canManageShare && (
+                              <>
+                                <select
+                                  aria-label={`Access level for ${s.recipientEmail}`}
+                                  value={s.permission === 'view' ? 'view' : 'edit'}
+                                  onChange={(e) =>
+                                    void handleShareAction(
+                                      s.id,
+                                      'update_permission',
+                                      e.target.value === 'view' ? 'view' : 'edit'
+                                    )
+                                  }
+                                  className="h-7 px-1.5 text-[11px] bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded cursor-pointer"
+                                >
+                                  <option value="view">View only</option>
+                                  <option value="edit">Can edit</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  data-testid={`share-revoke-btn-${s.id}`}
+                                  onClick={() => void handleShareAction(s.id, 'revoke')}
+                                  className="h-7 px-2.5 text-[11px] font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded cursor-pointer"
+                                >
+                                  Revoke Access
+                                </button>
+                              </>
                             )}
                           </>
                         );
@@ -2486,12 +2545,36 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             <div>
               <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
                 <ArrowLeftRight className="w-4 h-4 text-light-primary dark:text-dark-primary" />
-                <span>Recoverable Ownership Transfers (SHA-256 Verified)</span>
+                <span>Transfer Ownership (Separate from Grant Access)</span>
               </h3>
               <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                Multi-stage handoff: stage encrypted payload → destination pulls &amp; computes SHA-256 → verified commit. Original stays intact if verification fails.
+                Reassigns the record owner once accepted and saved to the recipient&apos;s storage. The previous owner always keeps View only access and full history stays intact.
               </p>
             </div>
+
+            {!isDemoMode && !byosConnected && (
+              <div
+                data-testid="pending-assignments-byos-banner"
+                className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200"
+              >
+                <div className="space-y-0.5">
+                  <p className="font-semibold">Connect your CRM storage before accepting this Lead.</p>
+                  <p className="text-[11px] opacity-90">
+                    Pending ownership transfers stay safely paused with the current owner until your storage is connected and verified.
+                  </p>
+                </div>
+                {onNavigateStorage && (
+                  <button
+                    type="button"
+                    data-testid="pending-banner-connect-storage"
+                    onClick={onNavigateStorage}
+                    className="h-8 px-3 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-md shrink-0 cursor-pointer"
+                  >
+                    Connect Storage
+                  </button>
+                )}
+              </div>
+            )}
 
             <form onSubmit={handleInitiateTransfer} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
               <div>
@@ -2582,6 +2665,12 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
+                        disabled={!isDemoMode && !byosConnected}
+                        title={
+                          !isDemoMode && !byosConnected
+                            ? 'Connect your CRM storage before accepting this Lead.'
+                            : undefined
+                        }
                         data-testid="transfer-commit-btn"
                         onClick={() =>
                           void handleCommitTransfer(
@@ -2589,9 +2678,9 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             pulledTransferPreview.computedSha256
                           )
                         }
-                        className="h-8 px-3 bg-emerald-600 text-white font-semibold rounded cursor-pointer"
+                        className="h-8 px-3 bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold rounded cursor-pointer"
                       >
-                        Verify SHA-256 &amp; Commit
+                        Save &amp; Accept Transfer
                       </button>
                       {!isSimple && (
                         <button
@@ -2661,16 +2750,30 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                       const isRecipient = isDemoMode || currentUserUid === tx.newOwnerUid;
                       const isSender = currentUserUid === tx.previousOwnerUid;
                       return isRecipient ? (
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            disabled={transferBusyId === tx.id}
+                            disabled={transferBusyId === tx.id || (!isDemoMode && !byosConnected)}
+                            title={
+                              !isDemoMode && !byosConnected
+                                ? 'Connect your CRM storage before accepting this Lead.'
+                                : undefined
+                            }
                             data-testid={`transfer-pull-btn-${tx.id}`}
                             onClick={() => void handlePullAndVerifyTransfer(tx.id)}
-                            className="h-7 px-2.5 text-[11px] font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded cursor-pointer"
+                            className="h-7 px-2.5 text-[11px] font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 disabled:cursor-not-allowed rounded cursor-pointer"
                           >
-                            Pull &amp; Verify SHA-256
+                            Accept Transfer
                           </button>
+                          {!isDemoMode && !byosConnected && onNavigateStorage && (
+                            <button
+                              type="button"
+                              onClick={onNavigateStorage}
+                              className="h-7 px-2.5 text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded cursor-pointer"
+                            >
+                              Connect Storage
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={transferBusyId === tx.id}

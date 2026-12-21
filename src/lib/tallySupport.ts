@@ -11,6 +11,26 @@ export interface TallyRuntimeConfig {
   supportConfigured: boolean;
   supportWebhookConfigured: boolean;
   appVersion: string;
+  nameFieldKey: string;
+  emailFieldKey: string;
+  embedHeightPx: number;
+  configSource: 'admin_override' | 'env' | 'unconfigured';
+}
+
+export interface TallyRuntimeOverride {
+  tallySupportFormUrl: string | null;
+  tallyContactFormUrl: string | null;
+  nameFieldKey: string;
+  emailFieldKey: string;
+  embedHeightPx: number;
+  updatedAt: string | null;
+  updatedByEmail: string | null;
+}
+
+export interface TallyConfigStore {
+  getOverride: () => Promise<TallyRuntimeOverride | null>;
+  saveOverride: (override: TallyRuntimeOverride) => Promise<TallyRuntimeOverride>;
+  clearOverride: () => Promise<void>;
 }
 
 export interface TallyPrefillParams {
@@ -21,6 +41,8 @@ export interface TallyPrefillParams {
   workspaceName?: string | null;
   originModule?: string | null;
   appVersion?: string | null;
+  nameFieldKey?: string | null;
+  emailFieldKey?: string | null;
 }
 
 export interface TallyWebhookReceipt {
@@ -41,6 +63,19 @@ export interface TallySupportReceiptStore {
     receipt: TallyWebhookReceipt
   ) => Promise<{ duplicate: boolean; receipt: TallyWebhookReceipt }>;
   listReceipts?: () => Promise<TallyWebhookReceipt[]>;
+}
+
+export function sanitizeTallyFieldKey(raw?: string | null, fallback = 'customer_name'): string {
+  if (!raw || typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(trimmed)) return fallback;
+  return trimmed;
+}
+
+export function clampTallyEmbedHeight(raw?: number | null): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 400;
+  return Math.max(280, Math.min(680, Math.round(num)));
 }
 
 export function validateTallyHttpsUrl(raw?: string | null): string | null {
@@ -70,8 +105,17 @@ export function buildTallyPrefillUrl(params: TallyPrefillParams): string | null 
     url.searchParams.set(key, clean);
   };
 
+  const nameKey = sanitizeTallyFieldKey(params.nameFieldKey, 'customer_name');
+  const emailKey = sanitizeTallyFieldKey(params.emailFieldKey, 'customer_email');
+
   setIfPresent('customer_name', params.customerName, 120);
+  if (nameKey !== 'customer_name') {
+    setIfPresent(nameKey, params.customerName, 120);
+  }
   setIfPresent('customer_email', params.customerEmail, 200);
+  if (emailKey !== 'customer_email') {
+    setIfPresent(emailKey, params.customerEmail, 200);
+  }
   setIfPresent('company_name', params.companyName, 160);
   setIfPresent('workspace_name', params.workspaceName, 160);
   setIfPresent('origin_module', params.originModule, 80);
@@ -292,3 +336,113 @@ export function createTallySupportReceiptStore(
     },
   };
 }
+
+export function resolveDefaultTallyConfigPath(): string {
+  const dir =
+    (process.env.BYOS_CREDENTIAL_STORE_DIR || '').trim() ||
+    (process.env.VEYLO_SPOOL_DIR || '').trim() ||
+    path.join(process.cwd(), '.veylo-data', 'tally-config');
+  return path.join(dir, 'tally-runtime-config.json');
+}
+
+export function createTallyConfigStore(
+  options: { useFirestore?: boolean; storeFilePath?: string | null } = {}
+): TallyConfigStore {
+  const useFirestore = options.useFirestore ?? false;
+  const storeFilePath =
+    options.storeFilePath === undefined ? resolveDefaultTallyConfigPath() : options.storeFilePath;
+
+  let memoryOverride: TallyRuntimeOverride | null = null;
+
+  const normalize = (raw: unknown): TallyRuntimeOverride | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    return {
+      tallySupportFormUrl: validateTallyHttpsUrl(
+        typeof obj.tallySupportFormUrl === 'string' ? obj.tallySupportFormUrl : null
+      ),
+      tallyContactFormUrl: validateTallyHttpsUrl(
+        typeof obj.tallyContactFormUrl === 'string' ? obj.tallyContactFormUrl : null
+      ),
+      nameFieldKey: sanitizeTallyFieldKey(
+        typeof obj.nameFieldKey === 'string' ? obj.nameFieldKey : null,
+        'customer_name'
+      ),
+      emailFieldKey: sanitizeTallyFieldKey(
+        typeof obj.emailFieldKey === 'string' ? obj.emailFieldKey : null,
+        'customer_email'
+      ),
+      embedHeightPx: clampTallyEmbedHeight(
+        typeof obj.embedHeightPx === 'number' ? obj.embedHeightPx : null
+      ),
+      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
+      updatedByEmail: typeof obj.updatedByEmail === 'string' ? obj.updatedByEmail : null,
+    };
+  };
+
+  return {
+    async getOverride() {
+      if (useFirestore) {
+        const db = getAdminFirestore();
+        const snap = await db.collection('platform_config').doc('tally_integrations').get();
+        if (!snap.exists) return null;
+        return normalize(snap.data());
+      }
+      if (memoryOverride) return memoryOverride;
+      if (!storeFilePath) return null;
+      try {
+        const raw = await fs.readFile(storeFilePath, 'utf8');
+        const parsed = normalize(JSON.parse(raw));
+        memoryOverride = parsed;
+        return parsed;
+      } catch {
+        return null;
+      }
+    },
+
+    async saveOverride(override) {
+      const normalized = normalize(override) || {
+        tallySupportFormUrl: null,
+        tallyContactFormUrl: null,
+        nameFieldKey: 'customer_name',
+        emailFieldKey: 'customer_email',
+        embedHeightPx: 400,
+        updatedAt: new Date().toISOString(),
+        updatedByEmail: null,
+      };
+      if (useFirestore) {
+        const db = getAdminFirestore();
+        await db.collection('platform_config').doc('tally_integrations').set(normalized);
+        return normalized;
+      }
+      memoryOverride = normalized;
+      if (storeFilePath) {
+        await fs.mkdir(path.dirname(storeFilePath), { recursive: true, mode: 0o700 });
+        const tmpPath = `${storeFilePath}.${process.pid}.${Date.now()}.tmp`;
+        await fs.writeFile(tmpPath, JSON.stringify(normalized, null, 2), {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+        await fs.rename(tmpPath, storeFilePath);
+      }
+      return normalized;
+    },
+
+    async clearOverride() {
+      memoryOverride = null;
+      if (useFirestore) {
+        const db = getAdminFirestore();
+        await db
+          .collection('platform_config')
+          .doc('tally_integrations')
+          .delete()
+          .catch(() => undefined);
+        return;
+      }
+      if (storeFilePath) {
+        await fs.unlink(storeFilePath).catch(() => undefined);
+      }
+    },
+  };
+}
+

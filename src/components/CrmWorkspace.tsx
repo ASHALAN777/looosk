@@ -71,6 +71,9 @@ const ActivitiesView = lazyWithRetry(() =>
 const OutreachView = lazyWithRetry(() =>
   import('./OutreachView').then((m) => ({ default: m.OutreachView }))
 );
+const CampaignsView = lazyWithRetry(() =>
+  import('./CampaignsView').then((m) => ({ default: m.CampaignsView }))
+);
 const SchedulerView = lazyWithRetry(() =>
   import('./SchedulerView').then((m) => ({ default: m.SchedulerView }))
 );
@@ -314,6 +317,22 @@ export function CrmWorkspace() {
     () => parseSectionFromLocation() || 'dashboard'
   );
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('general');
+  const [staffOnboardingDoneKey, setStaffOnboardingDoneKey] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      return window.localStorage.getItem('veylo_staff_onboarding_done');
+    } catch {
+      return null;
+    }
+  });
+  const [staffByosNudgeDismissed, setStaffByosNudgeDismissed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('veylo_staff_byos_nudge_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [emailSenders, setEmailSenders] = useState<EmailSenderAccountPublic[]>([]);
 
   const refreshEmailSenders = useCallback(async () => {
@@ -1082,6 +1101,20 @@ export function CrmWorkspace() {
     );
   }
 
+  const staffKey = user?.uid && workspace?.id ? `${user.uid}:${workspace.id}` : null;
+  const shouldShowStaffOnboarding = Boolean(
+    !demoEntryActive &&
+      user &&
+      !needsEmailVerification &&
+      workspace &&
+      workspace.suspended !== true &&
+      accessContext.isCompanyStaff &&
+      !isCompanyAdmin &&
+      !canOperateMasterConsole(platformOperatorRole) &&
+      staffKey &&
+      staffOnboardingDoneKey !== staffKey
+  );
+
   const shouldShowOnboardingSetup = Boolean(
     !demoEntryActive &&
       user &&
@@ -1094,10 +1127,49 @@ export function CrmWorkspace() {
       workspace.onboardingSetupCompleted === false
   );
 
+  if (shouldShowStaffOnboarding && staffKey) {
+    const finishStaff = async (partial?: {
+      displayName?: string;
+      storageProvider?: StorageProviderId;
+      skippedStorage?: boolean;
+    }) => {
+      try {
+        window.localStorage.setItem('veylo_staff_onboarding_done', staffKey);
+        if (partial?.displayName) {
+          window.localStorage.setItem(`veylo_staff_display_name_${staffKey}`, partial.displayName);
+        }
+        if (partial?.skippedStorage) {
+          window.localStorage.removeItem('veylo_staff_byos_nudge_dismissed');
+          setStaffByosNudgeDismissed(false);
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      setStaffOnboardingDoneKey(staffKey);
+      if (partial?.storageProvider) {
+        handleOpenSettingsTab('byos');
+      } else {
+        setActiveSection('dashboard');
+      }
+    };
+    return (
+      <OnboardingSetupModal
+        open={true}
+        mode="staff"
+        initialWorkspaceName={workspace?.name || 'Team Workspace'}
+        initialDisplayName={user?.displayName || ''}
+        initialEmail={user?.email || ''}
+        onComplete={finishStaff}
+        onSkip={finishStaff}
+      />
+    );
+  }
+
   if (shouldShowOnboardingSetup) {
     return (
       <OnboardingSetupModal
         open={true}
+        mode="admin"
         initialWorkspaceName={workspace?.name || ''}
         onComplete={handleCompleteOnboardingSetup}
         onSkip={handleSkipOnboardingSetup}
@@ -1169,6 +1241,46 @@ export function CrmWorkspace() {
             </button>
           </div>
         )}
+
+        {!demoEntryActive &&
+          user &&
+          accessContext.isCompanyStaff &&
+          !workspace?.storageConnected &&
+          !staffByosNudgeDismissed && (
+            <div
+              data-testid="staff-byos-top-nudge"
+              className="w-full px-4 lg:px-6 py-2 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 dark:border-amber-800/70"
+            >
+              <span className="font-medium">
+                Connect your CRM storage to accept transferred Leads and keep records synced.
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="staff-byos-nudge-connect"
+                  onClick={() => handleOpenSettingsTab('byos')}
+                  className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-md cursor-pointer"
+                >
+                  Connect Storage
+                </button>
+                <button
+                  type="button"
+                  data-testid="staff-byos-nudge-dismiss"
+                  onClick={() => {
+                    setStaffByosNudgeDismissed(true);
+                    try {
+                      window.localStorage.setItem('veylo_staff_byos_nudge_dismissed', '1');
+                    } catch {
+                      // Ignore storage errors
+                    }
+                  }}
+                  className="px-2 py-1 text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
 
         <TopBar
           activeSection={effectiveSection}
@@ -1801,6 +1913,9 @@ export function CrmWorkspace() {
                         customFields={customFields}
                         savedViews={workspace?.savedViews || []}
                         teamMembers={teamMembers}
+                        currentUid={effectiveCurrentUid}
+                        accessContext={accessContext}
+                        staffVisibilityMode={workspace?.staffVisibilityMode}
                         pageLimit={pageLimits.contacts}
                         interfaceMode={interfaceMode}
                         actions={workspaceActions}
@@ -1883,7 +1998,7 @@ export function CrmWorkspace() {
                       />
                     )}
 
-                    {(effectiveSection === 'outreach' || effectiveSection === 'campaigns') && (
+                    {effectiveSection === 'outreach' && (
                       <OutreachView
                         contacts={contacts}
                         companies={companies}
@@ -1897,9 +2012,11 @@ export function CrmWorkspace() {
                           bookingLinks[0]?.externalUrl ||
                           ''
                         }
-                        defaultCountryCode={defaultCountryCode}
                         pendingBookingSnippet={pendingBookingSnippet}
                         onConsumeBookingSnippet={() => setPendingBookingSnippet(null)}
+                        outreachJobs={backgroundJobs.jobs.filter(
+                          (j) => j.type === 'outreach_campaign_batch'
+                        )}
                         onEnqueueOutreachBatch={async (payload, label) => {
                           if (isPassLocked) {
                             setUpgradeModalOpen(true);
@@ -1908,13 +2025,26 @@ export function CrmWorkspace() {
                           await backgroundJobs.enqueueOutreachBatchJob(payload, label);
                         }}
                         onJumpToContact={(id) => setSelectedRecord({ kind: 'contact', id })}
-                        onJumpToDeal={(id) => setSelectedRecord({ kind: 'deal', id })}
                         isDemoMode={demoEntryActive}
                         onRequireAuth={requireAuthForDemo}
-                        initialTab={effectiveSection === 'campaigns' ? 'forms' : 'templates'}
                         activeEmailProvider={activeEmailProvider}
                         emailSenders={emailSenders}
                         onOpenEmailSettings={() => handleOpenSettingsTab('byok')}
+                      />
+                    )}
+
+                    {effectiveSection === 'campaigns' && (
+                      <CampaignsView
+                        campaigns={campaigns}
+                        contacts={contacts}
+                        customFields={customFields}
+                        actions={workspaceActions}
+                        workspaceId={workspace?.id || (demoEntryActive ? 'demo-workspace' : undefined)}
+                        onJumpToContact={(id) => setSelectedRecord({ kind: 'contact', id })}
+                        onJumpToDeal={(id) => setSelectedRecord({ kind: 'deal', id })}
+                        isDemoMode={demoEntryActive}
+                        onRequireAuth={requireAuthForDemo}
+                        byosConnectionState={byosConnectionState}
                       />
                     )}
 
@@ -1924,6 +2054,9 @@ export function CrmWorkspace() {
                         customFields={customFields}
                         actions={workspaceActions}
                         onSelectRecord={setSelectedRecord}
+                        workspaceName={workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')}
+                        isDemoMode={demoEntryActive}
+                        onRequireAuth={() => requireAuthForDemo('Google Calendar & Scheduling')}
                         onInsertIntoOutreach={(bookingUrl) => {
                           if (isPassLocked) {
                             setUpgradeModalOpen(true);
@@ -2075,6 +2208,7 @@ export function CrmWorkspace() {
                         emailSenders={emailSenders}
                         onNavigateBilling={() => setActiveSection('billing')}
                         onNavigateEmailIntegrations={() => handleOpenSettingsTab('byok')}
+                        onNavigateStorage={() => handleOpenSettingsTab('byos')}
                         onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
                         onSelectRecord={(rec) => setSelectedRecord(rec)}
                       />

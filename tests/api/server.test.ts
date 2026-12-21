@@ -724,7 +724,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       .get('/api/oauth/dropbox/callback')
       .query({ code: 'auth-code-dbx', state: dbxState })
       .expect(200);
-    expect(dbxCallback.text).toContain('KESTREL_OAUTH_SUCCESS');
+    expect(dbxCallback.text).toContain('VEYLO_OAUTH_SUCCESS');
     expect(dbxCallback.text).toContain('dbx-access-token-456');
     expect(dbxCallback.text).toContain('drive@acme.test');
 
@@ -736,7 +736,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
         error_description: '</script><script>alert(1)</script>',
       })
       .expect(200);
-    expect(xssErrRes.text).toContain('KESTREL_OAUTH_ERROR');
+    expect(xssErrRes.text).toContain('VEYLO_OAUTH_ERROR');
     expect(xssErrRes.text).not.toContain('</script><script>alert(1)</script>');
   });
 
@@ -830,7 +830,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       .get('/api/byos/google/callback')
       .query({ code: 'gd-auth-code', state })
       .expect(200);
-    expect(cbRes.text).toContain('KESTREL_OAUTH_SUCCESS');
+    expect(cbRes.text).toContain('VEYLO_OAUTH_SUCCESS');
     expect(cbRes.text).toContain('gd-initial-access-1');
     expect(cbRes.text).toContain('drive-owner@acme.test');
 

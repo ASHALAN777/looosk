@@ -199,22 +199,21 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
     await expect(page.getByTestId('settings-ai-models-card')).toBeVisible();
   });
 
-  test('queues async batch outreach from Outreach Templates into the non-blocking BackgroundJobsTray', async ({
+  test('separates Outreach (email-only) and Lead Forms in sidebar navigation', async ({
     page,
   }) => {
-    await page.locator('aside').getByRole('button', { name: /Outreach & Forms/ }).click();
-    const queueBtn = page.getByTestId('campaigns-queue-batch-outreach');
-    await expect(queueBtn).toBeVisible();
-    await queueBtn.click();
+    await page.locator('aside').getByTestId('sidebar-nav-outreach').click();
+    await expect(page.getByTestId('outreach-tab-compose')).toBeVisible();
+    await expect(page.getByTestId('outreach-recipient-count')).toBeVisible();
+    await expect(page.getByTestId('outreach-primary-send-btn')).toBeVisible();
+    // No WhatsApp or LinkedIn channel chrome inside Outreach
+    await expect(page.getByText(/WhatsApp Message/i)).toHaveCount(0);
+    await expect(page.getByText(/LinkedIn DM/i)).toHaveCount(0);
 
-    const tray = page.getByTestId('background-jobs-tray');
-    await expect(tray).toBeVisible();
-    await expect(tray).toContainText('Background Queue');
-    await expect(tray).toContainText('100%', { timeout: 8000 });
-
-    await page.getByTestId('outreach-tab-forms').click();
+    await page.locator('aside').getByTestId('sidebar-nav-campaigns').click();
     await expect(page.getByTestId('lead-forms-topbar')).toBeVisible();
     await expect(page.getByTestId('lead-form-title-input')).toHaveValue(/Request-a-Quote/i);
+    await expect(page.getByTestId('lead-forms-enquiries')).toBeVisible();
   });
 
   test('records component mount times & virtualization savings via performance monitor hook', async ({

@@ -170,8 +170,12 @@ import {
   MAX_FEEDBACK_SCREENSHOT_BYTES,
 } from './src/lib/feedbackService.ts';
 import {
+  clampTallyEmbedHeight,
+  createTallyConfigStore,
   createTallySupportReceiptStore,
   parseTallyWebhookReceipt,
+  sanitizeTallyFieldKey,
+  TallyConfigStore,
   TallySupportReceiptStore,
   validateTallyHttpsUrl,
   verifyTallyWebhookSignature,
@@ -186,6 +190,26 @@ import {
   createEmailSenderStore,
   EmailSenderStore,
 } from './src/lib/emailSenderStore.ts';
+import {
+  applySchedulerBookingToCrmSnapshot,
+  cancelGoogleCalendarEvent,
+  computeAvailableCalendarSlots,
+  createGoogleCalendarBookingStore,
+  createGoogleCalendarEventWithMeet,
+  createGoogleCalendarTokenStore,
+  GOOGLE_CALENDAR_OAUTH_SCOPES,
+  GoogleCalendarBookingStore,
+  GoogleCalendarError,
+  GoogleCalendarTokenStore,
+  hashManageToken,
+  isValidIanaTimezone,
+  listGoogleCalendars,
+  NativeBookingLinkRecord,
+  patchGoogleCalendarEventTime,
+  resolveValidGoogleCalendarAccessToken,
+  revokeGoogleCalendarTokenBestEffort,
+  toPublicCalendarStatus,
+} from './src/lib/googleCalendarService.ts';
 import {
   buildStaffInvitationEmailContent,
   EmailDeliveryError,
@@ -364,12 +388,17 @@ export interface CreateAppOptions {
   aiChatOptions?: AiChatServiceOptions;
   handoverPersistenceStore?: HandoverPersistenceStore;
   tallyReceiptStore?: TallySupportReceiptStore;
+  tallyConfigStore?: TallyConfigStore;
   tallyConfig?: {
     supportFormUrl?: string;
     contactFormUrl?: string;
     webhookSecret?: string;
     appVersion?: string;
   };
+  googleCalendarTokenStore?: GoogleCalendarTokenStore;
+  googleCalendarBookingStore?: GoogleCalendarBookingStore;
+  calendarFetch?: typeof fetch;
+  calendarMeetPollMs?: number;
 }
 
 const workspaceBootstrapSchema = z
@@ -1543,6 +1572,59 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         : {}),
     });
 
+  const tallyConfigStore: TallyConfigStore =
+    options.tallyConfigStore ??
+    createTallyConfigStore({
+      useFirestore: process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true',
+      ...(process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
+        ? { storeFilePath: null }
+        : {}),
+    });
+
+  const resolveCurrentTallyRuntimeConfig = async () => {
+    const envSupport = validateTallyHttpsUrl(
+      options.tallyConfig?.supportFormUrl ?? process.env.TALLY_SUPPORT_FORM_URL ?? ''
+    );
+    const envContact = validateTallyHttpsUrl(
+      options.tallyConfig?.contactFormUrl ?? process.env.TALLY_CONTACT_FORM_URL ?? ''
+    );
+    const webhookSecret = (
+      options.tallyConfig?.webhookSecret ??
+      process.env.TALLY_SUPPORT_WEBHOOK_SECRET ??
+      ''
+    ).trim();
+    const override = await tallyConfigStore.getOverride().catch(() => null);
+    const tallySupportFormUrl = override?.tallySupportFormUrl ?? envSupport;
+    const tallyContactFormUrl = override?.tallyContactFormUrl ?? envContact;
+    const hasOverrideUrl = Boolean(override?.tallySupportFormUrl || override?.tallyContactFormUrl);
+    const configSource: 'admin_override' | 'env' | 'unconfigured' = hasOverrideUrl
+      ? 'admin_override'
+      : tallySupportFormUrl || tallyContactFormUrl
+        ? 'env'
+        : 'unconfigured';
+
+    return {
+      resolved: {
+        ok: true,
+        tallySupportFormUrl,
+        tallyContactFormUrl,
+        supportConfigured: Boolean(tallySupportFormUrl),
+        supportWebhookConfigured: Boolean(webhookSecret),
+        appVersion:
+          (options.tallyConfig?.appVersion || process.env.APP_VERSION || '1.0').trim() || '1.0',
+        nameFieldKey: override?.nameFieldKey || 'customer_name',
+        emailFieldKey: override?.emailFieldKey || 'customer_email',
+        embedHeightPx: override?.embedHeightPx || 400,
+        configSource,
+      },
+      envDefaults: {
+        tallySupportFormUrl: envSupport,
+        tallyContactFormUrl: envContact,
+      },
+      override,
+    };
+  };
+
   // Raw-body Tally Support webhook MUST be mounted before express.json() for exact HMAC-SHA256 verification
   app.post(
     '/api/integrations/tally/support-webhook',
@@ -1634,28 +1716,35 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   });
 
-  app.get('/api/runtime-config', (_req, res) => {
-    const supportRaw =
-      options.tallyConfig?.supportFormUrl ?? process.env.TALLY_SUPPORT_FORM_URL ?? '';
-    const contactRaw =
-      options.tallyConfig?.contactFormUrl ?? process.env.TALLY_CONTACT_FORM_URL ?? '';
-    const webhookSecret = (
-      options.tallyConfig?.webhookSecret ??
-      process.env.TALLY_SUPPORT_WEBHOOK_SECRET ??
-      ''
-    ).trim();
-    const tallySupportFormUrl = validateTallyHttpsUrl(supportRaw);
-    const tallyContactFormUrl = validateTallyHttpsUrl(contactRaw);
-
-    res.json({
-      ok: true,
-      tallySupportFormUrl,
-      tallyContactFormUrl,
-      supportConfigured: Boolean(tallySupportFormUrl),
-      supportWebhookConfigured: Boolean(webhookSecret),
-      appVersion:
-        (options.tallyConfig?.appVersion || process.env.APP_VERSION || '1.0').trim() || '1.0',
-    });
+  app.get('/api/runtime-config', async (_req, res) => {
+    try {
+      const { resolved } = await resolveCurrentTallyRuntimeConfig();
+      res.json(resolved);
+    } catch {
+      res.json({
+        ok: true,
+        tallySupportFormUrl: validateTallyHttpsUrl(
+          options.tallyConfig?.supportFormUrl ?? process.env.TALLY_SUPPORT_FORM_URL ?? ''
+        ),
+        tallyContactFormUrl: validateTallyHttpsUrl(
+          options.tallyConfig?.contactFormUrl ?? process.env.TALLY_CONTACT_FORM_URL ?? ''
+        ),
+        supportConfigured: Boolean(
+          validateTallyHttpsUrl(
+            options.tallyConfig?.supportFormUrl ?? process.env.TALLY_SUPPORT_FORM_URL ?? ''
+          )
+        ),
+        supportWebhookConfigured: Boolean(
+          (options.tallyConfig?.webhookSecret ?? process.env.TALLY_SUPPORT_WEBHOOK_SECRET ?? '').trim()
+        ),
+        appVersion:
+          (options.tallyConfig?.appVersion || process.env.APP_VERSION || '1.0').trim() || '1.0',
+        nameFieldKey: 'customer_name',
+        emailFieldKey: 'customer_email',
+        embedHeightPx: 400,
+        configSource: 'env',
+      });
+    }
   });
 
   app.locals.isDraining = false;
@@ -1833,6 +1922,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     options.googleByosTokenStore ?? createGoogleByosTokenStore();
   const emailSenderStore: EmailSenderStore =
     options.emailSenderStore ?? createEmailSenderStore();
+  const googleCalendarTokenStore: GoogleCalendarTokenStore =
+    options.googleCalendarTokenStore ?? createGoogleCalendarTokenStore();
+  const googleCalendarBookingStore: GoogleCalendarBookingStore =
+    options.googleCalendarBookingStore ?? createGoogleCalendarBookingStore();
+  const calendarFetchImpl: typeof fetch = options.calendarFetch || oauthFetchImpl;
   const serverByosBroker =
     options.byosBroker ??
     createServerByosBroker({
@@ -5495,6 +5589,79 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  app.get('/api/master/tally-config', async (_req, res) => {
+    try {
+      const [cfg, recentReceipts] = await Promise.all([
+        resolveCurrentTallyRuntimeConfig(),
+        tallyReceiptStore.listReceipts ? tallyReceiptStore.listReceipts() : Promise.resolve([]),
+      ]);
+      res.json({
+        ok: true,
+        resolved: cfg.resolved,
+        envDefaults: cfg.envDefaults,
+        override: cfg.override,
+        recentReceipts: recentReceipts.slice(0, 25),
+      });
+    } catch (err) {
+      console.error(
+        'Master Admin Tally config load failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to load Tally runtime configuration.' });
+    }
+  });
+
+  app.put('/api/master/tally-config', async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    try {
+      if (body.resetToEnvDefaults === true) {
+        await tallyConfigStore.clearOverride();
+        const cfg = await resolveCurrentTallyRuntimeConfig();
+        res.json({ ok: true, resolved: cfg.resolved, override: null });
+        return;
+      }
+
+      const rawSupport =
+        typeof body.tallySupportFormUrl === 'string' ? body.tallySupportFormUrl.trim() : '';
+      const rawContact =
+        typeof body.tallyContactFormUrl === 'string' ? body.tallyContactFormUrl.trim() : '';
+      if (rawSupport && !validateTallyHttpsUrl(rawSupport)) {
+        res.status(400).json({ error: 'Support form URL must be a valid https:// Tally URL.' });
+        return;
+      }
+      if (rawContact && !validateTallyHttpsUrl(rawContact)) {
+        res.status(400).json({ error: 'Contact form URL must be a valid https:// Tally URL.' });
+        return;
+      }
+
+      const saved = await tallyConfigStore.saveOverride({
+        tallySupportFormUrl: rawSupport ? validateTallyHttpsUrl(rawSupport) : null,
+        tallyContactFormUrl: rawContact ? validateTallyHttpsUrl(rawContact) : null,
+        nameFieldKey: sanitizeTallyFieldKey(
+          typeof body.nameFieldKey === 'string' ? body.nameFieldKey : null,
+          'customer_name'
+        ),
+        emailFieldKey: sanitizeTallyFieldKey(
+          typeof body.emailFieldKey === 'string' ? body.emailFieldKey : null,
+          'customer_email'
+        ),
+        embedHeightPx: clampTallyEmbedHeight(
+          typeof body.embedHeightPx === 'number' ? body.embedHeightPx : null
+        ),
+        updatedAt: new Date().toISOString(),
+        updatedByEmail: String(res.locals.masterEmail || 'master@veylocrm.com'),
+      });
+      const cfg = await resolveCurrentTallyRuntimeConfig();
+      res.json({ ok: true, resolved: cfg.resolved, override: saved });
+    } catch (err) {
+      console.error(
+        'Master Admin Tally config save failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(500).json({ error: 'Unable to save Tally runtime configuration.' });
+    }
+  });
+
   app.get('/api/master/feedback', async (_req, res) => {
     try {
       const data = await feedbackService.listAllReports();
@@ -5793,7 +5960,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           ? ownerWorkspaceId
             ? 'Files.ReadWrite.AppFolder User.Read offline_access'
             : 'Files.ReadWrite.AppFolder User.Read'
-          : 'Mail.Send Mail.Read User.Read offline_access';
+          : ownerWorkspaceId
+            ? 'Mail.Send Mail.Read User.Read offline_access'
+            : 'Mail.Send Mail.Read User.Read';
       const params = new URLSearchParams({
         client_id: creds.microsoftClientId,
         response_type: 'code',
@@ -5865,7 +6034,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: providerRaw,
               error: 'OAuth session expired or state mismatch. Please click Connect again.',
             },
@@ -5883,7 +6052,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: providerRaw,
               error: 'Missing authorization code from provider.',
             },
@@ -7122,6 +7291,1632 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       console.warn('Unified email send failed:', redactSecretsForLog(err));
       res.status(502).json({ error: 'Unable to deliver email right now.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9b-3. Native Google Calendar OAuth, FreeBusy, Meet Booking & Self-Service Manage
+  // ---------------------------------------------------------------------------
+  interface PendingGoogleCalendarState {
+    uid: string;
+    workspaceId: string;
+    nonceHash: string;
+    codeVerifier: string;
+    redirectUri: string;
+    openerOrigin: string;
+    expiresAtMs: number;
+  }
+  const pendingGoogleCalendarStates = new Map<string, PendingGoogleCalendarState>();
+  const GCAL_NONCE_COOKIE = 'veylo_gcal_nonce';
+
+  const syncBookingToCustomerByos = async (params: {
+    workspaceId: string;
+    booking: import('./src/types/crm.ts').SchedulerBookingRecord;
+    createLeadDeal: boolean;
+    action: 'confirm' | 'reschedule' | 'cancel' | 'sync';
+  }): Promise<import('./src/types/crm.ts').SchedulerBookingRecord> => {
+    const nowIso = new Date().toISOString();
+    let updatedBooking = { ...params.booking, updatedAtIso: nowIso };
+    try {
+      const modeInfo = await serverByosBroker.teamHubAdapter.getPersistenceMode(params.workspaceId);
+      if (modeInfo.mode === 'cloud_byos_server_brokered') {
+        const res = await serverByosBroker.mutateBrokeredWorkspaceWithRetry({
+          workspaceId: params.workspaceId,
+          mutate: (snapshot) => {
+            const applied = applySchedulerBookingToCrmSnapshot({
+              snapshot,
+              booking: updatedBooking,
+              createLeadDeal: params.createLeadDeal,
+              action: params.action,
+            });
+            return {
+              nextSnapshot: applied.nextSnapshot,
+              result: {
+                contactId: applied.contactId,
+                activityId: applied.activityId,
+                dealId: applied.dealId,
+              },
+            };
+          },
+        });
+        if (res && res.result) {
+          updatedBooking = {
+            ...updatedBooking,
+            crmSyncState: 'verified_byos',
+            crmSyncError: null,
+            linkedContactId: res.result.contactId,
+            linkedActivityId: res.result.activityId,
+            linkedDealId: res.result.dealId ?? updatedBooking.linkedDealId ?? null,
+          };
+          await googleCalendarBookingStore.saveBooking(updatedBooking);
+          await googleCalendarBookingStore.ackPendingSpool(params.workspaceId, updatedBooking.id);
+          return updatedBooking;
+        }
+      }
+
+      const reason =
+        modeInfo.mode === 'single_device_local_only'
+          ? 'Workspace uses Local Folder BYOS; queued for browser/device sync.'
+          : 'Cloud BYOS is disconnected or workspace snapshot not initialized yet.';
+      updatedBooking = {
+        ...updatedBooking,
+        crmSyncState: 'pending_spool',
+        crmSyncError: reason,
+      };
+      await googleCalendarBookingStore.saveBooking(updatedBooking);
+      await googleCalendarBookingStore.enqueuePendingSpool({
+        id: `spool_cal_${updatedBooking.id}`,
+        workspaceId: params.workspaceId,
+        bookingId: updatedBooking.id,
+        payloadSha256: crypto.createHash('sha256').update(JSON.stringify(updatedBooking)).digest('hex'),
+        createLeadDeal: params.createLeadDeal,
+        attempts: 0,
+        lastError: reason,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
+      return updatedBooking;
+    } catch (err) {
+      const errMsg = sanitizeExternalText(
+        err instanceof Error ? err.message : 'Unable to write booking to BYOS storage.',
+        240
+      );
+      updatedBooking = {
+        ...updatedBooking,
+        crmSyncState: 'pending_spool',
+        crmSyncError: errMsg,
+      };
+      await googleCalendarBookingStore.saveBooking(updatedBooking);
+      await googleCalendarBookingStore.enqueuePendingSpool({
+        id: `spool_cal_${updatedBooking.id}`,
+        workspaceId: params.workspaceId,
+        bookingId: updatedBooking.id,
+        payloadSha256: crypto.createHash('sha256').update(JSON.stringify(updatedBooking)).digest('hex'),
+        createLeadDeal: params.createLeadDeal,
+        attempts: 1,
+        lastError: errMsg,
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+      });
+      return updatedBooking;
+    }
+  };
+
+  const dispatchBookingEmailNotification = async (params: {
+    workspaceId: string;
+    booking: import('./src/types/crm.ts').SchedulerBookingRecord;
+    kind: 'confirmed' | 'rescheduled' | 'cancelled';
+    manageUrl?: string;
+  }): Promise<{
+    emailStatus: import('./src/types/crm.ts').SchedulerEmailStatus;
+    emailError: string | null;
+  }> => {
+    const startFormatted = new Intl.DateTimeFormat('en-US', {
+      timeZone: isValidIanaTimezone(params.booking.timezone) ? params.booking.timezone : 'UTC',
+      dateStyle: 'full',
+      timeStyle: 'short',
+    }).format(new Date(params.booking.startIso));
+
+    const verb =
+      params.kind === 'cancelled'
+        ? 'Cancelled'
+        : params.kind === 'rescheduled'
+          ? 'Rescheduled'
+          : 'Confirmed';
+
+    const subject = `${verb}: ${params.booking.bookingLinkTitle} (${startFormatted})`;
+    const bodyLines = [
+      `Hello ${params.booking.guestName},`,
+      '',
+      params.kind === 'cancelled'
+        ? `Your meeting "${params.booking.bookingLinkTitle}" with ${params.booking.hostName} has been cancelled.`
+        : params.kind === 'rescheduled'
+          ? `Your meeting "${params.booking.bookingLinkTitle}" with ${params.booking.hostName} has been rescheduled.`
+          : `Your meeting "${params.booking.bookingLinkTitle}" with ${params.booking.hostName} is confirmed.`,
+      '',
+      `When: ${startFormatted} (${params.booking.timezone})`,
+      params.booking.meetUri && params.kind !== 'cancelled'
+        ? `Google Meet Link: ${params.booking.meetUri}`
+        : params.kind !== 'cancelled' && params.booking.meetStatus === 'pending'
+          ? 'Google Meet Link: Provisioning on Google Calendar — check your calendar invite shortly.'
+          : '',
+      params.booking.googleEventHtmlLink && params.kind !== 'cancelled'
+        ? `Calendar Event: ${params.booking.googleEventHtmlLink}`
+        : '',
+      params.kind === 'cancelled' && params.booking.cancellationReason
+        ? `Reason: ${params.booking.cancellationReason}`
+        : '',
+      params.manageUrl && params.kind !== 'cancelled'
+        ? `\nReschedule or cancel anytime: ${params.manageUrl}`
+        : '',
+      '',
+      `Host: ${params.booking.hostName} (${params.booking.hostEmail})`,
+    ].filter(Boolean);
+
+    try {
+      await sendEmailUsingStoredSender(
+        {
+          workspaceId: params.workspaceId,
+          to: params.booking.guestEmail,
+          subject,
+          body: bodyLines.join('\n'),
+          fromName: params.booking.hostName || 'Veylo Scheduler',
+        },
+        emailDeliveryDeps
+      );
+      if (
+        params.booking.hostEmail &&
+        params.booking.hostEmail.toLowerCase() !== params.booking.guestEmail.toLowerCase()
+      ) {
+        await sendEmailUsingStoredSender(
+          {
+            workspaceId: params.workspaceId,
+            to: params.booking.hostEmail,
+            subject: `[Host Copy] ${subject}`,
+            body: `Guest: ${params.booking.guestName} <${params.booking.guestEmail}>\n\n${bodyLines.join('\n')}`,
+            fromName: 'Veylo Scheduler',
+          },
+          emailDeliveryDeps
+        ).catch(() => undefined);
+      }
+      return { emailStatus: 'sent', emailError: null };
+    } catch (err) {
+      if (err instanceof EmailDeliveryError && err.code === 'NO_EMAIL_SENDER_CONNECTED') {
+        return {
+          emailStatus: 'skipped_no_sender',
+          emailError: 'No connected workspace email sender account; Google Calendar invite sent directly when enabled.',
+        };
+      }
+      return {
+        emailStatus: 'failed',
+        emailError: sanitizeExternalText(
+          err instanceof Error ? err.message : 'Unable to send confirmation email.',
+          220
+        ),
+      };
+    }
+  };
+
+  app.get('/api/calendar/google/auth-url', authInviteRouteLimiter, async (req, res) => {
+    const creds = getOAuthCreds();
+    const baseUrl = resolveAppBaseUrl(req);
+    const redirectUri = `${baseUrl}/api/calendar/google/callback`;
+    if (!creds.googleClientId || !creds.googleClientSecret) {
+      res.status(503).json({
+        setupRequired: true,
+        provider: 'google',
+        redirectUri,
+        requiredSecrets: ['GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET'],
+        error:
+          'Google OAuth credentials are not configured. Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in server environment.',
+      });
+      return;
+    }
+
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    const now = Date.now();
+    for (const [k, entry] of pendingGoogleCalendarStates.entries()) {
+      if (entry.expiresAtMs <= now) pendingGoogleCalendarStates.delete(k);
+    }
+    if (pendingGoogleCalendarStates.size > 250) {
+      const oldest = pendingGoogleCalendarStates.keys().next().value;
+      if (oldest) pendingGoogleCalendarStates.delete(oldest);
+    }
+
+    const requestedOrigin =
+      typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
+    const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
+      ? requestedOrigin
+      : new URL(baseUrl).origin;
+
+    const state = crypto.randomBytes(24).toString('hex');
+    const rawNonce = crypto.randomBytes(24).toString('hex');
+    const nonceHash = crypto.createHash('sha256').update(rawNonce).digest('hex');
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+    pendingGoogleCalendarStates.set(state, {
+      uid: ctx.caller.uid,
+      workspaceId: ctx.workspaceId,
+      nonceHash,
+      codeVerifier,
+      redirectUri,
+      openerOrigin,
+      expiresAtMs: now + 10 * 60_000,
+    });
+
+    const isHttps = baseUrl.startsWith('https://') || req.secure;
+    res.cookie(GCAL_NONCE_COOKIE, rawNonce, {
+      httpOnly: true,
+      sameSite: isHttps ? 'none' : 'lax',
+      secure: isHttps,
+      maxAge: 10 * 60_000,
+      path: '/api/calendar/google/callback',
+    });
+
+    const params = new URLSearchParams({
+      client_id: creds.googleClientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: GOOGLE_CALENDAR_OAUTH_SCOPES.join(' '),
+      access_type: 'offline',
+      prompt: 'consent',
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+    });
+
+    res.json({
+      url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+      redirectUri,
+    });
+  });
+
+  app.get(['/api/calendar/google/callback', '/api/calendar/google/callback/'], async (req, res) => {
+    const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const pending = stateParam ? pendingGoogleCalendarStates.get(stateParam) : undefined;
+    if (stateParam) pendingGoogleCalendarStates.delete(stateParam);
+    const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
+
+    const oauthError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+    if (oauthError) {
+      const desc = typeof req.query.error_description === 'string' ? req.query.error_description : oauthError;
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'google-calendar',
+              error: sanitizeExternalText(desc, 260) || 'Google Calendar connection was cancelled.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    if (!pending || pending.expiresAtMs <= Date.now()) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'google-calendar',
+              error: 'OAuth session expired or invalid. Click Connect Google Calendar again.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    // Validate browser-bound CSRF nonce cookie when cookies are supported by caller
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[GCAL_NONCE_COOKIE];
+    if (cookieNonce) {
+      const actualHash = crypto.createHash('sha256').update(cookieNonce).digest('hex');
+      if (actualHash !== pending.nonceHash) {
+        res
+          .status(403)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_ERROR',
+                provider: 'google-calendar',
+                error: 'OAuth browser session mismatch (CSRF check failed).',
+              },
+              targetOrigin
+            )
+          );
+        return;
+      }
+      res.clearCookie(GCAL_NONCE_COOKIE, { path: '/api/calendar/google/callback' });
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    if (!code) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'google-calendar',
+              error: 'Missing authorization code from Google.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    try {
+      const creds = getOAuthCreds();
+      const tokenResp = await calendarFetchImpl('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: creds.googleClientId,
+          client_secret: creds.googleClientSecret,
+          code,
+          redirect_uri: pending.redirectUri,
+          grant_type: 'authorization_code',
+          code_verifier: pending.codeVerifier,
+        }).toString(),
+      });
+      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        scope?: string;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(
+          tokenData.error_description || tokenData.error || `Google token exchange failed (${tokenResp.status}).`
+        );
+      }
+
+      let accountEmail = '';
+      const userInfoResp = await calendarFetchImpl('https://www.googleapis.com/oauth2/v2/userinfo', {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      }).catch(() => null);
+      if (userInfoResp && userInfoResp.ok) {
+        const info = (await userInfoResp.json()) as { email?: string };
+        accountEmail = sanitizeExternalText(info.email || '', 200);
+      }
+
+      let selectedCalendarId = 'primary';
+      let selectedCalendarSummary = 'Primary Calendar';
+      try {
+        const calendars = await listGoogleCalendars({
+          accessToken: tokenData.access_token,
+          fetchImpl: calendarFetchImpl,
+        });
+        const primary = calendars.find((c) => c.primary) || calendars[0];
+        if (primary) {
+          selectedCalendarId = primary.id;
+          selectedCalendarSummary = primary.summary;
+          if (!accountEmail && primary.id.includes('@')) {
+            accountEmail = primary.id;
+          }
+        }
+      } catch {
+        // Fallback to primary
+      }
+
+      const existing = await googleCalendarTokenStore.getToken({
+        workspaceId: pending.workspaceId,
+        uid: pending.uid,
+      });
+      const effectiveRefreshToken = (tokenData.refresh_token || existing?.refreshToken || '').trim();
+      const expiresInSec = Number(tokenData.expires_in) || 3500;
+      const grantedScopes = tokenData.scope
+        ? tokenData.scope.split(/\s+/).filter(Boolean)
+        : [...GOOGLE_CALENDAR_OAUTH_SCOPES];
+
+      await googleCalendarTokenStore.saveToken({
+        workspaceId: pending.workspaceId,
+        uid: pending.uid,
+        email: accountEmail || existing?.email || null,
+        refreshToken: effectiveRefreshToken,
+        accessToken: tokenData.access_token,
+        accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        selectedCalendarId: existing?.selectedCalendarId || selectedCalendarId,
+        selectedCalendarSummary: existing?.selectedCalendarSummary || selectedCalendarSummary,
+        grantedScopes,
+        status: 'connected',
+        lastError: null,
+      });
+
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_SUCCESS',
+              provider: 'google-calendar',
+              accountEmail: accountEmail || null,
+              expiresIn: expiresInSec,
+              accessToken: 'server_managed',
+            },
+            targetOrigin
+          )
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to connect Google Calendar.';
+      console.warn('Google Calendar OAuth failed:', redactSecretsForLog(msg));
+      res
+        .status(err instanceof GoogleCalendarError || err instanceof ByosCredentialStoreError ? err.status : 400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'google-calendar',
+              error: sanitizeExternalText(msg, 240),
+            },
+            targetOrigin
+          )
+        );
+    }
+  });
+
+  app.get('/api/calendar/google/status', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const stored = await googleCalendarTokenStore.getToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+      });
+      res.json({ ok: true, connection: toPublicCalendarStatus(stored) });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to check Google Calendar connection.' });
+    }
+  });
+
+  app.get('/api/calendar/google/calendars', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const creds = getOAuthCreds();
+      const { accessToken, token } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+      const calendars = await listGoogleCalendars({
+        accessToken,
+        fetchImpl: calendarFetchImpl,
+      });
+      res.json({
+        ok: true,
+        calendars,
+        selectedCalendarId: token.selectedCalendarId,
+      });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to fetch Google Calendar list.' });
+    }
+  });
+
+  app.post('/api/calendar/google/select', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      calendarId?: unknown;
+      calendarSummary?: unknown;
+    };
+    const calendarId = typeof body.calendarId === 'string' ? body.calendarId.trim() : '';
+    const calendarSummary = typeof body.calendarSummary === 'string' ? body.calendarSummary.trim() : calendarId;
+    if (!calendarId || calendarId.length > 256) {
+      res.status(400).json({ error: 'Valid calendarId is required.' });
+      return;
+    }
+    try {
+      const updated = await googleCalendarTokenStore.updateMetadata({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+        selectedCalendarId: calendarId,
+        selectedCalendarSummary: calendarSummary || calendarId,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Google Calendar is not connected for your account.' });
+        return;
+      }
+      res.json({ ok: true, connection: toPublicCalendarStatus(updated) });
+    } catch (err) {
+      res.status(500).json({ error: 'Unable to update selected Google Calendar.' });
+    }
+  });
+
+  app.post('/api/calendar/google/disconnect', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const existing = await googleCalendarTokenStore.getToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+      });
+      if (existing) {
+        await revokeGoogleCalendarTokenBestEffort(existing, calendarFetchImpl);
+        await googleCalendarTokenStore.deleteToken({
+          workspaceId: ctx.workspaceId,
+          uid: ctx.caller.uid,
+        });
+      }
+      res.json({ ok: true, connection: toPublicCalendarStatus(null) });
+    } catch {
+      res.status(500).json({ error: 'Unable to disconnect Google Calendar.' });
+    }
+  });
+
+  app.get('/api/calendar/links', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const links = await googleCalendarBookingStore.listWorkspaceLinks(ctx.workspaceId);
+    const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
+    res.json({
+      ok: true,
+      links: links.map((link) => ({
+        ...link,
+        publicUrl: `${baseUrl}/book/${encodeURIComponent(link.publicToken)}`,
+      })),
+    });
+  });
+
+  app.post('/api/calendar/links', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const title = sanitizeExternalText(String(body.title || ''), 160);
+    if (!title) {
+      res.status(400).json({ error: 'Meeting title is required.' });
+      return;
+    }
+
+    const tokenData = await googleCalendarTokenStore
+      .getToken({ workspaceId: ctx.workspaceId, uid: ctx.caller.uid })
+      .catch(() => null);
+
+    const nowIso = new Date().toISOString();
+    const id =
+      typeof body.id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim())
+        ? body.id.trim()
+        : `glink_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, id);
+
+    const rawTz = typeof body.timezone === 'string' ? body.timezone.trim() : 'UTC';
+    const timezone = isValidIanaTimezone(rawTz) ? rawTz : 'UTC';
+    const availableDays = Array.isArray(body.availableDays)
+      ? body.availableDays.map((d) => String(d).slice(0, 3)).filter(Boolean)
+      : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+    const startHour = Math.max(0, Math.min(22, Number(body.startHour) || 9));
+    const endHour = Math.max(startHour + 1, Math.min(24, Number(body.endHour) || 17));
+    const durationMinutes = Math.max(5, Math.min(480, Number(body.durationMinutes) || 30));
+
+    const record: NativeBookingLinkRecord = {
+      id,
+      workspaceId: ctx.workspaceId,
+      workspaceName: sanitizeExternalText(String(body.workspaceName || ''), 120) || undefined,
+      publicToken: existing?.publicToken || `bk_${crypto.randomBytes(12).toString('base64url')}`,
+      slug:
+        sanitizeExternalText(String(body.slug || ''), 80)
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-') || `meet-${Date.now().toString(36)}`,
+      title,
+      description: sanitizeExternalText(String(body.description || ''), 500),
+      durationMinutes,
+      locationOrUrl: body.enableMeet === false ? sanitizeExternalText(String(body.locationOrUrl || 'Phone / Custom'), 200) : 'Google Meet',
+      timezone,
+      availableDays: availableDays.length > 0 ? availableDays : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+      startHour,
+      endHour,
+      bufferBeforeMinutes: Math.max(0, Math.min(120, Number(body.bufferBeforeMinutes) || 0)),
+      bufferAfterMinutes: Math.max(0, Math.min(120, Number(body.bufferAfterMinutes) || 0)),
+      minNoticeMinutes: Math.max(0, Math.min(10080, Number(body.minNoticeMinutes) || 60)),
+      bookingWindowDays: Math.max(1, Math.min(180, Number(body.bookingWindowDays) || 30)),
+      enableMeet: body.enableMeet !== false,
+      createLeadDeal: body.createLeadDeal === true,
+      hostUid: ctx.caller.uid,
+      hostName: sanitizeExternalText(String(body.hostName || body.ownerName || ctx.caller.displayName || ctx.caller.email || 'Host'), 120),
+      hostEmail: tokenData?.email || ctx.caller.email || '',
+      calendarId: sanitizeExternalText(String(body.calendarId || tokenData?.selectedCalendarId || 'primary'), 256) || 'primary',
+      active: body.active !== false,
+      bookingsCount: existing?.bookingsCount ?? 0,
+      customFieldIds: Array.isArray(body.customFieldIds)
+        ? body.customFieldIds.slice(0, 10).map((f) => String(f))
+        : [],
+      customFieldsSnapshot: Array.isArray(body.customFieldsSnapshot)
+        ? body.customFieldsSnapshot.slice(0, 10).map((cf: any) => ({
+            id: String(cf.id || ''),
+            label: sanitizeExternalText(String(cf.label || ''), 80),
+            type: sanitizeExternalText(String(cf.type || 'text'), 20),
+            options: Array.isArray(cf.options) ? cf.options.slice(0, 20).map((o: unknown) => sanitizeExternalText(String(o), 60)) : [],
+          }))
+        : existing?.customFieldsSnapshot,
+      createdAtIso: existing?.createdAtIso || nowIso,
+      updatedAtIso: nowIso,
+    };
+
+    const saved = await googleCalendarBookingStore.upsertBookingLink(record);
+    const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
+    res.status(existing ? 200 : 201).json({
+      ok: true,
+      link: {
+        ...saved,
+        publicUrl: `${baseUrl}/book/${encodeURIComponent(saved.publicToken)}`,
+      },
+    });
+  });
+
+  app.patch('/api/calendar/links/:linkId', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const linkId = String(req.params.linkId || '').trim();
+    const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, linkId);
+    if (!existing) {
+      res.status(404).json({ error: 'Booking link not found.' });
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const rawTz = typeof body.timezone === 'string' ? body.timezone.trim() : existing.timezone;
+    const startHour =
+      body.startHour !== undefined ? Math.max(0, Math.min(22, Number(body.startHour) || 9)) : existing.startHour;
+    const endHour =
+      body.endHour !== undefined
+        ? Math.max(startHour + 1, Math.min(24, Number(body.endHour) || 17))
+        : existing.endHour;
+
+    const updated: NativeBookingLinkRecord = {
+      ...existing,
+      title: body.title !== undefined ? sanitizeExternalText(String(body.title), 160) || existing.title : existing.title,
+      description:
+        body.description !== undefined ? sanitizeExternalText(String(body.description), 500) : existing.description,
+      durationMinutes:
+        body.durationMinutes !== undefined
+          ? Math.max(5, Math.min(480, Number(body.durationMinutes) || existing.durationMinutes))
+          : existing.durationMinutes,
+      timezone: isValidIanaTimezone(rawTz) ? rawTz : existing.timezone,
+      availableDays: Array.isArray(body.availableDays)
+        ? body.availableDays.map((d) => String(d).slice(0, 3)).filter(Boolean)
+        : existing.availableDays,
+      startHour,
+      endHour,
+      bufferBeforeMinutes:
+        body.bufferBeforeMinutes !== undefined
+          ? Math.max(0, Math.min(120, Number(body.bufferBeforeMinutes) || 0))
+          : existing.bufferBeforeMinutes,
+      bufferAfterMinutes:
+        body.bufferAfterMinutes !== undefined
+          ? Math.max(0, Math.min(120, Number(body.bufferAfterMinutes) || 0))
+          : existing.bufferAfterMinutes,
+      minNoticeMinutes:
+        body.minNoticeMinutes !== undefined
+          ? Math.max(0, Math.min(10080, Number(body.minNoticeMinutes) || 0))
+          : existing.minNoticeMinutes,
+      bookingWindowDays:
+        body.bookingWindowDays !== undefined
+          ? Math.max(1, Math.min(180, Number(body.bookingWindowDays) || 30))
+          : existing.bookingWindowDays,
+      enableMeet: body.enableMeet !== undefined ? body.enableMeet === true : existing.enableMeet,
+      createLeadDeal:
+        body.createLeadDeal !== undefined ? body.createLeadDeal === true : existing.createLeadDeal,
+      calendarId:
+        typeof body.calendarId === 'string' && body.calendarId.trim()
+          ? sanitizeExternalText(body.calendarId.trim(), 256)
+          : existing.calendarId,
+      active: body.active !== undefined ? body.active === true : existing.active,
+      updatedAtIso: new Date().toISOString(),
+    };
+    const saved = await googleCalendarBookingStore.upsertBookingLink(updated);
+    const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
+    res.json({
+      ok: true,
+      link: {
+        ...saved,
+        publicUrl: `${baseUrl}/book/${encodeURIComponent(saved.publicToken)}`,
+      },
+    });
+  });
+
+  app.post('/api/calendar/links/:linkId/regenerate-token', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const linkId = String(req.params.linkId || '').trim();
+    const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, linkId);
+    if (!existing) {
+      res.status(404).json({ error: 'Booking link not found.' });
+      return;
+    }
+    const saved = await googleCalendarBookingStore.upsertBookingLink({
+      ...existing,
+      publicToken: `bk_${crypto.randomBytes(12).toString('base64url')}`,
+      updatedAtIso: new Date().toISOString(),
+    });
+    const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
+    res.json({
+      ok: true,
+      link: {
+        ...saved,
+        publicUrl: `${baseUrl}/book/${encodeURIComponent(saved.publicToken)}`,
+      },
+    });
+  });
+
+  app.delete('/api/calendar/links/:linkId', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const linkId = String(req.params.linkId || '').trim();
+    await googleCalendarBookingStore.deleteBookingLink(ctx.workspaceId, linkId);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/calendar/bookings', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      // Auto-drain pending CRM recovery spool if Cloud BYOS is currently reachable
+      const pendingSpool = await googleCalendarBookingStore.listPendingSpool(ctx.workspaceId);
+      if (pendingSpool.length > 0) {
+        const modeInfo = await serverByosBroker.teamHubAdapter
+          .getPersistenceMode(ctx.workspaceId)
+          .catch(() => ({ mode: 'byos_disconnected' as const }));
+        if (modeInfo.mode === 'cloud_byos_server_brokered') {
+          for (const entry of pendingSpool) {
+            const b = await googleCalendarBookingStore.getBookingById(ctx.workspaceId, entry.bookingId);
+            if (!b) {
+              await googleCalendarBookingStore.ackPendingSpool(ctx.workspaceId, entry.bookingId);
+              continue;
+            }
+            await syncBookingToCustomerByos({
+              workspaceId: ctx.workspaceId,
+              booking: b,
+              createLeadDeal: entry.createLeadDeal,
+              action: 'sync',
+            });
+          }
+        }
+      }
+      const bookings = await googleCalendarBookingStore.listWorkspaceBookings(ctx.workspaceId);
+      res.json({
+        ok: true,
+        bookings: bookings.map(({ manageTokenHash: _omit, ...safe }) => safe),
+      });
+    } catch (err) {
+      res.status(500).json({ error: 'Unable to load scheduled bookings.' });
+    }
+  });
+
+  app.get('/api/calendar/links/:linkId/slots', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const linkId = String(req.params.linkId || '').trim();
+    const dateIso = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const guestTimezone = typeof req.query.timezone === 'string' ? req.query.timezone.trim() : undefined;
+    const ignoreBookingId =
+      typeof req.query.ignoreBookingId === 'string' ? req.query.ignoreBookingId.trim() : undefined;
+    const link = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, linkId);
+    if (!link) {
+      res.status(404).json({ error: 'Booking link not found.' });
+      return;
+    }
+    try {
+      const creds = getOAuthCreds();
+      const { accessToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: ctx.workspaceId,
+        uid: link.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+      const existingBookings = await googleCalendarBookingStore.listWorkspaceBookings(ctx.workspaceId);
+      const hostBookings = existingBookings.filter(
+        (b) => b.hostUid === link.hostUid && b.calendarId === link.calendarId
+      );
+      const result = await computeAvailableCalendarSlots({
+        link,
+        dateIso,
+        guestTimezone,
+        accessToken,
+        existingBookings: hostBookings,
+        ignoreBookingId,
+        fetchImpl: calendarFetchImpl,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to fetch FreeBusy slots.' });
+    }
+  });
+
+  app.post('/api/calendar/bookings/:bookingId/reschedule', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const bookingId = String(req.params.bookingId || '').trim();
+    const booking = await googleCalendarBookingStore.getBookingById(ctx.workspaceId, bookingId);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    if (booking.status === 'cancelled') {
+      res.status(400).json({ error: 'Cancelled bookings cannot be rescheduled.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const nextStartIso = typeof body.startIso === 'string' ? body.startIso.trim() : '';
+    const nextEndIso = typeof body.endIso === 'string' ? body.endIso.trim() : '';
+    const nextTz =
+      typeof body.timezone === 'string' && isValidIanaTimezone(body.timezone.trim())
+        ? body.timezone.trim()
+        : booking.timezone;
+    const startMs = Date.parse(nextStartIso);
+    const endMs = Date.parse(nextEndIso);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      res.status(400).json({ error: 'Valid startIso and endIso are required.' });
+      return;
+    }
+
+    const link = await googleCalendarBookingStore.getBookingLinkById(
+      ctx.workspaceId,
+      booking.bookingLinkId
+    );
+    const creds = getOAuthCreds();
+    try {
+      const { accessToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: ctx.workspaceId,
+        uid: booking.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+
+      const slotKey = `${ctx.workspaceId}:${booking.hostUid}:${booking.calendarId}:${new Date(startMs).toISOString()}`;
+      const resultBooking = await googleCalendarBookingStore.withSlotLock(slotKey, async () => {
+        if (link) {
+          const dateStr = new Intl.DateTimeFormat('en-CA', {
+            timeZone: isValidIanaTimezone(link.timezone) ? link.timezone : 'UTC',
+          }).format(new Date(startMs));
+          const allBookings = await googleCalendarBookingStore.listWorkspaceBookings(ctx.workspaceId);
+          const avail = await computeAvailableCalendarSlots({
+            link,
+            dateIso: dateStr,
+            guestTimezone: nextTz,
+            accessToken,
+            existingBookings: allBookings,
+            ignoreBookingId: booking.id,
+            fetchImpl: calendarFetchImpl,
+          });
+          const targetIso = new Date(startMs).toISOString();
+          if (!avail.slots.some((s) => s.startIso === targetIso)) {
+            throw new GoogleCalendarError(
+              409,
+              'SLOT_CONFLICT',
+              'The requested time slot is no longer available on Google Calendar.'
+            );
+          }
+        }
+
+        const patched = await patchGoogleCalendarEventTime({
+          accessToken,
+          calendarId: booking.calendarId,
+          googleEventId: booking.googleEventId,
+          startIso: new Date(startMs).toISOString(),
+          endIso: new Date(endMs).toISOString(),
+          timeZone: nextTz,
+          sendUpdates: 'all',
+          fetchImpl: calendarFetchImpl,
+        });
+
+        const updated: import('./src/types/crm.ts').SchedulerBookingRecord = {
+          ...booking,
+          rescheduledFromStartIso: booking.startIso,
+          startIso: new Date(startMs).toISOString(),
+          endIso: new Date(endMs).toISOString(),
+          timezone: nextTz,
+          status: 'rescheduled',
+          meetUri: patched.meetUri || booking.meetUri,
+          googleEventHtmlLink: patched.googleEventHtmlLink || booking.googleEventHtmlLink,
+          updatedAtIso: new Date().toISOString(),
+        };
+        const mail = await dispatchBookingEmailNotification({
+          workspaceId: ctx.workspaceId,
+          booking: updated,
+          kind: 'rescheduled',
+        });
+        updated.emailStatus = mail.emailStatus;
+        updated.emailError = mail.emailError;
+        await googleCalendarBookingStore.saveBooking(updated);
+        return syncBookingToCustomerByos({
+          workspaceId: ctx.workspaceId,
+          booking: updated,
+          createLeadDeal: link?.createLeadDeal === true,
+          action: 'reschedule',
+        });
+      });
+
+      const { manageTokenHash: _omit, ...safe } = resultBooking;
+      res.json({ ok: true, booking: safe });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to reschedule Google Calendar booking.' });
+    }
+  });
+
+  app.post('/api/calendar/bookings/:bookingId/cancel', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const bookingId = String(req.params.bookingId || '').trim();
+    const booking = await googleCalendarBookingStore.getBookingById(ctx.workspaceId, bookingId);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    const reason =
+      req.body && typeof (req.body as { reason?: unknown }).reason === 'string'
+        ? sanitizeExternalText(String((req.body as { reason?: string }).reason), 300)
+        : '';
+
+    const creds = getOAuthCreds();
+    try {
+      const { accessToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: ctx.workspaceId,
+        uid: booking.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+      await cancelGoogleCalendarEvent({
+        accessToken,
+        calendarId: booking.calendarId,
+        googleEventId: booking.googleEventId,
+        sendUpdates: 'all',
+        fetchImpl: calendarFetchImpl,
+      });
+
+      const updated: import('./src/types/crm.ts').SchedulerBookingRecord = {
+        ...booking,
+        status: 'cancelled',
+        cancelledAtIso: new Date().toISOString(),
+        cancellationReason: reason || 'Cancelled by host',
+        updatedAtIso: new Date().toISOString(),
+      };
+      const mail = await dispatchBookingEmailNotification({
+        workspaceId: ctx.workspaceId,
+        booking: updated,
+        kind: 'cancelled',
+      });
+      updated.emailStatus = mail.emailStatus;
+      updated.emailError = mail.emailError;
+      await googleCalendarBookingStore.saveBooking(updated);
+      const synced = await syncBookingToCustomerByos({
+        workspaceId: ctx.workspaceId,
+        booking: updated,
+        createLeadDeal: false,
+        action: 'cancel',
+      });
+      const { manageTokenHash: _omit, ...safe } = synced;
+      res.json({ ok: true, booking: safe });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to cancel Google Calendar booking.' });
+    }
+  });
+
+  app.post('/api/calendar/bookings/:bookingId/retry-sync', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const bookingId = String(req.params.bookingId || '').trim();
+    const booking = await googleCalendarBookingStore.getBookingById(ctx.workspaceId, bookingId);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    const link = await googleCalendarBookingStore.getBookingLinkById(
+      ctx.workspaceId,
+      booking.bookingLinkId
+    );
+    const synced = await syncBookingToCustomerByos({
+      workspaceId: ctx.workspaceId,
+      booking,
+      createLeadDeal: link?.createLeadDeal === true,
+      action: 'sync',
+    });
+    const { manageTokenHash: _omit, ...safe } = synced;
+    res.json({ ok: true, booking: safe });
+  });
+
+  // Public Guest Scheduler & Self-Service Booking Management Routes
+  app.get('/api/public/scheduler/:token', publicLeadRouteLimiter, async (req, res) => {
+    const token = String(req.params.token || '').trim();
+    const link = await googleCalendarBookingStore.getBookingLinkByPublicToken(token);
+    if (!link || !link.active) {
+      res.status(404).json({ error: 'Booking page not found or currently paused.' });
+      return;
+    }
+    const hostToken = await googleCalendarTokenStore
+      .getToken({ workspaceId: link.workspaceId, uid: link.hostUid })
+      .catch(() => null);
+    res.json({
+      ok: true,
+      link: {
+        id: link.id,
+        title: link.title,
+        description: link.description,
+        durationMinutes: link.durationMinutes,
+        timezone: link.timezone,
+        availableDays: link.availableDays,
+        startHour: link.startHour,
+        endHour: link.endHour,
+        minNoticeMinutes: link.minNoticeMinutes,
+        bookingWindowDays: link.bookingWindowDays,
+        enableMeet: link.enableMeet,
+        hostName: link.hostName,
+        customFields: link.customFieldsSnapshot || [],
+        hostCalendarConnected: Boolean(hostToken && hostToken.status === 'connected'),
+      },
+    });
+  });
+
+  app.get('/api/public/scheduler/:token/slots', publicLeadRouteLimiter, async (req, res) => {
+    const token = String(req.params.token || '').trim();
+    const dateIso = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const guestTimezone = typeof req.query.timezone === 'string' ? req.query.timezone.trim() : undefined;
+    const link = await googleCalendarBookingStore.getBookingLinkByPublicToken(token);
+    if (!link || !link.active) {
+      res.status(404).json({ error: 'Booking page not found or currently paused.' });
+      return;
+    }
+    try {
+      const creds = getOAuthCreds();
+      const { accessToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: link.workspaceId,
+        uid: link.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+      const allBookings = await googleCalendarBookingStore.listWorkspaceBookings(link.workspaceId);
+      const hostBookings = allBookings.filter(
+        (b) => b.hostUid === link.hostUid && b.calendarId === link.calendarId
+      );
+      const avail = await computeAvailableCalendarSlots({
+        link,
+        dateIso,
+        guestTimezone,
+        accessToken,
+        existingBookings: hostBookings,
+        fetchImpl: calendarFetchImpl,
+      });
+      res.json({ ok: true, ...avail });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to check host calendar availability right now.' });
+    }
+  });
+
+  app.post('/api/public/scheduler/:token/book', publicLeadRouteLimiter, async (req, res) => {
+    const token = String(req.params.token || '').trim();
+    const link = await googleCalendarBookingStore.getBookingLinkByPublicToken(token);
+    if (!link || !link.active) {
+      res.status(404).json({ error: 'Booking page not found or currently paused.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const idempotencyKey =
+      (typeof req.headers['idempotency-key'] === 'string' && req.headers['idempotency-key'].trim()) ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '');
+    if (idempotencyKey) {
+      const existingIdem = await googleCalendarBookingStore.findBookingByIdempotencyKey(
+        link.workspaceId,
+        idempotencyKey
+      );
+      if (existingIdem) {
+        const { manageTokenHash: _omit, ...safe } = existingIdem;
+        res.status(200).json({ ok: true, deduplicated: true, booking: safe });
+        return;
+      }
+    }
+
+    const guestName = sanitizeExternalText(String(body.guestName || ''), 140);
+    const guestEmail = sanitizeExternalText(String(body.guestEmail || ''), 200).toLowerCase();
+    const guestCompany = sanitizeExternalText(String(body.guestCompany || ''), 160);
+    const guestPhone = sanitizeExternalText(String(body.guestPhone || ''), 40);
+    const guestNotes = sanitizeExternalText(String(body.guestNotes || ''), 1500);
+    const startIso = typeof body.startIso === 'string' ? body.startIso.trim() : '';
+    const endIso = typeof body.endIso === 'string' ? body.endIso.trim() : '';
+    const guestTimezone =
+      typeof body.timezone === 'string' && isValidIanaTimezone(body.timezone.trim())
+        ? body.timezone.trim()
+        : link.timezone;
+
+    if (!guestName || !isValidPublicEmailAddress(guestEmail)) {
+      res.status(400).json({ error: 'Valid full name and work email are required.' });
+      return;
+    }
+    const startMs = Date.parse(startIso);
+    const endMs = Date.parse(endIso);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      res.status(400).json({ error: 'Valid meeting slot start and end timestamps are required.' });
+      return;
+    }
+
+    const creds = getOAuthCreds();
+    try {
+      const { accessToken, token: hostToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: link.workspaceId,
+        uid: link.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+
+      const canonicalStartIso = new Date(startMs).toISOString();
+      const canonicalEndIso = new Date(endMs).toISOString();
+      const slotLockKey = `${link.workspaceId}:${link.hostUid}:${link.calendarId}:${canonicalStartIso}`;
+      const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
+
+      const outcome = await googleCalendarBookingStore.withSlotLock(slotLockKey, async () => {
+        const hostDateStr = new Intl.DateTimeFormat('en-CA', {
+          timeZone: isValidIanaTimezone(link.timezone) ? link.timezone : 'UTC',
+        }).format(new Date(startMs));
+
+        const allBookings = await googleCalendarBookingStore.listWorkspaceBookings(link.workspaceId);
+        const avail = await computeAvailableCalendarSlots({
+          link,
+          dateIso: hostDateStr,
+          guestTimezone,
+          accessToken,
+          existingBookings: allBookings.filter(
+            (b) => b.hostUid === link.hostUid && b.calendarId === link.calendarId
+          ),
+          fetchImpl: calendarFetchImpl,
+        });
+        if (!avail.slots.some((s) => s.startIso === canonicalStartIso)) {
+          throw new GoogleCalendarError(
+            409,
+            'SLOT_UNAVAILABLE',
+            'Sorry — that time slot was just booked or became unavailable. Please select another time.'
+          );
+        }
+
+        const rawManageToken = `mgt_${crypto.randomBytes(20).toString('base64url')}`;
+        const manageUrl = `${baseUrl}/booking/manage/${encodeURIComponent(rawManageToken)}`;
+        const eventSummary = `${link.title} · ${guestName}`;
+        const eventDescription = [
+          guestCompany ? `Company: ${guestCompany}` : '',
+          guestPhone ? `Phone: ${guestPhone}` : '',
+          guestNotes ? `Notes: ${guestNotes}` : '',
+          `Manage or reschedule: ${manageUrl}`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const eventResult = await createGoogleCalendarEventWithMeet({
+          accessToken,
+          calendarId: link.calendarId || hostToken.selectedCalendarId || 'primary',
+          summary: eventSummary,
+          description: eventDescription,
+          startIso: canonicalStartIso,
+          endIso: canonicalEndIso,
+          timeZone: guestTimezone,
+          attendees: [
+            { email: guestEmail, displayName: guestName },
+            ...(link.hostEmail ? [{ email: link.hostEmail, displayName: link.hostName }] : []),
+          ],
+          enableMeet: link.enableMeet,
+          sendUpdates: 'all',
+          fetchImpl: calendarFetchImpl,
+          pollIntervalMs: options.calendarMeetPollMs ?? 250,
+        });
+
+        const nowIso = new Date().toISOString();
+        const customVals: Record<string, string> = {};
+        if (body.customValues && typeof body.customValues === 'object') {
+          for (const [k, v] of Object.entries(body.customValues as Record<string, unknown>).slice(0, 15)) {
+            customVals[sanitizeExternalText(k, 80)] = sanitizeExternalText(String(v ?? ''), 300);
+          }
+        }
+
+        const bookingRecord: import('./src/types/crm.ts').SchedulerBookingRecord = {
+          id: `gbook_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+          workspaceId: link.workspaceId,
+          bookingLinkId: link.id,
+          bookingLinkTitle: link.title,
+          hostUid: link.hostUid,
+          hostName: link.hostName,
+          hostEmail: link.hostEmail || hostToken.email || '',
+          calendarId: link.calendarId || hostToken.selectedCalendarId || 'primary',
+          googleEventId: eventResult.googleEventId,
+          googleEventHtmlLink: eventResult.googleEventHtmlLink,
+          meetUri: eventResult.meetUri,
+          meetStatus: eventResult.meetStatus,
+          conferenceRequestId: eventResult.conferenceRequestId,
+          startIso: canonicalStartIso,
+          endIso: canonicalEndIso,
+          timezone: guestTimezone,
+          guestName,
+          guestEmail,
+          guestCompany,
+          guestPhone,
+          guestNotes,
+          guestCustomValues: customVals,
+          status: 'confirmed',
+          emailStatus: 'skipped_no_sender',
+          emailError: null,
+          crmSyncState: 'pending_spool',
+          crmSyncError: null,
+          manageTokenHash: hashManageToken(rawManageToken),
+          createdAtIso: nowIso,
+          updatedAtIso: nowIso,
+        };
+
+        const mailRes = await dispatchBookingEmailNotification({
+          workspaceId: link.workspaceId,
+          booking: bookingRecord,
+          kind: 'confirmed',
+          manageUrl,
+        });
+        bookingRecord.emailStatus = mailRes.emailStatus;
+        bookingRecord.emailError = mailRes.emailError;
+
+        await googleCalendarBookingStore.saveBooking(bookingRecord, idempotencyKey || undefined);
+        await googleCalendarBookingStore.upsertBookingLink({
+          ...link,
+          bookingsCount: (link.bookingsCount || 0) + 1,
+          updatedAtIso: nowIso,
+        });
+
+        const syncedBooking = await syncBookingToCustomerByos({
+          workspaceId: link.workspaceId,
+          booking: bookingRecord,
+          createLeadDeal: link.createLeadDeal === true,
+          action: 'confirm',
+        });
+
+        return { booking: syncedBooking, manageUrl };
+      });
+
+      const { manageTokenHash: _omit, ...safe } = outcome.booking;
+      res.status(201).json({
+        ok: true,
+        booking: safe,
+        manageUrl: outcome.manageUrl,
+      });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      console.warn('Public booking creation failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to complete booking right now.' });
+    }
+  });
+
+  app.get('/api/public/scheduler/booking/:manageToken', publicLeadRouteLimiter, async (req, res) => {
+    const manageToken = String(req.params.manageToken || '').trim();
+    const booking = await googleCalendarBookingStore.getBookingByManageToken(manageToken);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking management link is invalid or expired.' });
+      return;
+    }
+    const link = await googleCalendarBookingStore.getBookingLinkById(
+      booking.workspaceId,
+      booking.bookingLinkId
+    );
+    res.json({
+      ok: true,
+      booking: {
+        id: booking.id,
+        bookingLinkId: booking.bookingLinkId,
+        bookingLinkTitle: booking.bookingLinkTitle,
+        hostName: booking.hostName,
+        startIso: booking.startIso,
+        endIso: booking.endIso,
+        timezone: booking.timezone,
+        guestName: booking.guestName,
+        guestEmail: booking.guestEmail,
+        meetUri: booking.meetUri,
+        meetStatus: booking.meetStatus,
+        googleEventHtmlLink: booking.googleEventHtmlLink,
+        status: booking.status,
+        durationMinutes: link?.durationMinutes || 30,
+        availableDays: link?.availableDays || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+      },
+    });
+  });
+
+  app.get('/api/public/scheduler/booking/:manageToken/slots', publicLeadRouteLimiter, async (req, res) => {
+    const manageToken = String(req.params.manageToken || '').trim();
+    const booking = await googleCalendarBookingStore.getBookingByManageToken(manageToken);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking management link is invalid or expired.' });
+      return;
+    }
+    const link = await googleCalendarBookingStore.getBookingLinkById(
+      booking.workspaceId,
+      booking.bookingLinkId
+    );
+    if (!link) {
+      res.status(404).json({ error: 'Associated booking link was removed.' });
+      return;
+    }
+    const dateIso = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const guestTimezone =
+      typeof req.query.timezone === 'string' ? req.query.timezone.trim() : booking.timezone;
+    try {
+      const creds = getOAuthCreds();
+      const { accessToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: booking.workspaceId,
+        uid: booking.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+      const allBookings = await googleCalendarBookingStore.listWorkspaceBookings(booking.workspaceId);
+      const avail = await computeAvailableCalendarSlots({
+        link,
+        dateIso,
+        guestTimezone,
+        accessToken,
+        existingBookings: allBookings.filter(
+          (b) => b.hostUid === booking.hostUid && b.calendarId === booking.calendarId
+        ),
+        ignoreBookingId: booking.id,
+        fetchImpl: calendarFetchImpl,
+      });
+      res.json({ ok: true, ...avail });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to check reschedule availability.' });
+    }
+  });
+
+  app.post('/api/public/scheduler/booking/:manageToken/reschedule', publicLeadRouteLimiter, async (req, res) => {
+    const manageToken = String(req.params.manageToken || '').trim();
+    const booking = await googleCalendarBookingStore.getBookingByManageToken(manageToken);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking management link is invalid or expired.' });
+      return;
+    }
+    if (booking.status === 'cancelled') {
+      res.status(400).json({ error: 'Cancelled bookings cannot be rescheduled.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const startIso = typeof body.startIso === 'string' ? body.startIso.trim() : '';
+    const endIso = typeof body.endIso === 'string' ? body.endIso.trim() : '';
+    const nextTz =
+      typeof body.timezone === 'string' && isValidIanaTimezone(body.timezone.trim())
+        ? body.timezone.trim()
+        : booking.timezone;
+    const startMs = Date.parse(startIso);
+    const endMs = Date.parse(endIso);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      res.status(400).json({ error: 'Valid startIso and endIso are required.' });
+      return;
+    }
+
+    const link = await googleCalendarBookingStore.getBookingLinkById(
+      booking.workspaceId,
+      booking.bookingLinkId
+    );
+    const creds = getOAuthCreds();
+    try {
+      const { accessToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: booking.workspaceId,
+        uid: booking.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+
+      const canonicalStart = new Date(startMs).toISOString();
+      const canonicalEnd = new Date(endMs).toISOString();
+      const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
+      const manageUrl = `${baseUrl}/booking/manage/${encodeURIComponent(manageToken)}`;
+
+      const synced = await googleCalendarBookingStore.withSlotLock(
+        `${booking.workspaceId}:${booking.hostUid}:${booking.calendarId}:${canonicalStart}`,
+        async () => {
+          if (link) {
+            const hostDate = new Intl.DateTimeFormat('en-CA', {
+              timeZone: isValidIanaTimezone(link.timezone) ? link.timezone : 'UTC',
+            }).format(new Date(startMs));
+            const allBookings = await googleCalendarBookingStore.listWorkspaceBookings(booking.workspaceId);
+            const avail = await computeAvailableCalendarSlots({
+              link,
+              dateIso: hostDate,
+              guestTimezone: nextTz,
+              accessToken,
+              existingBookings: allBookings,
+              ignoreBookingId: booking.id,
+              fetchImpl: calendarFetchImpl,
+            });
+            if (!avail.slots.some((s) => s.startIso === canonicalStart)) {
+              throw new GoogleCalendarError(
+                409,
+                'SLOT_UNAVAILABLE',
+                'Selected slot is no longer available.'
+              );
+            }
+          }
+
+          const patched = await patchGoogleCalendarEventTime({
+            accessToken,
+            calendarId: booking.calendarId,
+            googleEventId: booking.googleEventId,
+            startIso: canonicalStart,
+            endIso: canonicalEnd,
+            timeZone: nextTz,
+            sendUpdates: 'all',
+            fetchImpl: calendarFetchImpl,
+          });
+
+          const updated: import('./src/types/crm.ts').SchedulerBookingRecord = {
+            ...booking,
+            rescheduledFromStartIso: booking.startIso,
+            startIso: canonicalStart,
+            endIso: canonicalEnd,
+            timezone: nextTz,
+            status: 'rescheduled',
+            meetUri: patched.meetUri || booking.meetUri,
+            googleEventHtmlLink: patched.googleEventHtmlLink || booking.googleEventHtmlLink,
+            updatedAtIso: new Date().toISOString(),
+          };
+          const mail = await dispatchBookingEmailNotification({
+            workspaceId: booking.workspaceId,
+            booking: updated,
+            kind: 'rescheduled',
+            manageUrl,
+          });
+          updated.emailStatus = mail.emailStatus;
+          updated.emailError = mail.emailError;
+          await googleCalendarBookingStore.saveBooking(updated);
+          return syncBookingToCustomerByos({
+            workspaceId: booking.workspaceId,
+            booking: updated,
+            createLeadDeal: link?.createLeadDeal === true,
+            action: 'reschedule',
+          });
+        }
+      );
+
+      res.json({
+        ok: true,
+        booking: {
+          id: synced.id,
+          startIso: synced.startIso,
+          endIso: synced.endIso,
+          timezone: synced.timezone,
+          status: synced.status,
+          meetUri: synced.meetUri,
+          crmSyncState: synced.crmSyncState,
+          emailStatus: synced.emailStatus,
+        },
+      });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to reschedule booking right now.' });
+    }
+  });
+
+  app.post('/api/public/scheduler/booking/:manageToken/cancel', publicLeadRouteLimiter, async (req, res) => {
+    const manageToken = String(req.params.manageToken || '').trim();
+    const booking = await googleCalendarBookingStore.getBookingByManageToken(manageToken);
+    if (!booking) {
+      res.status(404).json({ error: 'Booking management link is invalid or expired.' });
+      return;
+    }
+    if (booking.status === 'cancelled') {
+      res.json({ ok: true, status: 'cancelled' });
+      return;
+    }
+    const reason =
+      req.body && typeof (req.body as { reason?: unknown }).reason === 'string'
+        ? sanitizeExternalText(String((req.body as { reason?: string }).reason), 300)
+        : 'Cancelled by guest';
+
+    const creds = getOAuthCreds();
+    try {
+      const { accessToken } = await resolveValidGoogleCalendarAccessToken({
+        workspaceId: booking.workspaceId,
+        uid: booking.hostUid,
+        tokenStore: googleCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        googleClientId: creds.googleClientId,
+        googleClientSecret: creds.googleClientSecret,
+      });
+      await cancelGoogleCalendarEvent({
+        accessToken,
+        calendarId: booking.calendarId,
+        googleEventId: booking.googleEventId,
+        sendUpdates: 'all',
+        fetchImpl: calendarFetchImpl,
+      });
+
+      const updated: import('./src/types/crm.ts').SchedulerBookingRecord = {
+        ...booking,
+        status: 'cancelled',
+        cancelledAtIso: new Date().toISOString(),
+        cancellationReason: reason,
+        updatedAtIso: new Date().toISOString(),
+      };
+      const mail = await dispatchBookingEmailNotification({
+        workspaceId: booking.workspaceId,
+        booking: updated,
+        kind: 'cancelled',
+      });
+      updated.emailStatus = mail.emailStatus;
+      updated.emailError = mail.emailError;
+      await googleCalendarBookingStore.saveBooking(updated);
+      const synced = await syncBookingToCustomerByos({
+        workspaceId: booking.workspaceId,
+        booking: updated,
+        createLeadDeal: false,
+        action: 'cancel',
+      });
+      res.json({
+        ok: true,
+        status: synced.status,
+        crmSyncState: synced.crmSyncState,
+        emailStatus: synced.emailStatus,
+      });
+    } catch (err) {
+      if (err instanceof GoogleCalendarError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to cancel booking right now.' });
     }
   });
 
@@ -9364,6 +11159,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         entityId: z.string().trim().min(1).max(128),
         entityLabel: z.string().trim().min(1).max(160),
         scope: z.enum(['single', 'selected', 'all']),
+        permission: z.enum(['view', 'edit']).optional(),
         recipientUids: z.array(z.string().trim().max(128)).max(100).optional(),
         shareFields: z.array(z.string().trim().max(64)).max(40).optional(),
         recordPayload: z.record(z.string(), z.unknown()),
@@ -9377,6 +11173,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
       const created = await teamHubService.createScopedShares(workspaceId, auth.teamCaller, parsed.data);
+      await teamHubService.persistWorkspace(workspaceId);
       res.status(201).json({ ok: true, shares: created });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to create scoped share.');
@@ -9392,14 +11189,27 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
-    const parsed = z.object({ action: z.enum(['accept', 'reject', 'revoke', 'preview']) }).strict().safeParse(req.body);
+    const parsed = z
+      .object({
+        action: z.enum(['accept', 'reject', 'revoke', 'preview', 'update_permission']),
+        permission: z.enum(['view', 'edit']).optional(),
+      })
+      .strict()
+      .safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid share action.' });
       return;
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
-      const out = await teamHubService.actOnScopedShare(workspaceId, auth.teamCaller, shareId, parsed.data.action);
+      const out = await teamHubService.actOnScopedShare(
+        workspaceId,
+        auth.teamCaller,
+        shareId,
+        parsed.data.action,
+        new Date(),
+        parsed.data.permission
+      );
       if (parsed.data.action !== 'preview') {
         await teamHubService.persistWorkspace(workspaceId);
       }
@@ -9517,6 +11327,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         entityLabel: z.string().trim().min(1).max(160),
         originalOwnerUid: z.string().trim().max(128).optional(),
         newOwnerUid: z.string().trim().min(1).max(128),
+        operationId: z.string().trim().max(120).optional(),
         recordPayload: z.record(z.string(), z.unknown()),
       })
       .strict();
@@ -9528,6 +11339,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
       const transfer = await teamHubService.initiateOwnershipTransfer(workspaceId, auth.teamCaller, parsed.data);
+      await teamHubService.persistWorkspace(workspaceId);
       res.status(201).json({ ok: true, transfer });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to initiate ownership transfer.');
@@ -9544,6 +11356,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth) return;
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const out = await teamHubService.pullStagedTransferForDestination(workspaceId, auth.teamCaller, transferId);
       res.json({ ok: true, ...out });
     } catch (err) {
@@ -9563,6 +11376,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const schema = z
       .object({
         destinationChecksumSha256: z.string().trim().min(16).max(128),
+        operationId: z.string().trim().max(120).optional(),
+        readBackVerified: z.boolean().optional(),
         simulateFailureReason: z.string().trim().max(240).optional(),
       })
       .strict();
@@ -9572,6 +11387,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
       const transfer = await teamHubService.verifyAndCommitTransfer(workspaceId, auth.teamCaller, transferId, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       res.json({ ok: true, transfer, persistenceMode: persisted.mode });
@@ -10025,6 +11841,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await encryptedSpool.purgeWorkspace(wsId).catch(() => undefined);
       await googleByosTokenStore.deleteWorkspaceTokens(wsId).catch(() => undefined);
       await emailSenderStore.deleteWorkspaceSenders(wsId).catch(() => undefined);
+      await googleCalendarTokenStore.deleteWorkspaceTokens(wsId).catch(() => undefined);
+      await googleCalendarBookingStore.purgeWorkspace(wsId).catch(() => undefined);
       await feedbackService
         .deleteReportsForDeletion({ userId: caller.uid, workspaceId: wsId })
         .catch(() => undefined);

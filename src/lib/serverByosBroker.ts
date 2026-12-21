@@ -60,6 +60,8 @@ export interface TeamHubByosBundle {
   attestations: MemberRevenueAttestation[];
   completedShareHistory: ScopedShareCoordination[];
   completedTransferHistory: OwnershipTransferCoordination[];
+  pendingShares?: ScopedShareCoordination[];
+  pendingTransfers?: OwnershipTransferCoordination[];
   updatedAt: string;
 }
 

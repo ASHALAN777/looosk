@@ -966,6 +966,29 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Backend-only Master Admin runtime configuration & Native Google Calendar scheduler collections
+    match /platform_config/{docId} {
+      allow read, write: if false;
+    }
+    match /scheduler_links/{linkId} {
+      allow read, write: if false;
+    }
+    match /scheduler_public_tokens/{tokenId} {
+      allow read, write: if false;
+    }
+    match /scheduler_bookings/{bookingId} {
+      allow read, write: if false;
+    }
+    match /scheduler_manage_tokens/{tokenHash} {
+      allow read, write: if false;
+    }
+    match /scheduler_idempotency/{keyHash} {
+      allow read, write: if false;
+    }
+    match /scheduler_sync_spool/{spoolId} {
+      allow read, write: if false;
+    }
+
     // Legacy nested audit logs blocked across any path in Firestore (client writes strictly forbidden)
     match /{path=**}/auditLogs/{logId} {
       allow read, write: if false;

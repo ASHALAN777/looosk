@@ -277,6 +277,7 @@ export async function buildQuoteOrInvoicePdf(params: {
     body: lineRows,
     margin: { left: 14, right: 14, bottom: 20 },
     showHead: 'everyPage',
+    rowPageBreak: 'avoid',
     styles: {
       font: 'DejaVuSans',
       fontSize: 9,
@@ -560,6 +561,7 @@ export async function buildExecutiveReportPdf(params: {
       body,
       margin: { left: 14, right: 14, bottom: 20 },
       showHead: 'everyPage',
+      rowPageBreak: 'avoid',
       styles: {
         font: 'DejaVuSans',
         fontSize: 8.2,

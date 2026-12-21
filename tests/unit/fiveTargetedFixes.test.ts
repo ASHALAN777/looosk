@@ -67,70 +67,93 @@ function createMockFirestoreDb() {
 }
 
 describe('Five Targeted Production Fixes', () => {
-  it('1. stores AES-256-GCM encrypted BYOS tokens in workspaces/{workspaceId}/byos_tokens/{docId} without Secret Manager calls', async () => {
+  it('1. stores AES-256-GCM encrypted BYOS tokens in workspaces/{workspaceId}/byos_tokens/{docId} and removes Secret Manager completely', async () => {
     const mockDb = createMockFirestoreDb();
-    const fetchSpy = vi.fn(() => {
-      throw new Error('GCP Secret Manager must not be called when USE_GCP_SECRET_MANAGER !== "true"');
+    const origNodeEnv = process.env.NODE_ENV;
+    const origVitest = process.env.VITEST;
+    const origWorkerId = process.env.VITEST_WORKER_ID;
+    const origByosDir = process.env.BYOS_CREDENTIAL_STORE_DIR;
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      throw new Error('Secret Manager HTTP calls must never occur');
     });
 
-    const store = createGoogleByosTokenStore({
-      encryptionSecret: 'test-secret-for-firestore-byos-tokens',
-      useFirestore: true,
-      firestoreDbGetter: () => mockDb as unknown as ReturnType<typeof import('../../src/lib/firebaseAdmin').getFirebaseAdminFirestore>,
-      fetchImpl: fetchSpy as unknown as typeof fetch,
-    });
+    try {
+      // Simulate Railway production runtime where !isTestRuntime() and BYOS_CREDENTIAL_STORE_DIR is unset
+      process.env.NODE_ENV = 'production';
+      delete process.env.VITEST;
+      delete process.env.VITEST_WORKER_ID;
+      delete process.env.BYOS_CREDENTIAL_STORE_DIR;
 
-    await store.saveToken({
-      workspaceId: 'ws_railway_1',
-      uid: 'user_owner_1',
-      provider: 'google-drive',
-      credentialScope: 'owner_workspace_shared',
-      email: 'owner@example.com',
-      refreshToken: '1//0gRefreshTokenPlaintextSecret',
-      accessToken: 'ya29.access',
-      accessTokenExpiresAtIso: '2026-12-20T12:00:00.000Z',
-    });
+      const store = createGoogleByosTokenStore({
+        encryptionSecret: 'test-secret-for-firestore-byos-tokens',
+        firestoreDbGetter: () => mockDb as unknown as ReturnType<typeof import('../../src/lib/firebaseAdmin').getFirebaseAdminFirestore>,
+      });
 
-    expect(fetchSpy).not.toHaveBeenCalled();
+      await store.saveToken({
+        workspaceId: 'ws_railway_1',
+        uid: 'user_owner_1',
+        provider: 'google-drive',
+        credentialScope: 'owner_workspace_shared',
+        email: 'owner@example.com',
+        refreshToken: '1//0gRefreshTokenPlaintextSecret',
+        accessToken: 'ya29.access',
+        accessTokenExpiresAtIso: '2026-12-20T12:00:00.000Z',
+      });
 
-    const storedPaths = Array.from(mockDb.docs.keys());
-    expect(storedPaths.length).toBe(1);
-    expect(storedPaths[0]).toMatch(/^workspaces\/ws_railway_1\/byos_tokens\/byos_googledrive_[a-f0-9]+$/);
+      expect(fetchSpy).not.toHaveBeenCalled();
 
-    const rawDoc = mockDb.docs.get(storedPaths[0])!;
-    expect(rawDoc.alg).toBe('aes-256-gcm');
-    expect(typeof rawDoc.iv).toBe('string');
-    expect(typeof rawDoc.authTag).toBe('string');
-    expect(typeof rawDoc.ciphertext).toBe('string');
-    expect(rawDoc.encryptedToken).toBe(rawDoc.ciphertext);
-    expect(rawDoc.keyVersion).toBe(1);
-    expect(rawDoc.provider).toBe('google-drive');
-    expect(typeof rawDoc.updatedAt).toBe('string');
-    expect(JSON.stringify(rawDoc)).not.toContain('1//0gRefreshTokenPlaintextSecret');
+      const storedPaths = Array.from(mockDb.docs.keys());
+      expect(storedPaths.length).toBe(1);
+      expect(storedPaths[0]).toMatch(/^workspaces\/ws_railway_1\/byos_tokens\/byos_googledrive_[a-f0-9]+$/);
 
-    const loaded = await store.getToken({
-      workspaceId: 'ws_railway_1',
-      uid: 'user_owner_1',
-      provider: 'google-drive',
-    });
-    expect(loaded).not.toBeNull();
-    expect(loaded!.refreshToken).toBe('1//0gRefreshTokenPlaintextSecret');
-    expect(loaded!.email).toBe('owner@example.com');
+      const rawDoc = mockDb.docs.get(storedPaths[0])!;
+      expect(rawDoc.alg).toBe('aes-256-gcm');
+      expect(typeof rawDoc.iv).toBe('string');
+      expect(typeof rawDoc.authTag).toBe('string');
+      expect(typeof rawDoc.ciphertext).toBe('string');
+      expect(rawDoc.encryptedToken).toBe(rawDoc.ciphertext);
+      expect(rawDoc.keyVersion).toBe(1);
+      expect(rawDoc.provider).toBe('google-drive');
+      expect(typeof rawDoc.updatedAt).toBe('string');
+      expect(JSON.stringify(rawDoc)).not.toContain('1//0gRefreshTokenPlaintextSecret');
 
-    const shared = await store.getWorkspaceSharedToken({
-      workspaceId: 'ws_railway_1',
-      provider: 'google-drive',
-    });
-    expect(shared?.refreshToken).toBe('1//0gRefreshTokenPlaintextSecret');
+      const loaded = await store.getToken({
+        workspaceId: 'ws_railway_1',
+        uid: 'user_owner_1',
+        provider: 'google-drive',
+      });
+      expect(loaded).not.toBeNull();
+      expect(loaded!.refreshToken).toBe('1//0gRefreshTokenPlaintextSecret');
+      expect(loaded!.email).toBe('owner@example.com');
 
-    await store.deleteWorkspaceTokens('ws_railway_1');
-    expect(mockDb.docs.size).toBe(0);
+      const shared = await store.getWorkspaceSharedToken({
+        workspaceId: 'ws_railway_1',
+        provider: 'google-drive',
+      });
+      expect(shared?.refreshToken).toBe('1//0gRefreshTokenPlaintextSecret');
+
+      await store.deleteWorkspaceTokens('ws_railway_1');
+      expect(mockDb.docs.size).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+      if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origNodeEnv;
+      if (origVitest === undefined) delete process.env.VITEST;
+      else process.env.VITEST = origVitest;
+      if (origWorkerId === undefined) delete process.env.VITEST_WORKER_ID;
+      else process.env.VITEST_WORKER_ID = origWorkerId;
+      if (origByosDir === undefined) delete process.env.BYOS_CREDENTIAL_STORE_DIR;
+      else process.env.BYOS_CREDENTIAL_STORE_DIR = origByosDir;
+    }
 
     const rulesSrc = fs.readFileSync(path.join(process.cwd(), 'firestore.rules'), 'utf8');
     expect(rulesSrc).toMatch(/match \/byos_tokens\/\{tokenId\}\s*\{\s*allow read, write: if false;\s*\}/);
 
     const tokenSrc = fs.readFileSync(path.join(process.cwd(), 'src/lib/googleByosTokens.ts'), 'utf8');
-    expect(tokenSrc).toContain("process.env.USE_GCP_SECRET_MANAGER === 'true'");
+    expect(tokenSrc).not.toContain('createGcpSecretManagerBackend');
+    expect(tokenSrc).not.toContain('secretmanager.googleapis.com');
+    expect(tokenSrc).not.toContain('USE_GCP_SECRET_MANAGER');
     expect(tokenSrc).not.toContain('credCfg.serviceAccount || process.env.K_SERVICE');
   });
 

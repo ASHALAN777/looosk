@@ -4,6 +4,7 @@ import {
   Building2,
   CalendarClock,
   CheckSquare,
+  ClipboardList,
   CreditCard,
   FileText,
   FolderOpen,
@@ -95,7 +96,8 @@ const COMPLETE_NAV_GROUPS: {
   {
     label: 'Growth & Insights',
     items: [
-      { id: 'outreach', label: 'Outreach & Forms', icon: Send },
+      { id: 'outreach', label: 'Outreach', icon: Send },
+      { id: 'campaigns', label: 'Lead Forms', icon: ClipboardList },
       { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
       { id: 'reports', label: 'Reports', icon: BarChart2 },
       { id: 'history', label: 'History', icon: History },
@@ -126,7 +128,8 @@ const SIMPLE_NAV_GROUPS: {
       { id: 'companies', label: 'Companies', icon: Building2 },
       { id: 'quotes', label: 'Quotes & Bills', icon: FileText },
       { id: 'activities', label: 'Tasks', icon: CheckSquare },
-      { id: 'outreach', label: 'Outreach & Forms', icon: Send },
+      { id: 'outreach', label: 'Outreach', icon: Send },
+      { id: 'campaigns', label: 'Lead Forms', icon: ClipboardList },
     ],
   },
   {
@@ -298,7 +301,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   const isTeamHubItem = item.id === 'team-overview';
                   const isActive =
                     activeSection === item.id ||
-                    (item.id === 'outreach' && activeSection === 'campaigns') ||
                     (isTeamHubItem && activeSection.startsWith('team-'));
                   const count = getCount(item.id);
                   const isReadOnlyItem =

@@ -265,6 +265,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
 
   // Team Collaboration (Share & Transfer) state
   const [collabRecipientUid, setCollabRecipientUid] = useState('');
+  const [collabPermission, setCollabPermission] = useState<'view' | 'edit'>('edit');
   const [collabBusy, setCollabBusy] = useState<string | null>(null);
   const [collabNotice, setCollabNotice] = useState<string | null>(null);
   const [collabError, setCollabError] = useState<string | null>(null);
@@ -1408,14 +1409,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 {recordCollaborators.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] text-slate-500 dark:text-slate-400 mr-1">
-                      Collaborators:
+                      Shared access:
                     </span>
                     {recordCollaborators.map((collab) => (
                       <span
                         key={collab.uid}
                         className="px-2 py-0.5 text-[11px] font-medium rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
                       >
-                        {collab.displayName || collab.email}
+                        {collab.displayName || collab.email} · {collab.permission === 'view' ? 'View only' : 'Can edit'}
                       </span>
                     ))}
                   </div>
@@ -1434,21 +1435,35 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 )}
 
                 {!readOnly && (shareTargets.length > 0 || transferTargets.length > 0) && (
-                  <div className="p-3 studio-card-subtle flex flex-col sm:flex-row sm:items-center gap-2">
-                    <select
-                      aria-label="Select teammate for share or transfer"
-                      value={activeTargetUid}
-                      onChange={(e) => setCollabRecipientUid(e.target.value)}
-                      className="studio-input flex-1 h-8 px-2.5 text-xs"
-                    >
-                      {(isCompanyAdmin ? transferTargets.length > 0 ? transferTargets : shareTargets : transferTargets).map((m) => (
-                        <option key={m.uid} value={m.uid}>
-                          {m.displayName || m.email} ({m.systemRole === 'company_admin' ? 'Admin' : 'Staff'})
-                        </option>
-                      ))}
-                    </select>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {isCompanyAdmin && (
+                  <div className="p-3 studio-card-subtle space-y-2">
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <select
+                        aria-label="Select teammate for share or transfer"
+                        value={activeTargetUid}
+                        onChange={(e) => setCollabRecipientUid(e.target.value)}
+                        className="studio-input flex-1 h-8 px-2.5 text-xs"
+                      >
+                        {(transferTargets.length > 0 ? transferTargets : shareTargets).map((m) => (
+                          <option key={m.uid} value={m.uid}>
+                            {m.displayName || m.email} ({m.systemRole === 'company_admin' ? 'Admin' : 'Staff'})
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label="Access level when granting access"
+                        value={collabPermission}
+                        onChange={(e) => setCollabPermission(e.target.value === 'view' ? 'view' : 'edit')}
+                        className="studio-input h-8 px-2 text-xs sm:w-28"
+                      >
+                        <option value="view">View only</option>
+                        <option value="edit">Can edit</option>
+                      </select>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Grant Access keeps the current owner. Transfer Owner reassigns ownership and keeps the previous owner View only.
+                      </p>
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
                           disabled={Boolean(collabBusy) || !activeTargetUid}
@@ -1463,12 +1478,15 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                                 entityId: activeRecord.id,
                                 entityLabel: currentRecordDisplayName,
                                 scope: 'selected',
+                                permission: collabPermission,
                                 recipientUids: [activeTargetUid],
                                 recordPayload,
                               });
-                              setCollabNotice('Share request staged. Co-access activates once accepted.');
+                              setCollabNotice(
+                                `Grant Access request sent (${collabPermission === 'view' ? 'View only' : 'Can edit'}). Ownership unchanged.`
+                              );
                             } catch (err) {
-                              setCollabError(err instanceof Error ? err.message : 'Unable to share record.');
+                              setCollabError(err instanceof Error ? err.message : 'Unable to grant access.');
                             } finally {
                               setCollabBusy(null);
                             }
@@ -1476,37 +1494,39 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                           className="studio-press h-8 px-2.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1 cursor-pointer"
                         >
                           <Share2 className="w-3 h-3" />
-                          <span>{collabBusy === 'share' ? 'Sharing...' : 'Share (Co-access)'}</span>
+                          <span>{collabBusy === 'share' ? 'Granting...' : 'Grant Access'}</span>
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={Boolean(collabBusy) || !activeTargetUid}
-                        onClick={async () => {
-                          if (!activeTargetUid) return;
-                          setCollabBusy('transfer');
-                          setCollabError(null);
-                          setCollabNotice(null);
-                          try {
-                            await actions.initiateOwnershipTransfer({
-                              entityType: selected.kind,
-                              entityId: activeRecord.id,
-                              entityLabel: currentRecordDisplayName,
-                              newOwnerUid: activeTargetUid,
-                              recordPayload,
-                            });
-                            setCollabNotice('Ownership transfer staged. Recipient must accept to reassign owner.');
-                          } catch (err) {
-                            setCollabError(err instanceof Error ? err.message : 'Unable to stage transfer.');
-                          } finally {
-                            setCollabBusy(null);
-                          }
-                        }}
-                        className="studio-press h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <ArrowRightLeft className="w-3 h-3" />
-                        <span>{collabBusy === 'transfer' ? 'Staging...' : 'Transfer Owner'}</span>
-                      </button>
+                        <button
+                          type="button"
+                          disabled={Boolean(collabBusy) || !activeTargetUid}
+                          onClick={async () => {
+                            if (!activeTargetUid) return;
+                            setCollabBusy('transfer');
+                            setCollabError(null);
+                            setCollabNotice(null);
+                            try {
+                              await actions.initiateOwnershipTransfer({
+                                entityType: selected.kind,
+                                entityId: activeRecord.id,
+                                entityLabel: currentRecordDisplayName,
+                                newOwnerUid: activeTargetUid,
+                                recordPayload,
+                              });
+                              setCollabNotice(
+                                'Ownership transfer pending recipient acceptance. Previous owner will keep View only access.'
+                              );
+                            } catch (err) {
+                              setCollabError(err instanceof Error ? err.message : 'Unable to stage transfer.');
+                            } finally {
+                              setCollabBusy(null);
+                            }
+                          }}
+                          className="studio-press h-8 px-2.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <ArrowRightLeft className="w-3 h-3" />
+                          <span>{collabBusy === 'transfer' ? 'Staging...' : 'Transfer Owner'}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -1518,13 +1538,14 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       const senderMember = teamDirectoryMembers.find((m) => m.uid === sh.senderUid);
                       const recipientName = targetMember?.displayName || sh.recipientEmail;
                       const isPending = sh.status === 'pending';
+                      const isAccepted = sh.status === 'accepted';
                       const isRecipient = isDemoMode || currentUid === sh.recipientUid;
-                      const isSender = currentUid === sh.senderUid;
+                      const canManageShare = isDemoMode || isCompanyAdmin || currentUid === sh.senderUid;
                       return (
                         <div key={sh.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="min-w-0">
                             <span className="font-semibold text-slate-900 dark:text-slate-100">
-                              Share → {recipientName}
+                              Access → {recipientName}
                             </span>
                             <span className="text-slate-400 mx-1.5">·</span>
                             <span className="text-slate-500 dark:text-slate-400">
@@ -1532,64 +1553,94 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                             </span>
                             <span
                               className={`ml-2 px-1.5 py-0.5 text-[10px] font-medium rounded ${
-                                sh.status === 'accepted'
+                                isAccepted
                                   ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                                  : sh.status === 'pending'
+                                  : isPending
                                     ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
                                     : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
                               }`}
                             >
                               {sh.status}
                             </span>
+                            <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-medium rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                              {sh.permission === 'view' ? 'View only' : 'Can edit'}
+                            </span>
                           </div>
-                          {!readOnly && isPending && (
-                            isRecipient ? (
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={collabBusy === sh.id}
-                                  onClick={async () => {
-                                    setCollabBusy(sh.id);
-                                    setCollabError(null);
-                                    try {
-                                      await actions.actOnTeamShare(sh.id, 'accept');
-                                      setCollabNotice('Share accepted — co-access active.');
-                                    } catch (err) {
-                                      setCollabError(err instanceof Error ? err.message : 'Accept failed.');
-                                    } finally {
-                                      setCollabBusy(null);
-                                    }
-                                  }}
-                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
-                                >
-                                  Accept
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={collabBusy === sh.id}
-                                  onClick={async () => {
-                                    setCollabBusy(sh.id);
-                                    setCollabError(null);
-                                    try {
-                                      await actions.actOnTeamShare(sh.id, 'reject');
-                                      setCollabNotice('Share request declined.');
-                                    } catch (err) {
-                                      setCollabError(err instanceof Error ? err.message : 'Decline failed.');
-                                    } finally {
-                                      setCollabBusy(null);
-                                    }
-                                  }}
-                                  className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
-                                >
-                                  Decline
-                                </button>
-                              </div>
-                            ) : (
-                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {!readOnly && (isPending || isAccepted) && (
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {isPending && isRecipient && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={collabBusy === sh.id}
+                                    onClick={async () => {
+                                      setCollabBusy(sh.id);
+                                      setCollabError(null);
+                                      try {
+                                        await actions.actOnTeamShare(sh.id, 'accept');
+                                        setCollabNotice('Access accepted — record is now visible in your Contacts & Leads.');
+                                      } catch (err) {
+                                        setCollabError(err instanceof Error ? err.message : 'Accept failed.');
+                                      } finally {
+                                        setCollabBusy(null);
+                                      }
+                                    }}
+                                    className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
+                                  >
+                                    Accept
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={collabBusy === sh.id}
+                                    onClick={async () => {
+                                      setCollabBusy(sh.id);
+                                      setCollabError(null);
+                                      try {
+                                        await actions.actOnTeamShare(sh.id, 'reject');
+                                        setCollabNotice('Access request declined.');
+                                      } catch (err) {
+                                        setCollabError(err instanceof Error ? err.message : 'Decline failed.');
+                                      } finally {
+                                        setCollabBusy(null);
+                                      }
+                                    }}
+                                    className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
+                                  >
+                                    Decline
+                                  </button>
+                                </>
+                              )}
+                              {isPending && !isRecipient && (
                                 <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800">
-                                  Pending acceptance by {recipientName}
+                                  Pending {recipientName}
                                 </span>
-                                {isSender && (
+                              )}
+                              {canManageShare && (
+                                <>
+                                  <select
+                                    aria-label={`Change access level for ${recipientName}`}
+                                    disabled={collabBusy === sh.id}
+                                    value={sh.permission === 'view' ? 'view' : 'edit'}
+                                    onChange={async (e) => {
+                                      const nextPerm = e.target.value === 'view' ? 'view' : 'edit';
+                                      setCollabBusy(sh.id);
+                                      setCollabError(null);
+                                      try {
+                                        await actions.actOnTeamShare(sh.id, 'update_permission', nextPerm);
+                                        setCollabNotice(
+                                          `Updated access to ${nextPerm === 'view' ? 'View only' : 'Can edit'}. Ownership unchanged.`
+                                        );
+                                      } catch (err) {
+                                        setCollabError(err instanceof Error ? err.message : 'Update failed.');
+                                      } finally {
+                                        setCollabBusy(null);
+                                      }
+                                    }}
+                                    className="h-6 px-1.5 text-[10px] bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded cursor-pointer"
+                                  >
+                                    <option value="view">View only</option>
+                                    <option value="edit">Can edit</option>
+                                  </select>
                                   <button
                                     type="button"
                                     disabled={collabBusy === sh.id}
@@ -1598,20 +1649,20 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                                       setCollabError(null);
                                       try {
                                         await actions.actOnTeamShare(sh.id, 'revoke');
-                                        setCollabNotice('Share request cancelled.');
+                                        setCollabNotice('Access revoked. Ownership unchanged.');
                                       } catch (err) {
-                                        setCollabError(err instanceof Error ? err.message : 'Cancel failed.');
+                                        setCollabError(err instanceof Error ? err.message : 'Revoke failed.');
                                       } finally {
                                         setCollabBusy(null);
                                       }
                                     }}
                                     className="px-2 py-1 text-[11px] font-medium text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded cursor-pointer"
                                   >
-                                    Cancel Request
+                                    Revoke Access
                                   </button>
-                                )}
-                              </div>
-                            )
+                                </>
+                              )}
+                            </div>
                           )}
                         </div>
                       );
@@ -1623,9 +1674,16 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       const isPending =
                         xf.status === 'staged' ||
                         xf.status === 'initiated' ||
+                        xf.status === 'awaiting_destination_ack' ||
                         xf.status === 'destination_verified';
                       const isRecipient = isDemoMode || currentUid === xf.newOwnerUid;
                       const isSender = currentUid === xf.previousOwnerUid;
+                      const storageReady =
+                        isDemoMode ||
+                        fallbackConnectionState.mode === 'demo' ||
+                        fallbackConnectionState.mode === 'cloud-brokered' ||
+                        fallbackConnectionState.mode === 'cloud-direct' ||
+                        fallbackConnectionState.mode === 'local-folder';
                       return (
                         <div key={xf.id} className="p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                           <div className="min-w-0">
@@ -1642,38 +1700,67 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                                     : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
                               }`}
                             >
-                              {xf.status === 'staged' || xf.status === 'initiated'
+                              {xf.status === 'staged' || xf.status === 'initiated' || xf.status === 'awaiting_destination_ack'
                                 ? 'Pending Acceptance'
                                 : xf.status === 'destination_verified'
                                   ? 'Verified · Ready'
                                   : xf.status === 'completed'
-                                    ? 'Transferred'
+                                    ? 'Transferred (Prev. Owner: View only)'
                                     : xf.status}
                             </span>
+                            {isPending && isRecipient && !storageReady && (
+                              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                                Connect your CRM storage before accepting this Lead.
+                              </p>
+                            )}
                           </div>
                           {!readOnly && isPending && (
                             isRecipient ? (
-                              <div className="flex items-center gap-1.5 shrink-0">
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                                 <button
                                   type="button"
-                                  disabled={collabBusy === xf.id}
+                                  disabled={collabBusy === xf.id || !storageReady}
+                                  title={
+                                    !storageReady
+                                      ? 'Connect your CRM storage before accepting this Lead.'
+                                      : undefined
+                                  }
                                   onClick={async () => {
                                     setCollabBusy(xf.id);
                                     setCollabError(null);
                                     try {
                                       const pulled = await actions.pullAndVerifyTransfer(xf.id);
-                                      await actions.commitOwnershipTransfer(xf.id, pulled.computedSha256);
-                                      setCollabNotice('Transfer accepted & ownership reassigned.');
+                                      await actions.commitOwnershipTransfer(
+                                        xf.id,
+                                        pulled.computedSha256,
+                                        undefined,
+                                        {
+                                          operationId: pulled.transfer.operationId,
+                                          recordPayload: pulled.payload,
+                                        }
+                                      );
+                                      setCollabNotice(
+                                        'Transfer accepted. Ownership reassigned and previous owner keeps View only access.'
+                                      );
                                     } catch (err) {
                                       setCollabError(err instanceof Error ? err.message : 'Unable to accept transfer.');
                                     } finally {
                                       setCollabBusy(null);
                                     }
                                   }}
-                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded cursor-pointer"
+                                  className="px-2 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed rounded cursor-pointer"
                                 >
                                   Accept
                                 </button>
+                                {!storageReady && onNavigateSettings && (
+                                  <button
+                                    type="button"
+                                    onClick={onNavigateSettings}
+                                    className="px-2 py-1 text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded cursor-pointer"
+                                  >
+                                    Connect Storage
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   disabled={collabBusy === xf.id}

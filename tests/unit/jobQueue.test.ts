@@ -297,8 +297,11 @@ describe('BackgroundJobProcessor (Redis Queue + Async Workers)', () => {
     expect(done?.progress.succeeded).toBe(1);
     expect(done?.progress.skipped).toBe(1);
     if (done?.result?.kind === 'outreach_campaign_batch') {
-      expect(done.result.deliveries).toHaveLength(1);
-      expect(done.result.deliveries[0].body).toBe(
+      const rendered = done.result.deliveries.filter((d) => d.status !== 'skipped');
+      const skipped = done.result.deliveries.filter((d) => d.status === 'skipped');
+      expect(rendered).toHaveLength(1);
+      expect(skipped).toHaveLength(1);
+      expect(rendered[0].body).toBe(
         'Hi Maya from Harbor Roasters, ready for a quick demo?'
       );
     }
