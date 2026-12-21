@@ -44,6 +44,8 @@ import {
   todayISO,
 } from '../utils/formatters';
 import type { DuplicateGroup } from './ContactsDedupeModal';
+import { LeadScoreBreakdownCard, LeadScoreCompactBadge } from './LeadScorePanel';
+import { resolveContactLeadScoreDisplay } from '../lib/leadScoring';
 import { SelectedRecord } from './RecordDetailDrawer';
 import { SavedViewsBar } from './SavedViewsBar';
 import { VirtualizedTable } from './VirtualizedTable';
@@ -125,6 +127,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
   const [importOpen, setImportOpen] = useState(false);
   const [dedupeOpen, setDedupeOpen] = useState(false);
+  const [scoreInspectContactId, setScoreInspectContactId] = useState<string | null>(null);
+  const [scoreRecalculating, setScoreRecalculating] = useState(false);
   const [qualifyTarget, setQualifyTarget] = useState<Contact | null>(null);
   const [qualifyLoading, setQualifyLoading] = useState(false);
   const [qualifyError, setQualifyError] = useState<string | null>(null);
@@ -421,19 +425,24 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       'Source',
       'Last Contacted',
     ];
-    const rows = filtered.map((c) => [
-      c.firstName,
-      c.lastName,
-      c.email,
-      c.phone,
-      c.jobTitle,
-      c.companyName,
-      c.lifecycleStage,
-      c.leadStatus,
-      c.leadScore,
-      c.source,
-      c.lastContactedAt,
-    ]);
+    const rows = filtered.map((c) => {
+      const scoreDisplay = resolveContactLeadScoreDisplay(c);
+      return [
+        c.firstName,
+        c.lastName,
+        c.email,
+        c.phone,
+        c.jobTitle,
+        c.companyName,
+        c.lifecycleStage,
+        c.leadStatus,
+        scoreDisplay.mode === 'insufficient_data'
+          ? 'Not enough data'
+          : `${scoreDisplay.totalScore} (${scoreDisplay.classification})`,
+        c.source,
+        c.lastContactedAt,
+      ];
+    });
     downloadCSV(filename, headers, rows);
     void persistFileToByosBeforeSuccess({
       file: csvMatrixToFile(filename, headers, rows),
@@ -1009,17 +1018,13 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                   </td>
                   <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                     <div className="inline-flex items-center justify-end gap-1.5">
-                      <span
-                        className={
-                          c.leadScore >= 75
-                            ? 'font-semibold text-emerald-700 dark:text-emerald-400'
-                            : c.leadScore >= 45
-                              ? 'text-slate-900 dark:text-slate-100'
-                              : 'text-slate-500 dark:text-slate-400'
-                        }
-                      >
-                        {c.leadScore}
-                      </span>
+                      <LeadScoreCompactBadge
+                        contact={c}
+                        onInspect={(e) => {
+                          e.stopPropagation();
+                          setScoreInspectContactId(c.id);
+                        }}
+                      />
                       <button
                         type="button"
                         title="Qualify with Veylo AI (1 credit)"
@@ -1161,29 +1166,22 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             )}
             {qualifyDraft && (
               <div className="space-y-3 text-xs">
-                <div className="flex items-center gap-3">
-                  <label className="space-y-1 flex-1">
-                    <span className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
-                      Suggested Score (0–100)
-                    </span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={qualifyDraft.score}
-                      onChange={(e) =>
-                        setQualifyDraft({
-                          ...qualifyDraft,
-                          score: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
-                        })
-                      }
-                      className="w-full h-8 px-2.5 font-mono tabular-nums studio-input rounded-[6px]"
-                    />
-                  </label>
-                  <div className="px-3 py-1.5 rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] font-semibold">
-                    {qualifyDraft.tier}
+                <div className="flex items-center justify-between gap-3 rounded-[6px] border border-[#E2E8F0] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] px-3 py-2">
+                  <div>
+                    <p className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                      AI Fit Assessment
+                    </p>
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                      {qualifyDraft.tier} Fit · Suggested alignment {qualifyDraft.score}/100
+                    </p>
                   </div>
+                  <span className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0F1623] font-semibold">
+                    {qualifyDraft.tier}
+                  </span>
                 </div>
+                <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                  Numeric Lead Score continues to be calculated deterministically from verified CRM data, qualification fields, deal progress, and activity freshness.
+                </p>
                 <p className="text-[#475569] dark:text-[#94A3B8] leading-relaxed">
                   {qualifyDraft.rationale}
                 </p>
@@ -1207,8 +1205,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     type="button"
                     disabled={qualifyLoading}
                     onClick={async () => {
+                      const nextTags = Array.from(
+                        new Set([
+                          ...(qualifyTarget.tags || []),
+                          qualifyDraft.tier === 'Hot' ? 'AI Hot Fit' : qualifyDraft.tier === 'Warm' ? 'AI Warm Fit' : 'AI Nurture Fit',
+                        ])
+                      );
                       await actions.updateContact(qualifyTarget.id, {
-                        leadScore: qualifyDraft.score,
+                        tags: nextTags,
                         notes: qualifyTarget.notes
                           ? `${qualifyTarget.notes}\n\n[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`
                           : `[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`,
@@ -1217,13 +1221,61 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     }}
                     className="px-3.5 py-1.5 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-medium cursor-pointer"
                   >
-                    Apply Score &amp; Note
+                    Save AI Note &amp; Recalculate
                   </button>
                 </div>
               </div>
             )}
         </AccessibleDialog>
       )}
+
+      {scoreInspectContactId && (() => {
+        const inspectTarget = contacts.find((c) => c.id === scoreInspectContactId);
+        if (!inspectTarget) return null;
+        const viewOnly = Boolean(
+          accessContext && getRecordAccessLevel(accessContext, inspectTarget, staffVisibilityMode) === 'view'
+        );
+        return (
+          <AccessibleDialog
+            onClose={() => setScoreInspectContactId(null)}
+            ariaLabel={`Lead Score breakdown for ${inspectTarget.firstName} ${inspectTarget.lastName}`}
+            backdropClassName="bg-black/70"
+            panelClassName="relative z-10 w-full max-w-md bg-white dark:bg-[#0F1623] text-slate-900 dark:text-[#F8FAFC] border border-[#E2E8F0] dark:border-[#1E293B] rounded-xl studio-modal p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold font-display truncate">
+                  Lead Score · {inspectTarget.firstName} {inspectTarget.lastName}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                  Rule-based score across completeness, engagement, qualification, deals &amp; freshness
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close lead score breakdown"
+                onClick={() => setScoreInspectContactId(null)}
+                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] cursor-pointer rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <LeadScoreBreakdownCard
+              contact={inspectTarget}
+              readOnly={viewOnly}
+              recalculating={scoreRecalculating}
+              onRecalculate={async () => {
+                setScoreRecalculating(true);
+                try {
+                  await actions.recalculateContactLeadScore(inspectTarget.id);
+                } finally {
+                  setScoreRecalculating(false);
+                }
+              }}
+            />
+          </AccessibleDialog>
+        );
+      })()}
     </div>
   );
 };

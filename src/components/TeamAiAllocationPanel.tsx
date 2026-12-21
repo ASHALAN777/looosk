@@ -42,6 +42,8 @@ interface TeamAiAllocationPanelProps {
   isAdmin: boolean;
   currentUid: string;
   workspaceMembers: WorkspaceMember[];
+  refreshTrigger?: number;
+  onAccessUpdated?: () => void;
 }
 
 export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
@@ -49,6 +51,8 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
   isAdmin,
   currentUid,
   workspaceMembers,
+  refreshTrigger = 0,
+  onAccessUpdated,
 }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -195,7 +199,7 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
 
   useEffect(() => {
     void loadData();
-  }, [loadData]);
+  }, [loadData, refreshTrigger]);
 
   const handleToggleAccess = async (row: WalletRow) => {
     if (!isAdmin || busyUid) return;
@@ -216,6 +220,7 @@ export const TeamAiAllocationPanel: React.FC<TeamAiAllocationPanelProps> = ({
         return;
       }
       await loadData();
+      onAccessUpdated?.();
     } finally {
       setBusyUid(null);
     }

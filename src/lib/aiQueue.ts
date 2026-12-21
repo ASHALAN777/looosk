@@ -17,6 +17,7 @@ export interface AiQueueJobData {
   reservationId: string;
   workspaceId: string;
   uid: string;
+  role?: 'company_admin' | 'company_staff';
   taskType: VeyloAiTaskType;
   inputSpoolId: string;
   lockKey: string | null;

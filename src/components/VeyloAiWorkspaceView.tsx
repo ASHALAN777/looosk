@@ -828,16 +828,7 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
 
         {aiDisabledByOptIn && (
           <div className="p-3 rounded-[8px] bg-amber-50 dark:bg-[#451A03]/50 border border-amber-200 dark:border-amber-500/30 text-xs text-amber-950 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
-            <span>Veylo AI is switched off in your workspace preferences.</span>
-            {onOpenAiSettings && (
-              <button
-                type="button"
-                onClick={onOpenAiSettings}
-                className="font-semibold underline cursor-pointer"
-              >
-                Manage in Settings
-              </button>
-            )}
+            <span>AI access is disabled for your account by your Company Admin. Your CRM, email, calendar, and wallet balance remain intact.</span>
           </div>
         )}
 

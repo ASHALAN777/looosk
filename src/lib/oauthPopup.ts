@@ -6,7 +6,8 @@ export type PopupOAuthProvider =
   | 'dropbox'
   | 'google-drive'
   | 'gmail-sender'
-  | 'google-calendar';
+  | 'google-calendar'
+  | 'microsoft-calendar';
 
 export interface OAuthPopupSuccess {
   provider: PopupOAuthProvider;
@@ -132,7 +133,9 @@ export async function launchOAuthPopup(
           ? `/api/email/senders/gmail/auth-url?${qs.toString()}`
           : provider === 'google-calendar'
             ? `/api/calendar/google/auth-url?${qs.toString()}`
-            : `/api/oauth/${provider}/url?${qs.toString()}`;
+            : provider === 'microsoft-calendar'
+              ? `/api/calendar/microsoft/auth-url?${qs.toString()}`
+              : `/api/oauth/${provider}/url?${qs.toString()}`;
     const resp = await fetch(authUrlEndpoint, {
       headers,
     });

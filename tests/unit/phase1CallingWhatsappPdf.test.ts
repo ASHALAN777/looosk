@@ -50,8 +50,9 @@ describe('Phase 1 — Calling Removal, WhatsApp Helpers & Real Unicode PDF Expor
     });
     expect(waUrl).toContain('https://wa.me/919876543210?text=');
     expect(decodeURIComponent(waUrl!.split('?text=')[1])).toContain('Namaste Aarav');
-    expect(WHATSAPP_MANUAL_SEND_NOTICE.toLowerCase()).toContain('manually');
-    expect(WHATSAPP_MANUAL_SEND_NOTICE.toLowerCase()).toContain('never sends automated');
+    expect(WHATSAPP_MANUAL_SEND_NOTICE).toBe(
+      'WhatsApp will open with your message prepared. Review and send it manually.'
+    );
 
     const details = formatWhatsAppContactDetails({
       firstName: 'Aarav',

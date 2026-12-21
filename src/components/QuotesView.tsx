@@ -91,7 +91,6 @@ interface QuotesViewProps {
   onSelectRecord: (record: SelectedRecord) => void;
   defaultDealIdToCreate?: string | null;
   onClearDefaultDeal?: () => void;
-  defaultCountryCode?: string;
   activeEmailProvider?: EmailProviderId;
   workspaceId?: string;
   emailSenders?: EmailSenderAccountPublic[];
@@ -124,7 +123,6 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   onSelectRecord,
   defaultDealIdToCreate = null,
   onClearDefaultDeal,
-  defaultCountryCode = '+1',
   activeEmailProvider = 'gmail',
   workspaceId,
   emailSenders: propEmailSenders,
@@ -840,10 +838,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     ? companies.find((c) => c.id === nudgeQuote.companyId)
     : undefined;
   const nudgePhoneDigits = (nudgeContact?.phone || '').replace(/\D/g, '');
-  const nudgeFormattedPhone = formatWhatsAppDisplayPhone(
-    nudgeContact?.phone,
-    defaultCountryCode
-  );
+  const nudgeFormattedPhone = formatWhatsAppDisplayPhone(nudgeContact?.phone);
   const nudgeContactDetails = nudgeContact
     ? formatWhatsAppContactDetails({
         firstName: nudgeContact.firstName,
@@ -852,13 +847,11 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
         jobTitle: nudgeContact.jobTitle,
         email: nudgeContact.email,
         phone: nudgeContact.phone,
-        defaultCountryCode,
       })
     : '';
   const nudgeWhatsAppUrl = buildWhatsAppLaunchUrl({
     phone: nudgeContact?.phone,
     message: nudgeBody,
-    defaultCountryCode,
   });
 
   const handleDownloadQuotePdf = async (q: Quote) => {
@@ -1189,16 +1182,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 </div>
                 {aiDisabledByOptIn ? (
                   <div className="p-2.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-[6px] text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                    <span>Veylo AI {kind.toLowerCase()} drafting is turned off in Settings.</span>
-                    {onOpenAiSettings && (
-                      <button
-                        type="button"
-                        onClick={onOpenAiSettings}
-                        className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
-                      >
-                        Manage in Settings
-                      </button>
-                    )}
+                    <span>AI access is disabled for your account by your Company Admin.</span>
                   </div>
                 ) : (
                   <div className="space-y-2.5">

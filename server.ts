@@ -212,6 +212,14 @@ import {
   toPublicCalendarStatus,
 } from './src/lib/googleCalendarService.ts';
 import {
+  createMicrosoftCalendarTokenStore,
+  listMicrosoftCalendars,
+  MICROSOFT_CALENDAR_OAUTH_SCOPES,
+  MicrosoftCalendarTokenStore,
+  resolveValidMicrosoftCalendarAccessToken,
+  toPublicMicrosoftCalendarStatus,
+} from './src/lib/microsoftCalendarService.ts';
+import {
   authorizeEmailSenderAccess,
   buildStaffInvitationEmailContent,
   EmailDeliveryError,
@@ -231,6 +239,12 @@ import {
   ByosBrokerError,
   createServerByosBroker,
 } from './src/lib/serverByosBroker.ts';
+import {
+  ByosExclusiveConflictError,
+  ByosWorkspaceCoordinator,
+  ConnectableByosProviderId,
+  createByosWorkspaceCoordinator,
+} from './src/lib/byosExclusivity.ts';
 import {
   MAX_ATTACHMENT_SIZE_BYTES,
   normalizeLinkedEntityType,
@@ -380,6 +394,7 @@ export interface CreateAppOptions {
   encryptedSpool?: EncryptedTtlSpool;
   teamHubService?: TeamHubService;
   byosBroker?: ReturnType<typeof createServerByosBroker>;
+  byosCoordinator?: ByosWorkspaceCoordinator;
   checkWorkspaceMember?: (
     workspaceId: string,
     callerUid: string,
@@ -402,6 +417,7 @@ export interface CreateAppOptions {
   supportWidgetUidRateLimiter?: SlidingWindowRateLimiter;
   googleCalendarTokenStore?: GoogleCalendarTokenStore;
   googleCalendarBookingStore?: GoogleCalendarBookingStore;
+  microsoftCalendarTokenStore?: MicrosoftCalendarTokenStore;
   calendarFetch?: typeof fetch;
   calendarMeetPollMs?: number;
 }
@@ -1999,11 +2015,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     options.googleCalendarTokenStore ?? createGoogleCalendarTokenStore();
   const googleCalendarBookingStore: GoogleCalendarBookingStore =
     options.googleCalendarBookingStore ?? createGoogleCalendarBookingStore();
+  const microsoftCalendarTokenStore: MicrosoftCalendarTokenStore =
+    options.microsoftCalendarTokenStore ?? createMicrosoftCalendarTokenStore();
   const calendarFetchImpl: typeof fetch = options.calendarFetch || oauthFetchImpl;
+  const byosCoordinator: ByosWorkspaceCoordinator =
+    options.byosCoordinator ??
+    createByosWorkspaceCoordinator({
+      tokenStore: googleByosTokenStore,
+    });
   const serverByosBroker =
     options.byosBroker ??
     createServerByosBroker({
       tokenStore: googleByosTokenStore,
+      byosCoordinator,
       oauthFetch: oauthFetchImpl,
       getOAuthCreds,
     });
@@ -2520,12 +2544,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         brand: VEYLO_AI_BRAND_NAME,
         available:
           !globalDisabled &&
-          wsSummary.aiEnabled &&
           memberAccessEnabled &&
           !personalWallet.aiRefundHold &&
           wsSummary.aiWalletMigrationStatus !== 'quarantined',
         globalPaused: globalDisabled,
-        workspaceAiEnabled: wsSummary.aiEnabled,
+        workspaceAiEnabled: true,
         memberAiAccessEnabled: memberAccessEnabled,
         sharedWorkspaceWallet: false,
         individualWallet: true,
@@ -2762,7 +2785,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
 
-    // 1. Check global kill switch & workspace suspension before locking or reserving
+    // 1. Check global kill switch & per-Staff AI access before acquiring lock or reserving credits
     try {
       const globalDisabled = await aiCreditStore.getGlobalKillSwitch();
       if (globalDisabled) {
@@ -2771,6 +2794,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           error: 'Veylo AI is temporarily paused for maintenance. No credit was deducted.',
         });
         return;
+      }
+      if (!ctx.isAdmin) {
+        const memberWallet = await aiCreditStore.getMemberWallet(ctx.workspaceId, ctx.caller.uid);
+        if (memberWallet.aiAccessEnabled === false) {
+          res.status(403).json({
+            code: 'MEMBER_AI_DISABLED',
+            error:
+              'Your Company Admin has disabled Veylo AI access for your account. No credit was deducted.',
+          });
+          return;
+        }
       }
     } catch {
       res.status(503).json({ error: 'Veylo AI is temporarily unavailable. No credit was deducted.' });
@@ -2922,6 +2956,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         reservationId,
         workspaceId: ctx.workspaceId,
         uid: ctx.caller.uid,
+        role: ctx.role,
         taskType,
         inputSpoolId: staged.id,
         lockKey: lockHandle.key,
@@ -3293,7 +3328,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         adminLots,
         walletMigrationStatus: wsSummary.aiWalletMigrationStatus || 'not_needed',
         walletMigrationNote: wsSummary.aiWalletMigrationNote || null,
-        aiEnabled: wsSummary.aiEnabled,
+        aiEnabled: true,
         wallets,
         recentLedger: ledger,
       });
@@ -3439,6 +3474,35 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid access update payload.' });
       return;
+    }
+    if (targetUid === workspaceId || targetUid === ctx.caller.uid) {
+      res.status(400).json({
+        error: 'Company Admin AI access is always enabled and cannot be modified.',
+      });
+      return;
+    }
+    if (options.checkWorkspaceMember) {
+      const memStatus = await options.checkWorkspaceMember(workspaceId, targetUid, ctx.idToken);
+      if (memStatus === 'owner') {
+        res.status(400).json({
+          error: 'Company Admin AI access is always enabled and cannot be modified.',
+        });
+        return;
+      }
+    } else if (process.env.NODE_ENV !== 'test') {
+      const memSnap = await getFirebaseAdminFirestore()
+        .collection('workspaces')
+        .doc(workspaceId)
+        .collection('members')
+        .doc(targetUid)
+        .get()
+        .catch(() => null);
+      if (memSnap?.exists && memSnap.data()?.role === 'company_admin') {
+        res.status(400).json({
+          error: 'Company Admin AI access is always enabled and cannot be modified.',
+        });
+        return;
+      }
     }
     try {
       const wallet = await aiCreditStore.setMemberAiAccess(
@@ -5991,7 +6055,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     let ownerUid: string | undefined;
     let ownerWorkspaceId: string | undefined;
 
-    if ((providerRaw === 'onedrive' || providerRaw === 'dropbox') && requestedWorkspaceId && bearerMatch?.[1]?.trim()) {
+    if (
+      (providerRaw === 'onedrive' || providerRaw === 'dropbox') &&
+      (enforcePaidPassOnRoutes || Boolean(bearerMatch?.[1]?.trim()) || Boolean(requestedWorkspaceId))
+    ) {
+      if (!bearerMatch?.[1]?.trim()) {
+        res.status(401).json({ error: 'Authentication required (verified workspace owner).' });
+        return;
+      }
       const idToken = bearerMatch[1].trim();
       const caller = await masterTokenVerifier(idToken);
       if (!caller || !caller.emailVerified) {
@@ -6002,16 +6073,37 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         res.status(403).json({ error: 'Forbidden: only the verified workspace owner may connect Cloud BYOS storage.' });
         return;
       }
-      const wsAccess = await resolveWorkspaceAccessState(requestedWorkspaceId, idToken);
+      const resolvedWsId =
+        requestedWorkspaceId ||
+        (caller.role === 'company_admin' && caller.companyId ? caller.companyId : caller.uid);
+      if (!isValidFirestoreId(resolvedWsId)) {
+        res.status(400).json({ error: 'Invalid workspaceId format.' });
+        return;
+      }
+      const wsAccess = await resolveWorkspaceAccessState(resolvedWsId, idToken);
       const isOwner = wsAccess.exists
-        ? wsAccess.ownerId === caller.uid || Boolean(caller.emailVerified && caller.admin === true && requestedWorkspaceId === caller.uid)
-        : requestedWorkspaceId === caller.uid;
+        ? wsAccess.ownerId === caller.uid || Boolean(caller.emailVerified && caller.admin === true && resolvedWsId === caller.uid)
+        : resolvedWsId === caller.uid;
       if (!isOwner) {
         res.status(403).json({ error: 'Forbidden: only the verified workspace owner may authorize workspace BYOS credentials.' });
         return;
       }
+      try {
+        await byosCoordinator.assertCanConnect(resolvedWsId, providerRaw);
+      } catch (err) {
+        if (err instanceof ByosExclusiveConflictError) {
+          res.status(409).json({
+            code: err.code,
+            activeProvider: err.activeProvider,
+            accountEmail: err.accountEmail,
+            error: err.message,
+          });
+          return;
+        }
+        throw err;
+      }
       ownerUid = caller.uid;
-      ownerWorkspaceId = requestedWorkspaceId;
+      ownerWorkspaceId = resolvedWsId;
     } else if (providerRaw === 'outlook' && bearerMatch?.[1]?.trim()) {
       const idToken = bearerMatch[1].trim();
       const caller = await masterTokenVerifier(idToken);
@@ -6283,19 +6375,27 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       if (
         (providerRaw === 'onedrive' || providerRaw === 'dropbox') &&
         pending.workspaceId &&
-        pending.ownerUid &&
-        (tokenData.refresh_token || tokenData.access_token)
+        pending.ownerUid
       ) {
         const expiresInSec = Number(tokenData.expires_in) || 3500;
-        await googleByosTokenStore.saveToken({
-          workspaceId: pending.workspaceId,
-          uid: pending.ownerUid,
-          provider: providerRaw,
-          credentialScope: 'owner_workspace_shared',
+        const wsId = pending.workspaceId;
+        const uid = pending.ownerUid;
+        await byosCoordinator.commitConnection(wsId, providerRaw, {
           email: accountEmail,
-          refreshToken: tokenData.refresh_token || tokenData.access_token,
-          accessToken: tokenData.access_token,
-          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+          onExclusiveReady: async () => {
+            if (tokenData.refresh_token || tokenData.access_token) {
+              await googleByosTokenStore.saveToken({
+                workspaceId: wsId,
+                uid,
+                provider: providerRaw,
+                credentialScope: 'owner_workspace_shared',
+                email: accountEmail,
+                refreshToken: tokenData.refresh_token || tokenData.access_token || '',
+                accessToken: tokenData.access_token,
+                accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+              });
+            }
+          },
         });
       }
 
@@ -6317,6 +6417,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           )
         );
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res
+          .status(409)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_ERROR',
+                provider: providerRaw,
+                error: err.message,
+              },
+              targetOrigin
+            )
+          );
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Unable to complete OAuth connection.';
       console.warn('OAuth token exchange failed:', redactSecretsForLog(msg));
       res
@@ -6325,7 +6441,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: providerRaw,
               error: 'Unable to complete OAuth token exchange with provider.',
             },
@@ -6434,6 +6550,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     const uid = resolvedCaller.caller.uid;
     const workspaceId = resolvedCaller.workspaceId;
+
+    try {
+      await byosCoordinator.assertCanConnect(workspaceId, 'google-drive');
+    } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          accountEmail: err.accountEmail,
+          error: err.message,
+        });
+        return;
+      }
+      throw err;
+    }
 
     const now = Date.now();
     for (const [key, entry] of pendingGoogleByosStates.entries()) {
@@ -6606,19 +6737,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         // Non-fatal: email label is optional
       }
 
-      if (tokenData.refresh_token) {
-        const expiresInSec = Number(tokenData.expires_in) || 3500;
-        await googleByosTokenStore.saveToken({
-          workspaceId: pending.workspaceId,
-          uid: pending.uid,
-          provider: 'google-drive',
-          credentialScope: 'owner_workspace_shared',
-          email: accountEmail,
-          refreshToken: tokenData.refresh_token,
-          accessToken: tokenData.access_token,
-          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
-        });
-      }
+      const expiresInSec = Number(tokenData.expires_in) || 3500;
+      await byosCoordinator.commitConnection(pending.workspaceId, 'google-drive', {
+        email: accountEmail,
+        onExclusiveReady: async () => {
+          if (tokenData.refresh_token) {
+            await googleByosTokenStore.saveToken({
+              workspaceId: pending.workspaceId,
+              uid: pending.uid,
+              provider: 'google-drive',
+              credentialScope: 'owner_workspace_shared',
+              email: accountEmail,
+              refreshToken: tokenData.refresh_token,
+              accessToken: tokenData.access_token,
+              accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+            });
+          }
+        },
+      });
 
       res
         .status(200)
@@ -6637,6 +6773,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           )
         );
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res
+          .status(409)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_ERROR',
+                provider: 'google-drive',
+                error: err.message,
+              },
+              targetOrigin
+            )
+          );
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Unable to complete Google Drive connection.';
       console.warn('Google BYOS OAuth exchange failed:', redactSecretsForLog(msg));
       res
@@ -6645,7 +6797,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: 'google-drive',
               error:
                 err instanceof ByosCredentialStoreError
@@ -6811,13 +6963,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
-      await googleByosTokenStore.deleteToken({
-        workspaceId: resolvedCaller.workspaceId,
-        uid: resolvedCaller.caller.uid,
-        provider: 'google-drive',
+      await byosCoordinator.disconnectProvider(resolvedCaller.workspaceId, 'google-drive', {
+        onDisconnectCleanup: async () => {
+          await googleByosTokenStore.deleteToken({
+            workspaceId: resolvedCaller.workspaceId,
+            uid: resolvedCaller.caller.uid,
+            provider: 'google-drive',
+          });
+        },
       });
-      res.status(200).json({ ok: true });
+      res.status(200).json({ ok: true, provider: 'google-drive' });
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          error: err.message,
+        });
+        return;
+      }
       if (err instanceof ByosCredentialStoreError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
@@ -8024,6 +8188,388 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  // Independent Microsoft Calendar OAuth (Calendars.ReadWrite, Calendars.Read, User.Read, offline_access)
+  interface PendingMicrosoftCalendarState {
+    uid: string;
+    workspaceId: string;
+    nonceHash: string;
+    codeVerifier: string;
+    redirectUri: string;
+    openerOrigin: string;
+    expiresAtMs: number;
+  }
+  const pendingMicrosoftCalendarStates = new Map<string, PendingMicrosoftCalendarState>();
+  const MSCAL_NONCE_COOKIE = 'veylo_mscal_nonce';
+
+  app.get('/api/calendar/microsoft/auth-url', authInviteRouteLimiter, async (req, res) => {
+    const creds = getOAuthCreds();
+    const baseUrl = resolveAppBaseUrl(req);
+    const redirectUri = `${baseUrl}/api/calendar/microsoft/callback`;
+    if (!creds.microsoftClientId || !creds.microsoftClientSecret) {
+      res.status(503).json({
+        setupRequired: true,
+        provider: 'microsoft',
+        redirectUri,
+        requiredSecrets: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
+        error:
+          'Microsoft OAuth credentials are not configured. Set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in server environment.',
+      });
+      return;
+    }
+
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+
+    const now = Date.now();
+    for (const [k, entry] of pendingMicrosoftCalendarStates.entries()) {
+      if (entry.expiresAtMs <= now) pendingMicrosoftCalendarStates.delete(k);
+    }
+    if (pendingMicrosoftCalendarStates.size > 250) {
+      const oldest = pendingMicrosoftCalendarStates.keys().next().value;
+      if (oldest) pendingMicrosoftCalendarStates.delete(oldest);
+    }
+
+    const requestedOrigin =
+      typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
+    const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
+      ? requestedOrigin
+      : new URL(baseUrl).origin;
+
+    const state = crypto.randomBytes(24).toString('hex');
+    const rawNonce = crypto.randomBytes(24).toString('hex');
+    const nonceHash = crypto.createHash('sha256').update(rawNonce).digest('hex');
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+
+    pendingMicrosoftCalendarStates.set(state, {
+      uid: ctx.caller.uid,
+      workspaceId: ctx.workspaceId,
+      nonceHash,
+      codeVerifier,
+      redirectUri,
+      openerOrigin,
+      expiresAtMs: now + 10 * 60_000,
+    });
+
+    const isHttps = baseUrl.startsWith('https://') || req.secure;
+    res.cookie(MSCAL_NONCE_COOKIE, rawNonce, {
+      httpOnly: true,
+      sameSite: isHttps ? 'none' : 'lax',
+      secure: isHttps,
+      maxAge: 10 * 60_000,
+      path: '/api/calendar/microsoft/callback',
+    });
+
+    const params = new URLSearchParams({
+      client_id: creds.microsoftClientId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      response_mode: 'query',
+      scope: MICROSOFT_CALENDAR_OAUTH_SCOPES.join(' '),
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+      prompt: 'select_account',
+    });
+
+    res.json({
+      url: `https://login.microsoftonline.com/${encodeURIComponent(creds.microsoftTenantId || 'common')}/oauth2/v2.0/authorize?${params.toString()}`,
+      redirectUri,
+    });
+  });
+
+  app.get(['/api/calendar/microsoft/callback', '/api/calendar/microsoft/callback/'], async (req, res) => {
+    const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    const pending = stateParam ? pendingMicrosoftCalendarStates.get(stateParam) : undefined;
+    if (stateParam) pendingMicrosoftCalendarStates.delete(stateParam);
+    const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
+
+    const oauthError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+    if (oauthError) {
+      const desc = typeof req.query.error_description === 'string' ? req.query.error_description : oauthError;
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'microsoft-calendar',
+              error: sanitizeExternalText(desc, 260) || 'Microsoft Calendar connection was cancelled.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    if (!pending || pending.expiresAtMs <= Date.now()) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'microsoft-calendar',
+              error: 'OAuth session expired or invalid. Click Connect Microsoft Calendar again.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[MSCAL_NONCE_COOKIE];
+    if (cookieNonce) {
+      const actualHash = crypto.createHash('sha256').update(cookieNonce).digest('hex');
+      if (actualHash !== pending.nonceHash) {
+        res
+          .status(403)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_ERROR',
+                provider: 'microsoft-calendar',
+                error: 'OAuth browser session mismatch (CSRF check failed).',
+              },
+              targetOrigin
+            )
+          );
+        return;
+      }
+      res.clearCookie(MSCAL_NONCE_COOKIE, { path: '/api/calendar/microsoft/callback' });
+    }
+
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    if (!code) {
+      res
+        .status(400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'microsoft-calendar',
+              error: 'Missing authorization code from Microsoft.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
+
+    try {
+      const creds = getOAuthCreds();
+      const tenantId = creds.microsoftTenantId || 'common';
+      const tokenResp = await calendarFetchImpl(
+        `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: creds.microsoftClientId,
+            client_secret: creds.microsoftClientSecret,
+            code,
+            redirect_uri: pending.redirectUri,
+            grant_type: 'authorization_code',
+            code_verifier: pending.codeVerifier,
+          }).toString(),
+        }
+      );
+      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        scope?: string;
+        error?: string;
+        error_description?: string;
+      };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(
+          tokenData.error_description || tokenData.error || `Microsoft token exchange failed (${tokenResp.status}).`
+        );
+      }
+
+      let accountEmail = '';
+      const meResp = await calendarFetchImpl(
+        'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName',
+        { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
+      ).catch(() => null);
+      if (meResp && meResp.ok) {
+        const me = (await meResp.json()) as { mail?: string; userPrincipalName?: string };
+        accountEmail = sanitizeExternalText(me.mail || me.userPrincipalName || '', 200);
+      }
+
+      let selectedCalendarId = 'primary';
+      let selectedCalendarSummary = 'Primary Calendar';
+      try {
+        const calendars = await listMicrosoftCalendars({
+          accessToken: tokenData.access_token,
+          fetchImpl: calendarFetchImpl,
+        });
+        const defCal = calendars.find((c) => c.isDefaultCalendar) || calendars[0];
+        if (defCal) {
+          selectedCalendarId = defCal.id;
+          selectedCalendarSummary = defCal.name;
+        }
+      } catch {
+        // Fallback to primary
+      }
+
+      const existing = await microsoftCalendarTokenStore.getToken({
+        workspaceId: pending.workspaceId,
+        uid: pending.uid,
+      });
+      const expiresInSec = Number(tokenData.expires_in) || 3500;
+      const grantedScopes = tokenData.scope
+        ? tokenData.scope.split(/\s+/).filter(Boolean)
+        : [...MICROSOFT_CALENDAR_OAUTH_SCOPES];
+
+      await microsoftCalendarTokenStore.saveToken({
+        workspaceId: pending.workspaceId,
+        uid: pending.uid,
+        email: accountEmail || existing?.email || null,
+        refreshToken: (tokenData.refresh_token || existing?.refreshToken || '').trim(),
+        accessToken: tokenData.access_token,
+        accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+        selectedCalendarId: existing?.selectedCalendarId || selectedCalendarId,
+        selectedCalendarSummary: existing?.selectedCalendarSummary || selectedCalendarSummary,
+        grantedScopes,
+        status: 'connected',
+        lastError: null,
+      });
+
+      res
+        .status(200)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_SUCCESS',
+              provider: 'microsoft-calendar',
+              accountEmail: accountEmail || null,
+              expiresIn: expiresInSec,
+              accessToken: 'server_managed',
+            },
+            targetOrigin
+          )
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to connect Microsoft Calendar.';
+      console.warn('Microsoft Calendar OAuth failed:', redactSecretsForLog(msg));
+      res
+        .status(err instanceof ByosCredentialStoreError ? err.status : 400)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'microsoft-calendar',
+              error: sanitizeExternalText(msg, 240),
+            },
+            targetOrigin
+          )
+        );
+    }
+  });
+
+  app.get('/api/calendar/microsoft/status', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const stored = await microsoftCalendarTokenStore.getToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+      });
+      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(stored) });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to check Microsoft Calendar connection.' });
+    }
+  });
+
+  app.get('/api/calendar/microsoft/calendars', readEndpointLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      const creds = getOAuthCreds();
+      const { accessToken, token } = await resolveValidMicrosoftCalendarAccessToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+        tokenStore: microsoftCalendarTokenStore,
+        fetchImpl: calendarFetchImpl,
+        microsoftClientId: creds.microsoftClientId,
+        microsoftClientSecret: creds.microsoftClientSecret,
+        microsoftTenantId: creds.microsoftTenantId,
+      });
+      const calendars = await listMicrosoftCalendars({
+        accessToken,
+        fetchImpl: calendarFetchImpl,
+      });
+      res.json({
+        ok: true,
+        calendars,
+        selectedCalendarId: token.selectedCalendarId,
+      });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to fetch Microsoft Calendar list.' });
+    }
+  });
+
+  app.post('/api/calendar/microsoft/select', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      calendarId?: unknown;
+      calendarSummary?: unknown;
+    };
+    const calendarId = typeof body.calendarId === 'string' ? body.calendarId.trim() : '';
+    const calendarSummary = typeof body.calendarSummary === 'string' ? body.calendarSummary.trim() : calendarId;
+    if (!calendarId || calendarId.length > 256) {
+      res.status(400).json({ error: 'Valid calendarId is required.' });
+      return;
+    }
+    try {
+      const updated = await microsoftCalendarTokenStore.updateMetadata({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+        selectedCalendarId: calendarId,
+        selectedCalendarSummary: calendarSummary || calendarId,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Microsoft Calendar is not connected for your account.' });
+        return;
+      }
+      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(updated) });
+    } catch {
+      res.status(500).json({ error: 'Unable to update selected Microsoft Calendar.' });
+    }
+  });
+
+  app.post('/api/calendar/microsoft/disconnect', authInviteRouteLimiter, async (req, res) => {
+    const ctx = await resolveEmailWorkspaceCaller(req, res);
+    if (!ctx) return;
+    try {
+      await microsoftCalendarTokenStore.deleteToken({
+        workspaceId: ctx.workspaceId,
+        uid: ctx.caller.uid,
+      });
+      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(null) });
+    } catch {
+      res.status(500).json({ error: 'Unable to disconnect Microsoft Calendar.' });
+    }
+  });
+
   app.get('/api/calendar/links', readEndpointLimiter, async (req, res) => {
     const ctx = await resolveEmailWorkspaceCaller(req, res);
     if (!ctx) return;
@@ -8684,9 +9230,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           .filter(Boolean)
           .join('\n');
 
+        const targetCalendarId = link.calendarId || hostToken.selectedCalendarId || 'primary';
+        let effectiveEnableMeet = link.enableMeet;
+        if (effectiveEnableMeet) {
+          const calList = await listGoogleCalendars({
+            accessToken,
+            fetchImpl: calendarFetchImpl,
+          }).catch(() => []);
+          const matchedCal = calList.find(
+            (c) => c.id === targetCalendarId || (targetCalendarId === 'primary' && c.primary)
+          );
+          if (matchedCal && matchedCal.supportsMeet === false) {
+            effectiveEnableMeet = false;
+          }
+        }
+
+        const stableConferenceRequestId = effectiveEnableMeet
+          ? `veylo_meet_${crypto.randomBytes(12).toString('hex')}`
+          : undefined;
+
         const eventResult = await createGoogleCalendarEventWithMeet({
           accessToken,
-          calendarId: link.calendarId || hostToken.selectedCalendarId || 'primary',
+          calendarId: targetCalendarId,
           summary: eventSummary,
           description: eventDescription,
           startIso: canonicalStartIso,
@@ -8696,7 +9261,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             { email: guestEmail, displayName: guestName },
             ...(link.hostEmail ? [{ email: link.hostEmail, displayName: link.hostName }] : []),
           ],
-          enableMeet: link.enableMeet,
+          enableMeet: effectiveEnableMeet,
+          conferenceRequestId: stableConferenceRequestId,
           sendUpdates: 'all',
           fetchImpl: calendarFetchImpl,
           pollIntervalMs: options.calendarMeetPollMs ?? 250,
@@ -9343,14 +9909,64 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     handleSendStaffInviteEmail
   );
 
+  app.post('/api/byos/local-folder/connect', requirePaidWorkspaceAccess, async (req, res) => {
+    const resolvedCaller = await resolveGoogleByosCaller(req);
+    if (!resolvedCaller) {
+      res.status(401).json({ error: 'Authentication required (verified workspace owner).' });
+      return;
+    }
+    const isOwner = await verifyWorkspaceOwnerCaller(
+      resolvedCaller.caller,
+      resolvedCaller.workspaceId,
+      resolvedCaller.idToken
+    );
+    if (!isOwner) {
+      res.status(403).json({
+        error: 'Forbidden: only the verified workspace owner may configure BYOS storage.',
+      });
+      return;
+    }
+    const rawLabel =
+      req.body && typeof req.body === 'object' && typeof (req.body as { deviceLabel?: unknown }).deviceLabel === 'string'
+        ? sanitizeExternalText(String((req.body as { deviceLabel?: unknown }).deviceLabel), 100)
+        : 'Local Device Folder';
+    try {
+      const status = await byosCoordinator.commitConnection(
+        resolvedCaller.workspaceId,
+        'local-folder',
+        { deviceLabel: rawLabel || 'Local Device Folder' }
+      );
+      res.status(200).json({
+        ok: true,
+        provider: 'local-folder',
+        activeProvider: status.activeProvider,
+        persistenceMode: status.persistenceMode,
+      });
+    } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          accountEmail: err.accountEmail,
+          error: err.message,
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to activate Local Folder storage.' });
+    }
+  });
+
   app.post('/api/byos/:provider/disconnect', async (req, res) => {
     const rawProvider = String(req.params.provider || '').trim().toLowerCase();
-    const provider: CloudByosProviderId | null =
-      rawProvider === 'google-drive' || rawProvider === 'onedrive' || rawProvider === 'dropbox'
+    const provider: ConnectableByosProviderId | null =
+      rawProvider === 'google-drive' ||
+      rawProvider === 'onedrive' ||
+      rawProvider === 'dropbox' ||
+      rawProvider === 'local-folder'
         ? rawProvider
         : null;
     if (!provider) {
-      res.status(400).json({ error: 'Unsupported Cloud BYOS provider.' });
+      res.status(400).json({ error: 'Unsupported BYOS storage provider.' });
       return;
     }
     const resolvedCaller = await resolveGoogleByosCaller(req);
@@ -9368,18 +9984,32 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
-      await googleByosTokenStore.deleteToken({
-        workspaceId: resolvedCaller.workspaceId,
-        uid: resolvedCaller.caller.uid,
-        provider,
+      await byosCoordinator.disconnectProvider(resolvedCaller.workspaceId, provider, {
+        onDisconnectCleanup: async () => {
+          if (provider !== 'local-folder') {
+            await googleByosTokenStore.deleteToken({
+              workspaceId: resolvedCaller.workspaceId,
+              uid: resolvedCaller.caller.uid,
+              provider,
+            });
+          }
+        },
       });
-      res.status(200).json({ ok: true, provider });
+      res.status(200).json({ ok: true, provider, activeProvider: 'none' });
     } catch (err) {
+      if (err instanceof ByosExclusiveConflictError) {
+        res.status(409).json({
+          code: err.code,
+          activeProvider: err.activeProvider,
+          error: err.message,
+        });
+        return;
+      }
       if (err instanceof ByosCredentialStoreError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
-      res.status(500).json({ error: 'Unable to clear Cloud BYOS connection.' });
+      res.status(500).json({ error: 'Unable to clear BYOS storage connection.' });
     }
   });
 
@@ -9407,9 +10037,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      const statusSnapshot = await byosCoordinator.getStatus(workspaceId);
       const providers: CloudByosProviderId[] = ['google-drive', 'onedrive', 'dropbox'];
       const connections: Array<{
-        provider: CloudByosProviderId;
+        provider: ConnectableByosProviderId;
         connected: boolean;
         credentialScope: string;
         email: string | null;
@@ -9427,11 +10058,22 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           });
         }
       }
+      if (statusSnapshot.activeProvider === 'local-folder') {
+        connections.push({
+          provider: 'local-folder',
+          connected: true,
+          credentialScope: 'single_device_browser',
+          email: null,
+          updatedAtIso: statusSnapshot.updatedAtIso || new Date().toISOString(),
+        });
+      }
       res.json({
         workspaceId,
-        connected: connections.length > 0,
-        activeProvider: connections[0]?.provider ?? null,
-        persistenceMode: connections.length > 0 ? 'cloud_byos_server_brokered' : 'byos_disconnected',
+        connected: statusSnapshot.activeProvider !== 'none',
+        activeProvider: statusSnapshot.activeProvider === 'none' ? null : statusSnapshot.activeProvider,
+        accountEmail: statusSnapshot.accountEmail,
+        deviceLabel: statusSnapshot.deviceLabel,
+        persistenceMode: statusSnapshot.persistenceMode,
         connections,
       });
     } catch (err) {

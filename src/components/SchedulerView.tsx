@@ -236,6 +236,12 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
   const [savingLink, setSavingLink] = useState(false);
   const [linkFormError, setLinkFormError] = useState<string | null>(null);
 
+  const selectedCalendarObj = useMemo(() => {
+    const id = calendarConn.selectedCalendarId || calendars[0]?.id || 'primary';
+    return calendars.find((c) => c.id === id || (id === 'primary' && c.primary)) || null;
+  }, [calendars, calendarConn.selectedCalendarId]);
+  const selectedCalendarSupportsMeet = selectedCalendarObj?.supportsMeet !== false;
+
   // External Embed Preview Modal (on-demand only)
   const [previewExternalLink, setPreviewExternalLink] = useState<BookingLink | null>(null);
 
@@ -702,9 +708,12 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
           bufferAfterMinutes: Number(bufferAfterDraft) || 0,
           minNoticeMinutes: Number(minNoticeDraft) || 60,
           bookingWindowDays: Number(bookingWindowDraft) || 30,
-          enableMeet: enableMeetDraft,
+          enableMeet: selectedCalendarSupportsMeet ? enableMeetDraft : false,
           createLeadDeal: createLeadDealDraft,
-          locationOrUrl: enableMeetDraft ? 'Google Meet' : locationDraft.trim() || 'Phone / Custom',
+          locationOrUrl:
+            selectedCalendarSupportsMeet && enableMeetDraft
+              ? 'Google Meet'
+              : locationDraft.trim() || 'Phone / Custom',
           hostName: ownerDraft.trim() || undefined,
           calendarId: calendarConn.selectedCalendarId || 'primary',
           customFieldIds: mappedFieldIdsDraft,
@@ -1760,14 +1769,27 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       </div>
 
                       <div className="space-y-2 pt-1">
-                        <label className="flex items-center gap-2 text-xs cursor-pointer">
+                        <label
+                          className={`flex items-center gap-2 text-xs ${
+                            selectedCalendarSupportsMeet ? 'cursor-pointer' : 'cursor-not-allowed opacity-70'
+                          }`}
+                        >
                           <input
                             type="checkbox"
-                            checked={enableMeetDraft}
+                            disabled={!selectedCalendarSupportsMeet}
+                            checked={selectedCalendarSupportsMeet && enableMeetDraft}
                             onChange={(e) => setEnableMeetDraft(e.target.checked)}
                           />
                           <span>Automatically generate a Google Meet video conference link</span>
                         </label>
+                        {!selectedCalendarSupportsMeet && (
+                          <p
+                            data-testid="scheduler-meet-unsupported-notice"
+                            className="text-[11px] text-amber-700 dark:text-amber-300"
+                          >
+                            Google Meet conference links are not supported by the selected Google Calendar.
+                          </p>
+                        )}
                         <label className="flex items-center gap-2 text-xs cursor-pointer">
                           <input
                             type="checkbox"

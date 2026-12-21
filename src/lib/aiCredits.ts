@@ -991,7 +991,7 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
         aiWalletMigrationStatus: (data.aiWalletMigrationStatus as AiWalletMigrationStatus) || 'not_needed',
         aiWalletMigrationNote:
           typeof data.aiWalletMigrationNote === 'string' ? data.aiWalletMigrationNote : null,
-        aiEnabled: data.aiEnabled !== false,
+        aiEnabled: true,
       };
     },
 
@@ -1059,7 +1059,9 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
 
     async setMemberAiAccess(workspaceId, targetUid, enabled, actorUid) {
       const db = getDb();
+      const memberRef = wsRef(workspaceId).collection('members').doc(targetUid);
       await db.runTransaction(async (tx) => {
+        const memSnap = await tx.get(memberRef);
         tx.set(
           memberSettingsRef(workspaceId, targetUid),
           {
@@ -1071,6 +1073,16 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
           },
           { merge: true }
         );
+        if (memSnap.exists) {
+          tx.set(
+            memberRef,
+            {
+              aiAccessEnabled: Boolean(enabled),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
       });
       return this.getPersonalWallet(targetUid, workspaceId);
     },
@@ -1669,13 +1681,6 @@ export function createFirestoreAiCreditStore(): AiCreditStore {
         }
 
         const wsData = wSnap.data() || {};
-        if (wsData.aiEnabled === false) {
-          throw new AiCreditError(
-            403,
-            'WORKSPACE_AI_DISABLED',
-            'Veylo AI is currently disabled for this workspace.'
-          );
-        }
 
         if (input.role === 'company_staff' && msSnap.exists && msSnap.data()?.aiAccessEnabled === false) {
           throw new AiCreditError(
@@ -3890,7 +3895,7 @@ export function createInMemoryAiCreditStoreForTests(options?: {
         aiFreeStarterGranted: Boolean(ownerFree?.granted),
         aiWalletMigrationStatus: ws?.aiWalletMigrationStatus ?? 'not_needed',
         aiWalletMigrationNote: ws?.aiWalletMigrationNote ?? null,
-        aiEnabled: ws ? ws.aiEnabled : true,
+        aiEnabled: true,
       };
     },
     async setWorkspaceAiEnabled(workspaceId, enabled) {
@@ -4278,7 +4283,6 @@ export function createInMemoryAiCreditStoreForTests(options?: {
         };
       }
       if (!ws) throw new AiCreditError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found.');
-      if (!ws.aiEnabled) throw new AiCreditError(403, 'WORKSPACE_AI_DISABLED', 'Veylo AI is disabled.');
       const memEnabled = memberSettings.has(msKey(input.workspaceId, input.uid))
         ? Boolean(memberSettings.get(msKey(input.workspaceId, input.uid)))
         : true;

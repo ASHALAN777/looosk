@@ -32,6 +32,7 @@ import { ReopenDealModal } from './ReopenDealModal';
 import type { SelectedRecord } from './RecordDetailDrawer';
 import type { CrmActions } from '../hooks/useCrmData';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
+import { getAuthRequestHeaders } from '../lib/authHeaders';
 import { canReopenDeal, isClosedDealStatus, resolveReopenStage } from '../lib/dealLockSecurity';
 import { listEmailSenders } from '../lib/emailSendersClient';
 import { canManageTeam, UserAccessContext } from '../lib/rbac';
@@ -289,6 +290,11 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     payload: Record<string, unknown>;
   } | null>(null);
 
+  const [aiAccessByUid, setAiAccessByUid] = useState<Record<string, boolean>>({});
+  const [aiAccessLoading, setAiAccessLoading] = useState(false);
+  const [togglingAiUid, setTogglingAiUid] = useState<string | null>(null);
+  const [aiWalletRefreshTick, setAiWalletRefreshTick] = useState(0);
+
   const notify = (msg: string) => {
     setBannerError(null);
     setBannerNotice(msg);
@@ -296,6 +302,90 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const fail = (err: unknown, fallback: string) => {
     setBannerNotice(null);
     setBannerError(err instanceof Error ? err.message : fallback);
+  };
+
+  React.useEffect(() => {
+    if (!isCompanyAdmin || isDemoMode || !isAuthenticated || !workspace?.id || workspace.id === 'local') {
+      return;
+    }
+    let active = true;
+    setAiAccessLoading(true);
+    void (async () => {
+      try {
+        const headers = await getAuthRequestHeaders();
+        const memberUidsParam = workspaceMembers
+          .map((m) => m.uid)
+          .filter(Boolean)
+          .join(',');
+        const wsUrl = memberUidsParam
+          ? `/api/workspaces/${encodeURIComponent(workspace.id)}/ai-wallets?memberUids=${encodeURIComponent(memberUidsParam)}`
+          : `/api/workspaces/${encodeURIComponent(workspace.id)}/ai-wallets`;
+        const res = await fetch(wsUrl, { headers });
+        const data = await res.json().catch(() => ({}));
+        if (!active || !res.ok || !Array.isArray(data.wallets)) return;
+        const nextMap: Record<string, boolean> = {};
+        for (const row of data.wallets as Array<{ uid?: string; aiAccessEnabled?: boolean }>) {
+          if (row?.uid) {
+            nextMap[row.uid] = row.aiAccessEnabled !== false;
+          }
+        }
+        setAiAccessByUid(nextMap);
+      } catch {
+        // Non-fatal; individual panel can refresh explicitly
+      } finally {
+        if (active) setAiAccessLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [isCompanyAdmin, isDemoMode, isAuthenticated, workspace?.id, workspaceMembers, aiWalletRefreshTick]);
+
+  const handleToggleMemberAiAccess = async (
+    member: TeamMemberDirectoryEntry,
+    nextEnabled: boolean
+  ) => {
+    if (!isCompanyAdmin || togglingAiUid) return;
+    if (isPlanLocked) {
+      fail(new Error('Workspace pass is inactive. Renew in Pricing & Billing first.'), 'Action blocked.');
+      return;
+    }
+    if (isDemoMode || !isAuthenticated || !workspace?.id || workspace.id === 'local') {
+      setAiAccessByUid((prev) => ({ ...prev, [member.uid]: nextEnabled }));
+      notify(
+        nextEnabled
+          ? `Enabled AI access for ${member.displayName} (Demo preview).`
+          : `Disabled AI access for ${member.displayName} (Demo preview). CRM, email, calendar, and wallet credits remain intact.`
+      );
+      return;
+    }
+    setTogglingAiUid(member.uid);
+    try {
+      const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+      const res = await fetch(
+        `/api/workspaces/${encodeURIComponent(workspace.id)}/ai-wallets/${encodeURIComponent(member.uid)}/access`,
+        {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ aiAccessEnabled: nextEnabled }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'Unable to update staff AI access.');
+      }
+      setAiAccessByUid((prev) => ({ ...prev, [member.uid]: nextEnabled }));
+      setAiWalletRefreshTick((t) => t + 1);
+      notify(
+        nextEnabled
+          ? `Enabled AI access for ${member.displayName}.`
+          : `Disabled AI access for ${member.displayName}. CRM, email, calendar, and wallet balance remain intact.`
+      );
+    } catch (err) {
+      fail(err, 'Unable to update staff AI access.');
+    } finally {
+      setTogglingAiUid(null);
+    }
   };
 
   // Unified Member Directory (API directory -> workspaceMembers -> Demo fallback from teamMembers)
@@ -1127,6 +1217,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             isAdmin={isCompanyAdmin}
             currentUid={currentUserUid}
             workspaceMembers={workspaceMembers}
+            refreshTrigger={aiWalletRefreshTick}
+            onAccessUpdated={() => setAiWalletRefreshTick((t) => t + 1)}
           />
         </div>
       )}
@@ -1849,6 +1941,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         >
                           {member.status}
                         </span>
+                        {isOwnerRow ? (
+                          <span className="px-2 py-0.5 text-[11px] rounded bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800/60">
+                            AI: Always on
+                          </span>
+                        ) : aiAccessByUid[member.uid] === false ? (
+                          <span className="px-2 py-0.5 text-[11px] rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant">
+                            AI Disabled
+                          </span>
+                        ) : null}
                       </div>
                       <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
                         {member.email}
@@ -1857,6 +1958,38 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
                     {isCompanyAdmin && !isOwnerRow && (
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {(() => {
+                          const aiOn = aiAccessByUid[member.uid] ?? true;
+                          const aiBusy = togglingAiUid === member.uid;
+                          return (
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={aiOn}
+                              aria-label={`AI access for ${member.displayName}`}
+                              data-testid={`team-member-ai-toggle-${member.uid}`}
+                              disabled={
+                                aiBusy ||
+                                (!isDemoMode && aiAccessLoading && aiAccessByUid[member.uid] === undefined)
+                              }
+                              onClick={() => void handleToggleMemberAiAccess(member, !aiOn)}
+                              title={
+                                aiOn
+                                  ? 'AI Access enabled — click to disable AI features for this staff member'
+                                  : 'AI Access disabled — CRM, email, calendar, and storage access remain active'
+                              }
+                              className={`h-8 px-2.5 text-xs font-medium rounded border inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 ${
+                                aiOn
+                                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                                  : 'border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                              }`}
+                            >
+                              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                              <span>{aiBusy ? 'Saving…' : aiOn ? 'AI: On' : 'AI: Off'}</span>
+                            </button>
+                          );
+                        })()}
+
                         <select
                           aria-label={`Custom role for ${member.displayName}`}
                           value={member.customRoleId || ''}

@@ -651,6 +651,7 @@ export interface WorkspaceMember {
   role: 'company_admin' | 'company_staff';
   status: 'active' | 'suspended' | 'revoked';
   seatAccessState?: 'active' | 'seat_locked';
+  aiAccessEnabled?: boolean;
   handoverPending?: boolean;
   handoverOperationId?: string | null;
   handoverStage?: HandoverSagaStage | null;
@@ -848,6 +849,41 @@ export interface Company {
   updatedAt: Date;
 }
 
+export type LeadScoreClassification =
+  | 'Hot'
+  | 'Warm'
+  | 'Moderate'
+  | 'Cold'
+  | 'Not enough data'
+  | 'Legacy Manual';
+
+export type LeadScoreMode = 'calculated' | 'legacy_manual' | 'insufficient_data';
+
+export interface LeadScoreCategoryBreakdown {
+  score: number;
+  max: number;
+  summary: string;
+}
+
+export interface LeadScoreBreakdown {
+  version: number;
+  mode: LeadScoreMode;
+  totalScore: number;
+  classification: LeadScoreClassification;
+  categories: {
+    contactCompleteness: LeadScoreCategoryBreakdown;
+    engagement: LeadScoreCategoryBreakdown;
+    salesQualification: LeadScoreCategoryBreakdown;
+    dealProgression: LeadScoreCategoryBreakdown;
+    activityFreshness: LeadScoreCategoryBreakdown;
+  };
+  positiveFactors: string[];
+  missingInfo: string[];
+  negativeFactors: string[];
+  evaluatedAtIso: string;
+  legacyManualScore?: number;
+}
+
 export interface Contact {
   id: string;
   ownerId: string;
@@ -867,6 +903,7 @@ export interface Contact {
   lifecycleStage: LifecycleStage;
   leadStatus: LeadStatus;
   leadScore: number;
+  leadScoreBreakdown?: LeadScoreBreakdown;
   source: LeadSource;
   tags: string[];
   notes: string;

@@ -74,6 +74,8 @@ import {
   StorageProviderId,
   TeamMemberDirectoryEntry,
 } from '../types/crm';
+import { LeadScoreBreakdownCard } from './LeadScorePanel';
+import { resolveContactLeadScoreDisplay } from '../lib/leadScoring';
 import { RecordAttachmentsPanel } from './RecordAttachmentsPanel';
 import {
   convertToBaseCurrency,
@@ -113,7 +115,6 @@ interface RecordDetailDrawerProps {
   onEditDeal: (deal: Deal) => void;
   onNewDealForContext: (ctx: { contactId?: string; companyId?: string }) => void;
   onCreateQuoteForDeal?: (dealId: string) => void;
-  defaultCountryCode?: string;
   activeEmailProvider?: EmailProviderId;
   workspaceId?: string;
   emailSenders?: EmailSenderAccountPublic[];
@@ -157,7 +158,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   onEditDeal,
   onNewDealForContext,
   onCreateQuoteForDeal,
-  defaultCountryCode = '+1',
   activeEmailProvider = 'gmail',
   workspaceId,
   emailSenders: propEmailSenders,
@@ -270,6 +270,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
   const [collabNotice, setCollabNotice] = useState<string | null>(null);
   const [collabError, setCollabError] = useState<string | null>(null);
   const [waCopiedKind, setWaCopiedKind] = useState<'message' | 'phone' | 'details' | null>(null);
+  const [recalculatingScore, setRecalculatingScore] = useState(false);
 
   useEffect(() => {
     setLostPromptStage(null);
@@ -544,7 +545,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
       href = buildWhatsAppLaunchUrl({
         phone: c?.phone,
         message: draftResult.body,
-        defaultCountryCode,
       });
     } else if (draftChannel === 'SMS' && digits) {
       href = `sms:${digits}?body=${encodeURIComponent(draftResult.body)}`;
@@ -1073,22 +1073,23 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs text-[#64748B] dark:text-slate-400 mb-1">
-                    Lead Score (<span className="font-mono tabular-nums">{contact.leadScore}/100</span>)
+                <div className="sm:col-span-2">
+                  <label className="block text-xs text-[#64748B] dark:text-slate-400 mb-1.5">
+                    Lead Score Breakdown
                   </label>
-                  <input
-                    type="range"
-                    disabled={readOnly}
-                    min={0}
-                    max={100}
-                    value={contact.leadScore}
-                    onChange={(e) =>
-                      actions.updateContact(contact.id, {
-                        leadScore: Number(e.target.value),
-                      })
-                    }
-                    className="w-full accent-[#2563EB] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                  <LeadScoreBreakdownCard
+                    contact={contact}
+                    readOnly={readOnly}
+                    compact
+                    recalculating={recalculatingScore}
+                    onRecalculate={async () => {
+                      setRecalculatingScore(true);
+                      try {
+                        await actions.recalculateContactLeadScore(contact.id);
+                      } finally {
+                        setRecalculatingScore(false);
+                      }
+                    }}
                   />
                 </div>
                 <div>
@@ -1852,7 +1853,15 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                         </div>
                       </div>
                       <span className="text-xs text-[#64748B] dark:text-slate-400 shrink-0">
-                        {c.lifecycleStage} · <span className="font-mono tabular-nums">{c.leadScore}</span>
+                        {c.lifecycleStage} ·{' '}
+                        <span className="font-mono tabular-nums">
+                          {(() => {
+                            const d = resolveContactLeadScoreDisplay(c);
+                            return d.mode === 'insufficient_data'
+                              ? 'Not enough data'
+                              : `${d.totalScore} ${d.classification}`;
+                          })()}
+                        </span>
                       </span>
                     </button>
                   ))}
@@ -2137,19 +2146,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               </div>
             ) : aiDisabledByOptIn ? (
               <div className="p-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-                <span>Veylo AI features are disabled in Settings. Enable Veylo AI in Settings to analyze deals or draft outreach.</span>
-                {onOpenAiSettings && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onOpenAiSettings();
-                    }}
-                    className="font-semibold underline text-amber-900 dark:text-amber-300 cursor-pointer"
-                  >
-                    Enable in Settings
-                  </button>
-                )}
+                <span>AI access is disabled for your account by your Company Admin. Your CRM access and wallet credits remain intact.</span>
               </div>
             ) : null}
 
@@ -2326,8 +2323,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                       </button>
                       {draftChannel === 'WhatsApp' && (() => {
                         const formattedPhone = formatWhatsAppDisplayPhone(
-                          targetContactForOutreach?.phone,
-                          defaultCountryCode
+                          targetContactForOutreach?.phone
                         );
                         const contactDetails = targetContactForOutreach
                           ? formatWhatsAppContactDetails({
@@ -2337,7 +2333,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                               jobTitle: targetContactForOutreach.jobTitle,
                               email: targetContactForOutreach.email,
                               phone: targetContactForOutreach.phone,
-                              defaultCountryCode,
                             })
                           : '';
                         return (
@@ -2401,7 +2396,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   </div>
                   {draftChannel === 'WhatsApp' && (
                     <p className="text-[11px] text-[#64748B] dark:text-slate-400">
-                      {buildWhatsAppLaunchUrl({ phone: targetContactForOutreach?.phone, message: draftResult.body, defaultCountryCode })
+                      {buildWhatsAppLaunchUrl({ phone: targetContactForOutreach?.phone, message: draftResult.body })
                         ? WHATSAPP_MANUAL_SEND_NOTICE
                         : 'No valid phone number on this contact — add a phone number to launch WhatsApp, or copy the message & contact details manually.'}
                     </p>
@@ -2582,13 +2577,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
               </h3>
               {!readOnly && targetContactForOutreach && (() => {
                 const formattedPhone = formatWhatsAppDisplayPhone(
-                  targetContactForOutreach.phone,
-                  defaultCountryCode
+                  targetContactForOutreach.phone
                 );
                 const waQuickUrl = buildWhatsAppLaunchUrl({
                   phone: targetContactForOutreach.phone,
                   message: `Hi ${targetContactForOutreach.firstName || 'there'}, following up from Veylo CRM.`,
-                  defaultCountryCode,
                 });
                 const contactDetailsText = formatWhatsAppContactDetails({
                   firstName: targetContactForOutreach.firstName,
@@ -2597,7 +2590,6 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   jobTitle: targetContactForOutreach.jobTitle,
                   email: targetContactForOutreach.email,
                   phone: targetContactForOutreach.phone,
-                  defaultCountryCode,
                 });
                 return (
                   <div className="flex flex-wrap items-center gap-1.5 text-xs">

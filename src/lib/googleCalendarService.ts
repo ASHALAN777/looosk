@@ -30,6 +30,8 @@ export interface GoogleCalendarListItem {
   primary: boolean;
   timeZone?: string;
   accessRole?: string;
+  conferenceSolutionTypes?: string[];
+  supportsMeet: boolean;
 }
 
 export interface StoredGoogleCalendarToken {
@@ -714,17 +716,33 @@ export async function listGoogleCalendars(params: {
       primary?: boolean;
       timeZone?: string;
       accessRole?: string;
+      conferenceProperties?: {
+        allowedConferenceSolutionTypes?: string[];
+      };
     }>;
   };
   return (data.items || [])
     .filter((item) => Boolean(item.id))
-    .map((item) => ({
-      id: String(item.id),
-      summary: sanitizeExternalText(item.summary || (item.primary ? 'Primary Calendar' : String(item.id)), 200),
-      primary: Boolean(item.primary),
-      timeZone: item.timeZone ? sanitizeExternalText(item.timeZone, 80) : undefined,
-      accessRole: item.accessRole ? sanitizeExternalText(item.accessRole, 40) : undefined,
-    }));
+    .map((item) => {
+      const allowedSolutions = item.conferenceProperties?.allowedConferenceSolutionTypes;
+      const supportsMeet = Array.isArray(allowedSolutions)
+        ? allowedSolutions.includes('hangoutsMeet')
+        : true;
+      return {
+        id: String(item.id),
+        summary: sanitizeExternalText(
+          item.summary || (item.primary ? 'Primary Calendar' : String(item.id)),
+          200
+        ),
+        primary: Boolean(item.primary),
+        timeZone: item.timeZone ? sanitizeExternalText(item.timeZone, 80) : undefined,
+        accessRole: item.accessRole ? sanitizeExternalText(item.accessRole, 40) : undefined,
+        conferenceSolutionTypes: Array.isArray(allowedSolutions)
+          ? allowedSolutions.map((s) => sanitizeExternalText(String(s), 64)).filter(Boolean)
+          : undefined,
+        supportsMeet,
+      };
+    });
 }
 
 export async function revokeGoogleCalendarTokenBestEffort(

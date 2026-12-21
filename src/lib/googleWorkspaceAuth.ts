@@ -254,12 +254,12 @@ export async function refreshGoogleDriveAccessToken(
  * Launches the server-side PKCE Google Drive OAuth popup (access_type=offline, prompt=consent)
  * when connecting for the first time or after disconnecting/revoking access.
  */
-export async function launchGoogleDriveOAuthPopup(): Promise<{
+export async function launchGoogleDriveOAuthPopup(workspaceId?: string): Promise<{
   accessToken: string;
   expiresIn: number;
   email: string | null;
 }> {
-  const res = await launchOAuthPopup('google-drive');
+  const res = await launchOAuthPopup('google-drive', workspaceId ? { workspaceId } : {});
   const email = res.accountEmail ?? auth?.currentUser?.email ?? null;
   setInMemoryGoogleToken(res.accessToken, res.expiresIn, email);
   return {
@@ -273,10 +273,13 @@ export async function launchGoogleDriveOAuthPopup(): Promise<{
  * Clears the server-side encrypted Google Drive refresh_token and revokes the in-memory token.
  */
 export async function disconnectGoogleDriveServerSession(
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  workspaceId?: string
 ): Promise<void> {
   try {
-    const authHeaders = await getAuthRequestHeaders();
+    const authHeaders = await getAuthRequestHeaders(
+      workspaceId ? { 'X-Workspace-Id': workspaceId } : {}
+    );
     if (authHeaders.Authorization || authHeaders.authorization) {
       await fetchImpl('/api/byos/google/disconnect', {
         method: 'POST',
@@ -284,7 +287,7 @@ export async function disconnectGoogleDriveServerSession(
           ...authHeaders,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({}),
+        body: JSON.stringify(workspaceId ? { workspaceId } : {}),
       }).catch(() => undefined);
     }
   } catch {
