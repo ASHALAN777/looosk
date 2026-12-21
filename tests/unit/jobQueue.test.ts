@@ -218,7 +218,7 @@ describe('BackgroundJobProcessor (Redis Queue + Async Workers)', () => {
     expect(fakeRedis.seenCommands).toContain('SET');
     expect(fakeRedis.seenCommands).toContain('LPUSH');
     expect(fakeRedis.seenCommands).toContain('RPUSH');
-    expect(fakeRedis.seenCommands).toContain('LPOP');
+    expect(fakeRedis.seenCommands).toContain('LREM');
     expect(fakeRedis.kv.has(`kestrel:job:${initial.id}`)).toBe(true);
 
     // Verify a fresh processor reading the same Redis pool can inspect historical jobs via MGET

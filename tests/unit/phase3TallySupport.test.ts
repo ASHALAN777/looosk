@@ -53,11 +53,19 @@ describe('Phase 3: Tally Support runtime config, URL prefill, webhook HMAC dedup
       baseUrl: base,
       customerName: 'Priya',
       customerEmail: 'priya@acme.in',
-      workspaceName: 'Acme',
-      originModule: 'dashboard',
     });
-    expect(clientPrefilled).toContain('app_source=veylo-crm');
-    expect(clientPrefilled).toContain('alignLeft=1');
+    expect(clientPrefilled).toBeTruthy();
+    const clientParsed = new URL(clientPrefilled!);
+    expect(clientParsed.searchParams.get('alignLeft')).toBe('1');
+    expect(clientParsed.searchParams.get('hideTitle')).toBe('1');
+    expect(clientParsed.searchParams.get('customer_name')).toBe('Priya');
+    expect(clientParsed.searchParams.get('customer_email')).toBe('priya@acme.in');
+    expect(clientParsed.searchParams.has('app_source')).toBe(false);
+    expect(clientParsed.searchParams.has('workspace_name')).toBe(false);
+    expect(clientParsed.searchParams.has('company_name')).toBe(false);
+    expect(clientParsed.searchParams.has('origin_module')).toBe(false);
+    expect(clientParsed.searchParams.has('app_version')).toBe(false);
+    expect(clientParsed.hash).toBe('#support');
   });
 
   it('serves validated runtime Tally URLs from GET /api/runtime-config without exposing webhook secret', async () => {

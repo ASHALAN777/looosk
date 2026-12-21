@@ -983,14 +983,8 @@ export function CrmWorkspace() {
   );
 
   const isCompanyAdmin = canManageTeam(accessContext);
-  const hasBillingPermission = useMemo(() => {
-    if (isCompanyAdmin) return true;
-    if (!user?.uid) return false;
-    const selfMember = teamDirectoryMembers.find((m) => m.uid === user.uid);
-    if (!selfMember?.customRoleId) return false;
-    const assignedRole = teamCustomRoles.find((r) => r.id === selfMember.customRoleId);
-    return Boolean(assignedRole?.permissions?.includes('manage_billing'));
-  }, [isCompanyAdmin, user?.uid, teamDirectoryMembers, teamCustomRoles]);
+  // Billing, seats, and subscriptions are strictly Company Admin only and never grantable via custom roles.
+  const hasBillingPermission = isCompanyAdmin;
   const effectiveCurrentUid =
     accessContext.uid || user?.uid || (demoEntryActive ? 'local' : workspace?.ownerId || 'local');
   const effectiveIsAdmin = demoEntryActive || isCompanyAdmin;
@@ -2701,12 +2695,12 @@ export function CrmWorkspace() {
         </AccessibleDialog>
       )}
 
-      {!demoEntryActive && (
+      {!demoEntryActive && Boolean(user) && !needsEmailVerification && (
         <SupportTallyWidget
+          userId={user?.uid || null}
           customerName={user?.displayName || user?.email?.split('@')[0] || null}
           customerEmail={user?.email || null}
-          workspace={workspace}
-          activeSection={effectiveSection}
+          getAuthToken={user ? (forceRefresh) => user.getIdToken(forceRefresh) : undefined}
           onOpenFeedback={() => handleSelectSection('feedback')}
         />
       )}

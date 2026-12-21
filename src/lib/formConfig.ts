@@ -270,28 +270,26 @@ export function buildAutoResizeIframeEmbedCode(
 }
 
 export const ALLOWED_CALENDAR_EMBED_HOSTS = [
-  'cal.com',
   'calendar.google.com',
   'calendar.app.google',
-  'calendly.com',
+  'meet.google.com',
 ];
 
-export function detectBookingProvider(rawUrl: string): BookingProvider {
+export function detectBookingProvider(rawUrl: string): BookingProvider | null {
   try {
     const host = new URL(rawUrl).hostname.toLowerCase();
-    if (host === 'cal.com' || host.endsWith('.cal.com')) return 'calcom';
     if (host === 'calendar.google.com' || host === 'calendar.app.google') return 'google_calendar';
-    if (host === 'calendly.com' || host.endsWith('.calendly.com')) return 'calendly';
-    return 'custom';
+    if (host === 'meet.google.com') return 'google_meet';
+    return null;
   } catch {
-    return 'custom';
+    return null;
   }
 }
 
 export function validateExternalBookingUrl(rawUrl: unknown): {
   valid: boolean;
   normalizedUrl: string;
-  provider: BookingProvider;
+  provider: BookingProvider | null;
   embeddable: boolean;
   reason?: string;
 } {
@@ -299,9 +297,9 @@ export function validateExternalBookingUrl(rawUrl: unknown): {
     return {
       valid: false,
       normalizedUrl: '',
-      provider: 'custom',
+      provider: null,
       embeddable: false,
-      reason: 'Please enter a scheduling URL (https://cal.com/... or Google Calendar link).',
+      reason: 'Please enter a Google Calendar or Google Meet URL.',
     };
   }
   try {
@@ -310,7 +308,7 @@ export function validateExternalBookingUrl(rawUrl: unknown): {
       return {
         valid: false,
         normalizedUrl: '',
-        provider: 'custom',
+        provider: null,
         embeddable: false,
         reason: 'Scheduling URL must use HTTPS (https://).',
       };
@@ -319,16 +317,24 @@ export function validateExternalBookingUrl(rawUrl: unknown): {
       return {
         valid: false,
         normalizedUrl: '',
-        provider: 'custom',
+        provider: null,
         embeddable: false,
         reason: 'Scheduling URL cannot contain embedded credentials.',
       };
     }
     const host = parsed.hostname.toLowerCase();
     const provider = detectBookingProvider(parsed.toString());
-    const embeddable = ALLOWED_CALENDAR_EMBED_HOSTS.some(
-      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
-    );
+    if (!provider) {
+      return {
+        valid: false,
+        normalizedUrl: '',
+        provider: null,
+        embeddable: false,
+        reason:
+          'Only Google Calendar and Google Meet links (calendar.google.com, calendar.app.google, or meet.google.com) are supported.',
+      };
+    }
+    const embeddable = host === 'calendar.google.com' || host === 'calendar.app.google';
     return {
       valid: true,
       normalizedUrl: parsed.toString(),
@@ -339,19 +345,16 @@ export function validateExternalBookingUrl(rawUrl: unknown): {
     return {
       valid: false,
       normalizedUrl: '',
-      provider: 'custom',
+      provider: null,
       embeddable: false,
       reason: 'Invalid URL format.',
     };
   }
 }
 
-export function toCalendarEmbedSrc(url: string, provider: BookingProvider): string {
+export function toCalendarEmbedSrc(url: string, _provider?: BookingProvider | null): string {
   try {
     const parsed = new URL(url);
-    if (provider === 'calcom' && !parsed.searchParams.has('embed')) {
-      parsed.searchParams.set('embed', 'true');
-    }
     return parsed.toString();
   } catch {
     return url;

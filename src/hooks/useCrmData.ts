@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  buildLeadSubmissionMarker,
+  hasLeadSubmissionMarker,
+  verifyByosReadBackForLead,
+} from '../lib/publicLeadCommit';
+import {
   User,
   createUserWithEmailAndPassword,
   getRedirectResult,
@@ -247,6 +252,7 @@ import {
   Workspace,
   WorkspaceBackupSnapshot,
   WorkspaceMember,
+  normalizeCustomRolePermissions,
 } from '../types/crm';
 import {
   clampString,
@@ -1604,8 +1610,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             name: 'Senior Account Executive',
             description: 'Can manage pipeline deals, share records, and view team performance.',
             permissions: [
-              'view_team_overview',
-              'manage_leads',
               'manage_deals',
               'share_records',
               'transfer_records',
@@ -1619,8 +1623,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             id: 'crole_demo_sdr',
             companyId: 'local',
             name: 'Lead Qualifier (SDR)',
-            description: 'Can qualify inbound leads, assign leads, and share warm intros.',
-            permissions: ['view_team_overview', 'manage_leads', 'share_records', 'assign_leads'],
+            description: 'Can add leads, assign inbound leads, and share warm intros.',
+            permissions: ['create_leads', 'share_records', 'assign_leads'],
             createdByUid: 'local',
             createdAt: new Date(Date.now() - 86_400_000).toISOString(),
             updatedAt: new Date(Date.now() - 86_400_000).toISOString(),
@@ -6321,6 +6325,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     get contacts() { return contacts; },
     get quotes() { return quotes; },
     get deals() { return deals; },
+    get activities() { return activities; },
     get pipelines() { return pipelines; },
     get createCompany() { return createCompany; },
     get createContact() { return createContact; },
@@ -6401,6 +6406,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             }
 
             const ctx = spoolDrainerContextRef.current;
+            const activeProvider = storageProviderRef.current;
+            const autoSync = autoSyncRef.current;
+            if (!activeProvider || !activeProvider.isConnected() || !autoSync) {
+              throw new Error(
+                'Pending BYOS Sync: primary BYOS storage is not connected. Retaining inbound lead safely in encrypted spool.'
+              );
+            }
+
+            const marker = buildLeadSubmissionMarker(entry.id);
+            const existingMarkers = hasLeadSubmissionMarker(
+              {
+                contacts: ctx.contacts,
+                deals: ctx.deals,
+                activities: ctx.activities,
+              },
+              entry.id
+            );
+
             const item = entry.payload;
             const fullName = String(item.fullName || 'Inbound Lead').trim();
             const nameParts = fullName.split(/\s+/);
@@ -6440,40 +6463,45 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             );
 
             const cleanEmail = String(item.email || '').trim().toLowerCase();
-            let contactId = '';
-            const existingContact = cleanEmail
-              ? ctx.contacts.find((c) => c.email.trim().toLowerCase() === cleanEmail)
-              : null;
+            let contactId = existingMarkers.existingContactId || '';
+            if (!contactId) {
+              const existingContact = cleanEmail
+                ? ctx.contacts.find((c) => c.email.trim().toLowerCase() === cleanEmail)
+                : null;
 
-            if (existingContact) {
-              contactId = existingContact.id;
-              await ctx.updateContact(existingContact.id, {
-                lastContactedAt: todayISO(),
-                phone: existingContact.phone || String(item.phone || ''),
-                companyId: existingContact.companyId || companyId,
-                companyName: existingContact.companyName || cleanCompanyName,
-                notes: existingContact.notes
-                  ? `${existingContact.notes}\n\n[Inbound Form]: ${String(item.message || '')}`
-                  : String(item.message || ''),
-              });
-            } else {
-              contactId = await ctx.createContact({
-                firstName,
-                lastName,
-                email: String(item.email || ''),
-                phone: String(item.phone || ''),
-                jobTitle: '',
-                companyId,
-                companyName: cleanCompanyName,
-                lifecycleStage: 'Lead',
-                leadStatus: 'New',
-                leadScore: 55,
-                source: 'Inbound Form',
-                tags: ['Web Form', ...(item.formName ? [clampString(item.formName, 40)] : [])].slice(0, 10),
-                notes: String(item.message || ''),
-                lastContactedAt: todayISO(),
-                customValues: normalizedCustomFields,
-              });
+              if (existingContact) {
+                contactId = existingContact.id;
+                const alreadyMarked = (existingContact.notes || '').includes(marker);
+                if (!alreadyMarked) {
+                  await ctx.updateContact(existingContact.id, {
+                    lastContactedAt: todayISO(),
+                    phone: existingContact.phone || String(item.phone || ''),
+                    companyId: existingContact.companyId || companyId,
+                    companyName: existingContact.companyName || cleanCompanyName,
+                    notes: existingContact.notes
+                      ? `${existingContact.notes}\n\n[Inbound Form] ${marker}: ${String(item.message || '')}`
+                      : `[Inbound Form] ${marker}: ${String(item.message || '')}`,
+                  });
+                }
+              } else {
+                contactId = await ctx.createContact({
+                  firstName,
+                  lastName,
+                  email: String(item.email || ''),
+                  phone: String(item.phone || ''),
+                  jobTitle: '',
+                  companyId,
+                  companyName: cleanCompanyName,
+                  lifecycleStage: 'Lead',
+                  leadStatus: 'New',
+                  leadScore: 55,
+                  source: 'Inbound Form',
+                  tags: ['Web Form', ...(item.formName ? [clampString(item.formName, 40)] : [])].slice(0, 10),
+                  notes: `${String(item.message || '')}\n${marker}`.trim(),
+                  lastContactedAt: todayISO(),
+                  customValues: normalizedCustomFields,
+                });
+              }
             }
 
             const primaryPipeline = ctx.pipelines[0] || DEFAULT_PIPELINES[0];
@@ -6484,49 +6512,71 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               FIELD_LIMITS.title
             );
 
-            const dealId = await ctx.createDeal({
-              pipelineId: primaryPipeline.id,
-              title: dealTitle,
-              companyId,
-              companyName: cleanCompanyName,
-              contactId,
-              contactName: `${firstName} ${lastName}`.trim(),
-              value: 2500,
-              stage: firstOpenStage?.stage || 'Discovery',
-              probability: firstOpenStage?.defaultProbability ?? 15,
-              status: 'Open',
-              priority: 'High',
-              expectedCloseDate: offsetDaysISO(14),
-              source: 'Inbound Form',
-              lostReason: '',
-              notes: String(item.message || 'Submitted via public web form.'),
-              customValues: normalizedCustomFields,
-            });
+            let dealId = existingMarkers.existingDealId || '';
+            if (!dealId) {
+              dealId = await ctx.createDeal({
+                pipelineId: primaryPipeline.id,
+                title: dealTitle,
+                companyId,
+                companyName: cleanCompanyName,
+                contactId,
+                contactName: `${firstName} ${lastName}`.trim(),
+                value: 2500,
+                stage: firstOpenStage?.stage || 'Discovery',
+                probability: firstOpenStage?.defaultProbability ?? 15,
+                status: 'Open',
+                priority: 'High',
+                expectedCloseDate: offsetDaysISO(14),
+                source: 'Inbound Form',
+                lostReason: '',
+                notes: `${String(item.message || 'Submitted via public web form.')}\n${marker}`,
+                customValues: normalizedCustomFields,
+              });
+            }
 
-            await ctx.createActivity({
-              type: 'Task',
-              subject: `Follow up on web lead: ${fullName}`,
-              body: String(item.message || `Submitted via public form "${item.formName || item.formId}".`),
-              status: 'Open',
-              priority: 'High',
-              dueDate: todayISO(),
-              outcome: '',
-              contactId,
-              contactName: `${firstName} ${lastName}`.trim(),
-              companyId,
-              companyName: cleanCompanyName,
-              dealId,
-              dealTitle,
-            });
+            let activityId = existingMarkers.existingActivityId || '';
+            if (!activityId) {
+              activityId = await ctx.createActivity({
+                type: 'Task',
+                subject: `Follow up on web lead: ${fullName}`,
+                body: `${String(item.message || `Submitted via public form "${item.formName || item.formId}".`)}\n${marker}`,
+                status: 'Open',
+                priority: 'High',
+                dueDate: todayISO(),
+                outcome: '',
+                contactId,
+                contactName: `${firstName} ${lastName}`.trim(),
+                companyId,
+                companyName: cleanCompanyName,
+                dealId,
+                dealTitle,
+              });
+            }
 
-            if (matchedCampaign) {
+            if (matchedCampaign && !existingMarkers.existingContactId) {
               await ctx.updateCampaign(matchedCampaign.id, {
                 sentCount: matchedCampaign.sentCount + 1,
                 conversionCount: matchedCampaign.conversionCount + 1,
               });
             }
 
-            await fetch(
+            // Flush to customer BYOS and perform fresh read-back verification BEFORE acknowledging.
+            await autoSync.flushNow();
+            const readBack = await activeProvider.loadWorkspace();
+            const verification = verifyByosReadBackForLead(readBack?.snapshot, {
+              submissionId: entry.id,
+              contactId,
+              normalizedEmail: cleanEmail,
+              dealId,
+              activityId,
+            });
+            if (!verification.verified) {
+              throw new Error(
+                verification.reason || 'BYOS read-back verification failed; lead retained in spool.'
+              );
+            }
+
+            const ackResp = await fetch(
               `/api/public/leads/${encodeURIComponent(wsId)}/${encodeURIComponent(entry.id)}/ack`,
               {
                 method: 'POST',
@@ -6537,6 +6587,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
                 body: JSON.stringify({ verifiedSha256: computedSha }),
               }
             );
+            if (!ackResp.ok) {
+              throw new Error(`Lead ACK failed (HTTP ${ackResp.status}); will reconcile on next sync.`);
+            }
           } catch (err) {
             processingQueueIdsRef.current.delete(entry.id);
             await fetch(
@@ -7510,11 +7563,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       assertActivePaidPlan('create booking links');
       const rawExternalUrl = typeof input.externalUrl === 'string' ? input.externalUrl.trim() : '';
       let normalizedExternalUrl = '';
-      let detectedProvider: BookingProvider = input.provider || 'calcom';
+      let detectedProvider: BookingProvider =
+        input.provider === 'google_meet' ? 'google_meet' : 'google_calendar';
       if (rawExternalUrl) {
         const urlCheck = validateExternalBookingUrl(rawExternalUrl);
-        if (!urlCheck.valid) {
-          throw new Error(urlCheck.reason || 'Invalid scheduling URL.');
+        if (!urlCheck.valid || !urlCheck.provider) {
+          throw new Error(
+            urlCheck.reason || 'Only Google Calendar and Google Meet links are supported.'
+          );
         }
         normalizedExternalUrl = urlCheck.normalizedUrl;
         detectedProvider = urlCheck.provider;
@@ -7567,13 +7623,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (!existing) return;
 
       let nextExternalUrl = existing.externalUrl || '';
-      let nextProvider: BookingProvider = patch.provider ?? existing.provider ?? 'calcom';
+      const fallbackExistingProvider: BookingProvider =
+        existing.provider === 'google_meet' ? 'google_meet' : 'google_calendar';
+      let nextProvider: BookingProvider = patch.provider ?? fallbackExistingProvider;
       if (patch.externalUrl !== undefined) {
         const trimmed = patch.externalUrl.trim();
         if (trimmed) {
           const urlCheck = validateExternalBookingUrl(trimmed);
-          if (!urlCheck.valid) {
-            throw new Error(urlCheck.reason || 'Invalid scheduling URL.');
+          if (!urlCheck.valid || !urlCheck.provider) {
+            throw new Error(
+              urlCheck.reason || 'Only Google Calendar and Google Meet links are supported.'
+            );
           }
           nextExternalUrl = urlCheck.normalizedUrl;
           if (!patch.provider) {
@@ -9961,7 +10021,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       const nowIso = new Date().toISOString();
       if (isDemoMode || !user) {
-        const cleanPerms = Array.from(new Set(input.permissions));
+        const cleanPerms = normalizeCustomRolePermissions(input.permissions).permissions;
         const existing = input.id ? teamCustomRoles.find((r) => r.id === input.id) : undefined;
         const saved: CompanyCustomRole = {
           id: existing?.id || input.id || generateRecordId('crole'),

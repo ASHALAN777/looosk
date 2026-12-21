@@ -482,7 +482,7 @@ describe('Veylo 7-Upgrade Guarantees', () => {
       company: 'Northstar Logistics',
       painPoint: 'manual pipeline follow-ups',
       senderName: 'Alex',
-      bookingLink: 'https://cal.com/alex/15min',
+      bookingLink: 'https://calendar.app.google/alex-15min',
       prospectEmail: 'maya@northstar.io',
     });
 

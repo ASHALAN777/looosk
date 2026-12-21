@@ -58,6 +58,12 @@ export interface JobsRouterOptions {
     workspaceId: string,
     idToken: string
   ) => Promise<boolean>;
+  authorizeOutreachSender?: (params: {
+    workspaceId: string;
+    senderAccountId?: string;
+    actorUid: string;
+    actorIsAdmin: boolean;
+  }) => Promise<void>;
 }
 
 const enqueueJobSchema = z
@@ -369,7 +375,7 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
     req: express.Request,
     res: express.Response,
     requiredScope: GuestJobScope
-  ): Promise<{ workspaceId: string; isGuest: boolean } | null> => {
+  ): Promise<{ workspaceId: string; isGuest: boolean; callerUid: string; callerIsAdmin: boolean } | null> => {
     const authHeader = req.headers.authorization || '';
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
 
@@ -440,7 +446,14 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
         return null;
       }
 
-      return { workspaceId: targetWorkspaceId, isGuest: false };
+      const isAdmin =
+        Boolean(caller.emailVerified && caller.admin === true) || caller.role !== 'company_staff';
+      return {
+        workspaceId: targetWorkspaceId,
+        isGuest: false,
+        callerUid: caller.uid,
+        callerIsAdmin: isAdmin,
+      };
     }
 
     const rawGuestToken = extractRawGuestToken(req);
@@ -507,7 +520,12 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
       }
     }
 
-    return { workspaceId: verified.sub, isGuest: true };
+    return {
+      workspaceId: verified.sub,
+      isGuest: true,
+      callerUid: '',
+      callerIsAdmin: false,
+    };
   };
 
   router.post('/enqueue', async (req, res) => {
@@ -546,9 +564,51 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
       return;
     }
 
+    if (body.type === 'outreach_campaign_batch') {
+      if (callerCtx.isGuest || !callerCtx.callerUid) {
+        res.status(403).json({
+          error: 'Forbidden: signed-in workspace account is required to run outreach email jobs.',
+        });
+        return;
+      }
+      const channel =
+        typeof body.payload.channel === 'string' ? body.payload.channel : 'Email';
+      if (options.authorizeOutreachSender && channel === 'Email') {
+        const senderAccountId =
+          typeof body.payload.senderAccountId === 'string'
+            ? body.payload.senderAccountId.trim() || undefined
+            : undefined;
+        try {
+          await options.authorizeOutreachSender({
+            workspaceId: callerCtx.workspaceId,
+            senderAccountId,
+            actorUid: callerCtx.callerUid,
+            actorIsAdmin: callerCtx.callerIsAdmin,
+          });
+        } catch (authErr) {
+          const status =
+            authErr && typeof authErr === 'object' && 'status' in authErr
+              ? Number((authErr as { status?: number }).status) || 403
+              : 403;
+          const code =
+            authErr && typeof authErr === 'object' && 'code' in authErr
+              ? String((authErr as { code?: unknown }).code || 'SENDER_FORBIDDEN')
+              : 'SENDER_FORBIDDEN';
+          const msg =
+            authErr instanceof Error
+              ? authErr.message
+              : 'Forbidden: you do not have permission to use the selected email sender.';
+          res.status(status).json({ code, error: msg });
+          return;
+        }
+      }
+    }
+
     try {
       const job = await processor.enqueue({
         workspaceId: callerCtx.workspaceId,
+        ...(callerCtx.callerUid ? { actorUid: callerCtx.callerUid } : {}),
+        actorIsAdmin: callerCtx.callerIsAdmin,
         type: body.type,
         label: body.label,
         payload: body.payload as unknown as EnqueueJobInput['payload'],
@@ -641,6 +701,28 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
       return;
     }
     res.json({ job });
+  });
+
+  router.post('/:jobId/mark-committed', async (req, res) => {
+    const callerCtx = await resolveCallerWorkspace(req, res, 'jobs:cancel');
+    if (!callerCtx) return;
+
+    const { jobId } = req.params;
+    if (!isValidFirestoreId(jobId)) {
+      res.status(400).json({ error: 'Invalid jobId format.' });
+      return;
+    }
+
+    const commitKey =
+      req.body && typeof req.body.commitKey === 'string'
+        ? req.body.commitKey.trim().slice(0, 160)
+        : undefined;
+    const outcome = await processor.markJobCommitted(callerCtx.workspaceId, jobId, commitKey);
+    if (!outcome.job) {
+      res.status(404).json({ error: 'Background job not found.' });
+      return;
+    }
+    res.json({ ok: true, alreadyCommitted: outcome.alreadyCommitted, job: outcome.job });
   });
 
   return router;

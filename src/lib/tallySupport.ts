@@ -93,6 +93,64 @@ export function validateTallyHttpsUrl(raw?: string | null): string | null {
   }
 }
 
+export interface SupportWidgetConfigResponse {
+  ok: true;
+  configured: boolean;
+  status: 'ready' | 'unconfigured' | 'invalid';
+  formUrl: string | null;
+}
+
+const VALID_HOSTNAME_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)*$/;
+
+export function isApprovedTallyHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase();
+  if (!lower || !VALID_HOSTNAME_RE.test(lower)) return false;
+  return lower === 'tally.so' || lower.endsWith('.tally.so');
+}
+
+export function validateTallySupportFormUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1000) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '443') return null;
+    if (!isApprovedTallyHostname(parsed.hostname)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function resolveSupportWidgetConfig(rawUrl?: string | null): SupportWidgetConfigResponse {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) {
+    return {
+      ok: true,
+      configured: false,
+      status: 'unconfigured',
+      formUrl: null,
+    };
+  }
+  const validated = validateTallySupportFormUrl(trimmed);
+  if (!validated) {
+    return {
+      ok: true,
+      configured: false,
+      status: 'invalid',
+      formUrl: null,
+    };
+  }
+  return {
+    ok: true,
+    configured: true,
+    status: 'ready',
+    formUrl: validated,
+  };
+}
+
 export function buildTallyPrefillUrl(params: TallyPrefillParams): string | null {
   const validBase = validateTallyHttpsUrl(params.baseUrl);
   if (!validBase) return null;

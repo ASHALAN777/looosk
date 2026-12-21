@@ -174,6 +174,7 @@ import {
   createTallyConfigStore,
   createTallySupportReceiptStore,
   parseTallyWebhookReceipt,
+  resolveSupportWidgetConfig,
   sanitizeTallyFieldKey,
   TallyConfigStore,
   TallySupportReceiptStore,
@@ -211,8 +212,10 @@ import {
   toPublicCalendarStatus,
 } from './src/lib/googleCalendarService.ts';
 import {
+  authorizeEmailSenderAccess,
   buildStaffInvitationEmailContent,
   EmailDeliveryError,
+  isCallerAuthorizedForSender,
   isValidEmailAddress as isValidPublicEmailAddress,
   sendEmailUsingStoredSender,
   syncContactEmailsUsingStoredSender,
@@ -395,6 +398,8 @@ export interface CreateAppOptions {
     webhookSecret?: string;
     appVersion?: string;
   };
+  supportWidgetIpRateLimiter?: SlidingWindowRateLimiter;
+  supportWidgetUidRateLimiter?: SlidingWindowRateLimiter;
   googleCalendarTokenStore?: GoogleCalendarTokenStore;
   googleCalendarBookingStore?: GoogleCalendarBookingStore;
   calendarFetch?: typeof fetch;
@@ -1158,12 +1163,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       'https://login.microsoftonline.com',
       'https://tally.so',
       'https://*.tally.so',
-      'https://cal.com',
-      'https://*.cal.com',
       'https://calendar.google.com',
       'https://calendar.app.google',
-      'https://calendly.com',
-      'https://*.calendly.com',
     ],
     'object-src': ["'none'"],
     'base-uri': ["'self'"],
@@ -1264,6 +1265,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         (req.path === '/health' ||
           req.path === '/ready' ||
           req.path === '/runtime-config' ||
+          req.path === '/config/support-widget' ||
           req.path === '/system/announcements' ||
           req.path === '/ai/status' ||
           req.path.startsWith('/ai/jobs/') ||
@@ -1747,6 +1749,77 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  const supportWidgetIpLimiter =
+    options.supportWidgetIpRateLimiter ||
+    createRateLimiter({
+      namespace: 'support-widget-ip',
+      windowMs: 60_000,
+      maxRequests: 60,
+      fallbackMaxRequests: 30,
+      maxMemoryBuckets: 10_000,
+      redisPool,
+    });
+  const supportWidgetUidLimiter =
+    options.supportWidgetUidRateLimiter ||
+    createRateLimiter({
+      namespace: 'support-widget-uid',
+      windowMs: 60_000,
+      maxRequests: 30,
+      fallbackMaxRequests: 15,
+      maxMemoryBuckets: 10_000,
+      redisPool,
+    });
+
+  // Dedicated authenticated, env-only endpoint for the floating Tally Support widget.
+  // Backend rate limits apply strictly to this config endpoint, not direct submissions to Tally.
+  app.get('/api/config/support-widget', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+
+    const rawIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const ipCheck = await supportWidgetIpLimiter.check(`ip:${ipKeyGenerator(rawIp)}`);
+    applyRateLimitHeaders(res, ipCheck);
+    if (!ipCheck.allowed) {
+      res.status(429).json({
+        error: `Too many support requests. Please wait ${ipCheck.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required. Please sign in to access support.' });
+      return;
+    }
+
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
+    if (!caller || !caller.uid) {
+      res.status(401).json({ error: 'Your session expired. Please sign in again.' });
+      return;
+    }
+
+    if (caller.status && caller.status !== 'active' && !(caller.emailVerified && caller.admin === true)) {
+      res.status(403).json({ error: 'Your account is currently suspended or inactive.' });
+      return;
+    }
+
+    const uidCheck = await supportWidgetUidLimiter.check(`uid:${caller.uid}`);
+    applyRateLimitHeaders(res, uidCheck);
+    if (!uidCheck.allowed) {
+      res.status(429).json({
+        error: `Too many support requests. Please wait ${uidCheck.retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+
+    const rawSupportUrl =
+      options.tallyConfig?.supportFormUrl ?? process.env.TALLY_SUPPORT_FORM_URL ?? '';
+    const payload = resolveSupportWidgetConfig(rawSupportUrl);
+    res.status(200).json(payload);
+  });
+
   app.locals.isDraining = false;
 
   app.get('/api/ready', async (_req, res) => {
@@ -2216,8 +2289,38 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         (enforcePaidPassOnRoutes || Boolean(options.firestoreApi?.isWorkspacePassActive)
           ? async (wsId, idToken) => (await resolveWorkspaceAccessState(wsId, idToken)).isPlanActive
           : undefined),
+      authorizeOutreachSender: async ({ workspaceId, senderAccountId, actorUid, actorIsAdmin }) => {
+        const actor = { uid: actorUid, isAdmin: actorIsAdmin };
+        if (senderAccountId) {
+          const sender = await emailSenderStore.getSenderWithSecret(workspaceId, senderAccountId);
+          authorizeEmailSenderAccess(sender, workspaceId, actor, { requireConnected: false });
+          return;
+        }
+        const allSenders = await emailSenderStore.listSenders(workspaceId);
+        if (allSenders.length === 0) {
+          // No senders connected in workspace: background worker runs dry-run rendered_only safely.
+          return;
+        }
+        const authorized = allSenders.filter((s) =>
+          isCallerAuthorizedForSender(s, workspaceId, actor)
+        );
+        if (authorized.length === 0) {
+          throw new EmailDeliveryError(
+            403,
+            'NO_EMAIL_SENDER_CONNECTED',
+            'No authorized connected email sender account found for your account.'
+          );
+        }
+      },
     })
   );
+
+  // Recover durable queued and interrupted jobs on server startup (best-effort, non-blocking).
+  if (!isTestRuntime) {
+    void jobProcessor.recoverPendingJobs().catch((err) => {
+      console.warn('Startup job recovery warning:', redactSecretsForLog(err));
+    });
+  }
 
   // Workspace auto-purge endpoint for removing any legacy seeded/mock CRM records
   const purgeSeededFn = options.purgeWorkspaceSeeded || purgeWorkspaceSeededRecords;
@@ -6748,26 +6851,48 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     dnsLookup,
   };
 
-  jobProcessor.setOutreachEmailSender(async ({ workspaceId, senderAccountId, to, subject, body }) => {
-    try {
-      const res = await sendEmailUsingStoredSender(
-        {
-          workspaceId,
-          senderId: senderAccountId,
-          to,
-          subject,
-          body,
-        },
-        emailDeliveryDeps
-      );
-      return { ok: true, messageId: res.messageId };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Failed to send outreach email',
-      };
+  jobProcessor.setOutreachEmailSender(
+    async ({ workspaceId, actorUid, actorIsAdmin, senderAccountId, attemptId, to, subject, body }) => {
+      if (!actorUid) {
+        return {
+          ok: false,
+          errorCode: 'SENDER_FORBIDDEN',
+          error: 'Forbidden: missing verified sender authorization context for background job.',
+        };
+      }
+      try {
+        const res = await sendEmailUsingStoredSender(
+          {
+            workspaceId,
+            senderId: senderAccountId,
+            attemptId,
+            to,
+            subject,
+            body,
+            actor: {
+              uid: actorUid,
+              isAdmin: Boolean(actorIsAdmin),
+            },
+          },
+          emailDeliveryDeps
+        );
+        return { ok: true, messageId: res.messageId };
+      } catch (err) {
+        if (err instanceof EmailDeliveryError) {
+          return {
+            ok: false,
+            errorCode: err.code,
+            deliveryUnknown: Boolean(err.deliveryUnknown),
+            error: err.message,
+          };
+        }
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Failed to send outreach email',
+        };
+      }
     }
-  });
+  );
 
   const resolveEmailWorkspaceCaller = async (
     req: express.Request,
@@ -6841,8 +6966,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!ctx) return;
     try {
       const allSenders = await emailSenderStore.listSenders(ctx.workspaceId);
-      const visible = allSenders.filter(
-        (s) => s.scope === 'workspace' || s.ownerUid === ctx.caller.uid || ctx.isAdmin
+      const actor = { uid: ctx.caller.uid, isAdmin: ctx.isAdmin };
+      const visible = allSenders.filter((s) =>
+        isCallerAuthorizedForSender(s, ctx.workspaceId, actor)
       );
       res.json({ ok: true, senders: visible });
     } catch (err) {
@@ -7113,9 +7239,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const cleanHost = await validatePublicSmtpHost(d.host, d.port, dnsLookup);
       if (d.senderId) {
         const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, d.senderId);
-        if (existing && existing.ownerUid !== ctx.caller.uid && !ctx.isAdmin) {
-          res.status(403).json({ error: 'Forbidden: cannot update another user email sender.' });
-          return;
+        if (existing) {
+          authorizeEmailSenderAccess(existing, ctx.workspaceId, {
+            uid: ctx.caller.uid,
+            isAdmin: ctx.isAdmin,
+          });
         }
       }
 
@@ -7170,7 +7298,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     try {
       const result = await testStoredEmailSender(
-        { workspaceId: ctx.workspaceId, senderId },
+        {
+          workspaceId: ctx.workspaceId,
+          senderId,
+          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin },
+        },
         emailDeliveryDeps
       );
       if (!result.ok) {
@@ -7198,6 +7330,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!ctx) return;
 
     try {
+      const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, senderId);
+      authorizeEmailSenderAccess(existing, ctx.workspaceId, {
+        uid: ctx.caller.uid,
+        isAdmin: ctx.isAdmin,
+      });
       const updated = await emailSenderStore.setDefaultSender(ctx.workspaceId, senderId);
       if (!updated) {
         res.status(404).json({ error: 'Email sender account not found.' });
@@ -7205,6 +7342,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       res.json({ ok: true, sender: updated });
     } catch (err) {
+      if (err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Unable to set default email sender.' });
     }
   });
@@ -7220,17 +7361,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     try {
       const existing = await emailSenderStore.getSenderWithSecret(ctx.workspaceId, senderId);
-      if (!existing) {
-        res.status(404).json({ error: 'Email sender account not found.' });
-        return;
-      }
-      if (existing.ownerUid !== ctx.caller.uid && !ctx.isAdmin) {
-        res.status(403).json({ error: 'Forbidden: only the sender owner or Company Admin may disconnect this account.' });
-        return;
-      }
+      authorizeEmailSenderAccess(existing, ctx.workspaceId, {
+        uid: ctx.caller.uid,
+        isAdmin: ctx.isAdmin,
+      });
       await emailSenderStore.deleteSender(ctx.workspaceId, senderId);
       res.json({ ok: true });
     } catch (err) {
+      if (err instanceof EmailDeliveryError || err instanceof ByosCredentialStoreError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Unable to disconnect email sender.' });
     }
   });
@@ -7247,7 +7388,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     try {
       const items = await syncContactEmailsUsingStoredSender(
-        { workspaceId: ctx.workspaceId, senderId, contactEmail },
+        {
+          workspaceId: ctx.workspaceId,
+          senderId,
+          contactEmail,
+          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin },
+        },
         emailDeliveryDeps
       );
       res.json({ ok: true, items });
@@ -7280,6 +7426,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           body: parsed.data.body,
           fromName: parsed.data.fromName,
           attachments: parsed.data.attachments,
+          actor: {
+            uid: ctx.caller.uid,
+            isAdmin: ctx.isAdmin,
+          },
         },
         emailDeliveryDeps
       );
@@ -7461,6 +7611,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           subject,
           body: bodyLines.join('\n'),
           fromName: params.booking.hostName || 'Veylo Scheduler',
+          actor: { uid: 'system', isAdmin: false, isSystemWorkspaceNotification: true },
         },
         emailDeliveryDeps
       );
@@ -7475,6 +7626,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             subject: `[Host Copy] ${subject}`,
             body: `Guest: ${params.booking.guestName} <${params.booking.guestEmail}>\n\n${bodyLines.join('\n')}`,
             fromName: 'Veylo Scheduler',
+            actor: { uid: 'system', isAdmin: false, isSystemWorkspaceNotification: true },
           },
           emailDeliveryDeps
         ).catch(() => undefined);
@@ -9117,6 +9269,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           subject,
           body,
           fromName: workspaceName,
+          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin },
         },
         emailDeliveryDeps
       );
@@ -10487,6 +10640,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             to: qFrozen.ownerId ? 'owner@veylo.com' : 'owner@veylo.com',
             subject: `Quote ${qNum} was ${action === 'accept' ? 'Accepted' : 'Declined'}`,
             body: `Hello,\n\nQuote "${qFrozen.title}" (${qNum}) was ${action === 'accept' ? 'ACCEPTED' : 'DECLINED'} by ${signerName.trim()}.\n\nTimestamp: ${result.approvalEvent.timestamp}\n\nNotes: ${notes || 'None'}\n\nView details in Veylo CRM.`,
+            actor: { uid: 'system', isAdmin: false, isSystemWorkspaceNotification: true },
           },
           emailDeliveryDeps
         ).catch(() => undefined);
@@ -10601,15 +10755,40 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       const data = teamHubService.listMembersAndInvites(workspaceId, auth.teamCaller);
       const customRoles = teamHubService.listCustomRoles(workspaceId, auth.teamCaller);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth.teamCaller
+      );
       res.json({
         ok: true,
         ...data,
         customRoles,
+        effectivePermissions,
         persistenceMode: persistence.mode,
         storageProvider: persistence.provider,
       });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to load team members.');
+    }
+  });
+
+  app.get('/api/workspaces/:workspaceId/team/my-permissions', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth.teamCaller
+      );
+      res.json({ ok: true, ...effectivePermissions });
+    } catch (err) {
+      handleTeamRouteError(res, err, 'Unable to load effective permissions.');
     }
   });
 

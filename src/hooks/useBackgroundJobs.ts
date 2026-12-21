@@ -34,6 +34,7 @@ export interface BackgroundJobProgress {
   succeeded: number;
   skipped: number;
   failed: number;
+  unknown?: number;
   message: string;
 }
 
@@ -124,8 +125,10 @@ export interface RenderedOutreachItem {
   channel: 'Email' | 'WhatsApp' | 'SMS';
   subject: string;
   body: string;
-  status: 'sent' | 'failed' | 'skipped' | 'rendered_only';
+  status: 'queued' | 'sending' | 'sent' | 'failed' | 'delivery_unknown' | 'cancelled' | 'skipped' | 'rendered_only';
   error?: string;
+  attemptId?: string;
+  messageId?: string;
   deliveredAt?: string;
 }
 
@@ -161,6 +164,8 @@ export interface BackgroundJobRecord {
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
+  committedAt?: string | null;
+  commitKey?: string | null;
   error: string | null;
   result: BackgroundJobResult | null;
 }
@@ -302,12 +307,14 @@ export function useBackgroundJobs({
     if (
       job.status !== 'completed' ||
       !job.result ||
+      Boolean(job.committedAt) ||
       committedIdsRef.current.has(job.id) ||
       committingIdsRef.current.has(job.id)
     ) {
       return;
     }
 
+    const deterministicRunId = `run_${job.id}`;
     committingIdsRef.current.add(job.id);
     try {
       if (job.result.kind === 'bulk_csv_contacts_import') {
@@ -373,38 +380,6 @@ export function useBackgroundJobs({
           contactById.set(c.id, c);
         }
 
-        const sentItems = deliveries.filter((d) => d.status === 'sent');
-        const failedItems = deliveries.filter((d) => d.status === 'failed');
-        const skippedItems = deliveries.filter((d) => d.status === 'skipped');
-
-        // CRM Activity logged STRICTLY for status === 'sent'
-        for (const delivery of sentItems) {
-          const contact = contactById.get(delivery.contactId);
-          await actionsRef.current.createActivity({
-            type: channel,
-            subject: delivery.subject || campaignName,
-            body: delivery.body,
-            status: 'Completed',
-            priority: 'Medium',
-            dueDate: todayISO(),
-            outcome: `Batch ${channel} sent via "${campaignName}"`,
-            contactId: delivery.contactId,
-            contactName: delivery.contactName,
-            companyId: contact?.companyId || '',
-            companyName: contact?.companyName || '',
-            dealId: '',
-            dealTitle: '',
-          });
-
-          if (contact) {
-            await actionsRef.current.updateContact(contact.id, {
-              lastContactedAt: todayISO(),
-              leadStatus: contact.leadStatus === 'New' ? 'Attempted' : contact.leadStatus,
-            });
-          }
-        }
-
-        // Campaign definitions, recipient snapshots, delivery results & history persisted permanently in customer BYOS!
         let targetCampaign =
           campaignsRef.current.find((c) => c.id === campaignId) ||
           campaignsRef.current.find(
@@ -413,59 +388,134 @@ export function useBackgroundJobs({
               c.name.trim().toLowerCase() === OUTREACH_HISTORY_CAMPAIGN_NAME.toLowerCase()
           );
 
-        let targetCampaignId = targetCampaign?.id || '';
-        if (!targetCampaign) {
-          targetCampaignId = await actionsRef.current.createCampaign({
-            kind: 'Email Template',
-            name: OUTREACH_HISTORY_CAMPAIGN_NAME,
-            subject: 'Sent Outreach Emails',
-            body: 'Automatic BYOS history of sent single and bulk outreach emails.',
-            status: 'Active',
-            sentCount: 0,
-            replyCount: 0,
-            conversionCount: 0,
-            mappedCustomFieldIds: [],
-          });
-        }
-
-        const runRecord: OutreachCampaignRunRecord = {
-          id: `run_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          campaignId: targetCampaignId,
-          campaignName: campaignName || OUTREACH_HISTORY_CAMPAIGN_NAME,
-          channel,
-          executedAt: new Date().toISOString(),
-          totalRecipients: deliveries.length,
-          sentCount: sentItems.length,
-          failedCount: failedItems.length,
-          skippedCount: skippedItems.length,
-          recipientResults: deliveries.map((d) => ({
-            contactId: d.contactId,
-            contactName: d.contactName,
-            email: d.email,
-            status: d.status,
-            error: d.error,
-            deliveredAt: d.deliveredAt,
-          })),
-        };
-
         const existingHistory = Array.isArray(targetCampaign?.outreachHistory)
           ? targetCampaign.outreachHistory
           : [];
-        await actionsRef.current.updateCampaign(targetCampaignId, {
-          sentCount: (targetCampaign?.sentCount || 0) + sentItems.length,
-          outreachHistory: [runRecord, ...existingHistory].slice(0, 100),
+        const alreadyInByos = existingHistory.some(
+          (run) => run.id === deterministicRunId || run.sourceJobId === job.id
+        );
+
+        // Deduplicate deliveries by recipient attemptId/email so counters count unique outcomes only.
+        const uniqueByRecipient = new Map<string, (typeof deliveries)[number]>();
+        for (const d of deliveries) {
+          const key = d.attemptId || `${d.contactId}:${(d.email || '').trim().toLowerCase()}`;
+          if (!uniqueByRecipient.has(key)) {
+            uniqueByRecipient.set(key, d);
+          }
+        }
+        const uniqueDeliveries = Array.from(uniqueByRecipient.values());
+        const sentItems = uniqueDeliveries.filter((d) => d.status === 'sent');
+        const failedItems = uniqueDeliveries.filter((d) => d.status === 'failed');
+        const unknownItems = uniqueDeliveries.filter((d) => d.status === 'delivery_unknown');
+        const skippedItems = uniqueDeliveries.filter((d) => d.status === 'skipped');
+
+        if (!alreadyInByos) {
+          // CRM Activity logged STRICTLY for provider-confirmed status === 'sent'
+          for (const delivery of sentItems) {
+            const contact = contactById.get(delivery.contactId);
+            await actionsRef.current.createActivity({
+              type: channel,
+              subject: delivery.subject || campaignName,
+              body: delivery.body,
+              status: 'Completed',
+              priority: 'Medium',
+              dueDate: todayISO(),
+              outcome: `Batch ${channel} sent via "${campaignName}" [job:${job.id}]${delivery.messageId ? ` [msg:${delivery.messageId}]` : ''}`,
+              contactId: delivery.contactId,
+              contactName: delivery.contactName,
+              companyId: contact?.companyId || '',
+              companyName: contact?.companyName || '',
+              dealId: '',
+              dealTitle: '',
+            });
+
+            if (contact) {
+              await actionsRef.current.updateContact(contact.id, {
+                lastContactedAt: todayISO(),
+                leadStatus: contact.leadStatus === 'New' ? 'Attempted' : contact.leadStatus,
+              });
+            }
+          }
+
+          let targetCampaignId = targetCampaign?.id || '';
+          if (!targetCampaign) {
+            targetCampaignId = await actionsRef.current.createCampaign({
+              kind: 'Email Template',
+              name: OUTREACH_HISTORY_CAMPAIGN_NAME,
+              subject: 'Sent Outreach Emails',
+              body: 'Automatic BYOS history of sent single and bulk outreach emails.',
+              status: 'Active',
+              sentCount: 0,
+              replyCount: 0,
+              conversionCount: 0,
+              mappedCustomFieldIds: [],
+            });
+          }
+
+          const firstContent = uniqueDeliveries.find((d) => d.subject || d.body);
+          const runRecord: OutreachCampaignRunRecord = {
+            id: deterministicRunId,
+            sourceJobId: job.id,
+            campaignId: targetCampaignId,
+            campaignName: campaignName || OUTREACH_HISTORY_CAMPAIGN_NAME,
+            channel,
+            subjectTemplate: firstContent?.subject || undefined,
+            bodyTemplate: firstContent?.body || undefined,
+            executedAt: job.completedAt || new Date().toISOString(),
+            totalRecipients: uniqueDeliveries.length,
+            sentCount: sentItems.length,
+            failedCount: failedItems.length,
+            unknownCount: unknownItems.length,
+            skippedCount: skippedItems.length,
+            recipientResults: uniqueDeliveries.map((d) => ({
+              contactId: d.contactId,
+              contactName: d.contactName,
+              email: d.email,
+              status:
+                d.status === 'queued' || d.status === 'sending'
+                  ? 'delivery_unknown'
+                  : d.status,
+              ...(d.attemptId ? { attemptId: d.attemptId } : {}),
+              ...(d.messageId ? { messageId: d.messageId } : {}),
+              error: d.error,
+              deliveredAt: d.deliveredAt,
+            })),
+          };
+
+          await actionsRef.current.updateCampaign(targetCampaignId, {
+            sentCount: (targetCampaign?.sentCount || 0) + sentItems.length,
+            outreachHistory: [runRecord, ...existingHistory].slice(0, 100),
+          });
+        }
+      }
+
+      // Persist durable commit marker on server so refresh/other tabs never double-commit.
+      try {
+        const headers = await buildJobAuthHeaders('jobs:cancel', isDemoMode);
+        await fetch(`/api/jobs/${encodeURIComponent(job.id)}/mark-committed`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ commitKey: deterministicRunId }),
         });
+      } catch {
+        // BYOS deterministic run ID still prevents duplicate commits on next poll/refresh
       }
 
       committedIdsRef.current.add(job.id);
+      setCommitErrors((prev) => {
+        if (!prev[job.id]) return prev;
+        const next = { ...prev };
+        delete next[job.id];
+        return next;
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to save task results to workspace.';
-      committedIdsRef.current.add(job.id);
+      // Keep job retryable instead of falsely marking it committed in memory.
       setCommitErrors((prev) => ({ ...prev, [job.id]: msg }));
     } finally {
       committingIdsRef.current.delete(job.id);
     }
-  }, []);
+  }, [isDemoMode]);
 
   const fetchActiveJobs = useCallback(async (): Promise<'ok' | 'auth_stop' | 'retry_backoff'> => {
     try {
@@ -484,7 +534,12 @@ export function useBackgroundJobs({
       const incoming = Array.isArray(data.jobs) ? data.jobs : [];
 
       for (const job of incoming) {
-        if (job.status === 'completed' && job.result && !committedIdsRef.current.has(job.id)) {
+        if (
+          job.status === 'completed' &&
+          job.result &&
+          !job.committedAt &&
+          !committedIdsRef.current.has(job.id)
+        ) {
           void commitCompletedJob(job);
         }
       }

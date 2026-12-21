@@ -128,12 +128,38 @@ describe('3-Role RBAC (master_admin, company_admin, company_staff) + delegated a
     ).toBe(true);
   });
 
-  it('unlocks all 16 company/workspace permissions while blocking cross-tenant/platform privileges', () => {
-    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.size).toBe(16);
-    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('manage_billing')).toBe(true);
-    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('manage_team_members')).toBe(true);
-    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('transfer_workspace_ownership')).toBe(true);
-    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('delete_workspace')).toBe(true);
+  it('enforces the exact 15 custom role permissions across 5 groups while blocking legacy, admin-only, and cross-tenant privileges', () => {
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.size).toBe(15);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('create_leads')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('create_contacts')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('create_companies')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('manage_deals')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('share_records')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('accept_assignments')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('transfer_records')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('assign_leads')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('manage_sales_pipeline')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('view_team_performance')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('view_company_revenue')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('export_reports')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('invite_team_members')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('suspend_team_members')).toBe(true);
+    expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has('manage_custom_roles')).toBe(true);
+
+    // Removed legacy / strictly Company Admin-protected permissions
+    for (const removed of [
+      'view_team_overview',
+      'manage_leads',
+      'manage_team_members',
+      'manage_billing',
+      'manage_storage_connectors',
+      'manage_workspace_settings',
+      'view_audit_logs',
+      'transfer_workspace_ownership',
+      'delete_workspace',
+    ]) {
+      expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has(removed as never)).toBe(false);
+    }
 
     for (const forbidden of CROSS_TENANT_FORBIDDEN_PERMISSIONS) {
       expect(ALLOWED_CUSTOM_ROLE_PERMISSIONS.has(forbidden as never)).toBe(false);
