@@ -22,8 +22,7 @@ export interface SyncStatusControlProps {
   onOpenStorageSettings: () => void;
 }
 
-function getProviderLabel(provider: StorageProviderId | 'google-drive' | 'dropbox' | null): string {
-  if (provider === 'dropbox') return 'Dropbox';
+function getProviderLabel(_provider: StorageProviderId | 'google-drive' | null): string {
   return 'Google Drive';
 }
 
@@ -175,8 +174,7 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
   })();
 
   const Icon = presentation.Icon;
-  const isCloudProvider =
-    storageProvider === 'google-drive' || storageProvider === 'dropbox';
+  const isCloudProvider = storageProvider === 'google-drive';
 
   const handleManualArchive = async () => {
     setArchivingManual(true);

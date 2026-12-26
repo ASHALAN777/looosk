@@ -1168,7 +1168,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
           className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2"
         >
           <span>
-            <strong>Single-Device Storage Active (Local Folder):</strong> Custom roles, Team Hub history, and shared CRM files stay strictly inside this browser&apos;s local folder handle. Connect Google Drive or Dropbox to enable server-brokered team sync across devices.
+            <strong>Single-Device Storage Active (Local Folder):</strong> Custom roles, Team Hub history, and shared CRM files stay strictly inside this browser&apos;s local folder handle. Connect Google Drive to enable server-brokered team sync across devices.
           </span>
         </div>
       )}
@@ -1725,7 +1725,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant flex flex-wrap items-center gap-1.5">
                     <Mail className="w-3 h-3 shrink-0" />
                     <span>
-                      Connect Gmail, Outlook, or SMTP to send staff invitations directly by email (invite codes always work for manual sharing).
+                      Connect Gmail or SMTP to send staff invitations directly by email (invite codes always work for manual sharing).
                     </span>
                     {onNavigateEmailIntegrations && (
                       <button

@@ -37,9 +37,6 @@ export interface EmailDeliveryDeps {
   getOAuthCreds: () => {
     googleClientId: string;
     googleClientSecret: string;
-    microsoftClientId: string;
-    microsoftClientSecret: string;
-    microsoftTenantId: string;
   };
   smtpTransportFactory: SmtpTransportFactory;
   dnsLookup?: (host: string) => Promise<Array<{ address: string; family: number }>>;
@@ -435,69 +432,6 @@ async function resolveValidOAuthAccessToken(
     return data.access_token;
   }
 
-  if (sender.provider === 'outlook') {
-    if (!creds.microsoftClientId || !creds.microsoftClientSecret) {
-      throw new EmailDeliveryError(
-        503,
-        'MICROSOFT_OAUTH_NOT_CONFIGURED',
-        'Microsoft OAuth is not configured on this server.'
-      );
-    }
-    const resp = await deps.oauthFetch(
-      `https://login.microsoftonline.com/${encodeURIComponent(creds.microsoftTenantId || 'common')}/oauth2/v2.0/token`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          client_id: creds.microsoftClientId,
-          client_secret: creds.microsoftClientSecret,
-          refresh_token: sender.secret.refreshToken,
-          grant_type: 'refresh_token',
-          scope: 'Mail.Send Mail.Read User.Read offline_access',
-        }).toString(),
-      }
-    );
-    const data = (await resp.json().catch(() => ({}))) as {
-      access_token?: string;
-      refresh_token?: string;
-      expires_in?: number;
-      error?: string;
-      error_description?: string;
-    };
-    if (!resp.ok || !data.access_token) {
-      const revoked = data.error === 'invalid_grant' || resp.status === 400 || resp.status === 401;
-      await deps.emailSenderStore.updateSenderStatus({
-        workspaceId: sender.workspaceId,
-        senderId: sender.id,
-        status: revoked ? 'needs_reconnect' : 'error',
-        lastError: sanitizeExternalText(
-          data.error_description || data.error || `Outlook token refresh failed (${resp.status})`,
-          240
-        ),
-      });
-      throw new EmailDeliveryError(
-        revoked ? 401 : 502,
-        revoked ? 'SENDER_NEEDS_RECONNECT' : 'OUTLOOK_REFRESH_FAILED',
-        revoked
-          ? `Outlook authorization for ${sender.email} expired or was revoked. Reconnect this account in Settings.`
-          : `Unable to refresh Microsoft Outlook access token (${resp.status}).`
-      );
-    }
-    const nextExpIso = new Date(Date.now() + (Number(data.expires_in) || 3500) * 1000).toISOString();
-    await deps.emailSenderStore.updateSenderStatus({
-      workspaceId: sender.workspaceId,
-      senderId: sender.id,
-      status: 'connected',
-      lastError: null,
-      updatedTokens: {
-        accessToken: data.access_token,
-        ...(data.refresh_token ? { refreshToken: data.refresh_token } : {}),
-        accessTokenExpiresAtIso: nextExpIso,
-      },
-    });
-    return data.access_token;
-  }
-
   throw new EmailDeliveryError(400, 'UNSUPPORTED_OAUTH_PROVIDER', 'Unsupported OAuth email provider.');
 }
 
@@ -575,17 +509,14 @@ export async function testStoredEmailSender(
 
   try {
     const token = await resolveValidOAuthAccessToken(record, deps, true);
-    const checkUrl =
-      record.provider === 'gmail'
-        ? 'https://gmail.googleapis.com/gmail/v1/users/me/profile'
-        : 'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName';
+    const checkUrl = 'https://gmail.googleapis.com/gmail/v1/users/me/profile';
     const resp = await deps.oauthFetch(checkUrl, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!resp.ok) {
       const needsReconnect = resp.status === 401 || resp.status === 403;
       const errMsg = needsReconnect
-        ? `${record.provider === 'gmail' ? 'Gmail' : 'Outlook'} session rejected (${resp.status}). Reconnect account.`
+        ? `Gmail session rejected (${resp.status}). Reconnect account.`
         : `Provider check returned HTTP ${resp.status}.`;
       const updated = await deps.emailSenderStore.updateSenderStatus({
         workspaceId: params.workspaceId,
@@ -674,7 +605,7 @@ export async function sendEmailUsingStoredSender(
       throw new EmailDeliveryError(
         400,
         'NO_EMAIL_SENDER_CONNECTED',
-        'No authorized connected email sender account found. Connect Gmail, Outlook, or SMTP in Settings -> Integrations.'
+        'No authorized connected email sender account found. Connect Gmail or SMTP in Settings -> Integrations.'
       );
     }
     targetSenderId = preferred.id;
@@ -859,85 +790,7 @@ export async function sendEmailUsingStoredSender(
     };
   }
 
-  // Outlook Graph /v1.0/me/sendMail
-  const graphBody = {
-    message: {
-      subject: cleanSubject,
-      body: { contentType: 'Text', content: cleanBody },
-      toRecipients: [{ emailAddress: { address: cleanTo } }],
-      ...(attachments.length > 0
-        ? {
-            attachments: attachments.map((att) => ({
-              '@odata.type': '#microsoft.graph.fileAttachment',
-              name: att.filename,
-              contentType: att.mimeType,
-              contentBytes: att.contentBase64,
-            })),
-          }
-        : {}),
-    },
-    saveToSentItems: true,
-  };
-  let resp: Response;
-  try {
-    resp = await deps.oauthFetch('https://graph.microsoft.com/v1.0/me/sendMail', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        ...(params.attemptId ? { 'client-request-id': params.attemptId.slice(0, 64) } : {}),
-      },
-      body: JSON.stringify(graphBody),
-    });
-  } catch (err) {
-    if (isAmbiguousPostDispatchError(err)) {
-      throw new EmailDeliveryError(
-        504,
-        'DELIVERY_TIMEOUT_UNKNOWN',
-        `Delivery status uncertain for ${record.email}: Outlook request timed out after dispatch. Check Sent folder before retrying.`,
-        true
-      );
-    }
-    throw new EmailDeliveryError(502, 'OUTLOOK_SEND_FAILED', `Outlook send failed for ${record.email}.`);
-  }
-  if (resp.status === 401) {
-    token = await resolveValidOAuthAccessToken(record, deps, true);
-    resp = await deps.oauthFetch('https://graph.microsoft.com/v1.0/me/sendMail', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(graphBody),
-    });
-  }
-  if (!resp.ok) {
-    const errText = await resp.text().catch(() => '');
-    const revoked = resp.status === 401 || resp.status === 403;
-    await deps.emailSenderStore.updateSenderStatus({
-      workspaceId: params.workspaceId,
-      senderId: record.id,
-      status: revoked ? 'needs_reconnect' : 'error',
-      lastError: sanitizeExternalText(`Outlook send error (${resp.status}): ${errText}`, 240),
-    });
-    throw new EmailDeliveryError(
-      502,
-      'OUTLOOK_SEND_FAILED',
-      `Outlook send failed for ${record.email} (${resp.status}).`
-    );
-  }
-  const requestId =
-    resp.headers?.get?.('request-id') ||
-    resp.headers?.get?.('client-request-id') ||
-    params.attemptId ||
-    `outlook_${Date.now()}`;
-  return {
-    provider: 'outlook',
-    senderId: record.id,
-    senderEmail: record.email,
-    messageId: requestId,
-    sentAt: new Date().toISOString(),
-  };
+  throw new EmailDeliveryError(400, 'UNSUPPORTED_OAUTH_PROVIDER', 'Unsupported OAuth email provider.');
 }
 
 export async function syncContactEmailsUsingStoredSender(
@@ -1005,31 +858,7 @@ export async function syncContactEmailsUsingStoredSender(
     return items;
   }
 
-  const searchQuery = encodeURIComponent(`"${cleanEmail}"`);
-  const resp = await deps.oauthFetch(
-    `https://graph.microsoft.com/v1.0/me/messages?$search=${searchQuery}&$top=5&$select=id,subject,bodyPreview,receivedDateTime,from`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!resp.ok) {
-    throw new EmailDeliveryError(502, 'OUTLOOK_SYNC_FAILED', `Outlook sync failed (${resp.status}).`);
-  }
-  const data = (await resp.json()) as {
-    value?: Array<{
-      id?: string;
-      subject?: string;
-      bodyPreview?: string;
-      receivedDateTime?: string;
-      from?: { emailAddress?: { address?: string } };
-    }>;
-  };
-  return (data.value || []).map((item, idx) => ({
-    id: item.id || `outlook_${idx}`,
-    subject: sanitizeExternalText(item.subject || '(No Subject)', 240),
-    from: sanitizeExternalText(item.from?.emailAddress?.address || '', 200),
-    to: cleanEmail,
-    date: sanitizeExternalText(item.receivedDateTime || '', 80),
-    snippet: sanitizeExternalText(item.bodyPreview || '', 400),
-  }));
+  return [];
 }
 
 export function buildStaffInvitationEmailContent(params: {

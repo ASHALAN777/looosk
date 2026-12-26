@@ -634,79 +634,11 @@ export function createServerCloudByosTransport(params: {
     };
   }
 
-  if (params.provider === 'onedrive') {
-    const basePath = slug ? `${DRIVE_FOLDER_NAME}/${slug}` : DRIVE_FOLDER_NAME;
-    return {
-      providerId: 'onedrive',
-      async listFiles() {
-        return [];
-      },
-      async readFile(relativePath) {
-        const cleanPath = relativePath.replace(/^\/+/, '');
-        const resp = await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanPath}:/content`,
-          { headers: { Authorization: `Bearer ${params.accessToken}` } }
-        );
-        if (resp.status === 404) return null;
-        if (!resp.ok) {
-          throw new MigrationHttpError(
-            resp.status === 401 ? 401 : 502,
-            'BYOS_READBACK_FAILED',
-            `OneDrive readback failed (${resp.status}).`
-          );
-        }
-        return {
-          content: await resp.text(),
-          versionToken: resp.headers.get('ETag') || undefined,
-        };
-      },
-      async writeFileConditional() {
-        throw new Error('Read-only server destination verification transport.');
-      },
-      async deleteFile() {
-        throw new Error('Read-only server destination verification transport.');
-      },
-    };
-  }
-
-  // Dropbox
-  const dbxBase = slug ? `/${DRIVE_FOLDER_NAME}/${slug}` : `/${DRIVE_FOLDER_NAME}`;
-  return {
-    providerId: 'dropbox',
-    async listFiles() {
-      return [];
-    },
-    async readFile(relativePath) {
-      const targetPath = `${dbxBase}/${relativePath.replace(/^\/+/, '')}`;
-      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/download', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Dropbox-API-Arg': JSON.stringify({ path: targetPath }),
-        },
-      });
-      if (resp.status === 409) {
-        const body = await resp.text().catch(() => '');
-        if (!body || body.includes('not_found')) return null;
-      }
-      if (!resp.ok) {
-        throw new MigrationHttpError(
-          resp.status === 401 ? 401 : 502,
-          'BYOS_READBACK_FAILED',
-          `Dropbox readback failed (${resp.status}).`
-        );
-      }
-      return {
-        content: await resp.text(),
-      };
-    },
-    async writeFileConditional() {
-      throw new Error('Read-only server destination verification transport.');
-    },
-    async deleteFile() {
-      throw new Error('Read-only server destination verification transport.');
-    },
-  };
+  throw new MigrationHttpError(
+    400,
+    'BYOS_UNSUPPORTED_PROVIDER',
+    'Only Google Drive is supported for cloud migration readback.'
+  );
 }
 
 export function createLegacyMigrationService(options: LegacyMigrationServiceOptions = {}) {

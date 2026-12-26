@@ -29,6 +29,7 @@ import {
 import { Activity, Company, Contact, Deal, Quote } from '../types/crm';
 import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import { SectionHeader } from './SectionHeader';
+import { normalizeDateInputValue } from '../utils/formatters';
 
 interface HistoryViewProps {
   workspaceId: string;
@@ -481,7 +482,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             <div className="flex items-center gap-1">
               <input
                 type="date"
-                value={customStart}
+                value={normalizeDateInputValue(customStart)}
                 onChange={(e) => setCustomStart(e.target.value)}
                 aria-label="Custom start date"
                 className="h-8 px-2 text-xs studio-input"
@@ -489,7 +490,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <span className="text-xs text-[#64748B]">–</span>
               <input
                 type="date"
-                value={customEnd}
+                value={normalizeDateInputValue(customEnd)}
                 onChange={(e) => setCustomEnd(e.target.value)}
                 aria-label="Custom end date"
                 className="h-8 px-2 text-xs studio-input"
@@ -608,7 +609,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <input
                 type="date"
                 aria-label="Pick specific history date"
-                value={selectedDayIso || ''}
+                value={normalizeDateInputValue(selectedDayIso)}
                 onChange={(e) => {
                   const val = e.target.value || null;
                   setUndatedOnly(false);

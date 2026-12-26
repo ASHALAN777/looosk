@@ -1,5 +1,5 @@
 import { FirebaseApp, initializeApp } from 'firebase/app';
-import { Auth, GoogleAuthProvider, OAuthProvider, getAuth } from 'firebase/auth';
+import { Auth, GoogleAuthProvider, getAuth } from 'firebase/auth';
 import {
   Firestore,
   getFirestore,
@@ -51,8 +51,6 @@ function createFirestoreInstance(): Firestore {
 export const db: Firestore = createFirestoreInstance();
 export const auth: Auth = app ? getAuth(app) : (null as unknown as Auth);
 export const googleProvider = new GoogleAuthProvider();
-export const microsoftProvider = new OAuthProvider('microsoft.com');
-microsoftProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const GOOGLE_DRIVE_BYOS_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',

@@ -47,7 +47,7 @@ const SEED_DEMO_FILES: SeedDemoFileSpec[] = [
       '',
       '- **Customer**: Vanguard Freight & Logistics',
       '- **Primary Contact**: Rachel Kovacs',
-      '- **Data Ownership**: Bring Your Own Storage (Google Drive / OneDrive / Dropbox)',
+      '- **Data Ownership**: Bring Your Own Storage (Google Drive / Local Folder)',
       '',
       '## Key Commercial Terms',
       '1. All CRM exports and backups remain portable JSON owned by the Customer.',

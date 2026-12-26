@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildRfc2822RawEmail,
   createEmailProvider,
-  setOutlookEmailToken,
   setSmtpRuntimeConfig,
 } from '../../src/lib/emailProviders';
 import {
@@ -42,7 +41,7 @@ describe('Zero-Fee WhatsApp Links & Multi-Provider Email Adapters', () => {
     expect(url).toBe('https://wa.me/919876543210?text=Hello%20Riya');
   });
 
-  it('rejects header injection in RFC-2822 raw email and routes Gmail, Outlook, and SMTP adapters cleanly', async () => {
+  it('rejects header injection in RFC-2822 raw email and routes Gmail and SMTP adapters cleanly', async () => {
     expect(() =>
       buildRfc2822RawEmail({
         to: 'maya@example.com\r\nBcc: evil@attacker.com',
@@ -89,18 +88,6 @@ describe('Zero-Fee WhatsApp Links & Multi-Provider Email Adapters', () => {
     const synced = await gmail.syncContactEmails('maya@example.com');
     expect(synced[0]?.snippet).toBe('Interested in Q1');
     clearInMemoryGoogleToken();
-
-    // Outlook adapter
-    setOutlookEmailToken('ol-tok-1');
-    const olFetch = vi.fn(async () => new Response('', { status: 202 }));
-    const outlook = createEmailProvider('outlook', olFetch as unknown as typeof fetch);
-    const olSend = await outlook.sendEmail({
-      to: 'maya@example.com',
-      subject: 'Outlook Test',
-      body: 'Hello from Outlook adapter.',
-    });
-    expect(olSend.provider).toBe('outlook');
-    setOutlookEmailToken(null);
 
     // Custom SMTP adapter
     setSmtpRuntimeConfig({

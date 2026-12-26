@@ -19,7 +19,7 @@ export interface SyncStatusApiResponse {
     lastVerifiedArchiveId: string | null;
     lastVerifiedManifestVersion: number;
     lastVerifiedSeqWatermark: number;
-    lastVerifiedDriveProvider: 'google-drive' | 'dropbox' | null;
+    lastVerifiedDriveProvider: 'google-drive' | null;
     lastVerifiedAt: string | null;
     lastError: string | null;
   };
@@ -39,7 +39,7 @@ export interface RestoreApiResponse {
     watermarkSeq: number;
     snapshotSha256: string;
     verifiedAt: string;
-    provider: 'google-drive' | 'dropbox';
+    provider: 'google-drive';
   } | null;
   snapshot: WorkspaceBackupSnapshot | null;
   pendingOperations: Array<{
@@ -88,7 +88,7 @@ export function deriveDetailedSyncState(params: {
     params.pendingTemporaryOpsCount > 0 ||
     params.lastAcceptedSeqNo > params.lastVerifiedSeqWatermark
   ) {
-    if (params.storageProvider === 'google-drive' || params.storageProvider === 'dropbox') {
+    if (params.storageProvider === 'google-drive') {
       return 'waiting-archive';
     }
     return params.sseConnected ? 'shared-team' : 'saved-device';
@@ -125,7 +125,7 @@ export class WorkspaceSyncController {
   private lastAcceptedSeqNo = 0;
   private lastVerifiedSeqWatermark = 0;
   private lastVerifiedBackupAt: string | null = null;
-  private lastVerifiedProvider: 'google-drive' | 'dropbox' | null = null;
+  private lastVerifiedProvider: 'google-drive' | null = null;
   private archiveDueAt: string | null = null;
   private msUntilArchival: number | null = null;
   private pendingTemporaryOpsCount = 0;

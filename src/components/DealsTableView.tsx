@@ -15,7 +15,7 @@ import {
   getCurrencyStep,
   roundCurrencyAmount,
 } from '../utils/currency';
-import { formatCurrency, formatShortDate } from '../utils/formatters';
+import { formatCurrency, formatShortDate, normalizeDateInputValue } from '../utils/formatters';
 import { canReopenDeal } from '../lib/dealLockSecurity';
 import { SelectedRecord } from './RecordDetailDrawer';
 import { AccessibleDialog } from './AccessibleDialog';
@@ -421,7 +421,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                     <input
                       type="date"
                       disabled={!canManageDeals}
-                      value={deal.expectedCloseDate}
+                      value={normalizeDateInputValue(deal.expectedCloseDate)}
                       onChange={(e) => {
                         if (!e.target.value || !canManageDeals) return;
                         void actions.updateDeal(deal.id, {

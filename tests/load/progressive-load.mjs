@@ -62,7 +62,7 @@ function createRealisticLocalTarget() {
     byosThrottleRate: 0,
     slowApiMs: 0,
     consumedJtis: new Set(),
-    byosProviderCounts: { 'google-drive': 0, onedrive: 0, dropbox: 0 },
+    byosProviderCounts: { 'google-drive': 0 },
   };
 
   app.get('/api/health', (_req, res) => {
@@ -128,7 +128,7 @@ function createRealisticLocalTarget() {
       res.status(429).json({ error: 'Provider throttled', code: 'BYOS_RATE_LIMITED' });
       return;
     }
-    await sleep(provider === 'onedrive' ? 22 : provider === 'dropbox' ? 18 : 15);
+    await sleep(15);
     res.json({ ok: true, provider, synced: true });
   });
 
@@ -147,7 +147,7 @@ async function runStage({ baseUrl, vus, durationMs, byosMode = 'distributed' }) 
   let errors = 0;
   let byos429 = 0;
   const endAt = Date.now() + durationMs;
-  const providers = ['google-drive', 'onedrive', 'dropbox'];
+  const providers = ['google-drive'];
 
   const worker = async (vuId) => {
     const wsId = `ws_${vuId % 40}`;

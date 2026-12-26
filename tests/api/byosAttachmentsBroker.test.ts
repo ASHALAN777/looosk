@@ -115,13 +115,18 @@ function createStatefulMultiCloudOAuthFetch(options?: { failManifestWritesRemain
 
   const driveFoldersById = new Map<string, string>();
   const driveFoldersByPath = new Map<string, string>();
+  const driveFolderMetaById = new Map<
+    string,
+    { id: string; name: string; parentId?: string; trashed: boolean }
+  >();
 
-  const ensureDriveFolder = (pathStr: string): string => {
+  const ensureDriveFolder = (pathStr: string, name: string, parentId?: string): string => {
     const existing = driveFoldersByPath.get(pathStr);
     if (existing) return existing;
     const id = `gdir_${idCounter++}`;
     driveFoldersByPath.set(pathStr, id);
     driveFoldersById.set(id, pathStr);
+    driveFolderMetaById.set(id, { id, name, parentId, trashed: false });
     return id;
   };
 
@@ -135,11 +140,7 @@ function createStatefulMultiCloudOAuthFetch(options?: { failManifestWritesRemain
     const url = String(input);
     const method = (init?.method || 'GET').toUpperCase();
 
-    if (
-      url.includes('oauth2.googleapis.com/token') ||
-      url.includes('login.microsoftonline.com') ||
-      url.includes('api.dropboxapi.com/oauth2/token')
-    ) {
+    if (url.includes('oauth2.googleapis.com/token')) {
       return new Response(
         JSON.stringify({ access_token: 'refreshed_tok', expires_in: 3600 }),
         { status: 200 }
@@ -152,14 +153,32 @@ function createStatefulMultiCloudOAuthFetch(options?: { failManifestWritesRemain
         const q = decodeURIComponent(new URL(url).searchParams.get('q') || '');
         const nameMatch = q.match(/name='([^']+)'/);
         const parentMatch = q.match(/'([^']+)' in parents/);
-        const parentPath = parentMatch ? driveFoldersById.get(parentMatch[1]) || '' : '';
+        const parentId = parentMatch?.[1];
+        const parentPath = parentId ? driveFoldersById.get(parentId) || '' : '';
         const name = nameMatch ? nameMatch[1].replace(/\\'/g, "'") : '';
         const isFolderQuery = q.includes("mimeType='application/vnd.google-apps.folder'");
 
         if (isFolderQuery) {
           const folderRel = name === 'Veylo CRM' ? '' : parentPath ? `${parentPath}/${name}` : name;
           const folderId = driveFoldersByPath.get(folderRel);
-          return new Response(JSON.stringify({ files: folderId ? [{ id: folderId }] : [] }), { status: 200 });
+          const meta = folderId ? driveFolderMetaById.get(folderId) : undefined;
+          return new Response(
+            JSON.stringify({
+              files: meta
+                ? [
+                    {
+                      id: meta.id,
+                      name: meta.name,
+                      mimeType: 'application/vnd.google-apps.folder',
+                      trashed: meta.trashed,
+                      ...(meta.parentId ? { parents: [meta.parentId] } : {}),
+                      owners: [{ emailAddress: 'google-drive-owner@team.test', me: true }],
+                    },
+                  ]
+                : [],
+            }),
+            { status: 200 }
+          );
         }
 
         const key = parentPath ? `${parentPath}/${name}` : name;
@@ -174,12 +193,57 @@ function createStatefulMultiCloudOAuthFetch(options?: { failManifestWritesRemain
         );
       }
 
-      if (url.endsWith('/drive/v3/files?fields=id') && method === 'POST') {
+      if (url.includes('/drive/v3/files?fields=') && method === 'POST') {
         const body = JSON.parse(String(init?.body || '{}')) as { name: string; parents?: string[] };
-        const parentPath = body.parents?.[0] ? driveFoldersById.get(body.parents[0]) || '' : '';
+        const parentId = body.parents?.[0];
+        const parentPath = parentId ? driveFoldersById.get(parentId) || '' : '';
         const rel = body.name === 'Veylo CRM' ? '' : parentPath ? `${parentPath}/${body.name}` : body.name;
-        const id = ensureDriveFolder(rel);
-        return new Response(JSON.stringify({ id }), { status: 200 });
+        const id = ensureDriveFolder(rel, body.name, parentId);
+        return new Response(
+          JSON.stringify({
+            id,
+            name: body.name,
+            mimeType: 'application/vnd.google-apps.folder',
+            trashed: false,
+            ...(parentId ? { parents: [parentId] } : {}),
+            owners: [{ emailAddress: 'google-drive-owner@team.test', me: true }],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (url.includes('/drive/v3/files/') && method === 'GET' && !url.includes('alt=media')) {
+        const fileId = decodeURIComponent(url.split('/drive/v3/files/')[1].split('?')[0]);
+        const folderMeta = driveFolderMetaById.get(fileId);
+        if (folderMeta) {
+          return new Response(
+            JSON.stringify({
+              id: folderMeta.id,
+              name: folderMeta.name,
+              mimeType: 'application/vnd.google-apps.folder',
+              trashed: folderMeta.trashed,
+              ...(folderMeta.parentId ? { parents: [folderMeta.parentId] } : {}),
+              owners: [{ emailAddress: 'google-drive-owner@team.test', me: true }],
+            }),
+            { status: 200 }
+          );
+        }
+        const fileEntry = filesById.get(fileId);
+        if (fileEntry) {
+          return new Response(
+            JSON.stringify({
+              id: fileEntry.item.id,
+              name: fileEntry.item.name,
+              mimeType: fileEntry.item.mimeType,
+              trashed: false,
+              owners: [{ emailAddress: 'google-drive-owner@team.test', me: true }],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ error: { code: 404, message: 'File not found' } }), {
+          status: 404,
+        });
       }
 
       if (url.includes('uploadType=resumable') && (method === 'POST' || method === 'PATCH')) {
@@ -280,165 +344,6 @@ function createStatefulMultiCloudOAuthFetch(options?: { failManifestWritesRemain
           filesById.delete(id);
         }
         return new Response(null, { status: 204 });
-      }
-    }
-
-    // --- OneDrive Graph API mock ---
-    if (url.startsWith('https://graph.microsoft.com/')) {
-      if (url.includes(':/children') && method === 'POST') {
-        return new Response(JSON.stringify({ id: `od_dir_${idCounter++}` }), { status: 201 });
-      }
-      if (url.includes('/approot:/')) {
-        const inner = url.split('/approot:/')[1];
-        const relEncoded = inner.split(':/')[0];
-        const key = toStorageKey(relEncoded.split('/').map(decodeURIComponent).join('/'));
-
-        if (url.endsWith(':/createUploadSession') && method === 'POST') {
-          const sessionId = `odup_${idCounter++}`;
-          uploadSessions.set(sessionId, { key, name: key.split('/').pop()!, mimeType: 'application/octet-stream' });
-          return new Response(JSON.stringify({ uploadUrl: `https://graph.microsoft.com/uploadSession/${sessionId}` }), { status: 200 });
-        }
-        if (url.endsWith(':/content') && method === 'PUT') {
-          if (failWrites > 0 && key.endsWith('/manifest.json')) {
-            failWrites -= 1;
-            return new Response('Simulated manifest failure', { status: 500 });
-          }
-          const ab = init?.body
-            ? await new Response(init.body as BodyInit).arrayBuffer()
-            : new ArrayBuffer(0);
-          const item: StoredCloudItem = {
-            id: filesByKey.get(key)?.id || `od_${idCounter++}`,
-            name: key.split('/').pop()!,
-            bytes: new Uint8Array(ab),
-            mimeType: 'application/json',
-            version: `odv_${versionCounter++}`,
-            modifiedTime: new Date().toISOString(),
-          };
-          filesByKey.set(key, item);
-          filesById.set(item.id, { key, item });
-          return new Response(JSON.stringify({ id: item.id, eTag: item.version, lastModifiedDateTime: item.modifiedTime }), { status: 200 });
-        }
-        if (url.endsWith(':/content') && method === 'GET') {
-          const item = filesByKey.get(key);
-          if (!item) return new Response('Not Found', { status: 404 });
-          return new Response(item.bytes.slice(), { status: 200, headers: { ETag: item.version } });
-        }
-        if (method === 'GET') {
-          const item = filesByKey.get(key);
-          if (!item) return new Response('Not Found', { status: 404 });
-          return new Response(JSON.stringify({ id: item.id, eTag: item.version, lastModifiedDateTime: item.modifiedTime }), { status: 200 });
-        }
-        if (method === 'DELETE') {
-          const item = filesByKey.get(key);
-          if (item) {
-            filesByKey.delete(key);
-            filesById.delete(item.id);
-          }
-          return new Response(null, { status: 204 });
-        }
-      }
-      if (url.startsWith('https://graph.microsoft.com/uploadSession/')) {
-        const sid = url.split('/').pop()!;
-        const meta = uploadSessions.get(sid)!;
-        const ab = await new Response(init?.body as BodyInit).arrayBuffer();
-        const item: StoredCloudItem = {
-          id: filesByKey.get(meta.key)?.id || `od_${idCounter++}`,
-          name: meta.name,
-          bytes: new Uint8Array(ab),
-          mimeType: meta.mimeType,
-          version: `odv_${versionCounter++}`,
-          modifiedTime: new Date().toISOString(),
-        };
-        filesByKey.set(meta.key, item);
-        filesById.set(item.id, { key: meta.key, item });
-        return new Response(JSON.stringify({ id: item.id, name: item.name, size: item.bytes.byteLength, lastModifiedDateTime: item.modifiedTime }), { status: 201 });
-      }
-      if (url.includes('/drive/items/') && url.endsWith('/content') && method === 'GET') {
-        const id = decodeURIComponent(url.split('/drive/items/')[1].replace('/content', ''));
-        const found = filesById.get(id);
-        if (!found) return new Response('Not Found', { status: 404 });
-        return new Response(found.item.bytes.slice(), {
-          status: 200,
-          headers: { 'Content-Type': found.item.mimeType, 'Content-Length': String(found.item.bytes.byteLength) },
-        });
-      }
-      if (url.includes('/drive/items/') && method === 'DELETE') {
-        const id = decodeURIComponent(url.split('/drive/items/')[1]);
-        const found = filesById.get(id);
-        if (found) {
-          filesByKey.delete(found.key);
-          filesById.delete(id);
-        }
-        return new Response(null, { status: 204 });
-      }
-    }
-
-    // --- Dropbox API mock ---
-    if (url.includes('dropboxapi.com')) {
-      const hdrs = (init?.headers || {}) as Record<string, string>;
-      if (url.includes('/2/files/get_metadata')) {
-        const body = JSON.parse(String(init?.body || '{}')) as { path: string };
-        const key = toStorageKey(body.path);
-        const item = filesByKey.get(key);
-        if (!item) return new Response(JSON.stringify({ error_summary: 'path/not_found' }), { status: 409 });
-        return new Response(JSON.stringify({ id: item.id, rev: item.version, size: item.bytes.byteLength, server_modified: item.modifiedTime }), { status: 200 });
-      }
-      if (url.includes('/2/files/upload')) {
-        const arg = JSON.parse(hdrs['Dropbox-API-Arg']) as { path: string };
-        const key = toStorageKey(arg.path);
-        if (failWrites > 0 && key.endsWith('/manifest.json')) {
-          failWrites -= 1;
-          return new Response('Simulated manifest failure', { status: 500 });
-        }
-        const ab = await new Response(init?.body as BodyInit).arrayBuffer();
-        const item: StoredCloudItem = {
-          id: `id:${arg.path}`,
-          name: key.split('/').pop()!,
-          bytes: new Uint8Array(ab),
-          mimeType: 'application/octet-stream',
-          version: `rev_${versionCounter++}`,
-          modifiedTime: new Date().toISOString(),
-        };
-        filesByKey.set(key, item);
-        filesById.set(item.id, { key, item });
-        return new Response(
-          JSON.stringify({
-            id: item.id,
-            rev: item.version,
-            path_display: arg.path,
-            path_lower: arg.path.toLowerCase(),
-            size: item.bytes.byteLength,
-            server_modified: item.modifiedTime,
-          }),
-          { status: 200 }
-        );
-      }
-      if (url.includes('/2/files/download')) {
-        const arg = JSON.parse(hdrs['Dropbox-API-Arg']) as { path: string };
-        const lookup = arg.path.startsWith('id:')
-          ? filesById.get(arg.path)?.item
-          : filesByKey.get(toStorageKey(arg.path)) ||
-            Array.from(filesByKey.entries()).find(
-              ([k]) => k.toLowerCase() === toStorageKey(arg.path).toLowerCase()
-            )?.[1];
-        if (!lookup) return new Response(JSON.stringify({ error_summary: 'path/not_found' }), { status: 409 });
-        return new Response(lookup.bytes.slice(), {
-          status: 200,
-          headers: {
-            'Dropbox-API-Result': JSON.stringify({ rev: lookup.version, server_modified: lookup.modifiedTime }),
-            'Content-Length': String(lookup.bytes.byteLength),
-          },
-        });
-      }
-      if (url.includes('/2/files/delete_v2')) {
-        const body = JSON.parse(String(init?.body || '{}')) as { path: string };
-        const key = body.path.startsWith('id:') ? filesById.get(body.path)?.key : toStorageKey(body.path);
-        if (key) {
-          const item = filesByKey.get(key);
-          filesByKey.delete(key);
-          if (item) filesById.delete(item.id);
-        }
-        return new Response(JSON.stringify({ metadata: {} }), { status: 200 });
       }
     }
 
@@ -632,8 +537,8 @@ function makeSampleWorkspaceSnapshot(storageProvider: CloudByosProviderId, staff
   };
 }
 
-describe('Server-Brokered BYOS Cloud Attachments API (Multi-Cloud, RBAC, Concurrency & Recovery)', () => {
-  it.each<CloudByosProviderId>(['google-drive', 'onedrive', 'dropbox'])(
+describe('Server-Brokered BYOS Cloud Attachments API (Google Drive, RBAC, Concurrency & Recovery)', () => {
+  it.each<CloudByosProviderId>(['google-drive'])(
     'streams upload, retrieval, headers, and RBAC deletion on %s without leaking owner tokens',
     async (providerId) => {
       const { fetchMock, seedSnapshot } = createStatefulMultiCloudOAuthFetch();

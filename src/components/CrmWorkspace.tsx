@@ -808,11 +808,7 @@ export function CrmWorkspace() {
       });
       return;
     }
-    if (
-      activeStorageProvider === 'google-drive' ||
-      activeStorageProvider === 'onedrive' ||
-      activeStorageProvider === 'dropbox'
-    ) {
+    if (activeStorageProvider === 'google-drive') {
       void handleConnectStorage(activeStorageProvider).catch(() => {
         setSettingsTab('byos');
         setActiveSection('settings');
@@ -1508,7 +1504,7 @@ export function CrmWorkspace() {
                     Your data is stored locally
                   </p>
                   <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
-                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, Dropbox, or Local Folder to permanently save and synchronize your CRM data.
+                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive or Local Folder to permanently save and synchronize your CRM data.
                   </p>
                 </div>
               </div>
@@ -2780,7 +2776,7 @@ export function CrmWorkspace() {
                 You have CRM changes stored only on this device that have not been saved to your personal storage provider yet.
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                Connect Google Drive, Dropbox, or a Local Folder and finish synchronizing before leaving so you do not lose recent work.
+                Connect Google Drive or a Local Folder and finish synchronizing before leaving so you do not lose recent work.
               </p>
             </div>
             <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex flex-wrap items-center justify-end gap-2">

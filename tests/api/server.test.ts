@@ -583,173 +583,38 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     });
   });
 
-  it('reports OAuth provider configuration and 503 setupRequired guidance when secrets are missing', async () => {
-    const app = await createApp({
+  it('reports Google OAuth configuration and rejects removed OneDrive, Outlook, and Dropbox routes', async () => {
+    const unconfiguredApp = await createApp({
       enableVite: false,
       appBaseUrl: 'https://crm.kestrel.example.com',
       oauthCredentials: {
-        microsoftClientId: '',
-        microsoftClientSecret: '',
-        dropboxClientId: '',
-        dropboxClientSecret: '',
+        googleClientId: '',
+        googleClientSecret: '',
       },
     });
 
-    const cfg = await request(app).get('/api/oauth/config').expect(200);
-    expect(cfg.body).toEqual({
-      microsoftConfigured: false,
-      dropboxConfigured: false,
-      redirectUris: {
-        outlook: 'https://crm.kestrel.example.com/api/oauth/outlook/callback',
-        dropbox: 'https://crm.kestrel.example.com/api/oauth/dropbox/callback',
-      },
+    const unconfiguredCfg = await request(unconfiguredApp).get('/api/oauth/config').expect(200);
+    expect(unconfiguredCfg.body).toEqual({
+      googleConfigured: false,
     });
 
-    const onedriveRemoved = await request(app).get('/api/oauth/onedrive/url').expect(410);
-    expect(onedriveRemoved.body).toMatchObject({
-      code: 'BYOS_PROVIDER_DISCONTINUED',
-    });
+    await request(unconfiguredApp).get('/api/oauth/onedrive/url').expect(404);
+    await request(unconfiguredApp).get('/api/oauth/outlook/url').expect(404);
+    await request(unconfiguredApp).get('/api/oauth/dropbox/url').expect(404);
 
-    const outlookSetup = await request(app).get('/api/oauth/outlook/url').expect(503);
-    expect(outlookSetup.body).toMatchObject({
-      setupRequired: true,
-      provider: 'microsoft',
-      redirectUri: 'https://crm.kestrel.example.com/api/oauth/outlook/callback',
-      requiredSecrets: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
-    });
-
-    const dropboxSetup = await request(app).get('/api/oauth/dropbox/url').expect(503);
-    expect(dropboxSetup.body).toMatchObject({
-      setupRequired: true,
-      provider: 'dropbox',
-      redirectUri: 'https://crm.kestrel.example.com/api/oauth/dropbox/callback',
-      requiredSecrets: ['DROPBOX_CLIENT_ID', 'DROPBOX_CLIENT_SECRET'],
-    });
-  });
-
-  it('blocks discontinued OneDrive OAuth (410) and completes Outlook and Dropbox PKCE OAuth callbacks safely', async () => {
-    const fetchCalls: Array<{ url: string; method?: string; body?: string }> = [];
-    const app = await createApp({
+    const configuredApp = await createApp({
       enableVite: false,
       appBaseUrl: 'https://ais-dev-test.asia-east1.run.app',
       oauthCredentials: {
-        microsoftClientId: 'ms-client-id',
-        microsoftClientSecret: 'ms-client-secret',
-        microsoftTenantId: 'common',
-        dropboxClientId: 'dbx-client-id',
-        dropboxClientSecret: 'dbx-client-secret',
-      },
-      oauthFetch: async (input, init) => {
-        const url = String(input);
-        fetchCalls.push({
-          url,
-          method: init?.method,
-          body: typeof init?.body === 'string' ? init.body : undefined,
-        });
-
-        if (url.includes('login.microsoftonline.com') && url.endsWith('/oauth2/v2.0/token')) {
-          return new Response(
-            JSON.stringify({ access_token: 'ms-access-token-123', expires_in: 3600 }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-        if (url.startsWith('https://graph.microsoft.com/v1.0/me')) {
-          return new Response(
-            JSON.stringify({ mail: 'sales@acme.test', userPrincipalName: 'sales@acme.test' }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-        if (url === 'https://api.dropboxapi.com/oauth2/token') {
-          return new Response(
-            JSON.stringify({ access_token: 'dbx-access-token-456', expires_in: 14400 }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-        if (url === 'https://api.dropboxapi.com/2/users/get_current_account') {
-          return new Response(JSON.stringify({ email: 'drive@acme.test' }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          });
-        }
-        return new Response('Not found', { status: 404 });
+        googleClientId: 'google-client-id',
+        googleClientSecret: 'google-client-secret',
       },
     });
 
-    const cfg = await request(app).get('/api/oauth/config').expect(200);
-    expect(cfg.body.microsoftConfigured).toBe(true);
-    expect(cfg.body.dropboxConfigured).toBe(true);
-    expect(cfg.body.redirectUris.onedrive).toBeUndefined();
-
-    // 1. Discontinued OneDrive authorize URL + callback must return 410
-    await request(app)
-      .get('/api/oauth/onedrive/url')
-      .query({ origin: 'https://ais-dev-test.asia-east1.run.app' })
-      .expect(410);
-
-    const onedriveCallbackGone = await request(app)
-      .get('/api/oauth/onedrive/callback')
-      .query({ code: 'auth-code-od', state: 'any-state' })
-      .expect(410);
-    expect(onedriveCallbackGone.text).toContain('VEYLO_OAUTH_ERROR');
-
-    // 2. Outlook authorize URL + PKCE callback verification (Microsoft email preserved)
-    const outlookUrlRes = await request(app)
-      .get('/api/oauth/outlook/url')
-      .query({ origin: 'https://ais-dev-test.asia-east1.run.app' })
-      .expect(200);
-    const outlookAuthUrl = new URL(outlookUrlRes.body.url);
-    expect(outlookAuthUrl.origin).toBe('https://login.microsoftonline.com');
-    expect(outlookAuthUrl.searchParams.get('scope')).toBe('Mail.Send Mail.Read User.Read');
-    expect(outlookAuthUrl.searchParams.get('code_challenge_method')).toBe('S256');
-    const outlookState = outlookAuthUrl.searchParams.get('state') || '';
-    expect(outlookState.length).toBeGreaterThan(20);
-
-    const outlookCallbackOk = await request(app)
-      .get('/api/oauth/outlook/callback/')
-      .query({ code: 'auth-code-ol', state: outlookState })
-      .expect(200);
-    expect(outlookCallbackOk.text).toContain('VEYLO_OAUTH_SUCCESS');
-    expect(outlookCallbackOk.text).toContain('ms-access-token-123');
-    expect(outlookCallbackOk.text).toContain('sales@acme.test');
-
-    // Verify PKCE code_verifier was sent on exchange
-    const msTokenCall = fetchCalls.find((c) => c.url.endsWith('/oauth2/v2.0/token'));
-    expect(msTokenCall?.body).toContain('code_verifier=');
-    expect(msTokenCall?.body).toContain('code=auth-code-ol');
-
-    // Replay with the same single-use state must be rejected with 400
-    const replayRes = await request(app)
-      .get('/api/oauth/outlook/callback')
-      .query({ code: 'auth-code-ol', state: outlookState })
-      .expect(400);
-    expect(replayRes.text).toContain('VEYLO_OAUTH_ERROR');
-
-    // 3. Dropbox authorize URL + callback verification
-    const dropboxUrlRes = await request(app).get('/api/oauth/dropbox/url').expect(200);
-    const dropboxAuthUrl = new URL(dropboxUrlRes.body.url);
-    expect(dropboxAuthUrl.origin).toBe('https://www.dropbox.com');
-    expect(dropboxAuthUrl.searchParams.get('token_access_type')).toBe('online');
-    expect(dropboxAuthUrl.searchParams.get('code_challenge_method')).toBe('S256');
-    const dbxState = dropboxAuthUrl.searchParams.get('state') || '';
-
-    const dbxCallback = await request(app)
-      .get('/api/oauth/dropbox/callback')
-      .query({ code: 'auth-code-dbx', state: dbxState })
-      .expect(200);
-    expect(dbxCallback.text).toContain('VEYLO_OAUTH_SUCCESS');
-    expect(dbxCallback.text).toContain('dbx-access-token-456');
-    expect(dbxCallback.text).toContain('drive@acme.test');
-
-    // 4. XSS payload inside provider error_description must be escaped
-    const xssErrRes = await request(app)
-      .get('/api/oauth/outlook/callback')
-      .query({
-        error: 'access_denied',
-        error_description: '</script><script>alert(1)</script>',
-      })
-      .expect(200);
-    expect(xssErrRes.text).toContain('VEYLO_OAUTH_ERROR');
-    expect(xssErrRes.text).not.toContain('</script><script>alert(1)</script>');
+    const configuredCfg = await request(configuredApp).get('/api/oauth/config').expect(200);
+    expect(configuredCfg.body).toEqual({
+      googleConfigured: true,
+    });
   });
 
   it('supports server-side Google Drive BYOS OAuth (offline refresh_token), silent token refresh, revocation, and disconnect', async () => {

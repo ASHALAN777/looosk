@@ -89,7 +89,7 @@ export interface ByosWriteResult {
 }
 
 /**
- * Abstract file transport implemented cleanly by Google Drive, OneDrive, Dropbox, Local Folder, and memory tests.
+ * Abstract file transport implemented cleanly by Google Drive, Local Folder, and memory tests.
  * Paths are always relative to the workspace root folder: e.g., `manifest.json`, `contacts.meta.json`,
  * `contacts-001.json`, `oversized/<record-id>.json`, `indexes/contacts-index.json`, `_journal/<opId>.json`.
  */

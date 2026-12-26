@@ -351,7 +351,7 @@ export const BulkOutreachStudio: React.FC<BulkOutreachStudioProps> = ({
                     onClick={onOpenEmailSettings}
                     className="px-2.5 py-1 text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded cursor-pointer"
                   >
-                    Connect Gmail / Outlook / SMTP
+                    Connect Gmail / SMTP
                   </button>
                 )}
               </div>

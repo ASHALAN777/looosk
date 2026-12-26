@@ -193,8 +193,8 @@ test.describe('Veylo CRM Core Flows & CSV Schema Validation', () => {
 
     await page.locator('aside').getByRole('button', { name: 'Settings' }).click();
     await page.getByTestId('settings-tab-byos').click();
-    await expect(page.getByText('Microsoft OneDrive')).toBeVisible();
-    await expect(page.getByText('Dropbox (App Folder)')).toBeVisible();
+    await expect(page.getByText('Google Drive')).toBeVisible();
+    await expect(page.getByText('Local Folder')).toBeVisible();
     await page.getByTestId('settings-tab-byok').click();
     await expect(page.getByTestId('settings-ai-models-card')).toBeVisible();
   });

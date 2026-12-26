@@ -1,0 +1,791 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  getFirebaseAdminFirestore,
+  resolveFirebaseAdminCredentialConfig,
+} from './firebaseAdmin.ts';
+
+export const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+export type DriveFolderHealthStatus = 'healthy' | 'repair_required';
+
+export interface DriveFolderRegistryRecord {
+  workspaceId: string;
+  provider: 'google-drive';
+  driveAccountEmail: string | null;
+  rootFolderId: string | null;
+  workspaceFolderId: string | null;
+  sharedWorkspaceFolderId: string | null;
+  memberFolderIds: Record<string, string>;
+  subfolders: Record<string, string>;
+  status: DriveFolderHealthStatus;
+  repairReason: string | null;
+  duplicateRootFolderIds: string[];
+  lastVerifiedAtIso: string | null;
+  updatedAtIso: string;
+}
+
+export interface DriveFolderRegistryBackend {
+  name: 'firestore' | 'durable-directory' | 'test-memory';
+  get: (workspaceId: string) => Promise<DriveFolderRegistryRecord | null>;
+  set: (record: DriveFolderRegistryRecord) => Promise<void>;
+  delete: (workspaceId: string) => Promise<void>;
+}
+
+export class DriveFolderRepairError extends Error {
+  readonly status = 409;
+  readonly code: 'DRIVE_FOLDER_REPAIR_REQUIRED' | 'DUPLICATE_DRIVE_FOLDERS_DETECTED';
+  readonly folderId?: string;
+  readonly duplicateFolderIds?: string[];
+
+  constructor(
+    code: 'DRIVE_FOLDER_REPAIR_REQUIRED' | 'DUPLICATE_DRIVE_FOLDERS_DETECTED',
+    message: string,
+    extra?: { folderId?: string; duplicateFolderIds?: string[] }
+  ) {
+    super(message);
+    this.name = 'DriveFolderRepairError';
+    this.code = code;
+    this.folderId = extra?.folderId;
+    this.duplicateFolderIds = extra?.duplicateFolderIds;
+  }
+}
+
+export interface DriveFileMetadata {
+  id: string;
+  name: string;
+  mimeType: string;
+  trashed: boolean;
+  parents?: string[];
+  owners?: Array<{ emailAddress?: string; me?: boolean }>;
+  createdTime?: string;
+  modifiedTime?: string;
+  size?: string;
+}
+
+export interface DuplicateRootFolderSummary {
+  folderId: string;
+  name: string;
+  createdTime: string | null;
+  modifiedTime: string | null;
+  ownerEmails: string[];
+  workspaceFolders: Array<{
+    folderId: string;
+    name: string;
+    hasManifest: boolean;
+    manifestVersion: number | null;
+    watermarkSeq: number | null;
+    manifestVerifiedAt: string | null;
+    totalActiveRecords: number | null;
+    hasLegacyWorkspaceFile: boolean;
+    fileCount: number;
+  }>;
+  latestManifestWatermark: number;
+  latestManifestVerifiedAt: string | null;
+  totalFilesCount: number;
+  matchesStoredCanonicalId: boolean;
+}
+
+export interface DuplicateFolderInspectionReport {
+  workspaceId: string;
+  canonicalRootFolderId: string | null;
+  duplicateCount: number;
+  hasDuplicates: boolean;
+  folders: DuplicateRootFolderSummary[];
+  recommendedCanonicalFolderId: string | null;
+  recommendedReason: string;
+  requiresApprovalForCleanup: true;
+  inspectedAtIso: string;
+}
+
+function isTestRuntime(): boolean {
+  return (
+    process.env.NODE_ENV === 'test' ||
+    process.env.VITEST === 'true' ||
+    Boolean(process.env.VITEST_WORKER_ID)
+  );
+}
+
+function emptyRecord(workspaceId: string, nowIso = new Date().toISOString()): DriveFolderRegistryRecord {
+  return {
+    workspaceId,
+    provider: 'google-drive',
+    driveAccountEmail: null,
+    rootFolderId: null,
+    workspaceFolderId: null,
+    sharedWorkspaceFolderId: null,
+    memberFolderIds: {},
+    subfolders: {},
+    status: 'healthy',
+    repairReason: null,
+    duplicateRootFolderIds: [],
+    lastVerifiedAtIso: null,
+    updatedAtIso: nowIso,
+  };
+}
+
+function normalizeRegistryRecord(
+  workspaceId: string,
+  raw: Partial<DriveFolderRegistryRecord> | null | undefined
+): DriveFolderRegistryRecord {
+  const base = emptyRecord(workspaceId);
+  if (!raw || typeof raw !== 'object') return base;
+  return {
+    workspaceId,
+    provider: 'google-drive',
+    driveAccountEmail:
+      typeof raw.driveAccountEmail === 'string' && raw.driveAccountEmail.trim()
+        ? raw.driveAccountEmail.trim().toLowerCase()
+        : null,
+    rootFolderId:
+      typeof raw.rootFolderId === 'string' && raw.rootFolderId.trim()
+        ? raw.rootFolderId.trim()
+        : null,
+    workspaceFolderId:
+      typeof raw.workspaceFolderId === 'string' && raw.workspaceFolderId.trim()
+        ? raw.workspaceFolderId.trim()
+        : null,
+    sharedWorkspaceFolderId:
+      typeof raw.sharedWorkspaceFolderId === 'string' && raw.sharedWorkspaceFolderId.trim()
+        ? raw.sharedWorkspaceFolderId.trim()
+        : null,
+    memberFolderIds:
+      raw.memberFolderIds && typeof raw.memberFolderIds === 'object' && !Array.isArray(raw.memberFolderIds)
+        ? { ...raw.memberFolderIds }
+        : {},
+    subfolders:
+      raw.subfolders && typeof raw.subfolders === 'object' && !Array.isArray(raw.subfolders)
+        ? { ...raw.subfolders }
+        : {},
+    status: raw.status === 'repair_required' ? 'repair_required' : 'healthy',
+    repairReason:
+      typeof raw.repairReason === 'string' && raw.repairReason.trim()
+        ? raw.repairReason.trim()
+        : null,
+    duplicateRootFolderIds: Array.isArray(raw.duplicateRootFolderIds)
+      ? Array.from(new Set(raw.duplicateRootFolderIds.map(String).filter(Boolean)))
+      : [],
+    lastVerifiedAtIso:
+      typeof raw.lastVerifiedAtIso === 'string' ? raw.lastVerifiedAtIso : null,
+    updatedAtIso:
+      typeof raw.updatedAtIso === 'string' ? raw.updatedAtIso : base.updatedAtIso,
+  };
+}
+
+export function createInMemoryFolderRegistryBackend(): DriveFolderRegistryBackend {
+  const map = new Map<string, DriveFolderRegistryRecord>();
+  return {
+    name: 'test-memory',
+    async get(workspaceId) {
+      const found = map.get(workspaceId);
+      return found ? structuredClone(found) : null;
+    },
+    async set(record) {
+      map.set(record.workspaceId, structuredClone(record));
+    },
+    async delete(workspaceId) {
+      map.delete(workspaceId);
+    },
+  };
+}
+
+function createDurableDirectoryFolderRegistryBackend(dirPath: string): DriveFolderRegistryBackend {
+  const resolvedDir = path.resolve(dirPath);
+  const fileFor = (workspaceId: string): string => {
+    const safe = workspaceId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+    return path.join(resolvedDir, `${safe}.folders.json`);
+  };
+  return {
+    name: 'durable-directory',
+    async get(workspaceId) {
+      try {
+        const raw = await fs.readFile(fileFor(workspaceId), 'utf8');
+        const parsed = JSON.parse(raw) as Partial<DriveFolderRegistryRecord>;
+        return normalizeRegistryRecord(workspaceId, parsed);
+      } catch {
+        return null;
+      }
+    },
+    async set(record) {
+      await fs.mkdir(resolvedDir, { recursive: true, mode: 0o700 });
+      const target = fileFor(record.workspaceId);
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify(record), { encoding: 'utf8', mode: 0o600 });
+      await fs.rename(tmp, target);
+    },
+    async delete(workspaceId) {
+      await fs.unlink(fileFor(workspaceId)).catch(() => undefined);
+    },
+  };
+}
+
+function createFirestoreFolderRegistryBackend(
+  getDb: () => ReturnType<typeof getFirebaseAdminFirestore> = getFirebaseAdminFirestore
+): DriveFolderRegistryBackend {
+  const docRef = (workspaceId: string) => {
+    const safe = workspaceId.trim();
+    if (!safe || safe.includes('/')) {
+      throw new Error('Invalid workspace ID for Drive folder registry.');
+    }
+    return getDb().collection('workspaces').doc(safe).collection('byos_folders').doc('canonical');
+  };
+  return {
+    name: 'firestore',
+    async get(workspaceId) {
+      const snap = await docRef(workspaceId).get();
+      if (!snap.exists) return null;
+      return normalizeRegistryRecord(
+        workspaceId,
+        snap.data() as Partial<DriveFolderRegistryRecord>
+      );
+    },
+    async set(record) {
+      await docRef(record.workspaceId).set({ ...record });
+    },
+    async delete(workspaceId) {
+      await docRef(workspaceId).delete().catch(() => undefined);
+    },
+  };
+}
+
+export interface CreateDriveFolderRegistryOptions {
+  backend?: DriveFolderRegistryBackend;
+  durableDir?: string;
+  useFirestore?: boolean;
+  firestoreDbGetter?: () => ReturnType<typeof getFirebaseAdminFirestore>;
+}
+
+/**
+ * Durable registry & per-path locking coordinator for canonical Google Drive Folder IDs.
+ * Ensures folders are ALWAYS identified by their unique Drive file IDs rather than names,
+ * verifies parent/account ownership, prevents concurrent duplicate creation, and enters a
+ * recoverable repair state instead of silently creating replacements.
+ */
+export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOptions = {}) {
+  let resolvedBackend: DriveFolderRegistryBackend | null = options.backend ?? null;
+  const locks = new Map<string, Promise<unknown>>();
+
+  const getBackend = (): DriveFolderRegistryBackend => {
+    if (resolvedBackend) return resolvedBackend;
+    if (options.useFirestore === true) {
+      resolvedBackend = createFirestoreFolderRegistryBackend(
+        options.firestoreDbGetter || getFirebaseAdminFirestore
+      );
+      return resolvedBackend;
+    }
+    const explicitDir = (options.durableDir || process.env.BYOS_FOLDER_REGISTRY_DIR || '').trim();
+    if (explicitDir) {
+      resolvedBackend = createDurableDirectoryFolderRegistryBackend(explicitDir);
+      return resolvedBackend;
+    }
+    if (isTestRuntime()) {
+      resolvedBackend = createInMemoryFolderRegistryBackend();
+      return resolvedBackend;
+    }
+    const credCfg = resolveFirebaseAdminCredentialConfig();
+    if (
+      options.useFirestore !== false &&
+      (credCfg.serviceAccount || credCfg.projectId || process.env.NODE_ENV === 'production')
+    ) {
+      resolvedBackend = createFirestoreFolderRegistryBackend(
+        options.firestoreDbGetter || getFirebaseAdminFirestore
+      );
+      return resolvedBackend;
+    }
+    resolvedBackend = createDurableDirectoryFolderRegistryBackend(
+      path.join(process.cwd(), '.veylo-data', 'folder-registry')
+    );
+    return resolvedBackend;
+  };
+
+  const withLock = async <T>(lockKey: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = locks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => gate);
+    locks.set(lockKey, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (locks.get(lockKey) === chained) {
+        locks.delete(lockKey);
+      }
+    }
+  };
+
+  return {
+    getBackendName(): DriveFolderRegistryBackend['name'] {
+      return getBackend().name;
+    },
+
+    async getRecord(workspaceId: string): Promise<DriveFolderRegistryRecord> {
+      const existing = await getBackend().get(workspaceId);
+      return existing ? normalizeRegistryRecord(workspaceId, existing) : emptyRecord(workspaceId);
+    },
+
+    async saveRecord(record: DriveFolderRegistryRecord): Promise<DriveFolderRegistryRecord> {
+      const next: DriveFolderRegistryRecord = {
+        ...normalizeRegistryRecord(record.workspaceId, record),
+        updatedAtIso: new Date().toISOString(),
+      };
+      await getBackend().set(next);
+      return next;
+    },
+
+    async deleteWorkspace(workspaceId: string): Promise<void> {
+      await getBackend().delete(workspaceId);
+    },
+
+    async withFolderLock<T>(workspaceId: string, nodeKey: string, fn: () => Promise<T>): Promise<T> {
+      return withLock(`${workspaceId}::${nodeKey}`, fn);
+    },
+
+    async verifyFolderId(params: {
+      fetchImpl: typeof fetch;
+      accessToken: string;
+      folderId: string;
+      expectedParentId?: string;
+      expectedAccountEmail?: string | null;
+    }): Promise<{ ok: true; meta: DriveFileMetadata } | { ok: false; reason: string; status: number }> {
+      const resp = await params.fetchImpl(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(params.folderId)}?fields=id,name,mimeType,trashed,parents,owners(emailAddress,me)`,
+        { headers: { Authorization: `Bearer ${params.accessToken}` } }
+      );
+      if (resp.status === 401) {
+        return { ok: false, reason: 'Google Drive authorization expired.', status: 401 };
+      }
+      if (resp.status === 404) {
+        return { ok: false, reason: `Stored Drive folder ID "${params.folderId}" was not found or deleted.`, status: 404 };
+      }
+      if (resp.status === 403) {
+        return { ok: false, reason: `Stored Drive folder ID "${params.folderId}" is inaccessible to the connected account.`, status: 403 };
+      }
+      if (!resp.ok) {
+        return { ok: false, reason: `Google Drive folder verification returned HTTP ${resp.status}.`, status: resp.status };
+      }
+      const meta = (await resp.json()) as DriveFileMetadata;
+      if (!meta || meta.mimeType !== DRIVE_FOLDER_MIME) {
+        return { ok: false, reason: `Stored ID "${params.folderId}" is not a Google Drive folder.`, status: 409 };
+      }
+      if (meta.trashed) {
+        return { ok: false, reason: `Stored Drive folder "${meta.name}" (${params.folderId}) is in Trash.`, status: 409 };
+      }
+      if (
+        params.expectedParentId &&
+        (!Array.isArray(meta.parents) || !meta.parents.includes(params.expectedParentId))
+      ) {
+        return {
+          ok: false,
+          reason: `Stored Drive folder "${meta.name}" (${params.folderId}) is no longer under expected parent "${params.expectedParentId}".`,
+          status: 409,
+        };
+      }
+      if (params.expectedAccountEmail && Array.isArray(meta.owners) && meta.owners.length > 0) {
+        const expectedLower = params.expectedAccountEmail.trim().toLowerCase();
+        const matchesOwner = meta.owners.some(
+          (o) => o.me === true || (o.emailAddress || '').trim().toLowerCase() === expectedLower
+        );
+        if (!matchesOwner) {
+          return {
+            ok: false,
+            reason: `Stored Drive folder "${meta.name}" (${params.folderId}) does not belong to the connected Drive account (${expectedLower}).`,
+            status: 403,
+          };
+        }
+      }
+      return { ok: true, meta };
+    },
+
+    async bindCanonicalRootFolderId(params: {
+      workspaceId: string;
+      rootFolderId: string;
+      driveAccountEmail?: string | null;
+      fetchImpl: typeof fetch;
+      accessToken: string;
+    }): Promise<DriveFolderRegistryRecord> {
+      const check = await this.verifyFolderId({
+        fetchImpl: params.fetchImpl,
+        accessToken: params.accessToken,
+        folderId: params.rootFolderId,
+        expectedAccountEmail: params.driveAccountEmail ?? null,
+      });
+      if (!check.ok) {
+        throw new DriveFolderRepairError('DRIVE_FOLDER_REPAIR_REQUIRED', check.reason, {
+          folderId: params.rootFolderId,
+        });
+      }
+      return withLock(`${params.workspaceId}::root`, async () => {
+        const current = await this.getRecord(params.workspaceId);
+        const nowIso = new Date().toISOString();
+        const rootChanged = current.rootFolderId && current.rootFolderId !== params.rootFolderId;
+        const next: DriveFolderRegistryRecord = {
+          ...current,
+          driveAccountEmail:
+            params.driveAccountEmail?.trim().toLowerCase() ||
+            current.driveAccountEmail ||
+            check.meta.owners?.find((o) => o.me)?.emailAddress?.trim().toLowerCase() ||
+            null,
+          rootFolderId: params.rootFolderId,
+          // Reset child mappings only when an admin explicitly re-binds to a different root ID
+          workspaceFolderId: rootChanged ? null : current.workspaceFolderId,
+          sharedWorkspaceFolderId: rootChanged ? null : current.sharedWorkspaceFolderId,
+          memberFolderIds: rootChanged ? {} : current.memberFolderIds,
+          subfolders: rootChanged ? {} : current.subfolders,
+          status: 'healthy',
+          repairReason: null,
+          lastVerifiedAtIso: nowIso,
+          updatedAtIso: nowIso,
+        };
+        return this.saveRecord(next);
+      });
+    },
+
+    async resolveOrCreateCanonicalFolder(params: {
+      workspaceId: string;
+      nodeKey: 'root' | 'workspace' | 'shared_workspace' | `member:${string}` | `sub:${string}`;
+      folderName: string;
+      parentId?: string;
+      driveAccountEmail?: string | null;
+      fetchImpl: typeof fetch;
+      accessToken: string;
+    }): Promise<string> {
+      return withLock(`${params.workspaceId}::${params.nodeKey}`, async () => {
+        const record = await this.getRecord(params.workspaceId);
+        const expectedEmail = params.driveAccountEmail ?? record.driveAccountEmail;
+
+        const storedId =
+          params.nodeKey === 'root'
+            ? record.rootFolderId
+            : params.nodeKey === 'workspace'
+              ? record.workspaceFolderId
+              : params.nodeKey === 'shared_workspace'
+                ? record.sharedWorkspaceFolderId
+                : params.nodeKey.startsWith('member:')
+                  ? record.memberFolderIds[params.nodeKey.slice('member:'.length)] || null
+                  : record.subfolders[params.nodeKey.slice('sub:'.length)] || null;
+
+        // 1. Always prefer & verify persisted unique Folder ID — never fall back to name lookup!
+        if (storedId) {
+          const check = await this.verifyFolderId({
+            fetchImpl: params.fetchImpl,
+            accessToken: params.accessToken,
+            folderId: storedId,
+            expectedParentId: params.parentId,
+            expectedAccountEmail: expectedEmail,
+          });
+          if (check.ok) {
+            const nowIso = new Date().toISOString();
+            if (!record.lastVerifiedAtIso || record.status === 'repair_required') {
+              await this.saveRecord({
+                ...record,
+                status: 'healthy',
+                repairReason: null,
+                lastVerifiedAtIso: nowIso,
+              });
+            }
+            return storedId;
+          }
+          if (check.status === 401) {
+            const err = new Error(check.reason) as Error & { status?: number };
+            err.status = 401;
+            throw err;
+          }
+          // Stored canonical ID became inaccessible/deleted/moved — enter recoverable repair state!
+          await this.saveRecord({
+            ...record,
+            status: 'repair_required',
+            repairReason: check.reason,
+          });
+          throw new DriveFolderRepairError('DRIVE_FOLDER_REPAIR_REQUIRED', check.reason, {
+            folderId: storedId,
+          });
+        }
+
+        // 2. First-time bootstrap only: search by name + parent, check for duplicates!
+        const qParts = [
+          `name='${params.folderName.replace(/'/g, "\\'")}'`,
+          `mimeType='${DRIVE_FOLDER_MIME}'`,
+          `trashed=false`,
+        ];
+        if (params.parentId) {
+          qParts.push(`'${params.parentId}' in parents`);
+        }
+        const listResp = await params.fetchImpl(
+          `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qParts.join(' and '))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id,name,createdTime,modifiedTime,parents,owners(emailAddress,me))&pageSize=20`,
+          { headers: { Authorization: `Bearer ${params.accessToken}` } }
+        );
+        if (listResp.status === 401) {
+          const err = new Error('Google Drive authorization expired.') as Error & { status?: number };
+          err.status = 401;
+          throw err;
+        }
+        if (!listResp.ok) {
+          throw new Error(`Google Drive folder lookup failed (${listResp.status}).`);
+        }
+        const listJson = (await listResp.json()) as { files?: DriveFileMetadata[] };
+        const matches = (listJson.files || []).filter((f) => Boolean(f.id));
+
+        if (params.nodeKey === 'root' && matches.length > 1) {
+          const dupIds = matches.map((f) => f.id);
+          await this.saveRecord({
+            ...record,
+            status: 'repair_required',
+            duplicateRootFolderIds: dupIds,
+            repairReason: `Found ${matches.length} folders named "${params.folderName}". Inspect and bind a canonical folder ID before creating or overwriting data.`,
+          });
+          throw new DriveFolderRepairError(
+            'DUPLICATE_DRIVE_FOLDERS_DETECTED',
+            `Multiple (${matches.length}) Google Drive folders named "${params.folderName}" were detected. None were deleted or modified. Run duplicate inspection and bind the canonical folder ID.`,
+            { duplicateFolderIds: dupIds }
+          );
+        }
+
+        let targetId: string;
+        if (matches.length >= 1) {
+          targetId = matches[0]!.id;
+        } else {
+          const createResp = await params.fetchImpl(
+            'https://www.googleapis.com/drive/v3/files?fields=id,name,parents,owners(emailAddress,me)',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${params.accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                name: params.folderName,
+                mimeType: DRIVE_FOLDER_MIME,
+                ...(params.parentId ? { parents: [params.parentId] } : {}),
+              }),
+            }
+          );
+          if (createResp.status === 401) {
+            const err = new Error('Google Drive authorization expired.') as Error & { status?: number };
+            err.status = 401;
+            throw err;
+          }
+          if (!createResp.ok) {
+            throw new Error(`Google Drive folder creation failed (${createResp.status}).`);
+          }
+          const created = (await createResp.json()) as { id: string };
+          targetId = created.id;
+        }
+
+        // 3. Persist the canonical unique Google Drive Folder ID immediately
+        const nowIso = new Date().toISOString();
+        const updated: DriveFolderRegistryRecord = {
+          ...record,
+          driveAccountEmail: expectedEmail || null,
+          status: 'healthy',
+          repairReason: null,
+          lastVerifiedAtIso: nowIso,
+        };
+        if (params.nodeKey === 'root') updated.rootFolderId = targetId;
+        else if (params.nodeKey === 'workspace') updated.workspaceFolderId = targetId;
+        else if (params.nodeKey === 'shared_workspace') updated.sharedWorkspaceFolderId = targetId;
+        else if (params.nodeKey.startsWith('member:')) {
+          updated.memberFolderIds = {
+            ...updated.memberFolderIds,
+            [params.nodeKey.slice('member:'.length)]: targetId,
+          };
+        } else {
+          updated.subfolders = {
+            ...updated.subfolders,
+            [params.nodeKey.slice('sub:'.length)]: targetId,
+          };
+        }
+        await this.saveRecord(updated);
+        return targetId;
+      });
+    },
+
+    /**
+     * Non-destructively inspects all non-trashed Google Drive folders matching `rootFolderName`
+     * (e.g. `Veylo_CRM_Data`), compares their contents/manifests, and recommends which folder ID
+     * should be bound as canonical — NEVER deleting or overwriting any folder.
+     */
+    async inspectDuplicateRootFolders(params: {
+      workspaceId: string;
+      rootFolderName?: string;
+      fetchImpl: typeof fetch;
+      accessToken: string;
+    }): Promise<DuplicateFolderInspectionReport> {
+      const folderName = params.rootFolderName || 'Veylo_CRM_Data';
+      const record = await this.getRecord(params.workspaceId);
+      const q = encodeURIComponent(
+        `name='${folderName.replace(/'/g, "\\'")}' and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`
+      );
+      const rootResp = await params.fetchImpl(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&orderBy=createdTime%20asc&fields=files(id,name,createdTime,modifiedTime,owners(emailAddress,me))&pageSize=100`,
+        { headers: { Authorization: `Bearer ${params.accessToken}` } }
+      );
+      if (!rootResp.ok) {
+        throw new Error(`Unable to inspect Google Drive folders (${rootResp.status}).`);
+      }
+      const rootJson = (await rootResp.json()) as { files?: DriveFileMetadata[] };
+      const rootFolders = (rootJson.files || []).filter((f) => Boolean(f.id));
+
+      const summaries: DuplicateRootFolderSummary[] = [];
+      for (const rf of rootFolders) {
+        const childQ = encodeURIComponent(`'${rf.id}' in parents and trashed=false`);
+        const childResp = await params.fetchImpl(
+          `https://www.googleapis.com/drive/v3/files?q=${childQ}&spaces=drive&fields=files(id,name,mimeType,size,modifiedTime)&pageSize=200`,
+          { headers: { Authorization: `Bearer ${params.accessToken}` } }
+        );
+        const childJson = childResp.ok
+          ? ((await childResp.json()) as { files?: DriveFileMetadata[] })
+          : { files: [] };
+        const children = childJson.files || [];
+        const wsDirs = children.filter((c) => c.mimeType === DRIVE_FOLDER_MIME);
+        const directFiles = children.filter((c) => c.mimeType !== DRIVE_FOLDER_MIME);
+
+        const wsSummaries: DuplicateRootFolderSummary['workspaceFolders'] = [];
+        let latestWatermark = -1;
+        let latestVerifiedAt: string | null = null;
+        let totalFilesCount = directFiles.length;
+
+        for (const wd of wsDirs) {
+          const innerQ = encodeURIComponent(`'${wd.id}' in parents and trashed=false`);
+          const innerResp = await params.fetchImpl(
+            `https://www.googleapis.com/drive/v3/files?q=${innerQ}&spaces=drive&fields=files(id,name,mimeType,size,modifiedTime)&pageSize=200`,
+            { headers: { Authorization: `Bearer ${params.accessToken}` } }
+          );
+          const innerFiles = innerResp.ok
+            ? (((await innerResp.json()) as { files?: DriveFileMetadata[] }).files || [])
+            : [];
+          totalFilesCount += innerFiles.length;
+          const hasLegacy = innerFiles.some(
+            (f) => f.name === 'veylo-workspace.json' || f.name === 'veylo-crm-workspace.json'
+          );
+
+          let hasManifest = false;
+          let manifestVersion: number | null = null;
+          let watermarkSeq: number | null = null;
+          let manifestVerifiedAt: string | null = null;
+          let totalActiveRecords: number | null = null;
+
+          const archiveDir = innerFiles.find(
+            (f) => f.mimeType === DRIVE_FOLDER_MIME && f.name === 'archive'
+          );
+          if (archiveDir) {
+            const mQ = encodeURIComponent(
+              `'${archiveDir.id}' in parents and name='manifest.json' and trashed=false`
+            );
+            const mResp = await params.fetchImpl(
+              `https://www.googleapis.com/drive/v3/files?q=${mQ}&spaces=drive&fields=files(id)&pageSize=1`,
+              { headers: { Authorization: `Bearer ${params.accessToken}` } }
+            );
+            const mFileId = mResp.ok
+              ? ((await mResp.json()) as { files?: Array<{ id?: string }> }).files?.[0]?.id
+              : undefined;
+            if (mFileId) {
+              const dlResp = await params.fetchImpl(
+                `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(mFileId)}?alt=media`,
+                { headers: { Authorization: `Bearer ${params.accessToken}` } }
+              );
+              if (dlResp.ok) {
+                try {
+                  const manifest = (await dlResp.json()) as {
+                    manifestVersion?: number;
+                    watermarkSeq?: number;
+                    verifiedAt?: string;
+                    counts?: { totalActiveRecords?: number };
+                  };
+                  hasManifest = true;
+                  manifestVersion = Number(manifest.manifestVersion ?? 0);
+                  watermarkSeq = Number(manifest.watermarkSeq ?? 0);
+                  manifestVerifiedAt = manifest.verifiedAt || null;
+                  totalActiveRecords =
+                    typeof manifest.counts?.totalActiveRecords === 'number'
+                      ? manifest.counts.totalActiveRecords
+                      : null;
+                  if (watermarkSeq > latestWatermark) {
+                    latestWatermark = watermarkSeq;
+                    latestVerifiedAt = manifestVerifiedAt;
+                  }
+                } catch {
+                  // Leave unparseable manifest uncounted
+                }
+              }
+            }
+          }
+
+          wsSummaries.push({
+            folderId: wd.id,
+            name: wd.name,
+            hasManifest,
+            manifestVersion,
+            watermarkSeq,
+            manifestVerifiedAt,
+            totalActiveRecords,
+            hasLegacyWorkspaceFile: hasLegacy,
+            fileCount: innerFiles.length,
+          });
+        }
+
+        summaries.push({
+          folderId: rf.id,
+          name: rf.name,
+          createdTime: rf.createdTime || null,
+          modifiedTime: rf.modifiedTime || null,
+          ownerEmails: (rf.owners || [])
+            .map((o) => o.emailAddress)
+            .filter((e): e is string => Boolean(e)),
+          workspaceFolders: wsSummaries,
+          latestManifestWatermark: latestWatermark >= 0 ? latestWatermark : 0,
+          latestManifestVerifiedAt: latestVerifiedAt,
+          totalFilesCount,
+          matchesStoredCanonicalId: record.rootFolderId === rf.id,
+        });
+      }
+
+      // Rank candidates: stored canonical match > highest verified manifest watermark > latest verified timestamp > most files
+      const ranked = [...summaries].sort((a, b) => {
+        if (b.latestManifestWatermark !== a.latestManifestWatermark) {
+          return b.latestManifestWatermark - a.latestManifestWatermark;
+        }
+        const aTime = a.latestManifestVerifiedAt ? Date.parse(a.latestManifestVerifiedAt) : 0;
+        const bTime = b.latestManifestVerifiedAt ? Date.parse(b.latestManifestVerifiedAt) : 0;
+        if (bTime !== aTime) return bTime - aTime;
+        if (a.matchesStoredCanonicalId !== b.matchesStoredCanonicalId) {
+          return a.matchesStoredCanonicalId ? -1 : 1;
+        }
+        return b.totalFilesCount - a.totalFilesCount;
+      });
+
+      const winner = ranked[0] || null;
+      const reason = !winner
+        ? `No "${folderName}" folder exists yet.`
+        : summaries.length === 1
+          ? 'Single canonical folder found.'
+          : winner.latestManifestWatermark > 0
+            ? `Folder ${winner.folderId} holds the highest verified archive watermark (seq ${winner.latestManifestWatermark}).`
+            : `Folder ${winner.folderId} contains the most files (${winner.totalFilesCount}); verify contents before binding.`;
+
+      if (summaries.length > 1) {
+        await this.saveRecord({
+          ...record,
+          duplicateRootFolderIds: summaries.map((s) => s.folderId),
+        });
+      }
+
+      return {
+        workspaceId: params.workspaceId,
+        canonicalRootFolderId: record.rootFolderId,
+        duplicateCount: summaries.length,
+        hasDuplicates: summaries.length > 1,
+        folders: summaries,
+        recommendedCanonicalFolderId: winner?.folderId ?? null,
+        recommendedReason: reason,
+        requiresApprovalForCleanup: true,
+        inspectedAtIso: new Date().toISOString(),
+      };
+    },
+  };
+}
+
+export type DriveFolderRegistry = ReturnType<typeof createDriveFolderRegistry>;

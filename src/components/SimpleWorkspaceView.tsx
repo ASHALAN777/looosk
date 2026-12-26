@@ -45,6 +45,7 @@ import {
   getInitials,
   isDueToday,
   isOverdue,
+  normalizeDateInputValue,
   offsetDaysISO,
   todayISO,
 } from '../utils/formatters';
@@ -1685,7 +1686,7 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                     id="qb-date"
                     type="date"
                     required
-                    value={qbDate}
+                    value={normalizeDateInputValue(qbDate)}
                     onChange={(e) => setQbDate(e.target.value)}
                     className="studio-input w-full h-9 px-3 text-sm font-mono tabular-nums"
                   />

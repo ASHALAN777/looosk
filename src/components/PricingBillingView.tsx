@@ -323,13 +323,9 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   const storageLabel =
     !workspace?.storageConnected || !workspace?.storageProvider || workspace.storageProvider === 'none'
       ? 'Not Connected (Local Cache)'
-      : workspace.storageProvider === 'onedrive'
-        ? 'Microsoft OneDrive (Legacy · Discontinued)'
-        : workspace.storageProvider === 'dropbox'
-          ? 'Dropbox'
-          : workspace.storageProvider === 'local-folder'
-            ? 'Local Folder'
-            : 'Google Drive';
+      : workspace.storageProvider === 'local-folder'
+        ? 'Local Folder'
+        : 'Google Drive';
 
   const handleDirectPlanCheckout = async (plan: PlanConfig) => {
     if (isDemoPreview) {
@@ -562,7 +558,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 <div className="space-y-1">
                   <p>
                     <strong>Your files stay yours:</strong> If you connected{' '}
-                    <strong>Google Drive, Dropbox, or a Local Folder</strong> before expiry (currently configured: {storageLabel}), your files are already accessible directly inside your own Drive or Folder.
+                    <strong>Google Drive or a Local Folder</strong> before expiry (currently configured: {storageLabel}), your files are already accessible directly inside your own Drive or Folder.
                   </p>
                   <p className="text-slate-600 dark:text-slate-400">
                     If you never connected BYOS storage before expiry, purchase a new pass below to unlock your workspace. Expired accounts are never deleted—returning later and purchasing a pass restores access, reconnects your BYOS storage, and restores previously invited active staff up to your new pass limit.

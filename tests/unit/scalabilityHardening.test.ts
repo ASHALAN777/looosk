@@ -401,7 +401,7 @@ describe('Scalability Hardening Verification Suite', () => {
       return new Response('transient', { status: 503 });
     }) as unknown as typeof fetch;
     const streamResp = await serverFetchWithByosRetry(streamFailFetch, 'https://example.test/upload', {}, {
-      provider: 'onedrive',
+      provider: 'google-drive',
       retryable: false,
     });
     expect(streamResp.status).toBe(503);

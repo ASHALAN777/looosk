@@ -88,6 +88,7 @@ import {
   formatShortDate,
   getInitials,
   isOverdue,
+  normalizeDateInputValue,
   todayISO,
 } from '../utils/formatters';
 
@@ -592,7 +593,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
       if (items.length === 0) {
         setSyncEmailError(
           providerType === 'smtp'
-            ? 'SMTP mode is outbound-only. Select or connect a Gmail or Outlook sender for inbox thread sync.'
+            ? 'SMTP mode is outbound-only. Select or connect a Gmail sender for inbox thread sync.'
             : `No recent threads found for ${targetEmail}.`
         );
       }
@@ -1344,7 +1345,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                             step={field.type === 'currency' ? getCurrencyStep(currency) : undefined}
                             min={field.type === 'currency' ? '0' : undefined}
                             disabled={isReadOnly}
-                            value={val}
+                            value={
+                              field.type === 'date'
+                                ? normalizeDateInputValue(val)
+                                : val
+                            }
                             placeholder={
                               field.type === 'currency'
                                 ? `${getCurrencyPlaceholder(currency)} (${currency})`
@@ -2719,7 +2724,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                 {composerType === 'Task' && (
                   <input
                     type="date"
-                    value={composerDueDate}
+                    value={normalizeDateInputValue(composerDueDate)}
                     onChange={(e) => setComposerDueDate(e.target.value)}
                     className="studio-input h-7 px-2 text-xs font-mono tabular-nums text-[#0F172A] dark:text-slate-100"
                   />

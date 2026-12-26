@@ -59,8 +59,6 @@ describe('User Feedback & Bug Bounty Lifecycle API', () => {
           storageBreakdown: {
             notConnected: 0,
             googleDrive: 0,
-            oneDrive: 0,
-            dropbox: 0,
             localFolder: 0,
           },
         },

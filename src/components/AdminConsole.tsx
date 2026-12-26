@@ -254,18 +254,6 @@ function getByosBadgeMeta(
         isConnected: true,
         badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
       };
-    case 'onedrive':
-      return {
-        label: 'OneDrive (Legacy)',
-        isConnected: true,
-        badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
-      };
-    case 'dropbox':
-      return {
-        label: 'Dropbox',
-        isConnected: true,
-        badgeClass: 'bg-indigo-50 text-indigo-800 border-indigo-200',
-      };
     case 'local-folder':
       return {
         label: 'Local Folder',
@@ -787,8 +775,6 @@ export const AdminConsole: React.FC = () => {
         const storageProvider: StorageProviderId =
           storageConnected &&
           (rawProvider === 'google-drive' ||
-            rawProvider === 'onedrive' ||
-            rawProvider === 'dropbox' ||
             rawProvider === 'local-folder')
             ? rawProvider
             : 'none';
@@ -1599,12 +1585,6 @@ export const AdminConsole: React.FC = () => {
       googleDrive: workspaces.filter(
         (w) => w.storageConnected === true && w.storageProvider === 'google-drive'
       ).length,
-      oneDrive: workspaces.filter(
-        (w) => w.storageConnected === true && w.storageProvider === 'onedrive'
-      ).length,
-      dropbox: workspaces.filter(
-        (w) => w.storageConnected === true && w.storageProvider === 'dropbox'
-      ).length,
       localFolder: workspaces.filter(
         (w) => w.storageConnected === true && w.storageProvider === 'local-folder'
       ).length,
@@ -1612,8 +1592,6 @@ export const AdminConsole: React.FC = () => {
 
     const byosConnectedTotal =
       storageBreakdown.googleDrive +
-      storageBreakdown.oneDrive +
-      storageBreakdown.dropbox +
       storageBreakdown.localFolder;
 
     return {
@@ -2773,7 +2751,7 @@ export const AdminConsole: React.FC = () => {
           </div>
         ) : activeTab === 'accounts' ? (
           <div className="space-y-4">
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-4">
               <div className="sm:border-r border-slate-100 sm:pr-3">
                 <p className="text-[11px] font-medium text-slate-500">Not Connected</p>
                 <p className="text-lg font-mono tabular-nums font-bold text-slate-700 mt-0.5">
@@ -2784,18 +2762,6 @@ export const AdminConsole: React.FC = () => {
                 <p className="text-[11px] font-medium text-slate-500">Google Drive BYOS</p>
                 <p className="text-lg font-mono tabular-nums font-bold text-blue-700 mt-0.5">
                   {kpis.storageBreakdown.googleDrive}
-                </p>
-              </div>
-              <div className="sm:border-r border-slate-100 sm:pr-3">
-                <p className="text-[11px] font-medium text-slate-500">OneDrive (Legacy)</p>
-                <p className="text-lg font-mono tabular-nums font-bold text-amber-700 mt-0.5">
-                  {kpis.storageBreakdown.oneDrive}
-                </p>
-              </div>
-              <div className="sm:border-r border-slate-100 sm:pr-3">
-                <p className="text-[11px] font-medium text-slate-500">Dropbox AppFolder</p>
-                <p className="text-lg font-mono tabular-nums font-bold text-indigo-700 mt-0.5">
-                  {kpis.storageBreakdown.dropbox}
                 </p>
               </div>
               <div>

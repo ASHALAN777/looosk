@@ -205,7 +205,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const handleRefreshFiles = async () => {
     if (isDemoMode) {
       setNotice(
-        `Sample Demo Vault (In-Memory) is active (${fileLinks.length} files). Sign up to connect Google Drive, Dropbox, or a Local Folder.`
+        `Sample Demo Vault (In-Memory) is active (${fileLinks.length} files). Sign up to connect Google Drive or a Local Folder.`
       );
       return;
     }
@@ -355,11 +355,11 @@ export const FilesView: React.FC<FilesViewProps> = ({
         }
         subtitle={
           isDemoMode
-            ? 'Sample attachments stay strictly in ephemeral browser memory during this live demo. Sign up to connect Google Drive, Dropbox, or a Local Folder.'
+            ? 'Sample attachments stay strictly in ephemeral browser memory during this live demo. Sign up to connect Google Drive or a Local Folder.'
             : effectiveConnection.canUpload
               ? `Files stream directly to your connected ${effectiveConnection.label} workspace without permanent server or Firestore copies. Max 25 MB per file (${SUPPORTED_ATTACHMENT_FORMAT_LABEL}).`
               : effectiveConnection.message ||
-                'Connect Google Drive, Dropbox, or a Local Folder in Settings before uploading attachments.'
+                'Connect Google Drive or a Local Folder in Settings before uploading attachments.'
         }
         rightContent={
           <>

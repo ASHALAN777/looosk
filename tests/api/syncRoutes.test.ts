@@ -90,7 +90,10 @@ function createMemoryCloudTokenStore(
 }
 
 function createFakeCloudOAuthFetch(options?: { failMode?: '401' | '429' | '507' | 'corrupt_read' | null }) {
-  const driveFilesByName = new Map<string, { id: string; bytes: Uint8Array }>();
+  const driveFilesByName = new Map<
+    string,
+    { id: string; bytes: Uint8Array; mimeType?: string; parents?: string[] }
+  >();
   let idSeq = 1;
   let failMode = options?.failMode ?? null;
 
@@ -102,7 +105,7 @@ function createFakeCloudOAuthFetch(options?: { failMode?: '401' | '429' | '507' 
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method || 'GET').toUpperCase();
 
-    if (failMode === '401' && (url.includes('googleapis.com') || url.includes('dropboxapi.com'))) {
+    if (failMode === '401' && url.includes('googleapis.com')) {
       return new Response(JSON.stringify({ error: { message: 'Token revoked' } }), { status: 401 });
     }
     if (failMode === '429' && method !== 'GET' && url.includes('googleapis.com')) {
@@ -110,6 +113,32 @@ function createFakeCloudOAuthFetch(options?: { failMode?: '401' | '429' | '507' 
     }
     if (failMode === '507' && method !== 'GET' && url.includes('googleapis.com')) {
       return new Response(JSON.stringify({ error: { message: 'Quota exceeded' } }), { status: 507 });
+    }
+
+    // Track folder metadata for realistic Drive v3 GET /drive/v3/files/{id} verification
+    if (
+      url.startsWith('https://www.googleapis.com/drive/v3/files/') &&
+      method === 'GET' &&
+      !url.includes('alt=media')
+    ) {
+      const idMatch = url.match(/\/drive\/v3\/files\/([^/?]+)/);
+      const fileId = decodeURIComponent(idMatch?.[1] || '');
+      for (const [fName, entry] of driveFilesByName.entries()) {
+        if (entry.id === fileId) {
+          return new Response(
+            JSON.stringify({
+              id: entry.id,
+              name: fName,
+              mimeType: entry.mimeType || 'application/vnd.google-apps.folder',
+              trashed: false,
+              parents: entry.parents || [],
+              owners: [{ emailAddress: 'admin@veylo.test', me: true }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+      return new Response(JSON.stringify({ error: { message: 'Not found' } }), { status: 404 });
     }
 
     // Minimal Google Drive v3 API simulator for archive uploads & read-back verification
@@ -146,18 +175,33 @@ function createFakeCloudOAuthFetch(options?: { failMode?: '401' | '429' | '507' 
     }
 
     if (url.startsWith('https://www.googleapis.com/drive/v3/files') && method === 'POST') {
-      const bodyObj = JSON.parse(String(init?.body || '{}')) as { name?: string };
+      const bodyObj = JSON.parse(String(init?.body || '{}')) as {
+        name?: string;
+        mimeType?: string;
+        parents?: string[];
+      };
       const name = bodyObj.name || 'folder';
       if (!driveFilesByName.has(name)) {
         driveFilesByName.set(name, {
           id: `gd_${idSeq++}`,
           bytes: new Uint8Array(),
+          mimeType: bodyObj.mimeType || 'application/vnd.google-apps.folder',
+          parents: bodyObj.parents || [],
         });
       }
-      return new Response(JSON.stringify({ id: driveFilesByName.get(name)!.id, name }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      const saved = driveFilesByName.get(name)!;
+      return new Response(
+        JSON.stringify({
+          id: saved.id,
+          name,
+          mimeType: saved.mimeType,
+          parents: saved.parents,
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
     }
 
     if (url.startsWith('https://www.googleapis.com/upload/drive/v3/files')) {

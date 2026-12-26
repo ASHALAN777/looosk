@@ -61,13 +61,45 @@ function parseBoundedInt(
   return Math.max(min, Math.min(max, Math.round(parsed)));
 }
 
+export function isLocalOrPrivatePostgresHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === 'postgres' ||
+    host === 'db' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function parseSslMode(raw: string | undefined, parsedUrl: URL | null): PostgresSslMode {
   const fromQuery = parsedUrl?.searchParams.get('sslmode')?.trim().toLowerCase();
   const candidate = (raw?.trim().toLowerCase() || fromQuery || '').trim();
+  if (candidate === 'disable') return 'disable';
   if (candidate === 'require' || candidate === 'prefer') return 'require';
   if (candidate === 'verify-full' || candidate === 'verify-ca') return 'verify-full';
   if (candidate === 'no-verify' || candidate === 'allow') return 'no-verify';
+  if (parsedUrl?.hostname && !isLocalOrPrivatePostgresHost(parsedUrl.hostname)) {
+    return 'require';
+  }
   return 'disable';
+}
+
+export function stripSslModeFromConnectionString(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    parsed.searchParams.delete('sslmode');
+    parsed.searchParams.delete('uselibpqcompat');
+    return parsed.toString();
+  } catch {
+    return rawUrl.trim();
+  }
 }
 
 export function redactPostgresUrl(rawUrl: string): string {
@@ -186,6 +218,16 @@ export function parseDatabaseUrl(
     user = parsed.username ? decodeURIComponent(parsed.username) : '';
   } catch {
     throw new PostgresConfigurationError('Invalid DATABASE_URL: malformed percent-encoded username.');
+  }
+
+  if (parsed.password) {
+    try {
+      decodeURIComponent(parsed.password);
+    } catch {
+      throw new PostgresConfigurationError(
+        'Invalid DATABASE_URL: malformed percent-encoded password. URL-encode special characters like @ (%40), # (%23), : (%3A), / (%2F), % (%25).'
+      );
+    }
   }
 
   const sslMode = poolOverrides.sslMode ?? parseSslMode(envSslMode, parsed);

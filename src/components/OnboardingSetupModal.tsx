@@ -40,12 +40,6 @@ const STORAGE_CHOICES: Array<{
     detail: 'Auto-sync workspace snapshots inside your own Google Drive.',
   },
   {
-    id: 'dropbox',
-    title: 'Dropbox',
-    subtitle: 'Isolated App Folder',
-    detail: 'Sync encrypted CRM snapshots directly into your Dropbox.',
-  },
-  {
     id: 'local-folder',
     title: 'Local / Desktop Folder',
     subtitle: 'iCloud · Proton · Zoho',

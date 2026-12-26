@@ -84,13 +84,13 @@ describe('Veylo 7-Upgrade Guarantees', () => {
         storageProvider: 'google-drive',
         storageConnected: false,
       }),
-      // Verified on Dec 12 (within 7 days) with OneDrive explicitly connected
+      // Verified on Dec 12 (within 7 days) with Google Drive explicitly connected
       makeUserRow({
         uid: 'u_dec12',
         workspaceId: 'ws_dec12',
         emailVerified: true,
         createdAt: '2026-12-12T10:00:00.000Z',
-        storageProvider: 'onedrive',
+        storageProvider: 'google-drive',
         storageConnected: true,
         planId: 'custom',
         effectiveStatus: 'active',
@@ -116,9 +116,7 @@ describe('Veylo 7-Upgrade Guarantees', () => {
     expect(summary.verified7d).toBe(1);
     expect(summary.storageBreakdown).toEqual({
       notConnected: 2,
-      googleDrive: 0,
-      oneDrive: 1,
-      dropbox: 0,
+      googleDrive: 1,
       localFolder: 0,
     });
     expect(summary.subscriberPackCounts).toEqual({

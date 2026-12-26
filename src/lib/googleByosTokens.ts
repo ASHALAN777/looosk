@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { getFirebaseAdminFirestore, resolveFirebaseAdminCredentialConfig } from './firebaseAdmin.ts';
 
-export type CloudByosProviderId = 'google-drive' | 'onedrive' | 'dropbox';
+export type CloudByosProviderId = 'google-drive';
 export type ByosCredentialScope = 'owner_workspace_shared' | 'user_scoped';
 
 export interface StoredGoogleByosToken {
@@ -690,7 +690,7 @@ export function createGoogleByosTokenStore(
       if (backend.deleteByWorkspace) {
         await backend.deleteByWorkspace(workspaceId);
       } else {
-        for (const provider of ['google-drive', 'onedrive', 'dropbox'] as CloudByosProviderId[]) {
+        for (const provider of ['google-drive'] as CloudByosProviderId[]) {
           const sharedKey = buildDeterministicStorageKey({
             workspaceId,
             uid: workspaceId,

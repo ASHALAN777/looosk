@@ -83,7 +83,7 @@ import {
   syncRemoteByosFiles,
   uploadCrmAttachment,
 } from '../lib/byosFiles';
-import { disconnectOutlookEmail, setSmtpRuntimeConfig } from '../lib/emailProviders';
+import { setSmtpRuntimeConfig } from '../lib/emailProviders';
 import { canOperateMasterConsole, isMasterAdminSession } from '../lib/adminConfig';
 import {
   OperationType,
@@ -92,7 +92,6 @@ import {
   googleProvider,
   handleFirestoreError,
   isFirebaseConfigured,
-  microsoftProvider,
 } from '../lib/firebase';
 import {
   bindGoogleAuthToFirebaseUser,
@@ -170,7 +169,6 @@ import {
   StorageLoadResult,
   StorageProvider,
   attachUnsavedChangesGuard,
-  clearAllExternalByosTokens,
   clearAllLocalFolderHandles,
   createAutoSyncController,
   hydrateLocalFolderHandleConnection,
@@ -559,8 +557,6 @@ function sanitizeFileLinks(
     mimeType: clampString(link.mimeType || 'application/octet-stream', 140) || 'application/octet-stream',
     sizeBytes: Math.max(0, Math.min(1000000000, Math.round(Number(link.sizeBytes) || 0))),
     provider:
-      link.provider === 'onedrive' ||
-      link.provider === 'dropbox' ||
       link.provider === 'local-folder' ||
       link.provider === 'demo-vault'
         ? link.provider
@@ -801,7 +797,6 @@ function clearStoredPendingPlatformInviteCode(): void {
 
 export interface CrmActions {
   signInWithGoogle: () => Promise<{ ok: boolean; redirected?: boolean }>;
-  signInWithMicrosoft: () => Promise<{ ok: boolean; redirected?: boolean }>;
   signInWithEmail: (email: string, password: string) => Promise<{ needsVerification: boolean }>;
   signUpWithEmail: (
     fullName: string,
@@ -3088,8 +3083,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           );
           const resolvedStorageProvider: StorageProviderId =
             rawStorageProvider === 'google-drive' ||
-            rawStorageProvider === 'onedrive' ||
-            rawStorageProvider === 'dropbox' ||
             rawStorageProvider === 'local-folder' ||
             rawStorageProvider === 'none'
               ? isExplicitStorageConnected
@@ -4193,37 +4186,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }
   }, [bootstrapAuthenticatedWorkspace]);
 
-  const signInWithMicrosoft = useCallback(async () => {
-    setAuthError(null);
-    try {
-      assertFirebaseConfigured();
-      const cred = await signInWithPopup(auth, microsoftProvider);
-      const tokenResult = await cred.user.getIdTokenResult();
-      const claims = (tokenResult?.claims as Record<string, unknown>) || null;
-      setTokenClaims(claims);
-      setAuthUser(cred.user);
-      setAuthReady(true);
-      await bootstrapAuthenticatedWorkspace(cred.user, claims);
-      return { ok: true };
-    } catch (err) {
-      if (isPopupFallbackError(err)) {
-        try {
-          setPendingOAuthRedirect(true);
-          await signInWithRedirect(auth, microsoftProvider);
-          return { ok: false, redirected: true };
-        } catch (redirectErr) {
-          setPendingOAuthRedirect(false);
-          const msg = formatAuthError(redirectErr, 'Microsoft');
-          setAuthError(msg);
-          throw new Error(msg);
-        }
-      }
-      const msg = formatAuthError(err, 'Microsoft');
-      setAuthError(msg);
-      throw new Error(msg);
-    }
-  }, [bootstrapAuthenticatedWorkspace]);
-
   const signInWithEmail = useCallback<CrmActions['signInWithEmail']>(
     async (email, password) => {
       setAuthError(null);
@@ -4351,8 +4313,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setPlatformOperatorRole(null);
       autoSyncRef.current?.destroy();
       clearInMemoryGoogleToken();
-      clearAllExternalByosTokens();
-      disconnectOutlookEmail();
       setSmtpRuntimeConfig(null);
       clearAllLocalFolderHandles();
       clearVaultMemoryCache();
@@ -9788,7 +9748,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   );
 
   // Initialize active StorageProvider + local SQLite/PG/SSE Sync Controller
-  // IMPORTANT: Never auto-upload Google Drive or Dropbox every 5s/60s; those use 4-hour server archival.
+  // IMPORTANT: Never auto-upload Google Drive every 5s/60s; Google Drive uses 4-hour server archival.
   useEffect(() => {
     autoSyncRef.current?.destroy();
     syncControllerRef.current?.destroy();
@@ -10010,7 +9970,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     };
   }, [activeStorageProvider, workspaceKey, isDemoMode, serverBrokerStatus, syncStatus]);
 
-  // Commit local CRM edits immediately into SQLite WASM + durable outbox (no 5s/60s Google Drive/Dropbox uploads)
+  // Commit local CRM edits immediately into SQLite WASM + durable outbox (no 5s/60s Google Drive uploads)
   useEffect(() => {
     if (isDemoMode || !workspace || loadingData || seeding || hydrating) {
       baselineSnapshotRef.current = null;
@@ -10509,8 +10469,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setConflictCopies([]);
       await clearWorkspaceIndexedDbData(workspaceKey);
       clearInMemoryGoogleToken();
-      clearAllExternalByosTokens();
-      disconnectOutlookEmail();
       setSmtpRuntimeConfig(null);
       clearAllLocalFolderHandles();
 
@@ -13636,7 +13594,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const actions: CrmActions = useMemo(
     () => ({
       signInWithGoogle,
-      signInWithMicrosoft,
       signInWithEmail,
       signUpWithEmail,
       setPendingInviteCode,
@@ -13764,7 +13721,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }),
     [
       signInWithGoogle,
-      signInWithMicrosoft,
       signInWithEmail,
       signUpWithEmail,
       setPendingInviteCode,

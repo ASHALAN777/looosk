@@ -215,8 +215,8 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
           ({ interactions: { create: generateContent } }) as unknown as GoogleGenAI,
       },
       oauthCredentials: {
-        microsoftClientId: '',
-        microsoftClientSecret: '',
+        googleClientId: '',
+        googleClientSecret: '',
       },
       dnsLookup: async () => [{ address: '136.143.188.10', family: 4 }],
       smtpTransportFactory: () => ({
@@ -243,7 +243,7 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
       })
       .expect(401);
 
-    await request(app).get('/api/oauth/onedrive/url').expect(401);
+    await request(app).get('/api/byos/google/auth-url').expect(401);
 
     // Unpaid/expired authenticated user -> 403 SUBSCRIPTION_REQUIRED across all paid routes
     const unpaidChat = await request(app)
@@ -300,7 +300,7 @@ describe('Paywall Enforcement Across Firestore API, Paid Server Routes & Purge E
     expect(unpaidSmtp.body.code).toBe('SUBSCRIPTION_REQUIRED');
 
     const unpaidOauth = await request(app)
-      .get('/api/oauth/onedrive/url')
+      .get('/api/byos/google/auth-url')
       .set('Authorization', 'Bearer token-unpaid-admin')
       .expect(403);
     expect(unpaidOauth.body.code).toBe('SUBSCRIPTION_REQUIRED');

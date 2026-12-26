@@ -197,3 +197,61 @@ export async function runPostgresSyncMigrations(
     currentVersion: latestVersion,
   };
 }
+
+export const REQUIRED_SYNC_TABLES = [
+  'schema_migrations',
+  'sync_workspace_state',
+  'sync_operations',
+  'sync_records',
+  'sync_conflicts',
+  'sync_archives',
+  'sync_consumer_cursors',
+  'sync_sse_tickets',
+] as const;
+
+export interface PostgresMigrationStatus {
+  currentVersion: number;
+  latestExpectedVersion: number;
+  appliedVersions: number[];
+  requiredTablesPresent: boolean;
+  missingTables: string[];
+  upToDate: boolean;
+}
+
+export async function getPostgresMigrationStatus(
+  executor: PostgresExecutor
+): Promise<PostgresMigrationStatus> {
+  const latestExpectedVersion = POSTGRES_SYNC_MIGRATIONS.reduce(
+    (max, item) => Math.max(max, item.version),
+    0
+  );
+
+  const tablesRes = await executor.query<{ table_name: string }>(
+    `SELECT table_name
+     FROM information_schema.tables
+     WHERE table_schema = current_schema()
+       AND table_name = ANY($1::text[])`,
+    [REQUIRED_SYNC_TABLES]
+  );
+  const presentSet = new Set(tablesRes.rows.map((r) => String(r.table_name)));
+  const missingTables = REQUIRED_SYNC_TABLES.filter((t) => !presentSet.has(t));
+
+  let appliedVersions: number[] = [];
+  if (presentSet.has('schema_migrations')) {
+    const migRes = await executor.query<{ version: number }>(
+      'SELECT version FROM schema_migrations ORDER BY version ASC'
+    );
+    appliedVersions = migRes.rows.map((r) => Number(r.version));
+  }
+
+  const currentVersion = appliedVersions.reduce((max, v) => Math.max(max, v), 0);
+  const requiredTablesPresent = missingTables.length === 0;
+  return {
+    currentVersion,
+    latestExpectedVersion,
+    appliedVersions,
+    requiredTablesPresent,
+    missingTables,
+    upToDate: requiredTablesPresent && currentVersion >= latestExpectedVersion,
+  };
+}

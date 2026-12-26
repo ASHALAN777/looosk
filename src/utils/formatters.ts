@@ -95,6 +95,35 @@ export function offsetDaysISO(days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+/**
+ * Validates and normalizes a value for use in `<input type="date">`.
+ * Returns `''` for undefined, null, empty, or invalid dates (never fabricates a date).
+ */
+export function normalizeDateInputValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '';
+    return value.toISOString().slice(0, 10);
+  }
+  const raw = String(value).trim();
+  if (!raw || raw.toLowerCase() === 'undefined' || raw.toLowerCase() === 'null') return '';
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/);
+  if (!match) return '';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return '';
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return '';
+  }
+  return `${match[1]}-${match[2]}-${match[3]}`;
+}
+
 export function formatShortDate(isoDate: string): string {
   if (!isoDate) return '—';
   const parsed = new Date(isoDate.length === 10 ? `${isoDate}T12:00:00` : isoDate);

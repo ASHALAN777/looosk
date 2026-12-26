@@ -155,7 +155,7 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
   const [viewMode, setViewMode] = useState<'compose' | 'history'>('compose');
   const [outreachTab, setOutreachTab] = useState<'email' | 'whatsapp'>('email');
 
-  // Connected sender accounts (reuses Gmail, Outlook, SMTP backend)
+  // Connected sender accounts (reuses Gmail and SMTP backend)
   const [fetchedSenders, setFetchedSenders] = useState<EmailSenderAccountPublic[]>([]);
   const [loadingSenders, setLoadingSenders] = useState(false);
   const emailSenders = propEmailSenders ?? fetchedSenders;

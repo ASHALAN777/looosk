@@ -10,7 +10,6 @@ import {
   createGoogleCalendarBookingStore,
   createGoogleCalendarTokenStore,
 } from '../../src/lib/googleCalendarService';
-import { createMicrosoftCalendarTokenStore } from '../../src/lib/microsoftCalendarService';
 import type { BillingPersistenceStore, BillingWorkspaceRecord } from '../../src/lib/dodoBilling';
 import type { VerifiedCaller } from '../../src/lib/firestoreApi';
 
@@ -71,7 +70,7 @@ function makeBillingHarness() {
   return store;
 }
 
-describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar APIs', () => {
+describe('Exclusive Active BYOS Provider & Independent Google Calendar API', () => {
   it('enforces strictly one active BYOS provider, blocks Staff writes, and requires disconnect before switching', async () => {
     const tokenStore = createGoogleByosTokenStore({
       useFirestore: false,
@@ -98,10 +97,6 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
       oauthCredentials: {
         googleClientId: 'goog-client-id',
         googleClientSecret: 'goog-client-secret',
-        microsoftClientId: 'ms-client-id',
-        microsoftClientSecret: 'ms-client-secret',
-        dropboxClientId: 'dbx-client-id',
-        dropboxClientSecret: 'dbx-client-secret',
       },
     });
 
@@ -130,14 +125,9 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
     expect(blockedGoogleRes.body.code).toBe('BYOS_PROVIDER_ALREADY_ACTIVE');
     expect(blockedGoogleRes.body.activeProvider).toBe('local-folder');
 
-    // Attempting to connect discontinued OneDrive must return 410 ByosProviderDiscontinuedError
+    // Coordinator also prevents concurrent overwrite from Google Drive while Local Folder is active
     await expect(
-      byosCoordinator.commitConnection('ws_byos', 'onedrive', { email: 'user@ms.test' })
-    ).rejects.toMatchObject({ status: 410, code: 'BYOS_PROVIDER_DISCONTINUED' });
-
-    // Coordinator also prevents concurrent overwrite from another supported provider
-    await expect(
-      byosCoordinator.commitConnection('ws_byos', 'dropbox', { email: 'user@dbx.test' })
+      byosCoordinator.commitConnection('ws_byos', 'google-drive', { email: 'user@google.test' })
     ).rejects.toBeInstanceOf(ByosExclusiveConflictError);
 
     // Status endpoint reports strictly one active provider
@@ -146,6 +136,7 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
       .set('Authorization', 'Bearer tok-owner');
     expect(statusBefore.status).toBe(200);
     expect(statusBefore.body.activeProvider).toBe('local-folder');
+    expect(statusBefore.body.supportedProviders).toEqual(['google-drive', 'local-folder']);
 
     // Explicit disconnect frees the active slot
     const disconnectRes = await request(app)
@@ -164,7 +155,7 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
     expect(String(allowedGoogleRes.body.url)).toContain('accounts.google.com');
   });
 
-  it('keeps Microsoft Calendar isolated from email/OneDrive and gates Google Meet by calendar hangoutsMeet capability', async () => {
+  it('keeps Google Calendar isolated from BYOS and gates Google Meet by calendar hangoutsMeet capability', async () => {
     const tokenStore = createGoogleByosTokenStore({
       useFirestore: false,
       encryptionSecret: 'test-byos-exclusivity-secret-32-chars!',
@@ -175,41 +166,11 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
       encryptionSecret: 'test-gcal-token-32-chars-minimum-secret!',
     });
     const gcalBookings = createGoogleCalendarBookingStore({ useFirestore: false });
-    const msCalTokens = createMicrosoftCalendarTokenStore({
-      useFirestore: false,
-    });
 
     const createdEvents: Array<{ url: string; body?: Record<string, unknown> }> = [];
     const calendarFetch: typeof fetch = async (input, init) => {
       const url = String(input);
       const bodyStr = init?.body ? String(init.body) : '';
-      if (url === 'https://login.microsoftonline.com/common/oauth2/v2.0/token') {
-        return new Response(
-          JSON.stringify({
-            access_token: 'ms-cal-access-1',
-            refresh_token: 'ms-cal-refresh-1',
-            expires_in: 3600,
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      if (url === 'https://graph.microsoft.com/v1.0/me') {
-        return new Response(JSON.stringify({ mail: 'owner@contoso.test', userPrincipalName: 'owner@contoso.test' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      if (url.startsWith('https://graph.microsoft.com/v1.0/me/calendars')) {
-        return new Response(
-          JSON.stringify({
-            value: [
-              { id: 'ms_primary', name: 'Work Calendar', isDefaultCalendar: true, canEdit: true },
-              { id: 'ms_team', name: 'Sales Reviews', isDefaultCalendar: false, canEdit: true },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
       if (url.includes('calendarList')) {
         return new Response(
           JSON.stringify({
@@ -279,48 +240,21 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
       byosCoordinator,
       googleCalendarTokenStore: gcalTokens,
       googleCalendarBookingStore: gcalBookings,
-      microsoftCalendarTokenStore: msCalTokens,
       calendarFetch,
       oauthCredentials: {
         googleClientId: 'goog-id',
         googleClientSecret: 'goog-sec',
-        microsoftClientId: 'ms-id',
-        microsoftClientSecret: 'ms-sec',
       },
     });
 
-    // 1. Microsoft Calendar Auth URL contains Calendars scopes ONLY (no Mail.Send or Files.ReadWrite)
-    const msAuthRes = await request(app)
+    // Removed Microsoft Calendar routes must not resolve
+    await request(app)
       .get('/api/calendar/microsoft/auth-url')
       .set('Authorization', 'Bearer tok-owner')
-      .set('x-workspace-id', 'ws_byos');
-    expect(msAuthRes.status).toBe(200);
-    const msAuthUrl = String(msAuthRes.body.url);
-    expect(msAuthUrl).toContain('Calendars.ReadWrite');
-    expect(msAuthUrl).not.toContain('Mail.Send');
-    expect(msAuthUrl).not.toContain('Files.ReadWrite');
+      .set('x-workspace-id', 'ws_byos')
+      .expect(404);
 
-    const msState = new URL(msAuthUrl).searchParams.get('state')!;
-    const msCookies = msAuthRes.headers['set-cookie'];
-    const cbRes = await request(app)
-      .get(`/api/calendar/microsoft/callback?code=ms_code_1&state=${encodeURIComponent(msState)}`)
-      .set('Cookie', msCookies);
-    expect(cbRes.status).toBe(200);
-
-    // Selecting Microsoft Calendar does not activate OneDrive BYOS
-    const msListRes = await request(app)
-      .get('/api/calendar/microsoft/calendars')
-      .set('Authorization', 'Bearer tok-owner')
-      .set('x-workspace-id', 'ws_byos');
-    expect(msListRes.status).toBe(200);
-    expect(msListRes.body.calendars).toHaveLength(2);
-
-    const byosAfterMsCal = await request(app)
-      .get('/api/byos/ws_byos/status')
-      .set('Authorization', 'Bearer tok-owner');
-    expect(byosAfterMsCal.body.activeProvider).toBeNull();
-
-    // 2. Google Calendar capability gating for Meet vs No-Meet calendars
+    // Connecting Google Calendar does not activate Google Drive BYOS
     await gcalTokens.saveToken({
       workspaceId: 'ws_byos',
       uid: 'ws_byos',
@@ -343,6 +277,11 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
         expect.objectContaining({ id: 'no_meet_cal', supportsMeet: false }),
       ])
     );
+
+    const byosAfterGCal = await request(app)
+      .get('/api/byos/ws_byos/status')
+      .set('Authorization', 'Bearer tok-owner');
+    expect(byosAfterGCal.body.activeProvider).toBeNull();
 
     // Pick a future weekday date deterministically
     const futureWeekday = (() => {

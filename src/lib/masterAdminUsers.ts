@@ -136,8 +136,6 @@ export interface MasterDirectorySummary {
   storageBreakdown: {
     notConnected: number;
     googleDrive: number;
-    oneDrive: number;
-    dropbox: number;
     localFolder: number;
   };
   subscriberPackCounts?: {
@@ -242,8 +240,6 @@ export function computeMasterDirectorySummary(
   const storageBreakdown = {
     notConnected: 0,
     googleDrive: 0,
-    oneDrive: 0,
-    dropbox: 0,
     localFolder: 0,
   };
 
@@ -276,10 +272,6 @@ export function computeMasterDirectorySummary(
       storageBreakdown.notConnected += 1;
     } else if (row.storageProvider === 'google-drive') {
       storageBreakdown.googleDrive += 1;
-    } else if (row.storageProvider === 'onedrive') {
-      storageBreakdown.oneDrive += 1;
-    } else if (row.storageProvider === 'dropbox') {
-      storageBreakdown.dropbox += 1;
     } else if (row.storageProvider === 'local-folder') {
       storageBreakdown.localFolder += 1;
     } else {
@@ -1032,8 +1024,6 @@ export function createFirebaseMasterDirectoryService(): MasterAdminDirectoryServ
           const rawProvider = wsData?.storageProvider;
           const validConnectedProvider: StorageProviderId | null =
             rawProvider === 'google-drive' ||
-            rawProvider === 'onedrive' ||
-            rawProvider === 'dropbox' ||
             rawProvider === 'local-folder'
               ? rawProvider
               : null;

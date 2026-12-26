@@ -66,7 +66,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
-  const [microsoftLoading, setMicrosoftLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -145,36 +144,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     } finally {
       if (!redirecting) {
         setGoogleLoading(false);
-      }
-    }
-  };
-
-  const handleMicrosoftSignIn = async () => {
-    setError(null);
-    setNotice(null);
-    if (inviteCodeInput.trim()) {
-      applyInviteCodeChange(inviteCodeInput);
-    }
-    setMicrosoftLoading(true);
-    let redirecting = false;
-    try {
-      const res = await actions.signInWithMicrosoft();
-      if (res.redirected) {
-        redirecting = true;
-        return;
-      }
-      if (res.ok) {
-        onClose();
-      }
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Microsoft sign-in failed or is not yet enabled in Firebase Console.'
-      );
-    } finally {
-      if (!redirecting) {
-        setMicrosoftLoading(false);
       }
     }
   };
@@ -542,7 +511,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   <div className="space-y-2">
                     <button
                       type="button"
-                      disabled={googleLoading || microsoftLoading || submitting}
+                      disabled={googleLoading || submitting}
                       onClick={handleGoogleSignIn}
                       className="studio-press w-full h-9 px-4 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-60 text-[#0F172A] dark:text-[#F8FAFC] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                     >
@@ -569,28 +538,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         </svg>
                       )}
                       <span>{googleLoading ? 'Signing in with Google...' : 'Continue with Google'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="microsoft-signin-btn"
-                      disabled={microsoftLoading || googleLoading || submitting}
-                      onClick={handleMicrosoftSignIn}
-                      className="studio-press w-full h-9 px-4 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] disabled:opacity-60 text-[#0F172A] dark:text-[#F8FAFC] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                    >
-                      {microsoftLoading ? (
-                        <Loader2 className="w-4 h-4 animate-spin shrink-0 text-[#2563EB]" />
-                      ) : (
-                        <svg className="w-4 h-4 shrink-0" viewBox="0 0 21 21" aria-hidden="true">
-                          <rect x="1" y="1" width="9" height="9" fill="#F25022" />
-                          <rect x="11" y="1" width="9" height="9" fill="#7FBA00" />
-                          <rect x="1" y="11" width="9" height="9" fill="#00A4EF" />
-                          <rect x="11" y="11" width="9" height="9" fill="#FFB900" />
-                        </svg>
-                      )}
-                      <span>
-                        {microsoftLoading ? 'Signing in with Microsoft...' : 'Continue with Microsoft'}
-                      </span>
                     </button>
                   </div>
 
@@ -833,7 +780,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
                 <button
                   type="submit"
-                  disabled={submitting || googleLoading || microsoftLoading}
+                  disabled={submitting || googleLoading}
                   className="studio-press w-full h-10 px-4 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-sm font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {mode === 'login' ? (

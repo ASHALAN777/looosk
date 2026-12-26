@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import pg from 'pg';
 import type { ParsedPostgresConfig, SanitizedPostgresConfigSummary } from './postgresConfig.ts';
-import { getSanitizedPostgresSummary } from './postgresConfig.ts';
+import {
+  getSanitizedPostgresSummary,
+  stripSslModeFromConnectionString,
+} from './postgresConfig.ts';
 import { redactSecretsForLog } from './sanitization.ts';
 
 const { Pool } = pg;
@@ -43,13 +46,23 @@ export interface PostgresExecutor extends PostgresQueryable {
   drain(): Promise<void>;
 }
 
+export type PostgresUnavailableCode =
+  | 'POSTGRES_UNAVAILABLE'
+  | 'POSTGRES_SSL_ERROR'
+  | 'POSTGRES_AUTH_OR_DB_ERROR'
+  | 'POSTGRES_SCHEMA_MISSING';
+
 export class PostgresUnavailableError extends Error {
   readonly status = 503;
-  readonly code = 'POSTGRES_UNAVAILABLE';
+  readonly code: PostgresUnavailableCode;
 
-  constructor(message = 'Temporary PostgreSQL sync database is currently unavailable.') {
+  constructor(
+    message = 'Temporary PostgreSQL sync database is currently unavailable.',
+    code: PostgresUnavailableCode = 'POSTGRES_UNAVAILABLE'
+  ) {
     super(message);
     this.name = 'PostgresUnavailableError';
+    this.code = code;
   }
 }
 
@@ -70,35 +83,88 @@ function buildSslOption(
   return { rejectUnauthorized: true };
 }
 
-export function isTransientPostgresError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
+export function classifyPostgresError(err: unknown): {
+  code: PostgresUnavailableCode;
+  message: string;
+} | null {
+  if (!err || typeof err !== 'object') return null;
+  const errCode = typeof (err as { code?: unknown }).code === 'string'
+    ? String((err as { code?: unknown }).code)
+    : '';
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const safeMsg = redactSecretsForLog(rawMsg);
+  const lower = rawMsg.toLowerCase();
+
   if (
-    typeof code === 'string' &&
+    [
+      'SELF_SIGNED_CERT_IN_CHAIN',
+      'DEPTH_ZERO_SELF_SIGNED_CERT',
+      'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+      'CERT_HAS_EXPIRED',
+    ].includes(errCode) ||
+    lower.includes('self-signed certificate') ||
+    lower.includes('unable to verify the first certificate') ||
+    lower.includes('server does not support ssl') ||
+    lower.includes('ssl/tls required') ||
+    lower.includes('ssl connection is required') ||
+    (lower.includes('no pg_hba.conf entry') && lower.includes('ssl'))
+  ) {
+    return {
+      code: 'POSTGRES_SSL_ERROR',
+      message: `PostgreSQL TLS/SSL handshake failed (${safeMsg}). Check sslmode in DATABASE_URL (use ?sslmode=verify-full with trusted CA or ?sslmode=no-verify / PG_SSL_MODE=no-verify if required by your provider).`,
+    };
+  }
+
+  if (['42P01', '42703'].includes(errCode)) {
+    return {
+      code: 'POSTGRES_SCHEMA_MISSING',
+      message: `PostgreSQL sync schema is incomplete (${safeMsg}). Ensure sync migrations run successfully against DATABASE_URL.`,
+    };
+  }
+
+  if (['28P01', '28000', '3D000', '42501'].includes(errCode)) {
+    return {
+      code: 'POSTGRES_AUTH_OR_DB_ERROR',
+      message: `PostgreSQL authentication or database configuration failed (${safeMsg}). Verify credentials, database name, and role permissions in DATABASE_URL.`,
+    };
+  }
+
+  if (
     [
       'ECONNREFUSED',
       'ECONNRESET',
       'ETIMEDOUT',
       'EPIPE',
       'ENOTFOUND',
+      'EAI_AGAIN',
       '57P01', // admin_shutdown
       '57P02', // crash_shutdown
       '57P03', // cannot_connect_now
       '08000', // connection_exception
+      '08001', // sqlclient_unable_to_establish_sqlconnection
       '08003', // connection_does_not_exist
+      '08004', // sqlserver_rejected_establishment_of_sqlconnection
       '08006', // connection_failure
       '40001', // serialization_failure
-    ].includes(code)
+    ].includes(errCode) ||
+    lower.includes('connection terminated') ||
+    lower.includes('timeout exceeded when trying to connect') ||
+    lower.includes('connect econnrefused') ||
+    lower.includes('terminating connection') ||
+    lower.includes('no pg_hba.conf entry')
   ) {
-    return true;
+    return {
+      code: 'POSTGRES_UNAVAILABLE',
+      message: `PostgreSQL connection unavailable (${safeMsg}). Your changes remain safely queued on this device.`,
+    };
   }
-  const msg = err instanceof Error ? err.message.toLowerCase() : '';
-  return (
-    msg.includes('connection terminated') ||
-    msg.includes('timeout exceeded when trying to connect') ||
-    msg.includes('connect econnrefused') ||
-    msg.includes('terminating connection')
-  );
+
+  return null;
+}
+
+export function isTransientPostgresError(err: unknown): boolean {
+  return classifyPostgresError(err) !== null;
 }
 
 export function createPgPoolExecutor(config: ParsedPostgresConfig): PostgresExecutor {
@@ -112,7 +178,7 @@ export function createPgPoolExecutor(config: ParsedPostgresConfig): PostgresExec
   let lastConnected = false;
 
   const pool = new Pool({
-    connectionString: config.connectionString,
+    connectionString: stripSslModeFromConnectionString(config.connectionString),
     min: config.pool.minConnections,
     max: config.pool.maxConnections,
     idleTimeoutMillis: config.pool.idleTimeoutMs,
@@ -132,13 +198,11 @@ export function createPgPoolExecutor(config: ParsedPostgresConfig): PostgresExec
   });
 
   const wrapQueryError = (err: unknown): never => {
-    const safeMsg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
-    if (isTransientPostgresError(err)) {
+    const classified = classifyPostgresError(err);
+    if (classified) {
       lastConnected = false;
-      lastError = safeMsg;
-      throw new PostgresUnavailableError(
-        `PostgreSQL connection unavailable (${safeMsg}). Your changes remain safely queued on this device.`
-      );
+      lastError = classified.message;
+      throw new PostgresUnavailableError(classified.message, classified.code);
     }
     throw err;
   };

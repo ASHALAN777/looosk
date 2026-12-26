@@ -51,15 +51,11 @@ import { INDUSTRY_BLUEPRINTS, IndustryBlueprint } from '../lib/blueprints';
 import {
   SMTP_PRESETS,
   SmtpSettingsConfig,
-  disconnectOutlookEmail,
-  getOutlookAccountEmail,
-  getOutlookEmailToken,
   getSmtpRuntimeConfig,
   setSmtpRuntimeConfig,
 } from '../lib/emailProviders';
 import {
   connectGmailEmailSenderPopup,
-  connectOutlookEmailSenderPopup,
   deleteEmailSender,
   listEmailSenders,
   saveSmtpEmailSender,
@@ -79,16 +75,10 @@ import {
 } from '../lib/oauthPopup';
 import {
   GoogleCalendarOption,
-  MicrosoftCalendarConnectionStatus,
-  MicrosoftCalendarOption,
   disconnectGoogleCalendar,
-  disconnectMicrosoftCalendar,
   fetchGoogleCalendarStatus,
   fetchGoogleCalendars,
-  fetchMicrosoftCalendarStatus,
-  fetchMicrosoftCalendars,
   selectGoogleCalendar,
-  selectMicrosoftCalendar,
 } from '../lib/schedulerClient';
 import {
   UserAccessContext,
@@ -100,7 +90,6 @@ import {
 import {
   DRIVE_FOLDER_NAME,
   DRIVE_WORKSPACE_FILE_NAME,
-  externalTokenStore,
 } from '../lib/storageProviders';
 import {
   Activity,
@@ -364,14 +353,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [integrationNotice, setIntegrationNotice] = useState<string | null>(null);
   const [integrationError, setIntegrationError] = useState<string | null>(null);
   const [connectingStorage, setConnectingStorage] = useState<StorageProviderId | null>(null);
-  const [connectingOutlook, setConnectingOutlook] = useState(false);
-  const [outlookConnected, setOutlookConnected] = useState(() => Boolean(getOutlookEmailToken()));
-  const [outlookEmailLabel, setOutlookEmailLabel] = useState<string | null>(() =>
-    getOutlookAccountEmail()
-  );
   const [oauthAvailability, setOauthAvailability] = useState<OAuthAvailabilityConfig | null>(null);
   const [oauthSetupGuide, setOauthSetupGuide] = useState<{
-    provider: 'microsoft' | 'dropbox' | 'google';
+    provider: 'google';
     redirectUri: string;
     requiredSecrets: string[];
   } | null>(null);
@@ -496,8 +480,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     accountEmail: string | null;
     deviceLabel: string | null;
     persistenceMode: string | null;
-    decommissioningRequired?: boolean;
-    decommissioningReason?: string | null;
   } | null>(null);
   const [byosSwitchDialog, setByosSwitchDialog] = useState<{
     mode: 'disconnect' | 'switch';
@@ -509,14 +491,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [byosFlushingSync, setByosFlushingSync] = useState(false);
   const [byosSwitchError, setByosSwitchError] = useState<string | null>(null);
 
-  // Independent Calendar Integration States (Google Calendar + Microsoft Calendar)
+  // Independent Calendar Integration State (Google Calendar)
   const [googleCalStatus, setGoogleCalStatus] = useState<GoogleCalendarConnectionStatus | null>(null);
   const [googleCalendars, setGoogleCalendars] = useState<GoogleCalendarOption[]>([]);
   const [loadingGoogleCal, setLoadingGoogleCal] = useState(false);
-  const [microsoftCalStatus, setMicrosoftCalStatus] =
-    useState<MicrosoftCalendarConnectionStatus | null>(null);
-  const [microsoftCalendars, setMicrosoftCalendars] = useState<MicrosoftCalendarOption[]>([]);
-  const [loadingMicrosoftCal, setLoadingMicrosoftCal] = useState(false);
   const [smtpExpanded, setSmtpExpanded] = useState(false);
 
   const unusedPersonalAiCredits = Math.max(
@@ -633,12 +611,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const refreshCalendarStatuses = async () => {
     if (isDemoMode) return;
     setLoadingGoogleCal(true);
-    setLoadingMicrosoftCal(true);
     try {
-      const [gStatus, mStatus] = await Promise.all([
-        fetchGoogleCalendarStatus().catch(() => null),
-        fetchMicrosoftCalendarStatus().catch(() => null),
-      ]);
+      const gStatus = await fetchGoogleCalendarStatus().catch(() => null);
       if (gStatus) {
         setGoogleCalStatus(gStatus);
         if (gStatus.connected) {
@@ -648,18 +622,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           setGoogleCalendars([]);
         }
       }
-      if (mStatus) {
-        setMicrosoftCalStatus(mStatus);
-        if (mStatus.connected) {
-          const listRes = await fetchMicrosoftCalendars().catch(() => null);
-          if (listRes?.calendars) setMicrosoftCalendars(listRes.calendars);
-        } else {
-          setMicrosoftCalendars([]);
-        }
-      }
     } finally {
       setLoadingGoogleCal(false);
-      setLoadingMicrosoftCal(false);
     }
   };
 
@@ -1009,7 +973,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSaveSmtpInMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isDemoMode) {
-      onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
+      onRequireAuth?.('Email Provider Integration (Gmail / SMTP)');
       return;
     }
     if (workspaceLocked) return;
@@ -1070,13 +1034,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       icon: Cloud,
     },
     {
-      id: 'dropbox',
-      name: 'Dropbox',
-      description: `Syncs CRM snapshots & attachments inside your isolated Dropbox App Folder (${DRIVE_FOLDER_NAME}).`,
-      shortScope: 'App Folder · Multi-device team sync',
-      icon: FolderOpen,
-    },
-    {
       id: 'local-folder',
       name: 'Local Folder',
       description: `Single-device backup only — it does not share a workspace across team members or sync across other devices automatically. Browser/device-only storage.`,
@@ -1086,7 +1043,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   ];
 
   const getByosProviderLabel = (id: StorageProviderId): string => {
-    if (id === 'onedrive') return 'Microsoft OneDrive (Legacy · Discontinued)';
     const found = BYOS_PROVIDER_CATALOG.find((p) => p.id === id);
     return found?.name || (id === 'none' ? 'None' : id);
   };
@@ -1099,8 +1055,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       }
     }
     if (id === 'google-drive') return googleInfo.email;
-    if (id === 'onedrive') return externalTokenStore.getOneDriveAccountEmail();
-    if (id === 'dropbox') return externalTokenStore.getDropboxAccountEmail();
     if (id === 'local-folder' && isByosProviderConnected('local-folder', workspace?.id)) {
       return 'Local Folder linked on this device';
     }
@@ -1251,13 +1205,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await onConnectStorage?.(id);
       await refreshServerByosStatus();
       const acct =
-        id === 'onedrive'
-          ? externalTokenStore.getOneDriveAccountEmail()
-          : id === 'dropbox'
-            ? externalTokenStore.getDropboxAccountEmail()
-            : id === 'google-drive'
-              ? getGoogleWorkspaceConnectionInfo().email
-              : null;
+        id === 'google-drive'
+          ? getGoogleWorkspaceConnectionInfo().email
+          : null;
       setIntegrationNotice(
         acct
           ? `Connected ${getByosProviderLabel(id)} (${acct}).`
@@ -1377,60 +1327,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleConnectMicrosoftCalendar = async () => {
-    if (isDemoMode) {
-      onRequireAuth?.('Microsoft Calendar Integration');
-      return;
-    }
-    if (workspaceLocked) return;
-    setIntegrationError(null);
-    setIntegrationNotice(null);
-    setOauthSetupGuide(null);
-    setLoadingMicrosoftCal(true);
-    try {
-      const res = await launchOAuthPopup('microsoft-calendar', { workspaceId: workspace?.id });
-      await refreshCalendarStatuses();
-      setIntegrationNotice(
-        res.accountEmail
-          ? `Connected Microsoft Calendar (${res.accountEmail}).`
-          : 'Connected Microsoft Calendar.'
-      );
-      scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
-    } catch (err) {
-      if (err instanceof OAuthSetupRequiredError) {
-        setOauthSetupGuide({
-          provider: err.provider,
-          redirectUri: err.redirectUri,
-          requiredSecrets: err.requiredSecrets,
-        });
-      }
-      setIntegrationError(
-        err instanceof Error ? err.message : 'Unable to connect Microsoft Calendar.'
-      );
-    } finally {
-      setLoadingMicrosoftCal(false);
-    }
-  };
-
-  const handleDisconnectMicrosoftCalendar = async () => {
-    setIntegrationError(null);
-    setIntegrationNotice(null);
-    setLoadingMicrosoftCal(true);
-    try {
-      const status = await disconnectMicrosoftCalendar();
-      setMicrosoftCalStatus(status);
-      setMicrosoftCalendars([]);
-      setIntegrationNotice('Disconnected Microsoft Calendar.');
-      scheduleNoticeClear(() => setIntegrationNotice(null), 3500);
-    } catch (err) {
-      setIntegrationError(
-        err instanceof Error ? err.message : 'Unable to disconnect Microsoft Calendar.'
-      );
-    } finally {
-      setLoadingMicrosoftCal(false);
-    }
-  };
-
   const renderByosRowsSection = () => (
     <div
       data-testid="integrations-section-byos"
@@ -1455,43 +1351,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </span>
         )}
       </div>
-
-      {!isDemoMode &&
-        (effectiveActiveByosProvider === 'onedrive' || serverByosStatus?.decommissioningRequired) && (
-          <div
-            role="alert"
-            data-testid="onedrive-decommissioning-banner"
-            className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 rounded-xl text-xs text-amber-950 dark:text-amber-100 space-y-2.5"
-          >
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="space-y-1">
-                <p className="font-semibold flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
-                  <span>Legacy Microsoft OneDrive BYOS Connection — Decommissioning Required</span>
-                </p>
-                <p className="text-amber-900 dark:text-amber-200 leading-relaxed">
-                  {serverByosStatus?.decommissioningReason ||
-                    'Microsoft OneDrive is being discontinued as a BYOS storage provider. Your existing workspace records and OneDrive credentials are preserved until you complete a verified backup/export and explicitly disconnect OneDrive. Microsoft Sign-in, Outlook Email, and Microsoft Calendar are unaffected.'}
-                </p>
-                {hasUnsyncedChanges && (
-                  <p className="font-semibold text-rose-800 dark:text-rose-300">
-                    Pending unsynchronized changes detected — export a backup or finish syncing before disconnecting.
-                  </p>
-                )}
-              </div>
-              {allowStorageManagement && (
-                <button
-                  type="button"
-                  data-testid="onedrive-safe-disconnect-btn"
-                  onClick={() => openByosDisconnectOrSwitchDialog('disconnect', 'onedrive')}
-                  className="studio-press h-9 px-3.5 text-xs font-semibold bg-amber-900 hover:bg-amber-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Review &amp; Disconnect OneDrive
-                </button>
-              )}
-            </div>
-          </div>
-        )}
 
       <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl divide-y divide-slate-200 dark:divide-[#1E293B] bg-white dark:bg-[#0F1623] overflow-hidden">
         {BYOS_PROVIDER_CATALOG.map((provider) => {
@@ -1653,7 +1512,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     reconnectSenderId?: string
   ) => {
     if (isDemoMode) {
-      onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
+      onRequireAuth?.('Email Provider Integration (Gmail / SMTP)');
       return;
     }
     if (mode === 'connect' && workspaceLocked) return;
@@ -1695,55 +1554,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     } finally {
       setConnectingGmailSender(false);
     }
-  };
-
-  const handleOutlookConnect = async (reconnectSenderId?: string) => {
-    if (isDemoMode) {
-      onRequireAuth?.('Email Provider Integration (Gmail / Outlook / SMTP)');
-      return;
-    }
-    if (workspaceLocked) return;
-    setIntegrationError(null);
-    setIntegrationNotice(null);
-    setOauthSetupGuide(null);
-    setConnectingOutlook(true);
-    try {
-      const res = await connectOutlookEmailSenderPopup({
-        workspaceId: workspace?.id,
-        senderId: reconnectSenderId,
-        label: senderLabelInput.trim() || undefined,
-      });
-      setSenderLabelInput('');
-      setOutlookConnected(true);
-      setOutlookEmailLabel(res.accountEmail);
-      onChangeEmailProvider?.('outlook');
-      await refreshConnectedSenders();
-      setIntegrationNotice(
-        res.accountEmail
-          ? `Connected Microsoft Outlook sender (${res.accountEmail}).`
-          : 'Connected Microsoft Outlook / 365.'
-      );
-      scheduleNoticeClear(() => setIntegrationNotice(null), 4000);
-    } catch (err) {
-      if (err instanceof OAuthSetupRequiredError) {
-        setOauthSetupGuide({
-          provider: err.provider,
-          redirectUri: err.redirectUri,
-          requiredSecrets: err.requiredSecrets,
-        });
-      }
-      setIntegrationError(err instanceof Error ? err.message : 'Unable to connect Outlook.');
-    } finally {
-      setConnectingOutlook(false);
-    }
-  };
-
-  const handleOutlookDisconnect = () => {
-    disconnectOutlookEmail();
-    setOutlookConnected(false);
-    setOutlookEmailLabel(null);
-    setIntegrationNotice('Disconnected Microsoft Outlook and wiped session token.');
-    scheduleNoticeClear(() => setIntegrationNotice(null), 3500);
   };
 
   const handleTestSenderConnection = async (sender: EmailSenderAccountPublic) => {
@@ -1800,10 +1610,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleReconnectStoredSender = (sender: EmailSenderAccountPublic) => {
     if (sender.provider === 'gmail') {
       void handleGmailEmailAction('connect', sender.id);
-      return;
-    }
-    if (sender.provider === 'outlook') {
-      void handleOutlookConnect(sender.id);
       return;
     }
     onChangeEmailProvider?.('smtp');
@@ -1885,7 +1691,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <span>Workspace Pass Required for CRM Features, Storage Sync &amp; Team Management</span>
             </p>
             <p className="text-xs text-amber-900 dark:text-amber-200/85 leading-relaxed">
-              General settings, read-only BYOS storage status, and Security &amp; Account Deletion remain accessible while locked. If you connected Google Drive, Dropbox, or a Local Folder before expiry, your files remain accessible directly inside your own Drive or Folder.
+              General settings, read-only BYOS storage status, and Security &amp; Account Deletion remain accessible while locked. If you connected Google Drive or a Local Folder before expiry, your files remain accessible directly inside your own Drive or Folder.
             </p>
           </div>
           {goBilling && (
@@ -2237,7 +2043,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {workspaceLocked && (
               <p className="text-xs text-slate-600 dark:text-slate-300 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg p-3 leading-relaxed">
-                If you connected Google Drive, Dropbox, or a Local Folder before expiry, your files remain directly accessible inside your own Drive or Folder. Purchase a pass in Pricing &amp; Billing to unlock workspace sync and exports.
+                If you connected Google Drive or a Local Folder before expiry, your files remain directly accessible inside your own Drive or Folder. Purchase a pass in Pricing &amp; Billing to unlock workspace sync and exports.
               </p>
             )}
 
@@ -2370,7 +2176,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>Bring Your Own Storage (BYOS)</span>
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Customer-owned storage in your Google Drive, Dropbox, or Local Folder with automatic local recovery on this device.
+                  Customer-owned storage in your Google Drive or Local Folder with automatic local recovery on this device.
                 </p>
               </div>
               <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
@@ -2387,7 +2193,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <p className="font-semibold">Your data is stored locally</p>
                   <p className="text-amber-900 dark:text-amber-200/85 leading-relaxed">
-                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, Dropbox, or Local Folder below to permanently save and synchronize your CRM data.
+                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive or Local Folder below to permanently save and synchronize your CRM data.
                     {hasUnsyncedChanges ? ' You have local changes ready to upload once connected.' : ''}
                   </p>
                 </div>
@@ -2619,13 +2425,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {oauthSetupGuide && (
               <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl space-y-2 text-xs text-amber-950 dark:text-amber-200">
                 <p className="font-semibold">
-                  One-Time{' '}
-                  {oauthSetupGuide.provider === 'microsoft'
-                    ? 'Microsoft Entra ID'
-                    : oauthSetupGuide.provider === 'google'
-                      ? 'Google Cloud Console'
-                      : 'Dropbox App'}{' '}
-                  OAuth Setup Required
+                  One-Time Google Cloud Console OAuth Setup Required
                 </p>
                 <p className="text-amber-900 dark:text-amber-200/85">
                   Add{' '}
@@ -2661,13 +2461,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100 capitalize">
                       {activeStorageProvider === 'google-drive'
                         ? 'Google Drive'
-                        : activeStorageProvider === 'onedrive'
-                          ? 'Microsoft OneDrive (Legacy · Discontinued)'
-                          : activeStorageProvider === 'dropbox'
-                            ? 'Dropbox'
-                            : activeStorageProvider === 'local-folder'
-                              ? 'Local Folder'
-                              : 'Not Connected (Local Cache)'}
+                        : activeStorageProvider === 'local-folder'
+                          ? 'Local Folder'
+                          : 'Not Connected (Local Cache)'}
                     </p>
                   </div>
                   <div>
@@ -2684,7 +2480,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Modifying BYOS connections or triggering workspace snapshots requires an active workspace pass. Any files synced to your own Google Drive, Dropbox, or Local Folder remain directly accessible in your storage account.
+                  Modifying BYOS connections or triggering workspace snapshots requires an active workspace pass. Any files synced to your own Google Drive or Local Folder remain directly accessible in your storage account.
                 </p>
               </div>
             ) : (
@@ -2846,13 +2642,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             {oauthSetupGuide && (
               <div className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl space-y-2 text-xs text-amber-950 dark:text-amber-200">
                 <p className="font-semibold">
-                  One-Time{' '}
-                  {oauthSetupGuide.provider === 'microsoft'
-                    ? 'Microsoft Entra ID'
-                    : oauthSetupGuide.provider === 'google'
-                      ? 'Google Cloud Console'
-                      : 'Dropbox App'}{' '}
-                  OAuth Setup Required
+                  One-Time Google Cloud Console OAuth Setup Required
                 </p>
                 <p className="text-amber-900 dark:text-amber-200/85">
                   Add{' '}
@@ -2903,7 +2693,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
               {(() => {
                 const gmailSenders = emailSenders.filter((s) => s.provider === 'gmail');
-                const outlookSenders = emailSenders.filter((s) => s.provider === 'outlook');
                 const smtpSenders = emailSenders.filter((s) => s.provider === 'smtp');
                 return (
                   <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl divide-y divide-slate-200 dark:divide-[#1E293B] bg-white dark:bg-[#0F1623] overflow-hidden">
@@ -2966,79 +2755,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               ? 'Add Gmail Account'
                               : 'Connect Gmail'}
                         </button>
-                      </div>
-                    </div>
-
-                    {/* Microsoft Outlook Row */}
-                    <div
-                      data-testid="email-row-outlook"
-                      className={`p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
-                        activeEmailProvider === 'outlook' ? 'bg-blue-50/30 dark:bg-blue-950/15' : ''
-                      }`}
-                    >
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                            Microsoft Outlook / 365
-                          </span>
-                          {outlookSenders.length > 0 || outlookConnected ? (
-                            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>
-                                {outlookSenders.length > 0
-                                  ? `${outlookSenders.length} account${outlookSenders.length === 1 ? '' : 's'} connected (${outlookSenders[0].email})`
-                                  : outlookEmailLabel || 'Connected'}
-                              </span>
-                            </span>
-                          ) : (
-                            <span className="text-xs text-slate-500 dark:text-slate-400">
-                              Not connected · Mail.Send, Mail.Read, offline_access
-                            </span>
-                          )}
-                          {activeEmailProvider === 'outlook' && (
-                            <span className="text-[11px] px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-medium">
-                              Default Channel
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-slate-600 dark:text-slate-300">
-                          Send CRM outreach via Microsoft 365 / Outlook mailboxes with server-encrypted OAuth credentials.
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {activeEmailProvider !== 'outlook' && (
-                          <button
-                            type="button"
-                            disabled={workspaceLocked}
-                            data-testid="email-select-outlook"
-                            onClick={() => onChangeEmailProvider?.('outlook')}
-                            className="h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#1E293B] rounded-lg cursor-pointer"
-                          >
-                            Use Outlook
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={workspaceLocked || connectingOutlook}
-                          data-testid="connect-outlook-btn"
-                          onClick={() => void handleOutlookConnect()}
-                          className="h-9 px-3.5 bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          {connectingOutlook
-                            ? 'Connecting...'
-                            : outlookSenders.length > 0
-                              ? 'Add Outlook Account'
-                              : 'Connect Outlook'}
-                        </button>
-                        {outlookConnected && (
-                          <button
-                            type="button"
-                            onClick={handleOutlookDisconnect}
-                            className="h-9 px-3 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                          >
-                            Clear Browser Session
-                          </button>
-                        )}
                       </div>
                     </div>
 
@@ -3263,7 +2979,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                   {emailSenders.length === 0 ? (
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      No persistent email senders connected yet. Connect Gmail, Outlook, or SMTP above to send outreach emails directly from Veylo.
+                      No persistent email senders connected yet. Connect Gmail or SMTP above to send outreach emails directly from Veylo.
                     </p>
                   ) : (
                     <div className="divide-y divide-slate-200 dark:divide-[#1E293B]">
@@ -3458,90 +3174,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     )}
                   </div>
                 </div>
-
-                {/* Microsoft Calendar */}
-                <div
-                  data-testid="calendar-row-microsoft"
-                  className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-                >
-                  <div className="space-y-1.5 min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        Microsoft Calendar
-                      </span>
-                      {microsoftCalStatus?.connected ? (
-                        <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>{microsoftCalStatus.email || 'Connected'}</span>
-                        </span>
-                      ) : (
-                        <span className="text-xs text-slate-500 dark:text-slate-400">
-                          Not connected · Calendars.ReadWrite, Calendars.Read, User.Read
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-slate-600 dark:text-slate-300">
-                      Connect Microsoft 365 / Outlook Calendar with dedicated calendar permissions independent of OneDrive and Outlook Email.
-                    </p>
-                    {microsoftCalStatus?.connected && microsoftCalendars.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-2 pt-1">
-                        <label
-                          htmlFor="settings-microsoft-calendar-select"
-                          className="text-[11px] font-medium text-slate-600 dark:text-slate-400"
-                        >
-                          Default calendar:
-                        </label>
-                        <select
-                          id="settings-microsoft-calendar-select"
-                          value={microsoftCalStatus.selectedCalendarId || ''}
-                          onChange={async (e) => {
-                            const nextId = e.target.value;
-                            const chosen = microsoftCalendars.find((c) => c.id === nextId);
-                            const updated = await selectMicrosoftCalendar(
-                              nextId,
-                              chosen?.name || nextId
-                            ).catch(() => null);
-                            if (updated) setMicrosoftCalStatus(updated);
-                          }}
-                          className="h-8 px-2.5 text-xs bg-white dark:bg-[#161F30] text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-[#1E293B] rounded-md"
-                        >
-                          {microsoftCalendars.map((cal) => (
-                            <option key={cal.id} value={cal.id}>
-                              {cal.name}
-                              {cal.isDefaultCalendar ? ' (Default)' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      disabled={workspaceLocked || loadingMicrosoftCal}
-                      data-testid="connect-microsoft-calendar-btn"
-                      onClick={() => void handleConnectMicrosoftCalendar()}
-                      className="h-9 px-3.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      {loadingMicrosoftCal
-                        ? 'Connecting...'
-                        : microsoftCalStatus?.connected
-                          ? 'Reconnect Microsoft Calendar'
-                          : 'Connect Microsoft Calendar'}
-                    </button>
-                    {microsoftCalStatus?.connected && (
-                      <button
-                        type="button"
-                        disabled={loadingMicrosoftCal}
-                        data-testid="disconnect-microsoft-calendar-btn"
-                        onClick={() => void handleDisconnectMicrosoftCalendar()}
-                        className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        Disconnect
-                      </button>
-                    )}
-                  </div>
-                </div>
               </div>
             </div>
 
@@ -3567,12 +3199,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     title: 'Google Sign-in',
                     desc: 'Identity sign-in with openid, email, and profile only. Does not grant Google Drive, Gmail, or Calendar permissions.',
                     linked: linkedProviderIds.has('google.com'),
-                  },
-                  {
-                    id: 'microsoft-signin',
-                    title: 'Microsoft Sign-in',
-                    desc: 'Identity sign-in via Microsoft account. Does not grant OneDrive, Outlook, or Microsoft Calendar permissions.',
-                    linked: linkedProviderIds.has('microsoft.com'),
                   },
                   {
                     id: 'email-password',
@@ -3823,7 +3449,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
                 <p className="font-semibold text-slate-900 dark:text-slate-100">Customer-Controlled Partitioned BYOS</p>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  All CRM records and attachments persist exclusively inside your chosen Google Drive (<code className="font-mono">drive.file</code>), Dropbox App Folder, or Local Folder as partitioned JSON chunks (<code className="font-mono">500 records / 512 KB</code>) with journaled recovery.
+                  All CRM records and attachments persist exclusively inside your chosen Google Drive (<code className="font-mono">drive.file</code>) or Local Folder as partitioned JSON chunks (<code className="font-mono">500 records / 512 KB</code>) with journaled recovery.
                 </p>
               </div>
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">

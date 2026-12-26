@@ -8,8 +8,12 @@ import {
 } from './customRoleEnforcement.ts';
 import { canReopenDeal, isClosedDealStatus } from './dealLockSecurity.ts';
 import type { CloudArchiveEngine } from './cloudArchiveEngine.ts';
-import { PostgresUnavailableError } from './postgresPool.ts';
+import {
+  classifyPostgresError,
+  PostgresUnavailableError,
+} from './postgresPool.ts';
 import type { PostgresSyncHub } from './postgresSyncHub.ts';
+import { redactSecretsForLog } from './sanitization.ts';
 import type { SyncSseBroker } from './syncSseBroker.ts';
 
 export const ALLOWED_SYNC_MODULES = new Set([
@@ -110,14 +114,31 @@ function handleSyncRouteError(res: express.Response, err: unknown, fallbackMsg: 
     return;
   }
   if (err instanceof PostgresUnavailableError) {
+    if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
+      console.warn(`[sync-api] ${err.code}:`, redactSecretsForLog(err.message));
+    }
     res.status(503).json({
       code: err.code,
       error: err.message,
     });
     return;
   }
-  const msg = err instanceof Error ? err.message : String(err);
-  res.status(500).json({ error: msg || fallbackMsg });
+  const classifiedPg = classifyPostgresError(err);
+  if (classifiedPg) {
+    if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
+      console.warn(`[sync-api] ${classifiedPg.code}:`, redactSecretsForLog(classifiedPg.message));
+    }
+    res.status(503).json({
+      code: classifiedPg.code,
+      error: classifiedPg.message,
+    });
+    return;
+  }
+  const msg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+  if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
+    console.error('[sync-api] Unhandled sync error:', msg || fallbackMsg);
+  }
+  res.status(500).json({ error: fallbackMsg });
 }
 
 export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Router {
