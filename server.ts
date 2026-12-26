@@ -2039,6 +2039,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             concurrency: aiQueueTelemetry.concurrency,
             waiting: aiQueueTelemetry.waiting,
             active: aiQueueTelemetry.active,
+            workerRunning: aiQueueTelemetry.workerRunning ?? null,
+            workerReady: aiQueueTelemetry.workerReady ?? null,
+            workerError: aiQueueTelemetry.workerError ?? null,
           }
         : null,
       rateLimiterBackend: redisConfigured ? (redisHealthy ? 'redis' : 'memory-fallback') : 'memory-lru',
@@ -6622,6 +6625,48 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       const expiresInSec = Number(tokenData.expires_in) || 3500;
+      let existingStoredToken = null;
+      if (!tokenData.refresh_token) {
+        try {
+          existingStoredToken =
+            (await googleByosTokenStore.getWorkspaceSharedToken({
+              workspaceId: pending.workspaceId,
+              provider: 'google-drive',
+            })) ??
+            (await googleByosTokenStore.getToken({
+              workspaceId: pending.workspaceId,
+              uid: pending.uid,
+              provider: 'google-drive',
+            }));
+        } catch (credErr) {
+          if (
+            credErr instanceof ByosCredentialStoreError &&
+            credErr.code === 'BYOS_CREDENTIAL_DECRYPT_FAILED'
+          ) {
+            existingStoredToken = null;
+          } else {
+            throw credErr;
+          }
+        }
+        if (!existingStoredToken?.refreshToken) {
+          res
+            .status(400)
+            .type('text/html')
+            .send(
+              renderOAuthCallbackHtml(
+                {
+                  type: 'KESTREL_OAUTH_ERROR',
+                  provider: 'google-drive',
+                  error:
+                    'Google did not return an offline refresh token. Remove Veylo from your Google Account permissions (myaccount.google.com/permissions) and click Connect Google Drive again.',
+                },
+                targetOrigin
+              )
+            );
+          return;
+        }
+      }
+
       await byosCoordinator.commitConnection(pending.workspaceId, 'google-drive', {
         email: accountEmail,
         onExclusiveReady: async () => {
@@ -6651,7 +6696,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
               accessToken: tokenData.access_token,
               expiresIn: Number(tokenData.expires_in) || 3500,
               accountEmail,
-              hasRefreshToken: Boolean(tokenData.refresh_token),
+              hasRefreshToken: Boolean(tokenData.refresh_token || existingStoredToken?.refreshToken),
             },
             targetOrigin
           )
@@ -9565,6 +9610,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     try {
       const statusSnapshot = await byosCoordinator.getStatus(workspaceId);
       const providers: CloudByosProviderId[] = ['google-drive'];
+      let googleRefreshTokenStored = false;
+      let credentialErrorCode: string | null = null;
       const connections: Array<{
         provider: ConnectableByosProviderId;
         connected: boolean;
@@ -9573,15 +9620,27 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         updatedAtIso: string;
       }> = [];
       for (const provider of providers) {
-        const token = await googleByosTokenStore.getWorkspaceSharedToken({ workspaceId, provider });
-        if (token) {
-          connections.push({
+        try {
+          const token = await googleByosTokenStore.getWorkspaceSharedToken({
+            workspaceId,
             provider,
-            connected: true,
-            credentialScope: token.credentialScope,
-            email: token.email,
-            updatedAtIso: token.updatedAtIso,
           });
+          if (token?.refreshToken) {
+            if (provider === 'google-drive') googleRefreshTokenStored = true;
+            connections.push({
+              provider,
+              connected: true,
+              credentialScope: token.credentialScope,
+              email: token.email,
+              updatedAtIso: token.updatedAtIso,
+            });
+          }
+        } catch (credErr) {
+          if (credErr instanceof ByosCredentialStoreError) {
+            credentialErrorCode = credErr.code;
+          } else {
+            throw credErr;
+          }
         }
       }
       if (statusSnapshot.activeProvider === 'local-folder') {
@@ -9600,6 +9659,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         accountEmail: statusSnapshot.accountEmail,
         deviceLabel: statusSnapshot.deviceLabel,
         persistenceMode: statusSnapshot.persistenceMode,
+        refreshTokenStored:
+          statusSnapshot.activeProvider === 'google-drive' ? googleRefreshTokenStored : null,
+        credentialErrorCode,
         supportedProviders: ['google-drive', 'local-folder'],
         connections,
       });

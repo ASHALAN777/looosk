@@ -9018,7 +9018,10 @@ function createInMemoryAiQueueManager(options) {
         active: activeIds.size,
         delayed: delayedCount,
         failed: failedCount,
-        completed: completedCount
+        completed: completedCount,
+        workerRunning: !closed && Boolean(processor),
+        workerReady: !closed && Boolean(processor),
+        workerError: null
       };
     },
     async close() {
@@ -9057,11 +9060,23 @@ function createBullMqAiQueueManager(redisUrlOverride, options) {
       stalledInterval: AI_WORKER_STALLED_INTERVAL_MS
     }
   ) : null;
+  let workerReady = false;
+  let lastWorkerError = null;
   if (worker) {
+    worker.on("ready", () => {
+      workerReady = true;
+      lastWorkerError = null;
+    });
+    worker.on("closed", () => {
+      workerReady = false;
+    });
     worker.on("failed", (_job, err) => {
       console.error("[Veylo AI In-Process Worker] Job failed:", err?.message || "unknown error");
     });
-    worker.on("error", () => {
+    worker.on("error", (err) => {
+      const safeErr = sanitizeRedisErrorMessage(err);
+      lastWorkerError = safeErr;
+      console.error("[Veylo AI In-Process Worker] Worker error:", safeErr);
     });
   }
   return {
@@ -9115,6 +9130,9 @@ function createBullMqAiQueueManager(redisUrlOverride, options) {
           delayed: 0,
           failed: 0,
           completed: 0,
+          workerRunning: false,
+          workerReady: false,
+          workerError: null,
           error: "Redis queue not configured"
         };
       }
@@ -9136,7 +9154,10 @@ function createBullMqAiQueueManager(redisUrlOverride, options) {
           active: counts.active || 0,
           delayed: counts.delayed || 0,
           failed: counts.failed || 0,
-          completed: counts.completed || 0
+          completed: counts.completed || 0,
+          workerRunning: worker ? worker.isRunning() : false,
+          workerReady,
+          workerError: lastWorkerError
         };
       } catch {
         return {
@@ -9150,6 +9171,9 @@ function createBullMqAiQueueManager(redisUrlOverride, options) {
           delayed: 0,
           failed: 0,
           completed: 0,
+          workerRunning: worker ? worker.isRunning() : false,
+          workerReady,
+          workerError: lastWorkerError,
           error: "Queue telemetry temporarily unavailable"
         };
       }
@@ -20626,8 +20650,25 @@ function createGoogleByosTokenStore(options = {}) {
         keyVersion: targetKeyVersion,
         updatedAtIso: envelope.updatedAtIso
       };
-    } catch {
-      return null;
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        throw err;
+      }
+      if (!isTestRuntime()) {
+        console.warn(
+          "[BYOS Credential Store] Failed to decrypt stored credential envelope; verify BYOS_TOKEN_ENCRYPTION_KEY / key version:",
+          {
+            provider: envelope.provider,
+            keyVersion: envelope.keyVersion,
+            errorName: err instanceof Error ? err.name : "UnknownError"
+          }
+        );
+      }
+      throw new ByosCredentialStoreError(
+        503,
+        "BYOS_CREDENTIAL_DECRYPT_FAILED",
+        "Stored Google Drive credentials could not be decrypted with the current server encryption key. Verify BYOS_TOKEN_ENCRYPTION_KEY or reconnect Google Drive."
+      );
     }
   };
   return {
@@ -28157,6 +28198,9 @@ function classifyPostgresError(err) {
     "EPIPE",
     "ENOTFOUND",
     "EAI_AGAIN",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "EADDRNOTAVAIL",
     "57P01",
     // admin_shutdown
     "57P02",
@@ -28175,10 +28219,12 @@ function classifyPostgresError(err) {
     // connection_failure
     "40001"
     // serialization_failure
-  ].includes(errCode) || lower.includes("connection terminated") || lower.includes("timeout exceeded when trying to connect") || lower.includes("connect econnrefused") || lower.includes("terminating connection") || lower.includes("no pg_hba.conf entry")) {
+  ].includes(errCode) || lower.includes("connection terminated") || lower.includes("timeout exceeded when trying to connect") || lower.includes("connect econnrefused") || lower.includes("enetunreach") || lower.includes("ehostunreach") || lower.includes("eaddrnotavail") || lower.includes("terminating connection") || lower.includes("no pg_hba.conf entry")) {
+    const isUnreachableIpv6 = (errCode === "ENETUNREACH" || lower.includes("enetunreach")) && (lower.includes("supabase") || lower.includes(":::0") || /[0-9a-f]{1,4}:[0-9a-f]{0,4}:/i.test(safeMsg));
+    const hint = isUnreachableIpv6 ? " This host appears to require outbound IPv6 routing which is unavailable here; switch DATABASE_URL to an IPv4-compatible URI (for Supabase, use the Session Pooler host on port 5432)." : "";
     return {
       code: "POSTGRES_UNAVAILABLE",
-      message: `PostgreSQL connection unavailable (${safeMsg}). Your changes remain safely queued on this device.`
+      message: `PostgreSQL connection unavailable (${safeMsg}).${hint} Your changes remain safely queued on this device.`
     };
   }
   return null;
@@ -32311,7 +32357,10 @@ async function createApp(options = {}) {
         connected: aiQueueTelemetry.connected,
         concurrency: aiQueueTelemetry.concurrency,
         waiting: aiQueueTelemetry.waiting,
-        active: aiQueueTelemetry.active
+        active: aiQueueTelemetry.active,
+        workerRunning: aiQueueTelemetry.workerRunning ?? null,
+        workerReady: aiQueueTelemetry.workerReady ?? null,
+        workerError: aiQueueTelemetry.workerError ?? null
       } : null,
       rateLimiterBackend: redisConfigured ? redisHealthy ? "redis" : "memory-fallback" : "memory-lru",
       redisEnvPresent,
@@ -36190,6 +36239,38 @@ async function createApp(options = {}) {
       } catch {
       }
       const expiresInSec = Number(tokenData.expires_in) || 3500;
+      let existingStoredToken = null;
+      if (!tokenData.refresh_token) {
+        try {
+          existingStoredToken = await googleByosTokenStore.getWorkspaceSharedToken({
+            workspaceId: pending.workspaceId,
+            provider: "google-drive"
+          }) ?? await googleByosTokenStore.getToken({
+            workspaceId: pending.workspaceId,
+            uid: pending.uid,
+            provider: "google-drive"
+          });
+        } catch (credErr) {
+          if (credErr instanceof ByosCredentialStoreError && credErr.code === "BYOS_CREDENTIAL_DECRYPT_FAILED") {
+            existingStoredToken = null;
+          } else {
+            throw credErr;
+          }
+        }
+        if (!existingStoredToken?.refreshToken) {
+          res.status(400).type("text/html").send(
+            renderOAuthCallbackHtml(
+              {
+                type: "KESTREL_OAUTH_ERROR",
+                provider: "google-drive",
+                error: "Google did not return an offline refresh token. Remove Veylo from your Google Account permissions (myaccount.google.com/permissions) and click Connect Google Drive again."
+              },
+              targetOrigin
+            )
+          );
+          return;
+        }
+      }
       await byosCoordinator.commitConnection(pending.workspaceId, "google-drive", {
         email: accountEmail,
         onExclusiveReady: async () => {
@@ -36215,7 +36296,7 @@ async function createApp(options = {}) {
             accessToken: tokenData.access_token,
             expiresIn: Number(tokenData.expires_in) || 3500,
             accountEmail,
-            hasRefreshToken: Boolean(tokenData.refresh_token)
+            hasRefreshToken: Boolean(tokenData.refresh_token || existingStoredToken?.refreshToken)
           },
           targetOrigin
         )
@@ -38708,17 +38789,31 @@ ${bodyLines.join("\n")}`,
     try {
       const statusSnapshot = await byosCoordinator.getStatus(workspaceId);
       const providers = ["google-drive"];
+      let googleRefreshTokenStored = false;
+      let credentialErrorCode = null;
       const connections = [];
       for (const provider of providers) {
-        const token = await googleByosTokenStore.getWorkspaceSharedToken({ workspaceId, provider });
-        if (token) {
-          connections.push({
-            provider,
-            connected: true,
-            credentialScope: token.credentialScope,
-            email: token.email,
-            updatedAtIso: token.updatedAtIso
+        try {
+          const token = await googleByosTokenStore.getWorkspaceSharedToken({
+            workspaceId,
+            provider
           });
+          if (token?.refreshToken) {
+            if (provider === "google-drive") googleRefreshTokenStored = true;
+            connections.push({
+              provider,
+              connected: true,
+              credentialScope: token.credentialScope,
+              email: token.email,
+              updatedAtIso: token.updatedAtIso
+            });
+          }
+        } catch (credErr) {
+          if (credErr instanceof ByosCredentialStoreError) {
+            credentialErrorCode = credErr.code;
+          } else {
+            throw credErr;
+          }
         }
       }
       if (statusSnapshot.activeProvider === "local-folder") {
@@ -38737,6 +38832,8 @@ ${bodyLines.join("\n")}`,
         accountEmail: statusSnapshot.accountEmail,
         deviceLabel: statusSnapshot.deviceLabel,
         persistenceMode: statusSnapshot.persistenceMode,
+        refreshTokenStored: statusSnapshot.activeProvider === "google-drive" ? googleRefreshTokenStored : null,
+        credentialErrorCode,
         supportedProviders: ["google-drive", "local-folder"],
         connections
       });

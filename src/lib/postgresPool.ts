@@ -138,6 +138,9 @@ export function classifyPostgresError(err: unknown): {
       'EPIPE',
       'ENOTFOUND',
       'EAI_AGAIN',
+      'ENETUNREACH',
+      'EHOSTUNREACH',
+      'EADDRNOTAVAIL',
       '57P01', // admin_shutdown
       '57P02', // crash_shutdown
       '57P03', // cannot_connect_now
@@ -151,12 +154,29 @@ export function classifyPostgresError(err: unknown): {
     lower.includes('connection terminated') ||
     lower.includes('timeout exceeded when trying to connect') ||
     lower.includes('connect econnrefused') ||
+    lower.includes('client has encountered a connection error') ||
+    lower.includes('connection error') ||
+    lower.includes('socket closed') ||
+    lower.includes('failed to connect') ||
+    lower.includes('could not connect') ||
+    lower.includes('cannot connect') ||
+    lower.includes('temporary failure in name resolution') ||
+    lower.includes('getaddrinfo') ||
+    lower.includes('enetunreach') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('eaddrnotavail') ||
     lower.includes('terminating connection') ||
     lower.includes('no pg_hba.conf entry')
   ) {
+    const isUnreachableIpv6 =
+      (errCode === 'ENETUNREACH' || lower.includes('enetunreach')) &&
+      (lower.includes('supabase') || lower.includes(':::0') || /[0-9a-f]{1,4}:[0-9a-f]{0,4}:/i.test(safeMsg));
+    const hint = isUnreachableIpv6
+      ? ' This host appears to require outbound IPv6 routing which is unavailable here; switch DATABASE_URL to an IPv4-compatible URI (for Supabase, use the Session Pooler host on port 5432).'
+      : '';
     return {
       code: 'POSTGRES_UNAVAILABLE',
-      message: `PostgreSQL connection unavailable (${safeMsg}). Your changes remain safely queued on this device.`,
+      message: `PostgreSQL connection unavailable (${safeMsg}).${hint} Your changes remain safely queued on this device.`,
     };
   }
 

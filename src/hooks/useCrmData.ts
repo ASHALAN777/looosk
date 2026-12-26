@@ -9520,8 +9520,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         hadConnectedByosRef.current = true;
         setSyncStatus('saved');
       })
-      .catch(() => {
-        // Non-fatal: user has not completed server-side offline consent yet or revoked access
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : '';
+        const isAuthOrTokenMissing =
+          /not connected|offline refresh|revoked|expired|invalid_grant|GOOGLE_REFRESH_TOKEN_MISSING|GOOGLE_AUTH_REVOKED|401|404/i.test(
+            msg
+          );
+        setSyncStatus(isAuthOrTokenMissing ? 'needs-reconnect' : 'error');
       });
     return () => {
       cancelled = true;
@@ -9747,14 +9753,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [buildSnapshotFromState, user?.uid, workspaceKey]
   );
 
-  // Initialize active StorageProvider + local SQLite/PG/SSE Sync Controller
-  // IMPORTANT: Never auto-upload Google Drive every 5s/60s; Google Drive uses 4-hour server archival.
+  // Initialize active StorageProvider + local-folder AutoSync Controller
   useEffect(() => {
     autoSyncRef.current?.destroy();
-    syncControllerRef.current?.destroy();
     if (isDemoMode) {
       autoSyncRef.current = null;
-      syncControllerRef.current = null;
       setHasByosUnsyncedChanges(false);
       setSyncStatus('idle');
       return;
@@ -9802,58 +9805,81 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       autoSyncRef.current = null;
     }
 
-    let syncController: WorkspaceSyncController | null = null;
-    if (authReady && user && activeWorkspaceId) {
-      syncController = new WorkspaceSyncController({
-        workspaceId: activeWorkspaceId,
-        workspaceKey,
-        storageProvider: activeStorageProvider,
-        sqliteStore,
-        getAuthHeaders: () => getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId }),
-        onRemoteStateApplied: (remoteSnap) => {
-          applyRemoteSnapshotToState(remoteSnap);
-        },
-        onSyncUiStateChange: (nextUi) => {
-          setSyncUiState(nextUi);
-          setPendingSyncCount(nextUi.pendingOutboxCount);
-          setHasByosUnsyncedChanges(nextUi.pendingOutboxCount > 0);
-          if (nextUi.detailedState === 'conflict') {
-            setSyncStatus('conflict');
-          } else if (nextUi.detailedState === 'drive-needs-reconnect') {
-            setSyncStatus('needs-reconnect');
-          } else if (
-            nextUi.detailedState === 'archiving' ||
-            nextUi.detailedState === 'verifying-backup' ||
-            nextUi.detailedState === 'restoring'
-          ) {
-            setSyncStatus('syncing');
-          } else if (
-            nextUi.detailedState === 'backed-up' ||
-            nextUi.detailedState === 'shared-team' ||
-            nextUi.detailedState === 'waiting-archive'
-          ) {
-            setSyncStatus('saved');
-          } else if (nextUi.detailedState === 'pg-unavailable') {
-            setSyncStatus(
-              typeof navigator !== 'undefined' && !navigator.onLine ? 'offline-queued' : 'error'
-            );
-          } else if (activeStorageProvider === 'none') {
-            setSyncStatus('local-only');
-          } else if (nextUi.pendingOutboxCount > 0) {
-            setSyncStatus('offline-queued');
-          }
-        },
-      });
-      syncControllerRef.current = syncController;
-      void syncController.initializeAndRestore();
-    } else {
-      syncControllerRef.current = null;
-    }
-
     return () => {
       autoSyncRef.current?.destroy();
       autoSyncRef.current = null;
-      syncController?.destroy();
+    };
+  }, [
+    workspaceKey,
+    activeStorageProvider,
+    isDemoMode,
+    makePartitionedProvider,
+    workspace?.storageConnected,
+  ]);
+
+  const applyRemoteSnapshotToStateRef = useRef(applyRemoteSnapshotToState);
+  applyRemoteSnapshotToStateRef.current = applyRemoteSnapshotToState;
+
+  // Initialize active local SQLite/PG/SSE Sync Controller
+  // Stable lifecycle: only reconstructs when workspace, auth identity, or storage provider changes
+  useEffect(() => {
+    if (isDemoMode || !authReady || !user || !activeWorkspaceId) {
+      if (syncControllerRef.current) {
+        syncControllerRef.current.destroy();
+        syncControllerRef.current = null;
+      }
+      return;
+    }
+
+    const sqliteStore = sqliteStoreRef.current ?? getSharedSqliteWorkspaceStore();
+    sqliteStoreRef.current = sqliteStore;
+
+    const syncController = new WorkspaceSyncController({
+      workspaceId: activeWorkspaceId,
+      workspaceKey,
+      storageProvider: activeStorageProvider,
+      sqliteStore,
+      getAuthHeaders: () => getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId }),
+      onRemoteStateApplied: (remoteSnap) => {
+        applyRemoteSnapshotToStateRef.current(remoteSnap);
+      },
+      onSyncUiStateChange: (nextUi) => {
+        setSyncUiState(nextUi);
+        setPendingSyncCount(nextUi.pendingOutboxCount);
+        setHasByosUnsyncedChanges(nextUi.pendingOutboxCount > 0);
+        if (nextUi.detailedState === 'conflict') {
+          setSyncStatus('conflict');
+        } else if (nextUi.detailedState === 'drive-needs-reconnect') {
+          setSyncStatus('needs-reconnect');
+        } else if (
+          nextUi.detailedState === 'archiving' ||
+          nextUi.detailedState === 'verifying-backup' ||
+          nextUi.detailedState === 'restoring'
+        ) {
+          setSyncStatus('syncing');
+        } else if (
+          nextUi.detailedState === 'backed-up' ||
+          nextUi.detailedState === 'shared-team' ||
+          nextUi.detailedState === 'waiting-archive'
+        ) {
+          setSyncStatus('saved');
+        } else if (nextUi.detailedState === 'pg-unavailable') {
+          setSyncStatus(
+            typeof navigator !== 'undefined' && !navigator.onLine ? 'offline-queued' : 'error'
+          );
+        } else if (activeStorageProvider === 'none') {
+          setSyncStatus('local-only');
+        } else if (nextUi.pendingOutboxCount > 0) {
+          setSyncStatus('offline-queued');
+        }
+      },
+    });
+
+    syncControllerRef.current = syncController;
+    void syncController.initializeAndRestore();
+
+    return () => {
+      syncController.destroy();
       if (syncControllerRef.current === syncController) {
         syncControllerRef.current = null;
       }
@@ -9864,10 +9890,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     activeStorageProvider,
     isDemoMode,
     authReady,
-    user,
-    makePartitionedProvider,
-    workspace?.storageConnected,
-    applyRemoteSnapshotToState,
+    user?.uid,
   ]);
 
   // Hydrate server Cloud BYOS status + attachments and durable IndexedDB orphan queue across refresh/login
@@ -10065,8 +10088,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         return;
       }
       if (syncControllerRef.current) {
-        void syncControllerRef.current.flushOutbox();
-        void syncControllerRef.current.refreshStatus();
+        syncControllerRef.current.retryConnection();
       }
     };
     window.addEventListener('online', handleOnlineOrVisible);
