@@ -1,7 +1,11 @@
 import { Queue, QueueEvents, Worker, type Job, type JobsOptions } from 'bullmq';
 import Redis from 'ioredis';
 import type { VeyloAiTaskType } from './aiModels.ts';
-import { loadRedisConfigFromEnv } from './redisConfig.ts';
+import {
+  loadRedisConfigFromEnv,
+  sanitizeRedisErrorMessage,
+  type ParsedRedisConfig,
+} from './redisConfig.ts';
 
 export const AI_QUEUE_NAME = 'veylo-ai-requests';
 export const AI_WORKER_STALLED_INTERVAL_MS = 60_000;
@@ -60,23 +64,40 @@ export function parseAiQueueConcurrency(
  */
 export function createBullMqRedisConnection(
   _role: 'producer' | 'worker' | 'events',
-  redisUrlOverride?: string
+  redisUrlOverride?: string,
+  parsedConfigOverride?: ParsedRedisConfig
 ): Redis | null {
-  const url = (redisUrlOverride ?? process.env.REDIS_URL ?? '').trim();
-  if (!url) return null;
-  const cfg = loadRedisConfigFromEnv({
-    ...process.env,
-    REDIS_URL: url,
-  });
+  let cfg: ParsedRedisConfig;
+  if (parsedConfigOverride) {
+    cfg = parsedConfigOverride;
+  } else {
+    const url = (redisUrlOverride ?? process.env.REDIS_URL ?? '').trim();
+    if (!url) return null;
+    try {
+      cfg = loadRedisConfigFromEnv({
+        ...process.env,
+        REDIS_URL: url,
+      });
+    } catch (err) {
+      console.error(
+        `[Veylo AI Queue] Invalid REDIS_URL; skipping BullMQ Redis connection: ${sanitizeRedisErrorMessage(err)}`
+      );
+      return null;
+    }
+  }
   if (!cfg.configured) return null;
 
-  const isRediss = cfg.tls || /^rediss:\/\//i.test(url);
-  const client = new Redis(url, {
+  const client = new Redis({
+    host: cfg.host,
+    port: cfg.port,
+    ...(cfg.username ? { username: cfg.username } : {}),
+    ...(cfg.password ? { password: cfg.password } : {}),
+    db: cfg.db,
     maxRetriesPerRequest: null, // Required by BullMQ worker / blocking commands
     enableReadyCheck: false, // Required for Upstash Redis compatibility & lower command usage
     lazyConnect: false,
     connectTimeout: cfg.pool.connectTimeoutMs,
-    ...(isRediss
+    ...(cfg.tls
       ? {
           tls: {
             servername: cfg.host,
@@ -248,19 +269,26 @@ export function createBullMqAiQueueManager(
     startInProcessWorker?: boolean;
     processor?: AiQueueJobProcessor;
     concurrency?: number;
+    parsedConfigOverride?: ParsedRedisConfig;
   }
 ): AiQueueManager {
   const rawUrl = (redisUrlOverride ?? process.env.REDIS_URL ?? '').trim();
-  const isTls = /^rediss:\/\//i.test(rawUrl);
+  const isTls = options?.parsedConfigOverride
+    ? options.parsedConfigOverride.tls
+    : /^rediss:\/\//i.test(rawUrl);
   const concurrency = options?.concurrency ?? parseAiQueueConcurrency();
 
-  const producerConnection = createBullMqRedisConnection('producer', redisUrlOverride);
+  const producerConnection = createBullMqRedisConnection(
+    'producer',
+    redisUrlOverride,
+    options?.parsedConfigOverride
+  );
   const eventsConnection = producerConnection
-    ? createBullMqRedisConnection('events', redisUrlOverride)
+    ? createBullMqRedisConnection('events', redisUrlOverride, options?.parsedConfigOverride)
     : null;
   const workerConnection =
     producerConnection && options?.startInProcessWorker && options?.processor
-      ? createBullMqRedisConnection('worker', redisUrlOverride)
+      ? createBullMqRedisConnection('worker', redisUrlOverride, options?.parsedConfigOverride)
       : null;
 
   const queue = producerConnection
@@ -421,6 +449,7 @@ export function createBullMqAiQueueManager(
  */
 export function createResilientAiQueueManager(options: {
   redisUrlOverride?: string;
+  parsedConfigOverride?: ParsedRedisConfig;
   processor: AiQueueJobProcessor;
   concurrency?: number;
   startInProcessWorker?: boolean;
@@ -434,6 +463,7 @@ export function createResilientAiQueueManager(options: {
     startInProcessWorker: options.startInProcessWorker ?? true,
     processor: options.processor,
     concurrency,
+    parsedConfigOverride: options.parsedConfigOverride,
   });
 
   return {

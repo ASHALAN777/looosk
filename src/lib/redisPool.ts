@@ -7,6 +7,7 @@ import {
   getSanitizedRedisSummary,
   loadRedisConfigFromEnv,
   parseRedisUrl,
+  sanitizeRedisErrorMessage,
 } from './redisConfig';
 
 export interface RedisSocketLike extends EventEmitter {
@@ -318,6 +319,7 @@ export class RedisConnectionPool {
   private totalAcquired = 0;
   private totalTimeouts = 0;
   private totalErrors = 0;
+  private lastConnectionError: string | null = null;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private drained = false;
 
@@ -338,6 +340,10 @@ export class RedisConnectionPool {
 
   isConfigured(): boolean {
     return this.config.configured;
+  }
+
+  getLastError(): string | null {
+    return this.lastConnectionError;
   }
 
   getSanitizedConfig(): SanitizedRedisConfigSummary {
@@ -376,13 +382,21 @@ export class RedisConnectionPool {
     const needed = Math.max(0, target - (this.connections.size + this.pendingCreates));
     if (needed === 0) return;
 
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       Array.from({ length: needed }, async () => {
         const conn = await this.createConnection();
         conn.markBusy(false);
         this.dispatchWaiters();
       })
     );
+    const firstFailure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (firstFailure && this.connections.size === 0) {
+      const safeMsg = sanitizeRedisErrorMessage(firstFailure.reason, this.config);
+      this.lastConnectionError = safeMsg;
+      console.warn(
+        `[redis] Initial warmup failed for ${this.config.sanitizedUrl}: ${safeMsg}`
+      );
+    }
   }
 
   private removeConnection(conn: PooledRedisConnection) {
@@ -403,10 +417,12 @@ export class RedisConnectionPool {
       this.connections.add(conn);
       this.consecutiveFailures = 0;
       this.circuitOpenUntil = 0;
+      this.lastConnectionError = null;
       return conn;
     } catch (err) {
       this.consecutiveFailures++;
       this.totalErrors++;
+      this.lastConnectionError = sanitizeRedisErrorMessage(err, this.config);
       if (this.consecutiveFailures >= 5) {
         // 5s circuit breaker window prevents storming an unreachable Redis host
         this.circuitOpenUntil = Date.now() + 5000;
@@ -536,8 +552,15 @@ export class RedisConnectionPool {
     if (!this.config.configured) return false;
     try {
       const resp = await this.executeCommand(['PING']);
-      return resp === 'PONG';
-    } catch {
+      const ok = resp === 'PONG';
+      if (ok) {
+        this.lastConnectionError = null;
+      } else {
+        this.lastConnectionError = 'Unexpected PING response from Redis server.';
+      }
+      return ok;
+    } catch (err) {
+      this.lastConnectionError = sanitizeRedisErrorMessage(err, this.config);
       return false;
     }
   }

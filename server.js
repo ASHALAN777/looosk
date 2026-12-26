@@ -402,6 +402,92 @@ function getSanitizedRedisSummary(config) {
     pool: { ...config.pool }
   };
 }
+var KNOWN_ALTERNATE_REDIS_KEYS = [
+  "UPSTASH_REDIS_URL",
+  "UPSTASH_REDIS_REST_URL",
+  "UPSTASH_REDIS_REST_TOKEN",
+  "REDIS_PRIVATE_URL",
+  "REDIS_PUBLIC_URL",
+  "REDIS_TLS_URL",
+  "REDIS_CONNECTION_STRING",
+  "REDIS_URI",
+  "REDIS_HOST",
+  "KV_URL"
+];
+function sanitizeRedisErrorMessage(err, config) {
+  let msg = err instanceof Error ? err.message : String(err ?? "Unknown Redis error");
+  if (config?.password && config.password.length > 0) {
+    msg = msg.split(config.password).join("[REDACTED]");
+  }
+  if (config?.username && config.username.length > 0 && config.username !== "default") {
+    msg = msg.split(config.username).join("[REDACTED]");
+  }
+  msg = msg.replace(/rediss?:\/\/[^\s'"]+/gi, "[REDACTED_REDIS_URL]").replace(/https?:\/\/[^\s'"]*upstash[^\s'"]*/gi, "[REDACTED_UPSTASH_URL]").replace(/\bAUTH\s+\S+(?:\s+\S+)?/gi, "AUTH [REDACTED]").slice(0, 240);
+  return msg;
+}
+function detectAlternateRedisEnvKeys(env = process.env) {
+  const found = /* @__PURE__ */ new Set();
+  const knownSet = new Set(KNOWN_ALTERNATE_REDIS_KEYS);
+  for (const key of Object.keys(env)) {
+    const val = env[key];
+    if (val === void 0 || val === null || String(val).trim() === "") continue;
+    if (key === "REDIS_URL") continue;
+    if (knownSet.has(key) || key.trim() === "REDIS_URL" && key !== "REDIS_URL" || key.toUpperCase() === "REDIS_URL") {
+      found.add(key);
+    }
+  }
+  return Array.from(found).sort();
+}
+function inspectRedisEnvDiagnostics(env = process.env) {
+  const raw = env.REDIS_URL;
+  const present = Object.prototype.hasOwnProperty.call(env, "REDIS_URL") && raw !== void 0;
+  const nonEmpty = Boolean(raw && raw.trim().length > 0);
+  const detectedAlternateKeys = detectAlternateRedisEnvKeys(env);
+  if (!present) {
+    return {
+      envVarName: "REDIS_URL",
+      present: false,
+      nonEmpty: false,
+      status: "missing",
+      config: loadRedisConfigFromEnv({ ...env, REDIS_URL: void 0 }),
+      error: null,
+      detectedAlternateKeys
+    };
+  }
+  if (!nonEmpty) {
+    return {
+      envVarName: "REDIS_URL",
+      present: true,
+      nonEmpty: false,
+      status: "empty",
+      config: loadRedisConfigFromEnv({ ...env, REDIS_URL: void 0 }),
+      error: "REDIS_URL is present in environment but empty or whitespace.",
+      detectedAlternateKeys
+    };
+  }
+  try {
+    const config = loadRedisConfigFromEnv(env);
+    return {
+      envVarName: "REDIS_URL",
+      present: true,
+      nonEmpty: true,
+      status: config.configured ? "configured" : "empty",
+      config,
+      error: config.configured ? null : "REDIS_URL resolved to an empty value after trimming.",
+      detectedAlternateKeys
+    };
+  } catch (err) {
+    return {
+      envVarName: "REDIS_URL",
+      present: true,
+      nonEmpty: true,
+      status: "invalid",
+      config: loadRedisConfigFromEnv({ ...env, REDIS_URL: void 0 }),
+      error: sanitizeRedisErrorMessage(err),
+      detectedAlternateKeys
+    };
+  }
+}
 
 // src/lib/redisPool.ts
 function encodeRespCommand(args) {
@@ -634,6 +720,7 @@ var RedisConnectionPool = class {
     this.totalAcquired = 0;
     this.totalTimeouts = 0;
     this.totalErrors = 0;
+    this.lastConnectionError = null;
     this.idleTimer = null;
     this.drained = false;
     this.config = options.config ? options.config : options.redisUrl !== void 0 ? parseRedisUrl(options.redisUrl) : loadRedisConfigFromEnv();
@@ -646,6 +733,9 @@ var RedisConnectionPool = class {
   }
   isConfigured() {
     return this.config.configured;
+  }
+  getLastError() {
+    return this.lastConnectionError;
   }
   getSanitizedConfig() {
     return getSanitizedRedisSummary(this.config);
@@ -680,13 +770,21 @@ var RedisConnectionPool = class {
     const target = Math.min(this.config.pool.minConnections, this.config.pool.maxConnections);
     const needed = Math.max(0, target - (this.connections.size + this.pendingCreates));
     if (needed === 0) return;
-    await Promise.allSettled(
+    const results = await Promise.allSettled(
       Array.from({ length: needed }, async () => {
         const conn = await this.createConnection();
         conn.markBusy(false);
         this.dispatchWaiters();
       })
     );
+    const firstFailure = results.find((r) => r.status === "rejected");
+    if (firstFailure && this.connections.size === 0) {
+      const safeMsg = sanitizeRedisErrorMessage(firstFailure.reason, this.config);
+      this.lastConnectionError = safeMsg;
+      console.warn(
+        `[redis] Initial warmup failed for ${this.config.sanitizedUrl}: ${safeMsg}`
+      );
+    }
   }
   removeConnection(conn) {
     this.connections.delete(conn);
@@ -705,10 +803,12 @@ var RedisConnectionPool = class {
       this.connections.add(conn);
       this.consecutiveFailures = 0;
       this.circuitOpenUntil = 0;
+      this.lastConnectionError = null;
       return conn;
     } catch (err) {
       this.consecutiveFailures++;
       this.totalErrors++;
+      this.lastConnectionError = sanitizeRedisErrorMessage(err, this.config);
       if (this.consecutiveFailures >= 5) {
         this.circuitOpenUntil = Date.now() + 5e3;
       }
@@ -824,8 +924,15 @@ var RedisConnectionPool = class {
     if (!this.config.configured) return false;
     try {
       const resp = await this.executeCommand(["PING"]);
-      return resp === "PONG";
-    } catch {
+      const ok = resp === "PONG";
+      if (ok) {
+        this.lastConnectionError = null;
+      } else {
+        this.lastConnectionError = "Unexpected PING response from Redis server.";
+      }
+      return ok;
+    } catch (err) {
+      this.lastConnectionError = sanitizeRedisErrorMessage(err, this.config);
       return false;
     }
   }
@@ -4960,11 +5067,64 @@ function shouldFallbackToGenerateContent(err) {
   }
   return statusFromErr === 400 || statusFromErr === 404 || statusFromErr === 501 || /interactions|not found|unsupported|is not a function|INVALID_ARGUMENT/i.test(rawMessage);
 }
+function classifyAiInfrastructureError(err) {
+  const rawMessage = err instanceof Error ? err.message : String(err || "");
+  const rawCode = err && typeof err === "object" && "code" in err ? err.code : void 0;
+  const codeStr = rawCode !== void 0 ? String(rawCode).trim() : "";
+  if (codeStr === "5" || /\bNOT_FOUND\b/i.test(codeStr) || /database\s+.*\s+does\s+not\s+exist|\b5 NOT_FOUND\b/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: "FIRESTORE_DATABASE_NOT_FOUND",
+      message: "Veylo AI wallet database is unavailable. No credit was deducted."
+    };
+  }
+  if (codeStr === "7" || /\bPERMISSION_DENIED\b/i.test(codeStr) || /PERMISSION_DENIED|Missing or insufficient permissions/i.test(rawMessage)) {
+    return {
+      status: 503,
+      code: "FIRESTORE_PERMISSION_DENIED",
+      message: "Veylo AI wallet access was denied. No credit was deducted."
+    };
+  }
+  if (codeStr === "16" || /\bUNAUTHENTICATED\b/i.test(codeStr) || /Could not load the default credentials|GOOGLE_APPLICATION_CREDENTIALS|private_key|DECODER routines|PEM|Unexpected token .*JSON|invalid_grant|service.?account|UNAUTHENTICATED/i.test(
+    rawMessage
+  )) {
+    return {
+      status: 503,
+      code: "FIREBASE_ADMIN_UNAVAILABLE",
+      message: "Veylo AI wallet service credentials are unavailable. No credit was deducted."
+    };
+  }
+  if (codeStr === "EACCES" || codeStr === "EPERM" || codeStr === "EROFS" || codeStr === "ENOSPC" || codeStr === "ENOENT") {
+    return {
+      status: 503,
+      code: "AI_SPOOL_IO_ERROR",
+      message: "Veylo AI temporary staging storage is unavailable. No credit was deducted."
+    };
+  }
+  if (codeStr === "4" || codeStr === "8" || codeStr === "14" || /\b(UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED)\b/i.test(codeStr) || /UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed/i.test(
+    rawMessage
+  )) {
+    return {
+      status: 503,
+      code: "FIRESTORE_UNAVAILABLE",
+      message: "Veylo AI wallet service is temporarily unreachable. No credit was deducted."
+    };
+  }
+  return {
+    status: 503,
+    code: "AI_PREFLIGHT_UNAVAILABLE",
+    message: "Veylo AI is temporarily unavailable. No credit was deducted."
+  };
+}
 var cachedDefaultClient = null;
 var cachedV1BetaClient = null;
+function isGeminiApiKeyConfigured(options = {}) {
+  const key = (options.apiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
+  return Boolean(key && key !== "MY_GEMINI_API_KEY");
+}
 function resolveServerApiKey(options = {}) {
   const key = (options.apiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
-  if (!key || key === "MY_GEMINI_API_KEY") {
+  if (!isGeminiApiKeyConfigured({ apiKey: key })) {
     throw new AiChatServiceError(
       503,
       "Veylo AI is not configured on this server yet (missing server key). Your credit was refunded.",
@@ -8424,18 +8584,34 @@ function createLockToken() {
   return crypto6.randomBytes(24).toString("hex");
 }
 var DEFAULT_AI_LOCK_TTL_MS = 12e4;
-function createIoRedisLockBackend(redisUrlOverride) {
-  const url = (redisUrlOverride ?? process.env.REDIS_URL ?? "").trim();
-  if (!url) return null;
-  const cfg = loadRedisConfigFromEnv({
-    ...process.env,
-    REDIS_URL: url
-  });
+function createIoRedisLockBackend(redisUrlOverride, parsedConfigOverride) {
+  let cfg;
+  if (parsedConfigOverride) {
+    cfg = parsedConfigOverride;
+  } else {
+    const url = (redisUrlOverride ?? process.env.REDIS_URL ?? "").trim();
+    if (!url) return null;
+    try {
+      cfg = loadRedisConfigFromEnv({
+        ...process.env,
+        REDIS_URL: url
+      });
+    } catch (err) {
+      console.error(
+        `[Veylo AI Lock] Invalid REDIS_URL; skipping Redis lock backend: ${sanitizeRedisErrorMessage(err)}`
+      );
+      return null;
+    }
+  }
   if (!cfg.configured) {
     return null;
   }
-  const isRediss = cfg.tls || /^rediss:\/\//i.test(url);
-  const client = new Redis(url, {
+  const client = new Redis({
+    host: cfg.host,
+    port: cfg.port,
+    ...cfg.username ? { username: cfg.username } : {},
+    ...cfg.password ? { password: cfg.password } : {},
+    db: cfg.db,
     maxRetriesPerRequest: null,
     // Upstash + serverless safe
     enableReadyCheck: false,
@@ -8443,7 +8619,7 @@ function createIoRedisLockBackend(redisUrlOverride) {
     lazyConnect: true,
     connectTimeout: cfg.pool.connectTimeoutMs,
     commandTimeout: cfg.pool.commandTimeoutMs,
-    ...isRediss ? {
+    ...cfg.tls ? {
       tls: {
         servername: cfg.host,
         rejectUnauthorized: cfg.pool.tlsRejectUnauthorized
@@ -8684,8 +8860,8 @@ var AiUserLockManager = class {
     }
   }
 };
-function createResilientAiLockManager(redisUrlOverride) {
-  const redisBackend = createIoRedisLockBackend(redisUrlOverride);
+function createResilientAiLockManager(redisUrlOverride, parsedConfigOverride) {
+  const redisBackend = createIoRedisLockBackend(redisUrlOverride, parsedConfigOverride);
   const memoryFallback = createInMemoryLockBackend();
   return new AiUserLockManager(redisBackend, memoryFallback);
 }
@@ -8705,23 +8881,39 @@ function parseAiQueueConcurrency(env = process.env) {
   if (!Number.isFinite(parsed)) return 40;
   return Math.min(50, Math.max(30, Math.floor(parsed)));
 }
-function createBullMqRedisConnection(_role, redisUrlOverride) {
-  const url = (redisUrlOverride ?? process.env.REDIS_URL ?? "").trim();
-  if (!url) return null;
-  const cfg = loadRedisConfigFromEnv({
-    ...process.env,
-    REDIS_URL: url
-  });
+function createBullMqRedisConnection(_role, redisUrlOverride, parsedConfigOverride) {
+  let cfg;
+  if (parsedConfigOverride) {
+    cfg = parsedConfigOverride;
+  } else {
+    const url = (redisUrlOverride ?? process.env.REDIS_URL ?? "").trim();
+    if (!url) return null;
+    try {
+      cfg = loadRedisConfigFromEnv({
+        ...process.env,
+        REDIS_URL: url
+      });
+    } catch (err) {
+      console.error(
+        `[Veylo AI Queue] Invalid REDIS_URL; skipping BullMQ Redis connection: ${sanitizeRedisErrorMessage(err)}`
+      );
+      return null;
+    }
+  }
   if (!cfg.configured) return null;
-  const isRediss = cfg.tls || /^rediss:\/\//i.test(url);
-  const client = new Redis2(url, {
+  const client = new Redis2({
+    host: cfg.host,
+    port: cfg.port,
+    ...cfg.username ? { username: cfg.username } : {},
+    ...cfg.password ? { password: cfg.password } : {},
+    db: cfg.db,
     maxRetriesPerRequest: null,
     // Required by BullMQ worker / blocking commands
     enableReadyCheck: false,
     // Required for Upstash Redis compatibility & lower command usage
     lazyConnect: false,
     connectTimeout: cfg.pool.connectTimeoutMs,
-    ...isRediss ? {
+    ...cfg.tls ? {
       tls: {
         servername: cfg.host,
         rejectUnauthorized: cfg.pool.tlsRejectUnauthorized
@@ -8837,11 +9029,15 @@ function createInMemoryAiQueueManager(options) {
 }
 function createBullMqAiQueueManager(redisUrlOverride, options) {
   const rawUrl = (redisUrlOverride ?? process.env.REDIS_URL ?? "").trim();
-  const isTls = /^rediss:\/\//i.test(rawUrl);
+  const isTls = options?.parsedConfigOverride ? options.parsedConfigOverride.tls : /^rediss:\/\//i.test(rawUrl);
   const concurrency = options?.concurrency ?? parseAiQueueConcurrency();
-  const producerConnection = createBullMqRedisConnection("producer", redisUrlOverride);
-  const eventsConnection = producerConnection ? createBullMqRedisConnection("events", redisUrlOverride) : null;
-  const workerConnection = producerConnection && options?.startInProcessWorker && options?.processor ? createBullMqRedisConnection("worker", redisUrlOverride) : null;
+  const producerConnection = createBullMqRedisConnection(
+    "producer",
+    redisUrlOverride,
+    options?.parsedConfigOverride
+  );
+  const eventsConnection = producerConnection ? createBullMqRedisConnection("events", redisUrlOverride, options?.parsedConfigOverride) : null;
+  const workerConnection = producerConnection && options?.startInProcessWorker && options?.processor ? createBullMqRedisConnection("worker", redisUrlOverride, options?.parsedConfigOverride) : null;
   const queue = producerConnection ? new Queue(AI_QUEUE_NAME, {
     connection: producerConnection,
     defaultJobOptions: DEFAULT_AI_JOB_OPTIONS
@@ -8977,7 +9173,8 @@ function createResilientAiQueueManager(options) {
   const redisQueue = createBullMqAiQueueManager(options.redisUrlOverride, {
     startInProcessWorker: options.startInProcessWorker ?? true,
     processor: options.processor,
-    concurrency
+    concurrency,
+    parsedConfigOverride: options.parsedConfigOverride
   });
   return {
     isConfigured() {
@@ -31375,23 +31572,43 @@ async function createApp(options = {}) {
   app2.set("trust proxy", 1);
   app2.use(compression({ threshold: 1024 }));
   let redisPool = options.redisPool;
-  const redisEnvPresent = Boolean(process.env.REDIS_URL && process.env.REDIS_URL.trim());
-  let redisConfigError = null;
+  const redisDiag = inspectRedisEnvDiagnostics(process.env);
+  const redisEnvPresent = redisDiag.nonEmpty;
+  let redisConfigError = redisDiag.error;
+  let resolvedAiRedisConfig = options.redisPool ? void 0 : redisDiag.config;
+  const isTestEnvForRedisLog = process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
   if (!redisPool) {
-    try {
-      const redisConfig = loadRedisConfigFromEnv();
-      redisPool = createRedisPool({ config: redisConfig });
+    if (redisDiag.status === "configured") {
+      redisPool = createRedisPool({ config: redisDiag.config });
+      if (!isTestEnvForRedisLog) {
+        console.log(
+          `[redis] Configured for ${redisDiag.config.sanitizedUrl} (tls=${redisDiag.config.tls}, min=${redisDiag.config.pool.minConnections}, max=${redisDiag.config.pool.maxConnections})`
+        );
+      }
       if (redisPool.isConfigured()) {
         void redisPool.warmup();
       }
-    } catch (err) {
-      redisConfigError = err instanceof Error ? err.message : "Invalid REDIS_URL";
-      console.warn(
-        "Redis configuration invalid; falling back to bounded in-memory LRU rate limiting:",
-        redisConfigError
+    } else if (redisDiag.status === "invalid") {
+      redisConfigError = redisDiag.error || "Invalid REDIS_URL";
+      console.error(
+        `[redis] REDIS_URL is set but invalid (${redisConfigError}). Falling back to bounded in-memory mode.`
       );
       redisPool = createRedisPool({ config: parseRedisUrl(void 0) });
+    } else {
+      if (!isTestEnvForRedisLog) {
+        const altHint = redisDiag.detectedAlternateKeys.length > 0 ? ` Detected alternate env key(s): ${redisDiag.detectedAlternateKeys.join(", ")}. The server reads REDIS_URL only.` : "";
+        if (redisDiag.status === "empty") {
+          console.warn(
+            `[redis] REDIS_URL is present but empty/whitespace; using bounded in-memory fallback.${altHint}`
+          );
+        } else if (altHint) {
+          console.warn(`[redis] REDIS_URL is not set; using bounded in-memory fallback.${altHint}`);
+        }
+      }
+      redisPool = createRedisPool({ config: parseRedisUrl(void 0) });
     }
+  } else {
+    redisConfigError = null;
   }
   const apiLimiter = options.apiRateLimiter || createRateLimiter({
     namespace: "api",
@@ -31906,9 +32123,7 @@ async function createApp(options = {}) {
     next(err);
   });
   app2.get("/api/health", (_req, res) => {
-    const aiConfigured = Boolean(
-      options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || "").trim()
-    );
+    const aiConfigured = isGeminiApiKeyConfigured(options.aiChatOptions ?? options.aiChat);
     const pgStats = app2.locals.postgresExecutor?.getStats();
     res.json({
       ok: true,
@@ -32075,17 +32290,35 @@ async function createApp(options = {}) {
     const redisConfigured = apiLimiter.hasRedisConfigured();
     const redisHealthy = redisConfigured ? await apiLimiter.isRedisHealthy() : null;
     const poolStats = redisPool.getStats();
-    const aiConfigured = Boolean(
-      options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || "").trim()
+    const aiConfigured = isGeminiApiKeyConfigured(options.aiChatOptions ?? options.aiChat);
+    const aiSpoolSecretConfigured = Boolean(
+      process.env.VEYLO_SPOOL_SECRET?.trim() || process.env.APP_SECRET?.trim() || process.env.MASTER_SESSION_SECRET?.trim()
     );
+    const firebaseAdminConfigured = hasFirebaseAdminCredentials();
+    const aiQueueTelemetry = await app2.locals.aiQueueManager?.getTelemetry().catch(() => null);
+    const redisConnectionError = redisPool.getLastError();
+    const redisConfigStatus = redisConfigured ? redisHealthy === true ? "connected" : redisHealthy === false ? "unreachable" : "configured" : redisDiag.status;
     const ready = !isDraining && (!redisConfigured || redisHealthy === true);
     res.status(ready ? 200 : 503).json({
       ok: ready,
       status: isDraining ? "draining" : ready ? "ready" : "degraded",
       aiConfigured,
+      aiSpoolSecretConfigured,
+      firebaseAdminConfigured,
+      aiQueue: aiQueueTelemetry ? {
+        mode: aiQueueTelemetry.mode,
+        configured: aiQueueTelemetry.configured,
+        connected: aiQueueTelemetry.connected,
+        concurrency: aiQueueTelemetry.concurrency,
+        waiting: aiQueueTelemetry.waiting,
+        active: aiQueueTelemetry.active
+      } : null,
       rateLimiterBackend: redisConfigured ? redisHealthy ? "redis" : "memory-fallback" : "memory-lru",
       redisEnvPresent,
+      redisConfigStatus,
       redisConfigError,
+      redisConnectionError,
+      redisAlternateEnvKeysPresent: redisDiag.detectedAlternateKeys,
       redisHealthy,
       redisPool: poolStats,
       jobQueue: jobProcessor.getStats(),
@@ -32582,9 +32815,10 @@ async function createApp(options = {}) {
       res.status(500).json({ error: "Unable to purge seeded workspace data." });
     }
   });
-  const aiLockManager = options.aiLockManager ?? createResilientAiLockManager();
+  const aiLockManager = options.aiLockManager ?? createResilientAiLockManager(void 0, resolvedAiRedisConfig);
   const aiSpool = options.encryptedSpool ?? defaultEncryptedSpool;
   const aiQueueManager = options.aiQueueManager ?? createResilientAiQueueManager({
+    parsedConfigOverride: resolvedAiRedisConfig,
     startInProcessWorker: process.env.NODE_ENV !== "test",
     processor: (data, attemptNumber, maxAttempts) => processAiQueueJob(data, attemptNumber, maxAttempts, {
       creditStore: aiCreditStore,
@@ -32694,8 +32928,17 @@ async function createApp(options = {}) {
         packs: ctx.isAdmin ? getPublicAiCreditPacks({ ...process.env, ...options.dodoEnvConfig || {} }) : [],
         tasks: Object.values(VEYLO_AI_TASKS)
       });
-    } catch {
-      res.status(503).json({ error: "Unable to load Veylo AI status right now." });
+    } catch (err) {
+      const infraErr = classifyAiInfrastructureError(err);
+      console.error(
+        `[Veylo AI Status] workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: "Unable to load Veylo AI status right now."
+      });
     }
   });
   app2.get("/api/ai/jobs/:jobId", async (req, res) => {
@@ -32907,8 +33150,27 @@ async function createApp(options = {}) {
           return;
         }
       }
-    } catch {
-      res.status(503).json({ error: "Veylo AI is temporarily unavailable. No credit was deducted." });
+    } catch (err) {
+      const infraErr = classifyAiInfrastructureError(err);
+      console.error(
+        `[Veylo AI Preflight] task=${taskType} workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: infraErr.message
+      });
+      return;
+    }
+    if (!isTestRuntime7 && !options.aiChatOptions && !isGeminiApiKeyConfigured(options.aiChat)) {
+      console.error(
+        `[Veylo AI Preflight] task=${taskType} workspace=${ctx.workspaceId} code=AI_NOT_CONFIGURED detail=GEMINI_API_KEY is missing or placeholder`
+      );
+      res.status(503).json({
+        code: "AI_NOT_CONFIGURED",
+        error: "Veylo AI is not configured on this server yet. No credit was deducted."
+      });
       return;
     }
     if (!aiLockManager.isConfigured() || !aiQueueManager.isConfigured()) {
@@ -32981,6 +33243,7 @@ async function createApp(options = {}) {
     const lockHandle = lockRes.handle;
     let reserved = false;
     let inputSpoolId = null;
+    let submitStage = "reserve_credit";
     try {
       const resv = await aiCreditStore.reserveCredit({
         reservationId,
@@ -33011,6 +33274,7 @@ async function createApp(options = {}) {
         });
         return;
       }
+      submitStage = "spool_stage";
       const staged = await aiSpool.stageAiJobInput({
         jobId,
         reservationId,
@@ -33021,6 +33285,7 @@ async function createApp(options = {}) {
         stagedAt: (/* @__PURE__ */ new Date()).toISOString()
       });
       inputSpoolId = staged.id;
+      submitStage = "enqueue";
       await aiQueueManager.enqueue({
         jobId,
         reservationId,
@@ -33033,6 +33298,7 @@ async function createApp(options = {}) {
         lockToken: lockHandle.token,
         enqueuedAtMs: Date.now()
       });
+      submitStage = "mark_queued";
       const queuedRec = await aiCreditStore.markQueued(ctx.workspaceId, reservationId, jobId);
       res.status(202).json({
         jobId,
@@ -33061,18 +33327,21 @@ async function createApp(options = {}) {
         return;
       }
       if (err instanceof SpoolError) {
+        console.error(
+          `[Veylo AI Queue Submit] stage=${submitStage} task=${taskType} workspace=${ctx.workspaceId} code=${err.code} detail=${redactSecretsForLog(err.message)}`
+        );
         res.status(err.status).json({ error: err.message, code: err.code });
         return;
       }
-      const pub = toPublicAiError(err);
+      const infraErr = classifyAiInfrastructureError(err);
       console.error(
-        `[Veylo AI Queue Submit] task=${taskType} workspace=${ctx.workspaceId} code=${pub.code} detail=${redactSecretsForLog(
+        `[Veylo AI Queue Submit] stage=${submitStage} task=${taskType} workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
           err instanceof Error ? err.message : String(err)
         )}`
       );
-      res.status(pub.status === 502 ? 503 : pub.status).json({
-        code: pub.code,
-        error: "Unable to queue your Veylo AI request right now. No credit was deducted."
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: infraErr.message
       });
     }
   };
@@ -38680,7 +38949,7 @@ ${bodyLines.join("\n")}`,
         ...result
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -38777,7 +39046,7 @@ ${bodyLines.join("\n")}`,
         });
         return;
       }
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -38831,7 +39100,7 @@ ${bodyLines.join("\n")}`,
         ...result
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -38895,7 +39164,7 @@ ${bodyLines.join("\n")}`,
       }
       res.status(502).json({ error: "Storage provider returned an empty attachment stream." });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -38945,7 +39214,7 @@ ${bodyLines.join("\n")}`,
         ...result
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -38985,7 +39254,7 @@ ${bodyLines.join("\n")}`,
         ...result
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }

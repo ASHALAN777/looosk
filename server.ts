@@ -37,8 +37,9 @@ import {
   verifyFirebaseIdTokenSmart,
 } from './src/lib/firestoreApi.ts';
 import {
-  loadRedisConfigFromEnv,
+  inspectRedisEnvDiagnostics,
   parseRedisUrl,
+  type ParsedRedisConfig,
 } from './src/lib/redisConfig.ts';
 import {
   createRedisPool,
@@ -57,7 +58,9 @@ import {
 import {
   AiChatServiceError,
   AiChatServiceOptions,
+  classifyAiInfrastructureError,
   executeVeyloAiTask,
+  isGeminiApiKeyConfigured,
   scrubAiConfidentialDetails,
   toPublicAiError,
 } from './src/lib/aiChatService.ts';
@@ -1112,24 +1115,50 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.use(compression({ threshold: 1024 }));
 
   let redisPool = options.redisPool;
-  const redisEnvPresent = Boolean(process.env.REDIS_URL && process.env.REDIS_URL.trim());
-  let redisConfigError: string | null = null;
+  const redisDiag = inspectRedisEnvDiagnostics(process.env);
+  const redisEnvPresent = redisDiag.nonEmpty;
+  let redisConfigError: string | null = redisDiag.error;
+  let resolvedAiRedisConfig: ParsedRedisConfig | undefined = options.redisPool
+    ? undefined
+    : redisDiag.config;
+
+  const isTestEnvForRedisLog = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
   if (!redisPool) {
-    try {
-      const redisConfig = loadRedisConfigFromEnv();
-      redisPool = createRedisPool({ config: redisConfig });
+    if (redisDiag.status === 'configured') {
+      redisPool = createRedisPool({ config: redisDiag.config });
+      if (!isTestEnvForRedisLog) {
+        console.log(
+          `[redis] Configured for ${redisDiag.config.sanitizedUrl} (tls=${redisDiag.config.tls}, min=${redisDiag.config.pool.minConnections}, max=${redisDiag.config.pool.maxConnections})`
+        );
+      }
       if (redisPool.isConfigured()) {
         void redisPool.warmup();
       }
-    } catch (err) {
+    } else if (redisDiag.status === 'invalid') {
       // Never leak raw credentials; log safe validation error and fall back to memory-LRU
-      redisConfigError = err instanceof Error ? err.message : 'Invalid REDIS_URL';
-      console.warn(
-        'Redis configuration invalid; falling back to bounded in-memory LRU rate limiting:',
-        redisConfigError
+      redisConfigError = redisDiag.error || 'Invalid REDIS_URL';
+      console.error(
+        `[redis] REDIS_URL is set but invalid (${redisConfigError}). Falling back to bounded in-memory mode.`
       );
       redisPool = createRedisPool({ config: parseRedisUrl(undefined) });
+    } else {
+      if (!isTestEnvForRedisLog) {
+        const altHint =
+          redisDiag.detectedAlternateKeys.length > 0
+            ? ` Detected alternate env key(s): ${redisDiag.detectedAlternateKeys.join(', ')}. The server reads REDIS_URL only.`
+            : '';
+        if (redisDiag.status === 'empty') {
+          console.warn(
+            `[redis] REDIS_URL is present but empty/whitespace; using bounded in-memory fallback.${altHint}`
+          );
+        } else if (altHint) {
+          console.warn(`[redis] REDIS_URL is not set; using bounded in-memory fallback.${altHint}`);
+        }
+      }
+      redisPool = createRedisPool({ config: parseRedisUrl(undefined) });
     }
+  } else {
+    redisConfigError = null;
   }
 
   const apiLimiter =
@@ -1780,9 +1809,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   });
 
   app.get('/api/health', (_req, res) => {
-    const aiConfigured = Boolean(
-      options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || '').trim()
-    );
+    const aiConfigured = isGeminiApiKeyConfigured(options.aiChatOptions ?? options.aiChat);
     const pgStats = (app.locals.postgresExecutor as PostgresExecutor | null | undefined)?.getStats();
     res.json({
       ok: true,
@@ -1971,17 +1998,55 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const redisConfigured = apiLimiter.hasRedisConfigured();
     const redisHealthy = redisConfigured ? await apiLimiter.isRedisHealthy() : null;
     const poolStats = redisPool.getStats();
-    const aiConfigured = Boolean(
-      options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || '').trim()
+    const aiConfigured = isGeminiApiKeyConfigured(options.aiChatOptions ?? options.aiChat);
+    const aiSpoolSecretConfigured = Boolean(
+      process.env.VEYLO_SPOOL_SECRET?.trim() ||
+        process.env.APP_SECRET?.trim() ||
+        process.env.MASTER_SESSION_SECRET?.trim()
     );
+    const firebaseAdminConfigured = hasFirebaseAdminCredentials();
+    const aiQueueTelemetry = await (
+      app.locals.aiQueueManager as AiQueueManager | undefined
+    )
+      ?.getTelemetry()
+      .catch(() => null);
+    const redisConnectionError = redisPool.getLastError();
+    const redisConfigStatus:
+      | 'missing'
+      | 'empty'
+      | 'invalid'
+      | 'configured'
+      | 'connected'
+      | 'unreachable' = redisConfigured
+      ? redisHealthy === true
+        ? 'connected'
+        : redisHealthy === false
+          ? 'unreachable'
+          : 'configured'
+      : redisDiag.status;
     const ready = !isDraining && (!redisConfigured || redisHealthy === true);
     res.status(ready ? 200 : 503).json({
       ok: ready,
       status: isDraining ? 'draining' : ready ? 'ready' : 'degraded',
       aiConfigured,
+      aiSpoolSecretConfigured,
+      firebaseAdminConfigured,
+      aiQueue: aiQueueTelemetry
+        ? {
+            mode: aiQueueTelemetry.mode,
+            configured: aiQueueTelemetry.configured,
+            connected: aiQueueTelemetry.connected,
+            concurrency: aiQueueTelemetry.concurrency,
+            waiting: aiQueueTelemetry.waiting,
+            active: aiQueueTelemetry.active,
+          }
+        : null,
       rateLimiterBackend: redisConfigured ? (redisHealthy ? 'redis' : 'memory-fallback') : 'memory-lru',
       redisEnvPresent,
+      redisConfigStatus,
       redisConfigError,
+      redisConnectionError,
+      redisAlternateEnvKeysPresent: redisDiag.detectedAlternateKeys,
       redisHealthy,
       redisPool: poolStats,
       jobQueue: jobProcessor.getStats(),
@@ -2663,11 +2728,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   // (Individual Per-UID Wallets, Zero BYOK, Zero CRM/Prompt Storage in Firestore)
   // ===========================================================================
   const aiLockManager: AiUserLockManager =
-    options.aiLockManager ?? createResilientAiLockManager();
+    options.aiLockManager ?? createResilientAiLockManager(undefined, resolvedAiRedisConfig);
   const aiSpool: EncryptedTtlSpool = options.encryptedSpool ?? defaultEncryptedSpool;
   const aiQueueManager: AiQueueManager =
     options.aiQueueManager ??
     createResilientAiQueueManager({
+      parsedConfigOverride: resolvedAiRedisConfig,
       startInProcessWorker: process.env.NODE_ENV !== 'test',
       processor: (data, attemptNumber, maxAttempts) =>
         processAiQueueJob(data, attemptNumber, maxAttempts, {
@@ -2826,8 +2892,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           : [],
         tasks: Object.values(VEYLO_AI_TASKS),
       });
-    } catch {
-      res.status(503).json({ error: 'Unable to load Veylo AI status right now.' });
+    } catch (err) {
+      const infraErr = classifyAiInfrastructureError(err);
+      console.error(
+        `[Veylo AI Status] workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: 'Unable to load Veylo AI status right now.',
+      });
     }
   });
 
@@ -3061,8 +3136,33 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           return;
         }
       }
-    } catch {
-      res.status(503).json({ error: 'Veylo AI is temporarily unavailable. No credit was deducted.' });
+    } catch (err) {
+      const infraErr = classifyAiInfrastructureError(err);
+      console.error(
+        `[Veylo AI Preflight] task=${taskType} workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: infraErr.message,
+      });
+      return;
+    }
+
+    // Fail fast in non-test production runtimes when GEMINI_API_KEY is unset (avoids reserving & refunding credits)
+    if (
+      !isTestRuntime &&
+      !options.aiChatOptions &&
+      !isGeminiApiKeyConfigured(options.aiChat)
+    ) {
+      console.error(
+        `[Veylo AI Preflight] task=${taskType} workspace=${ctx.workspaceId} code=AI_NOT_CONFIGURED detail=GEMINI_API_KEY is missing or placeholder`
+      );
+      res.status(503).json({
+        code: 'AI_NOT_CONFIGURED',
+        error: 'Veylo AI is not configured on this server yet. No credit was deducted.',
+      });
       return;
     }
 
@@ -3160,6 +3260,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     let reserved = false;
     let inputSpoolId: string | null = null;
+    let submitStage: 'reserve_credit' | 'spool_stage' | 'enqueue' | 'mark_queued' =
+      'reserve_credit';
     try {
       // 4. Transactional per-UID credit reservation (free_lifetime for Admin only, then own FIFO lots)
       const resv = await aiCreditStore.reserveCredit({
@@ -3194,6 +3296,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       // 5. Stage encrypted temporary input payload outside Redis & Firestore
+      submitStage = 'spool_stage';
       const staged = await aiSpool.stageAiJobInput({
         jobId,
         reservationId,
@@ -3206,6 +3309,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       inputSpoolId = staged.id;
 
       // 6. Enqueue minimal pointer onto BullMQ persistent queue
+      submitStage = 'enqueue';
       await aiQueueManager.enqueue({
         jobId,
         reservationId,
@@ -3219,6 +3323,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         enqueuedAtMs: Date.now(),
       });
 
+      submitStage = 'mark_queued';
       const queuedRec = await aiCreditStore.markQueued(ctx.workspaceId, reservationId, jobId);
 
       res.status(202).json({
@@ -3252,18 +3357,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
       if (err instanceof SpoolError) {
+        console.error(
+          `[Veylo AI Queue Submit] stage=${submitStage} task=${taskType} workspace=${ctx.workspaceId} code=${err.code} detail=${redactSecretsForLog(err.message)}`
+        );
         res.status(err.status).json({ error: err.message, code: err.code });
         return;
       }
-      const pub = toPublicAiError(err);
+      const infraErr = classifyAiInfrastructureError(err);
       console.error(
-        `[Veylo AI Queue Submit] task=${taskType} workspace=${ctx.workspaceId} code=${pub.code} detail=${redactSecretsForLog(
+        `[Veylo AI Queue Submit] stage=${submitStage} task=${taskType} workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
           err instanceof Error ? err.message : String(err)
         )}`
       );
-      res.status(pub.status === 502 ? 503 : pub.status).json({
-        code: pub.code,
-        error: 'Unable to queue your Veylo AI request right now. No credit was deducted.',
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: infraErr.message,
       });
     }
   };
