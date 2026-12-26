@@ -33,9 +33,7 @@ import {
   savePreviewBlobCache,
 } from '../../src/lib/indexedDbStore';
 import {
-  clearAllExternalByosTokens,
   clearAllLocalFolderHandles,
-  externalTokenStore,
   hydrateLocalFolderHandleConnection,
   requestLocalFolderPermission,
   sanitizeWorkspaceFolderSlug,
@@ -216,7 +214,6 @@ function makeSnapshot(partial?: Partial<WorkspaceBackupSnapshot>): WorkspaceBack
 describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () => {
   beforeEach(async () => {
     clearInMemoryGoogleToken();
-    clearAllExternalByosTokens();
     clearAllLocalFolderHandles();
     await clearPreviewBlobCache();
     await clearWorkspaceAttachmentOrphans('ws_unit_test');
@@ -376,8 +373,8 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
     expect(listed).toHaveLength(0);
   });
 
-  it('uploads, retrieves, lists, and deletes actual binary payloads on Google Drive, OneDrive, and Dropbox transports (mocked HTTP)', async () => {
-    // 1. Google Drive
+  it('uploads, retrieves, lists, and deletes actual binary payloads on Google Drive transport (mocked HTTP)', async () => {
+    // Google Drive
     setInMemoryGoogleToken('gd_tok', 3600, 'owner@test.com');
     const driveBlobs = new Map<string, { bytes: Uint8Array; name: string; mime: string }>();
     let seq = 1;
@@ -433,95 +430,6 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
         return new Response(null, { status: 204 });
       }
 
-      // OneDrive API mocks
-      if (url.includes('graph.microsoft.com')) {
-        if (url.endsWith(':/children') && method === 'GET') {
-          return new Response(JSON.stringify({ value: [] }), { status: 200 });
-        }
-        if (url.endsWith(':/children') && method === 'POST') {
-          return new Response(JSON.stringify({ id: `od_dir_${seq++}` }), { status: 201 });
-        }
-        if (url.endsWith(':/content') && method === 'PUT') {
-          const itemId = `od_item_${seq++}`;
-          const buf =
-            init?.body instanceof File
-              ? new Uint8Array(await init.body.arrayBuffer())
-              : init?.body instanceof Blob
-                ? new Uint8Array(await init.body.arrayBuffer())
-                : new Uint8Array(0);
-          driveBlobs.set(itemId, { bytes: buf, name: 'spec.png', mime: 'image/png' });
-          return new Response(
-            JSON.stringify({
-              id: itemId,
-              name: 'spec.png',
-              size: buf.byteLength,
-              lastModifiedDateTime: '2026-12-18T12:00:00.000Z',
-              file: { mimeType: 'image/png' },
-            }),
-            { status: 201 }
-          );
-        }
-        if (url.endsWith('/content') && method === 'GET') {
-          const idMatch = url.match(/items\/([^/]+)\/content/);
-          const id = idMatch ? decodeURIComponent(idMatch[1]) : '';
-          const item = driveBlobs.get(id);
-          return item
-            ? new Response(item.bytes.slice(), { status: 200, headers: { 'Content-Type': item.mime } })
-            : new Response('Not Found', { status: 404 });
-        }
-        if (url.includes('/items/') && method === 'DELETE') {
-          const id = decodeURIComponent(url.split('/items/')[1]);
-          driveBlobs.delete(id);
-          return new Response(null, { status: 204 });
-        }
-      }
-
-      // Dropbox API mocks
-      if (url.includes('dropboxapi.com')) {
-        if (url.includes('create_folder_v2')) {
-          return new Response(JSON.stringify({ metadata: { id: 'dbx_dir' } }), { status: 200 });
-        }
-        if (url.includes('/2/files/upload')) {
-          const hdrs = init?.headers as Record<string, string>;
-          const arg = JSON.parse(hdrs['Dropbox-API-Arg']) as { path: string; mode: string; autorename?: boolean };
-          // Assert idempotent deterministic overwrite without autorename
-          expect(arg.mode).toBe('overwrite');
-          expect(arg.autorename).toBeUndefined();
-          const buf =
-            init?.body instanceof File
-              ? new Uint8Array(await init.body.arrayBuffer())
-              : init?.body instanceof Blob
-                ? new Uint8Array(await init.body.arrayBuffer())
-                : new Uint8Array(0);
-          driveBlobs.set(arg.path, { bytes: buf, name: 'deck.pptx', mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
-          return new Response(
-            JSON.stringify({
-              id: `id:${arg.path}`,
-              path_lower: arg.path,
-              name: arg.path.split('/').pop(),
-              size: buf.byteLength,
-              server_modified: '2026-12-18T12:00:00.000Z',
-            }),
-            { status: 200 }
-          );
-        }
-        if (url.includes('/2/files/download')) {
-          const hdrs = init?.headers as Record<string, string>;
-          const arg = JSON.parse(hdrs['Dropbox-API-Arg']) as { path: string };
-          const lookupKey = arg.path.startsWith('id:') ? arg.path.slice(3) : arg.path;
-          const item = driveBlobs.get(lookupKey);
-          return item
-            ? new Response(item.bytes.slice(), { status: 200 })
-            : new Response('Not Found', { status: 404 });
-        }
-        if (url.includes('/2/files/delete_v2')) {
-          const body = JSON.parse(String(init?.body || '{}')) as { path: string };
-          const lookupKey = body.path.startsWith('id:') ? body.path.slice(3) : body.path;
-          driveBlobs.delete(lookupKey);
-          return new Response(JSON.stringify({ metadata: {} }), { status: 200 });
-        }
-      }
-
       return new Response('Unhandled mock URL: ' + url, { status: 500 });
     });
 
@@ -540,40 +448,9 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
       const gdDown = await fetchCrmFileBlob(gdRes.link, { workspaceId: 'ws_cloud_unit', skipCache: true });
       expect(await gdDown.text()).toContain('GD_BINARY_BYTES');
       await deleteCrmFileRemote(gdRes.link, 'ws_cloud_unit');
-
-      // Discontinued legacy OneDrive blocks new uploads cleanly
-      externalTokenStore.setOneDriveToken('od_tok', 'owner@onedrive.test');
-      await expect(
-        uploadCrmAttachment({
-          file: makeFile('spec.png', 'OD_PNG_BYTES', 'image/png'),
-          activeProviderId: 'onedrive',
-          workspaceId: 'ws_cloud_unit',
-          linkedEntityType: 'company',
-          linkedEntityId: 'co_1',
-          preferDirectProvider: true,
-        })
-      ).rejects.toThrow(/discontinu/i);
-
-      // Dropbox direct upload + download + delete
-      externalTokenStore.setDropboxToken('dbx_tok', 'owner@dropbox.test');
-      const dbxRes = await uploadCrmAttachment({
-        file: makeFile(
-          'deck.pptx',
-          'DBX_PPTX_BYTES',
-          'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-        ),
-        activeProviderId: 'dropbox',
-        workspaceId: 'ws_cloud_unit',
-        linkedEntityType: 'invoice',
-        linkedEntityId: 'inv_9',
-        preferDirectProvider: true,
-      });
-      expect(dbxRes.link.provider).toBe('dropbox');
-      const dbxDown = await fetchCrmFileBlob(dbxRes.link, { workspaceId: 'ws_cloud_unit', skipCache: true });
-      expect(await dbxDown.text()).toBe('DBX_PPTX_BYTES');
-      await deleteCrmFileRemote(dbxRes.link, 'ws_cloud_unit');
     } finally {
       globalThis.fetch = origFetch;
+      clearInMemoryGoogleToken();
     }
   });
 
@@ -631,26 +508,31 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
     // Wait: removeEntry sits 4 levels deep (`veylo_crm/ws_ws_unit_test/attachments/deal/deal_99`)
     // Test metadata commit failure triggering durable orphan recovery using reject inside commitMetadata
     // Even if removeEntry succeeds or fails: verify BOTH recovery record creation when cleanup throws AND clean discard!
-    const directDropToken = 'dbx_orphan_test';
-    externalTokenStore.setDropboxToken(directDropToken, 'owner@dbx.test');
+    const directGoogleToken = 'gd_orphan_test';
+    setInMemoryGoogleToken(directGoogleToken, 3600, 'owner@gd.test');
     const origFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes('create_folder_v2')) {
-        return new Response(JSON.stringify({ metadata: { id: 'dir' } }), { status: 200 });
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('googleapis.com/drive/v3/files') && method === 'GET' && url.includes('q=')) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
       }
-      if (url.includes('/2/files/upload')) {
+      if (url.endsWith('drive/v3/files?fields=id') && method === 'POST') {
+        return new Response(JSON.stringify({ id: 'gd_dir_orphan' }), { status: 200 });
+      }
+      if (url.includes('uploadType=multipart') && method === 'POST') {
         return new Response(
           JSON.stringify({
-            id: 'id:/attachments/deal/d1/file.pdf',
-            name: 'file.pdf',
-            size: 12,
-            server_modified: '2026-12-18T12:00:00.000Z',
+            id: 'gd_orphan_file_1',
+            name: 'Invoice.pdf',
+            mimeType: 'application/pdf',
+            size: '12',
+            modifiedTime: '2026-12-18T12:00:00.000Z',
           }),
           { status: 200 }
         );
       }
-      if (url.includes('/2/files/delete_v2')) {
+      if (url.includes('googleapis.com/drive/v3/files/') && method === 'DELETE') {
         return new Response('Rate limited', { status: 500 });
       }
       return new Response('{}', { status: 200 });
@@ -661,7 +543,7 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
       try {
         await uploadCrmAttachment({
           file: makeFile('Invoice.pdf', 'ORPHAN_BYTES', 'application/pdf'),
-          activeProviderId: 'dropbox',
+          activeProviderId: 'google-drive',
           workspaceId: wsId,
           linkedEntityType: 'invoice',
           linkedEntityId: 'inv_fail',
@@ -688,7 +570,7 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
       expect(orphans[0].attachmentId).toBe(caught?.recoveryRecord?.attachmentId);
       // Ensure NO OAuth tokens or binary data are persisted in orphan recovery metadata
       const serialized = JSON.stringify(orphans[0]);
-      expect(serialized).not.toContain(directDropToken);
+      expect(serialized).not.toContain(directGoogleToken);
       expect(serialized).not.toContain('ORPHAN_BYTES');
 
       // Recovery retry commits metadata without re-uploading duplicate
@@ -704,6 +586,7 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
       expect(await listAttachmentOrphanRecoveries(wsId)).toHaveLength(0);
     } finally {
       globalThis.fetch = origFetch;
+      clearInMemoryGoogleToken();
     }
   });
 

@@ -40,6 +40,7 @@ import {
 } from '../types/crm';
 
 import type { ByosConnectionState } from '../lib/byosFiles';
+import { normalizeDateInputValue } from '../utils/formatters';
 
 interface CampaignsViewProps {
   campaigns: Campaign[];
@@ -1319,7 +1320,11 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                   ) : (
                     <input
                       type={cf.type === 'number' ? 'number' : cf.type === 'date' ? 'date' : 'text'}
-                      value={formCustomValues[cf.id] || ''}
+                      value={
+                        cf.type === 'date'
+                          ? normalizeDateInputValue(formCustomValues[cf.id])
+                          : (formCustomValues[cf.id] ?? '')
+                      }
                       onChange={(e) =>
                         setFormCustomValues((prev) => ({ ...prev, [cf.id]: e.target.value }))
                       }

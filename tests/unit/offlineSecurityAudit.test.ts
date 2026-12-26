@@ -15,14 +15,16 @@ import {
   updateSyncOperation,
 } from '../../src/lib/indexedDbStore';
 import {
+  clearInMemoryGoogleToken,
+  getValidGoogleToken,
+  setInMemoryGoogleToken,
+} from '../../src/lib/googleWorkspaceAuth';
+import {
   DRIVE_FOLDER_NAME,
   DRIVE_WORKSPACE_FILE_NAME,
-  clearAllExternalByosTokens,
   clearAllLocalFolderHandles,
-  createDropboxStorageProvider,
+  createGoogleDriveStorageProvider,
   createLocalFolderStorageProvider,
-  createOneDriveStorageProvider,
-  externalTokenStore,
   resolveRemotePullWithConflictCopy,
   sanitizeWorkspaceFolderSlug,
 } from '../../src/lib/storageProviders';
@@ -151,47 +153,36 @@ describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readines
     await clearWorkspaceIndexedDbData(wsB);
   });
 
-  it('scopes BYOS OneDrive and Dropbox storage paths by workspaceId and wipes tokens cleanly', async () => {
+  it('scopes BYOS Google Drive and Local Folder paths by workspaceId and wipes tokens cleanly', async () => {
     const slug = sanitizeWorkspaceFolderSlug('ws-tenant/01');
     expect(slug).toBe('ws_ws-tenant_01');
 
-    externalTokenStore.setOneDriveToken('od-tenant-token', 'a@tenant.test');
-    externalTokenStore.setDropboxToken('dbx-tenant-token', 'b@tenant.test');
+    setInMemoryGoogleToken('gd-tenant-token', 3600, 'a@tenant.test');
+    const gdFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('googleapis.com/drive/v3/files') && method === 'GET' && url.includes('q=')) {
+        return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      }
+      if (url.endsWith('drive/v3/files?fields=id') && method === 'POST') {
+        return new Response(JSON.stringify({ id: 'gd_folder_1' }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ id: 'gd_ws_1', modifiedTime: '2026-12-10T10:00:00Z' }),
+        { status: 200 }
+      );
+    });
+    const gdrive = createGoogleDriveStorageProvider(gdFetch as unknown as typeof fetch, 'ws_tenant_1');
+    await gdrive.saveWorkspace(makeSnapshot('Tenant Drive', 'ws_tenant_1'));
+    expect(gdFetch).toHaveBeenCalledWith(
+      expect.stringContaining('googleapis.com'),
+      expect.objectContaining({ method: 'POST' })
+    );
+    expect(DRIVE_FOLDER_NAME).toBe('Veylo_CRM_Data');
+    expect(DRIVE_WORKSPACE_FILE_NAME).toBe('veylo-crm-data.json');
 
-    const odFetch = vi.fn(async () =>
-      new Response(JSON.stringify({ id: 'od_item', lastModifiedDateTime: '2026-12-10T10:00:00Z' }), {
-        status: 200,
-      })
-    );
-    const onedrive = createOneDriveStorageProvider(odFetch as unknown as typeof fetch, 'ws_tenant_1');
-    await onedrive.saveWorkspace(makeSnapshot('Tenant OneDrive', 'ws_tenant_1'));
-    expect(odFetch).toHaveBeenCalledWith(
-      `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${DRIVE_FOLDER_NAME}/ws_ws_tenant_1/${DRIVE_WORKSPACE_FILE_NAME}:/content`,
-      expect.objectContaining({ method: 'PUT' })
-    );
-
-    const dbxFetch = vi.fn(async () =>
-      new Response(JSON.stringify({ id: 'id:dbx_ws', server_modified: '2026-12-10T10:00:00Z' }), {
-        status: 200,
-      })
-    );
-    const dropbox = createDropboxStorageProvider(dbxFetch as unknown as typeof fetch, 'ws_tenant_1');
-    await dropbox.saveWorkspace(makeSnapshot('Tenant Dropbox', 'ws_tenant_1'));
-    expect(dbxFetch).toHaveBeenCalledWith(
-      'https://content.dropboxapi.com/2/files/upload',
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          'Dropbox-API-Arg': expect.stringContaining(`/${DRIVE_FOLDER_NAME}/ws_ws_tenant_1/${DRIVE_WORKSPACE_FILE_NAME}`),
-        }),
-      })
-    );
-
-    // Clear all external tokens & local folder handles
-    clearAllExternalByosTokens();
-    expect(externalTokenStore.getOneDriveToken()).toBeNull();
-    expect(externalTokenStore.getOneDriveAccountEmail()).toBeNull();
-    expect(externalTokenStore.getDropboxToken()).toBeNull();
-    expect(externalTokenStore.getDropboxAccountEmail()).toBeNull();
+    clearInMemoryGoogleToken();
+    expect(getValidGoogleToken()).toBeNull();
 
     const localProvider = createLocalFolderStorageProvider('ws_tenant_1');
     expect(localProvider.isConnected()).toBe(false);
@@ -225,7 +216,7 @@ describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readines
     const snapshotCount = (hookSrc.match(/\bonSnapshot\(/g) || []).length;
     // Strict BYOS architecture: Zero CRM collection listeners in Firestore (< 5 minimal SaaS metadata listeners)
     expect(snapshotCount).toBeLessThan(8);
-    expect(hookSrc).toContain('clearAllExternalByosTokens()');
+    expect(hookSrc).toContain('clearInMemoryGoogleToken()');
     expect(hookSrc).toContain('clearAllLocalFolderHandles()');
     expect(hookSrc).toContain('clearVaultMemoryCache()');
 

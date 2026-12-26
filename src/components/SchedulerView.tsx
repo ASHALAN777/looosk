@@ -57,7 +57,7 @@ import {
   GoogleCalendarConnectionStatus,
   SchedulerBookingRecord,
 } from '../types/crm';
-import { offsetDaysISO, todayISO } from '../utils/formatters';
+import { normalizeDateInputValue, offsetDaysISO, todayISO } from '../utils/formatters';
 import { SelectedRecord } from './RecordDetailDrawer';
 
 interface SchedulerViewProps {
@@ -1105,7 +1105,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
             <input
               type="date"
               aria-label="Jump to date"
-              value={selectedDateIso || ''}
+              value={normalizeDateInputValue(selectedDateIso)}
               onChange={(e) => {
                 const val = e.target.value || null;
                 setSelectedDateIso(val);
@@ -2190,7 +2190,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                 <input
                   type="date"
                   min={todayISO()}
-                  value={rescheduleDate}
+                  value={normalizeDateInputValue(rescheduleDate)}
                   onChange={(e) => {
                     const nextDate = e.target.value;
                     setRescheduleDate(nextDate);
@@ -2382,7 +2382,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
                       <label className="block text-xs font-medium mb-1">Date</label>
                       <input
                         type="date"
-                        value={manualDate}
+                        value={normalizeDateInputValue(manualDate)}
                         onChange={(e) => setManualDate(e.target.value)}
                         className="studio-input w-full h-9 px-2.5 text-xs font-mono"
                       />

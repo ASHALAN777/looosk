@@ -19,7 +19,7 @@ export interface SendEmailWithSenderPayload {
 
 export interface SendEmailWithSenderResponse {
   ok: boolean;
-  provider: 'gmail' | 'outlook' | 'smtp';
+  provider: 'gmail' | 'smtp';
   senderId: string;
   senderEmail: string;
   messageId: string;
@@ -51,18 +51,6 @@ export async function connectGmailEmailSenderPopup(options?: {
   label?: string;
 }): Promise<OAuthPopupSuccess> {
   return launchOAuthPopup('gmail-sender', {
-    workspaceId: options?.workspaceId,
-    senderId: options?.senderId,
-    label: options?.label,
-  });
-}
-
-export async function connectOutlookEmailSenderPopup(options?: {
-  workspaceId?: string;
-  senderId?: string;
-  label?: string;
-}): Promise<OAuthPopupSuccess> {
-  return launchOAuthPopup('outlook', {
     workspaceId: options?.workspaceId,
     senderId: options?.senderId,
     label: options?.label,

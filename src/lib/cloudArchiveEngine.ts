@@ -484,13 +484,13 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
   ): Promise<CloudArchiveResult> => {
     const lockRes = await runWithArchiveLock(workspaceId, async () => {
       const conn = await options.cloudBroker.resolveActiveCloudConnection(workspaceId);
-      if (!conn || (conn.provider !== 'google-drive' && conn.provider !== 'dropbox')) {
+      if (!conn || conn.provider !== 'google-drive') {
         return {
           archived: false,
           reason: 'cloud_storage_not_connected',
           errorCode: 'cloud_disconnected',
           errorMessage:
-            'Company Admin Google Drive or Dropbox storage must be connected to archive CRM data.',
+            'Company Admin Google Drive storage must be connected to archive CRM data.',
         } satisfies CloudArchiveResult;
       }
 

@@ -1,12 +1,9 @@
 import { getAuthRequestHeaders } from './authHeaders';
 
 export type PopupOAuthProvider =
-  | 'outlook'
-  | 'dropbox'
   | 'google-drive'
   | 'gmail-sender'
-  | 'google-calendar'
-  | 'microsoft-calendar';
+  | 'google-calendar';
 
 export interface OAuthPopupSuccess {
   provider: PopupOAuthProvider;
@@ -23,22 +20,17 @@ export interface LaunchOAuthPopupOptions {
 }
 
 export interface OAuthAvailabilityConfig {
-  microsoftConfigured: boolean;
-  dropboxConfigured: boolean;
-  redirectUris: {
-    outlook: string;
-    dropbox: string;
-  };
+  googleConfigured?: boolean;
 }
 
 export class OAuthSetupRequiredError extends Error {
-  readonly provider: 'microsoft' | 'dropbox' | 'google';
+  readonly provider: 'google';
   readonly redirectUri: string;
   readonly requiredSecrets: string[];
 
   constructor(params: {
     message: string;
-    provider: 'microsoft' | 'dropbox' | 'google';
+    provider: 'google';
     redirectUri: string;
     requiredSecrets: string[];
   }) {
@@ -129,11 +121,7 @@ export async function launchOAuthPopup(
         ? `/api/byos/google/auth-url?${qs.toString()}`
         : provider === 'gmail-sender'
           ? `/api/email/senders/gmail/auth-url?${qs.toString()}`
-          : provider === 'google-calendar'
-            ? `/api/calendar/google/auth-url?${qs.toString()}`
-            : provider === 'microsoft-calendar'
-              ? `/api/calendar/microsoft/auth-url?${qs.toString()}`
-              : `/api/oauth/${provider}/url?${qs.toString()}`;
+          : `/api/calendar/google/auth-url?${qs.toString()}`;
     const resp = await fetch(authUrlEndpoint, {
       headers,
     });
@@ -141,7 +129,7 @@ export async function launchOAuthPopup(
       url?: string;
       error?: string;
       setupRequired?: boolean;
-      provider?: 'microsoft' | 'dropbox' | 'google';
+      provider?: 'google';
       redirectUri?: string;
       requiredSecrets?: string[];
     };

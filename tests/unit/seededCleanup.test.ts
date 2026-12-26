@@ -63,7 +63,7 @@ describe('Clean-Slate Workspace & Seeded Record Cleanup', () => {
     expect(
       isDemoVaultFileLink({
         id: 'file_custom',
-        provider: 'onedrive',
+        provider: 'google-drive',
         externalId: 'demo-vault:abc',
       })
     ).toBe(true);

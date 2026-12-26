@@ -132,7 +132,7 @@ export interface CrmFileLink {
 export interface AttachmentOrphanRecoveryRecord {
   attachmentId: string;
   workspaceKey: string;
-  provider: 'google-drive' | 'onedrive' | 'dropbox' | 'local-folder';
+  provider: 'google-drive' | 'local-folder';
   externalId: string;
   relativePath: string;
   name: string;
@@ -324,11 +324,9 @@ export type PlatformOperatorRole = 'master_admin' | 'admin_staff';
 export type StorageProviderId =
   | 'none'
   | 'google-drive'
-  | 'onedrive'
-  | 'dropbox'
   | 'local-folder';
 
-export type EmailProviderId = 'gmail' | 'outlook' | 'smtp';
+export type EmailProviderId = 'gmail' | 'smtp';
 export type EmailSenderStatus = 'connected' | 'needs_reconnect' | 'error';
 export type InviteEmailDeliveryStatus = 'not_sent' | 'pending' | 'sent' | 'failed';
 
@@ -401,7 +399,7 @@ export interface WorkspaceSyncUiState {
   lastAcceptedSeqNo: number;
   lastVerifiedSeqWatermark: number;
   lastVerifiedBackupAt: string | null;
-  lastVerifiedProvider: 'google-drive' | 'dropbox' | null;
+  lastVerifiedProvider: 'google-drive' | null;
   archiveDueAt: string | null;
   msUntilArchival: number | null;
   archivalStatus: 'idle' | 'archiving' | 'verifying' | 'error' | 'auth_expired';

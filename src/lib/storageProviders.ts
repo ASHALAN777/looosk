@@ -33,7 +33,6 @@ import {
   saveMigrationState,
   shouldOverwriteLocalWithRemote,
 } from './indexedDbStore';
-import { launchOAuthPopup } from './oauthPopup';
 
 export const DRIVE_FOLDER_NAME = 'Veylo_CRM_Data';
 export const DRIVE_WORKSPACE_FILE_NAME = 'veylo-crm-data.json';
@@ -167,52 +166,6 @@ export class StorageAuthExpiredError extends Error {
   }
 }
 
-export interface ExternalProviderTokenStore {
-  getOneDriveToken: () => string | null;
-  setOneDriveToken: (token: string | null, accountEmail?: string | null) => void;
-  getOneDriveAccountEmail: () => string | null;
-  getDropboxToken: () => string | null;
-  setDropboxToken: (token: string | null, accountEmail?: string | null) => void;
-  getDropboxAccountEmail: () => string | null;
-}
-
-let inMemoryOneDriveToken: string | null = null;
-let inMemoryOneDriveEmail: string | null = null;
-let inMemoryDropboxToken: string | null = null;
-let inMemoryDropboxEmail: string | null = null;
-
-export const externalTokenStore: ExternalProviderTokenStore = {
-  getOneDriveToken: () => inMemoryOneDriveToken,
-  setOneDriveToken: (token, accountEmail) => {
-    const clean = token?.trim() || null;
-    inMemoryOneDriveToken = clean;
-    if (!clean) {
-      inMemoryOneDriveEmail = null;
-    } else if (accountEmail !== undefined) {
-      inMemoryOneDriveEmail = accountEmail?.trim() || null;
-    }
-  },
-  getOneDriveAccountEmail: () => inMemoryOneDriveEmail,
-  getDropboxToken: () => inMemoryDropboxToken,
-  setDropboxToken: (token, accountEmail) => {
-    const clean = token?.trim() || null;
-    inMemoryDropboxToken = clean;
-    if (!clean) {
-      inMemoryDropboxEmail = null;
-    } else if (accountEmail !== undefined) {
-      inMemoryDropboxEmail = accountEmail?.trim() || null;
-    }
-  },
-  getDropboxAccountEmail: () => inMemoryDropboxEmail,
-};
-
-export function clearAllExternalByosTokens(): void {
-  inMemoryOneDriveToken = null;
-  inMemoryOneDriveEmail = null;
-  inMemoryDropboxToken = null;
-  inMemoryDropboxEmail = null;
-}
-
 export function createGoogleDriveStorageProvider(
   fetchImpl: typeof fetch = fetch,
   workspaceId?: string
@@ -259,60 +212,81 @@ export function createGoogleDriveStorageProvider(
     }
   };
 
+  const inFlightFolderLookups = new Map<string, Promise<string>>();
+
   const findOrCreateFolderByName = async (
     token: string,
     folderName: string,
     parentId?: string
   ): Promise<string> => {
-    const queryParts = [
-      `name='${folderName}'`,
-      `mimeType='application/vnd.google-apps.folder'`,
-      `trashed=false`,
-    ];
-    if (parentId) {
-      queryParts.push(`'${parentId}' in parents`);
-    }
-    const query = encodeURIComponent(queryParts.join(' and '));
-    const listResp = await fetchImpl(
-      `https://www.googleapis.com/drive/v3/files?q=${query}&spaces=drive&fields=files(id,name)&pageSize=1`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      }
-    );
-    if (listResp.status === 401) {
-      clearInMemoryGoogleToken();
-      syncStatus = 'needs-reconnect';
-      throw new StorageAuthExpiredError('Google Drive authorization expired.');
-    }
-    if (!listResp.ok) {
-      throw new Error(`Google Drive folder lookup failed (${listResp.status}).`);
-    }
-    const listJson = (await listResp.json()) as { files?: Array<{ id?: string }> };
-    const existingId = listJson.files?.[0]?.id;
-    if (existingId) {
-      return existingId;
-    }
+    const lockKey = `${parentId || 'root'}::${folderName}`;
+    const existingPromise = inFlightFolderLookups.get(lockKey);
+    if (existingPromise) return existingPromise;
 
-    const createPayload: Record<string, unknown> = {
-      name: folderName,
-      mimeType: 'application/vnd.google-apps.folder',
-    };
-    if (parentId) {
-      createPayload.parents = [parentId];
+    const promise = (async () => {
+      const queryParts = [
+        `name='${folderName.replace(/'/g, "\\'")}'`,
+        `mimeType='application/vnd.google-apps.folder'`,
+        `trashed=false`,
+      ];
+      if (parentId) {
+        queryParts.push(`'${parentId}' in parents`);
+      }
+      const query = encodeURIComponent(queryParts.join(' and '));
+      const listResp = await fetchImpl(
+        `https://www.googleapis.com/drive/v3/files?q=${query}&spaces=drive&orderBy=createdTime%20asc&fields=files(id,name)&pageSize=20`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (listResp.status === 401) {
+        clearInMemoryGoogleToken();
+        syncStatus = 'needs-reconnect';
+        throw new StorageAuthExpiredError('Google Drive authorization expired.');
+      }
+      if (!listResp.ok) {
+        throw new Error(`Google Drive folder lookup failed (${listResp.status}).`);
+      }
+      const listJson = (await listResp.json()) as { files?: Array<{ id?: string }> };
+      const matches = (listJson.files || []).filter((f) => Boolean(f.id));
+      if (!parentId && folderName === DRIVE_FOLDER_NAME && matches.length > 1) {
+        throw new Error(
+          `Multiple (${matches.length}) Google Drive folders named "${DRIVE_FOLDER_NAME}" were found. Open Workspace Settings to inspect and bind the canonical folder ID.`
+        );
+      }
+      const existingId = matches[0]?.id;
+      if (existingId) {
+        return existingId;
+      }
+
+      const createPayload: Record<string, unknown> = {
+        name: folderName,
+        mimeType: 'application/vnd.google-apps.folder',
+      };
+      if (parentId) {
+        createPayload.parents = [parentId];
+      }
+      const createResp = await fetchImpl('https://www.googleapis.com/drive/v3/files?fields=id', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(createPayload),
+      });
+      if (!createResp.ok) {
+        throw new Error(`Failed to create ${folderName} folder (${createResp.status}).`);
+      }
+      const created = (await createResp.json()) as { id: string };
+      return created.id;
+    })();
+
+    inFlightFolderLookups.set(lockKey, promise);
+    try {
+      return await promise;
+    } finally {
+      inFlightFolderLookups.delete(lockKey);
     }
-    const createResp = await fetchImpl('https://www.googleapis.com/drive/v3/files?fields=id', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(createPayload),
-    });
-    if (!createResp.ok) {
-      throw new Error(`Failed to create ${folderName} folder (${createResp.status}).`);
-    }
-    const created = (await createResp.json()) as { id: string };
-    return created.id;
   };
 
   const subFolderIdCache = new Map<string, string>();
@@ -770,747 +744,6 @@ export function createGoogleDriveStorageProvider(
   };
 }
 
-export function createOneDriveStorageProvider(
-  fetchImpl: typeof fetch = fetch,
-  workspaceId?: string
-): StorageProvider {
-  const workspaceFolderSlug = sanitizeWorkspaceFolderSlug(workspaceId);
-  const folderPath = workspaceFolderSlug
-    ? `${DRIVE_FOLDER_NAME}/${workspaceFolderSlug}`
-    : DRIVE_FOLDER_NAME;
-  let syncStatus: SyncStatus = externalTokenStore.getOneDriveToken()
-    ? 'idle'
-    : 'needs-reconnect';
-  let cachedWorkspaceItemId: string | null = null;
-
-  const requireToken = (): string => {
-    const token = externalTokenStore.getOneDriveToken();
-    if (!token) {
-      syncStatus = 'needs-reconnect';
-      throw new StorageAuthExpiredError(
-        'Microsoft OneDrive access token is missing or expired. Reconnect with Files.ReadWrite.AppFolder.'
-      );
-    }
-    return token;
-  };
-
-  const ensureOneDriveSingleFolder = async (
-    token: string,
-    checkUrl: string,
-    parentChildrenUrl: string,
-    folderName: string
-  ): Promise<void> => {
-    const checkResp = await fetchImpl(checkUrl, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (checkResp.status === 401) {
-      externalTokenStore.setOneDriveToken(null);
-      syncStatus = 'needs-reconnect';
-      throw new StorageAuthExpiredError('OneDrive authorization expired.');
-    }
-    if (checkResp.ok || checkResp.status !== 404) {
-      return;
-    }
-    const createResp = await fetchImpl(parentChildrenUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        name: folderName,
-        folder: {},
-        '@microsoft.graph.conflictBehavior': 'fail',
-      }),
-    });
-    if (createResp.status === 401) {
-      externalTokenStore.setOneDriveToken(null);
-      syncStatus = 'needs-reconnect';
-      throw new StorageAuthExpiredError('OneDrive authorization expired.');
-    }
-  };
-
-  const ensuredSubDirs = new Set<string>();
-
-  const ensureOneDriveFolder = async (token: string): Promise<void> => {
-    await ensureOneDriveSingleFolder(
-      token,
-      `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${DRIVE_FOLDER_NAME}`,
-      'https://graph.microsoft.com/v1.0/me/drive/special/approot/children',
-      DRIVE_FOLDER_NAME
-    );
-    if (workspaceFolderSlug) {
-      await ensureOneDriveSingleFolder(
-        token,
-        `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}`,
-        `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${DRIVE_FOLDER_NAME}:/children`,
-        workspaceFolderSlug
-      );
-    }
-  };
-
-  const ensureOneDriveRelativeDirs = async (
-    token: string,
-    dirParts: string[]
-  ): Promise<void> => {
-    await ensureOneDriveFolder(token);
-    let currentPath = folderPath;
-    for (const part of dirParts) {
-      if (!part) continue;
-      const nextPath = `${currentPath}/${part}`;
-      if (!ensuredSubDirs.has(nextPath)) {
-        await ensureOneDriveSingleFolder(
-          token,
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${nextPath}`,
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${currentPath}:/children`,
-          part
-        );
-        ensuredSubDirs.add(nextPath);
-      }
-      currentPath = nextPath;
-    }
-  };
-
-  return {
-    id: 'onedrive',
-    label: 'Microsoft OneDrive',
-    isConnected() {
-      return Boolean(externalTokenStore.getOneDriveToken());
-    },
-    async connect(options?: StorageConnectOptions) {
-      if (options?.accessToken) {
-        externalTokenStore.setOneDriveToken(options.accessToken);
-        const token = requireToken();
-        await ensureOneDriveFolder(token);
-        syncStatus = 'saved';
-        return;
-      }
-      throw new Error(
-        'Microsoft OneDrive is no longer supported as a BYOS storage provider. Please connect Google Drive, Dropbox, or a Local Folder in Settings. Microsoft Sign-in, Outlook Email, and Microsoft Calendar remain supported.'
-      );
-    },
-    async disconnect() {
-      cachedWorkspaceItemId = null;
-      externalTokenStore.setOneDriveToken(null, null);
-      if (typeof window !== 'undefined') {
-        const authHeaders = await getAuthRequestHeaders(
-          workspaceId ? { 'X-Workspace-Id': workspaceId } : {}
-        ).catch((): Record<string, string> => ({}));
-        if (authHeaders.Authorization || authHeaders.authorization) {
-          await fetchImpl('/api/byos/onedrive/disconnect', {
-            method: 'POST',
-            headers: {
-              ...authHeaders,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(workspaceId ? { workspaceId } : {}),
-          }).catch(() => undefined);
-        }
-      }
-      syncStatus = 'needs-reconnect';
-    },
-    async loadWorkspace(): Promise<StorageLoadResult> {
-      const token = requireToken();
-      const candidatePaths: Array<{ path: string; isLegacy: boolean }> = [
-        { path: `${folderPath}/${DRIVE_WORKSPACE_FILE_NAME}`, isLegacy: false },
-        { path: `${folderPath}/${LEGACY_WORKSPACE_FILE_NAME}`, isLegacy: false },
-        ...(workspaceFolderSlug
-          ? [{ path: `${DRIVE_FOLDER_NAME}/${DRIVE_WORKSPACE_FILE_NAME}`, isLegacy: true }]
-          : []),
-        ...(workspaceFolderSlug
-          ? [{ path: `${DRIVE_FOLDER_NAME}/${LEGACY_WORKSPACE_FILE_NAME}`, isLegacy: true }]
-          : []),
-        { path: DRIVE_WORKSPACE_FILE_NAME, isLegacy: true },
-        { path: LEGACY_WORKSPACE_FILE_NAME, isLegacy: true },
-      ];
-      let resp: Response | null = null;
-      let matchedLegacy = false;
-      for (const candidate of candidatePaths) {
-        const attempt = await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${candidate.path}:/content`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          }
-        );
-        if (attempt.status === 401) {
-          externalTokenStore.setOneDriveToken(null);
-          syncStatus = 'needs-reconnect';
-          throw new StorageAuthExpiredError('OneDrive authorization expired.');
-        }
-        if (attempt.status === 404) {
-          resp = attempt;
-          continue;
-        }
-        resp = attempt;
-        matchedLegacy = candidate.isLegacy;
-        break;
-      }
-      if (!resp || resp.status === 404) {
-        return { snapshot: null };
-      }
-      if (!resp.ok) {
-        throw new Error(`OneDrive load failed (${resp.status}).`);
-      }
-      const snapshot = (await resp.json()) as WorkspaceBackupSnapshot;
-      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || !snapshot.workspace) {
-        throw new Error(`Remote ${DRIVE_WORKSPACE_FILE_NAME} on OneDrive is malformed.`);
-      }
-      if (matchedLegacy && !isLegacySnapshotCompatibleWithWorkspace(snapshot, workspaceId)) {
-        return { snapshot: null };
-      }
-      syncStatus = 'saved';
-      return {
-        snapshot,
-        remoteUpdatedAt: snapshot.exportedAt,
-      };
-    },
-    async saveWorkspace(snapshot: WorkspaceBackupSnapshot): Promise<StorageSaveResult> {
-      syncStatus = 'syncing';
-      try {
-        const token = requireToken();
-        if (workspaceFolderSlug) {
-          await ensureOneDriveFolder(token);
-        }
-        const resp = await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${DRIVE_WORKSPACE_FILE_NAME}:/content`,
-          {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(snapshot),
-          }
-        );
-        if (resp.status === 401) {
-          externalTokenStore.setOneDriveToken(null);
-          syncStatus = 'needs-reconnect';
-          throw new StorageAuthExpiredError('OneDrive authorization expired.');
-        }
-        if (!resp.ok) {
-          syncStatus = 'error';
-          throw new Error(`OneDrive sync failed (${resp.status}).`);
-        }
-        const meta = (await resp.json()) as { id?: string; lastModifiedDateTime?: string };
-        if (meta.id) {
-          cachedWorkspaceItemId = meta.id;
-        }
-        syncStatus = 'saved';
-        return {
-          remoteFileId: meta.id,
-          remoteUpdatedAt: meta.lastModifiedDateTime ?? new Date().toISOString(),
-        };
-      } catch (err) {
-        if (!(err instanceof StorageAuthExpiredError)) syncStatus = 'error';
-        throw err;
-      }
-    },
-    getSyncStatus() {
-      return syncStatus;
-    },
-    async listFiles(): Promise<ByosFileEntry[]> {
-      const token = requireToken();
-      const resp = await fetchImpl(
-        `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}:/children?$top=100`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (resp.status === 404) return [];
-      if (resp.status === 401) {
-        externalTokenStore.setOneDriveToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('OneDrive authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`OneDrive file listing failed (${resp.status}).`);
-      }
-      const json = (await resp.json()) as {
-        value?: Array<{
-          id?: string;
-          name?: string;
-          size?: number;
-          lastModifiedDateTime?: string;
-          webUrl?: string;
-          file?: { mimeType?: string };
-          folder?: unknown;
-        }>;
-      };
-      return (json.value || [])
-        .filter((f) => Boolean(f.id && f.name && !f.folder && !isWorkspaceSnapshotFilename(f.name)))
-        .map((f) => ({
-          id: String(f.id),
-          name: String(f.name),
-          mimeType: f.file?.mimeType || 'application/octet-stream',
-          sizeBytes: Number(f.size) || 0,
-          modifiedAt: f.lastModifiedDateTime || new Date().toISOString(),
-          provider: 'onedrive' as const,
-          webViewUrl: f.webUrl,
-        }));
-    },
-    async uploadFile(file: File, options?: StorageUploadOptions): Promise<ByosFileEntry> {
-      const token = requireToken();
-      const { dirParts, targetFileName, cleanRelativePath } = parseSafeRelativePath(
-        file.name,
-        options?.relativePath
-      );
-      options?.onProgress?.(15);
-      if (dirParts.length > 0) {
-        await ensureOneDriveRelativeDirs(token, dirParts);
-      } else if (workspaceFolderSlug) {
-        await ensureOneDriveFolder(token);
-      }
-      const mimeType = file.type || 'application/octet-stream';
-      const encodedRel = cleanRelativePath
-        .split('/')
-        .map((seg) => encodeURIComponent(seg))
-        .join('/');
-      options?.onProgress?.(40);
-      const resp = await fetchImpl(
-        `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${encodedRel}:/content`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': mimeType,
-          },
-          body: file,
-        }
-      );
-      if (resp.status === 401) {
-        externalTokenStore.setOneDriveToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('OneDrive authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`OneDrive file upload failed (${resp.status}).`);
-      }
-      const meta = (await resp.json()) as {
-        id: string;
-        name?: string;
-        size?: number;
-        lastModifiedDateTime?: string;
-        webUrl?: string;
-        file?: { mimeType?: string };
-      };
-      options?.onProgress?.(100);
-      return {
-        id: meta.id,
-        name: file.name || meta.name || targetFileName,
-        mimeType: meta.file?.mimeType || mimeType,
-        sizeBytes: Number(meta.size) || file.size,
-        modifiedAt: meta.lastModifiedDateTime || new Date().toISOString(),
-        provider: 'onedrive',
-        relativePath: options?.relativePath ? cleanRelativePath : undefined,
-        webViewUrl: meta.webUrl,
-      };
-    },
-    async downloadFileBlob(
-      externalId: string,
-      options?: { relativePath?: string }
-    ): Promise<Blob> {
-      const token = requireToken();
-      let url = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}/content`;
-      if ((!externalId || externalId.startsWith('attachments/')) && options?.relativePath) {
-        const cleanRel = options.relativePath.replace(/^\/+/, '');
-        url = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${cleanRel
-          .split('/')
-          .map(encodeURIComponent)
-          .join('/')}:/content`;
-      }
-      const resp = await fetchImpl(url, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (resp.status === 401) {
-        externalTokenStore.setOneDriveToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('OneDrive authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`OneDrive file download failed (${resp.status}).`);
-      }
-      return resp.blob();
-    },
-    async deleteFile(
-      externalId: string,
-      options?: { relativePath?: string }
-    ): Promise<void> {
-      if ((cachedWorkspaceItemId && externalId === cachedWorkspaceItemId) || isProtectedByosPath(externalId)) {
-        throw new Error('Cannot delete CRM workspace snapshot file.');
-      }
-      const token = requireToken();
-      let url = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}`;
-      if ((!externalId || externalId.startsWith('attachments/')) && options?.relativePath) {
-        const cleanRel = options.relativePath.replace(/^\/+/, '');
-        url = `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${folderPath}/${cleanRel
-          .split('/')
-          .map(encodeURIComponent)
-          .join('/')}`;
-      }
-      const resp = await fetchImpl(url, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (resp.status === 401) {
-        externalTokenStore.setOneDriveToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('OneDrive authorization expired.');
-      }
-      if (!resp.ok && resp.status !== 404) {
-        throw new Error(`OneDrive file deletion failed (${resp.status}).`);
-      }
-    },
-  };
-}
-
-export function createDropboxStorageProvider(
-  fetchImpl: typeof fetch = fetch,
-  workspaceId?: string
-): StorageProvider {
-  const workspaceFolderSlug = sanitizeWorkspaceFolderSlug(workspaceId);
-  const folderPath = workspaceFolderSlug
-    ? `/${DRIVE_FOLDER_NAME}/${workspaceFolderSlug}`
-    : `/${DRIVE_FOLDER_NAME}`;
-  let syncStatus: SyncStatus = externalTokenStore.getDropboxToken()
-    ? 'idle'
-    : 'needs-reconnect';
-
-  const requireToken = (): string => {
-    const token = externalTokenStore.getDropboxToken();
-    if (!token) {
-      syncStatus = 'needs-reconnect';
-      throw new StorageAuthExpiredError(
-        'Dropbox App Folder token is missing or expired. Please reconnect.'
-      );
-    }
-    return token;
-  };
-
-  const ensureDropboxFolder = async (token: string): Promise<void> => {
-    const resp = await fetchImpl('https://api.dropboxapi.com/2/files/create_folder_v2', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ path: folderPath, autorename: false }),
-    });
-    if (resp.status === 401) {
-      externalTokenStore.setDropboxToken(null);
-      syncStatus = 'needs-reconnect';
-      throw new StorageAuthExpiredError('Dropbox authorization expired.');
-    }
-    // 409 means folder already exists (path/conflict/folder); treat as ready
-  };
-
-  return {
-    id: 'dropbox',
-    label: 'Dropbox',
-    isConnected() {
-      return Boolean(externalTokenStore.getDropboxToken());
-    },
-    async connect(options?: StorageConnectOptions) {
-      if (options?.accessToken) {
-        externalTokenStore.setDropboxToken(options.accessToken);
-      } else if (!externalTokenStore.getDropboxToken()) {
-        const result = await launchOAuthPopup('dropbox', workspaceId ? { workspaceId } : {});
-        externalTokenStore.setDropboxToken(result.accessToken, result.accountEmail);
-      }
-      const token = requireToken();
-      await ensureDropboxFolder(token);
-      syncStatus = 'saved';
-    },
-    async disconnect() {
-      externalTokenStore.setDropboxToken(null, null);
-      if (typeof window !== 'undefined') {
-        const authHeaders = await getAuthRequestHeaders(
-          workspaceId ? { 'X-Workspace-Id': workspaceId } : {}
-        ).catch((): Record<string, string> => ({}));
-        if (authHeaders.Authorization || authHeaders.authorization) {
-          await fetchImpl('/api/byos/dropbox/disconnect', {
-            method: 'POST',
-            headers: {
-              ...authHeaders,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(workspaceId ? { workspaceId } : {}),
-          }).catch(() => undefined);
-        }
-      }
-      syncStatus = 'needs-reconnect';
-    },
-    async loadWorkspace(): Promise<StorageLoadResult> {
-      const token = requireToken();
-      const candidatePaths: Array<{ path: string; isLegacy: boolean }> = [
-        { path: `${folderPath}/${DRIVE_WORKSPACE_FILE_NAME}`, isLegacy: false },
-        { path: `${folderPath}/${LEGACY_WORKSPACE_FILE_NAME}`, isLegacy: false },
-        ...(workspaceFolderSlug
-          ? [{ path: `/${DRIVE_FOLDER_NAME}/${DRIVE_WORKSPACE_FILE_NAME}`, isLegacy: true }]
-          : []),
-        ...(workspaceFolderSlug
-          ? [{ path: `/${DRIVE_FOLDER_NAME}/${LEGACY_WORKSPACE_FILE_NAME}`, isLegacy: true }]
-          : []),
-        { path: `/${DRIVE_WORKSPACE_FILE_NAME}`, isLegacy: true },
-        { path: `/${LEGACY_WORKSPACE_FILE_NAME}`, isLegacy: true },
-      ];
-      let resp: Response | null = null;
-      let matchedLegacy = false;
-      for (const candidate of candidatePaths) {
-        const attempt = await fetchImpl('https://content.dropboxapi.com/2/files/download', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Dropbox-API-Arg': JSON.stringify({ path: candidate.path }),
-          },
-        });
-        if (attempt.status === 401) {
-          externalTokenStore.setDropboxToken(null);
-          syncStatus = 'needs-reconnect';
-          throw new StorageAuthExpiredError('Dropbox authorization expired.');
-        }
-        if (attempt.status === 409) {
-          const errBody = await attempt.text().catch(() => '');
-          if (!errBody || errBody.includes('not_found')) {
-            resp = attempt;
-            continue;
-          }
-          throw new Error(`Dropbox load failed (409: ${errBody.slice(0, 120)}).`);
-        }
-        resp = attempt;
-        matchedLegacy = candidate.isLegacy;
-        break;
-      }
-      if (!resp || resp.status === 409) {
-        return { snapshot: null };
-      }
-      if (!resp.ok) {
-        throw new Error(`Dropbox load failed (${resp.status}).`);
-      }
-      const snapshot = (await resp.json()) as WorkspaceBackupSnapshot;
-      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || !snapshot.workspace) {
-        throw new Error(`Remote ${DRIVE_WORKSPACE_FILE_NAME} on Dropbox is malformed.`);
-      }
-      if (matchedLegacy && !isLegacySnapshotCompatibleWithWorkspace(snapshot, workspaceId)) {
-        return { snapshot: null };
-      }
-      syncStatus = 'saved';
-      return {
-        snapshot,
-        remoteUpdatedAt: snapshot.exportedAt,
-      };
-    },
-    async saveWorkspace(snapshot: WorkspaceBackupSnapshot): Promise<StorageSaveResult> {
-      syncStatus = 'syncing';
-      try {
-        const token = requireToken();
-        if (workspaceFolderSlug) {
-          await ensureDropboxFolder(token);
-        }
-        const resp = await fetchImpl('https://content.dropboxapi.com/2/files/upload', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Dropbox-API-Arg': JSON.stringify({
-              path: `${folderPath}/${DRIVE_WORKSPACE_FILE_NAME}`,
-              mode: 'overwrite',
-              mute: true,
-            }),
-            'Content-Type': 'application/octet-stream',
-          },
-          body: JSON.stringify(snapshot),
-        });
-        if (resp.status === 401) {
-          externalTokenStore.setDropboxToken(null);
-          syncStatus = 'needs-reconnect';
-          throw new StorageAuthExpiredError('Dropbox authorization expired.');
-        }
-        if (!resp.ok) {
-          syncStatus = 'error';
-          throw new Error(`Dropbox sync failed (${resp.status}).`);
-        }
-        const meta = (await resp.json()) as { id?: string; server_modified?: string };
-        syncStatus = 'saved';
-        return {
-          remoteFileId: meta.id,
-          remoteUpdatedAt: meta.server_modified ?? new Date().toISOString(),
-        };
-      } catch (err) {
-        if (!(err instanceof StorageAuthExpiredError)) syncStatus = 'error';
-        throw err;
-      }
-    },
-    getSyncStatus() {
-      return syncStatus;
-    },
-    async listFiles(): Promise<ByosFileEntry[]> {
-      const token = requireToken();
-      const resp = await fetchImpl('https://api.dropboxapi.com/2/files/list_folder', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ path: folderPath, recursive: false }),
-      });
-      if (resp.status === 409) {
-        return [];
-      }
-      if (resp.status === 401) {
-        externalTokenStore.setDropboxToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Dropbox authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`Dropbox file listing failed (${resp.status}).`);
-      }
-      const json = (await resp.json()) as {
-        entries?: Array<{
-          '.tag'?: string;
-          id?: string;
-          name?: string;
-          path_lower?: string;
-          path_display?: string;
-          size?: number;
-          server_modified?: string;
-        }>;
-      };
-      return (json.entries || [])
-        .filter((e) => e['.tag'] === 'file' && e.name && !isWorkspaceSnapshotFilename(e.name))
-        .map((e) => ({
-          id: e.path_display || e.path_lower || `${folderPath}/${e.name}`,
-          name: String(e.name),
-          mimeType: 'application/octet-stream',
-          sizeBytes: Number(e.size) || 0,
-          modifiedAt: e.server_modified || new Date().toISOString(),
-          provider: 'dropbox' as const,
-        }));
-    },
-    async uploadFile(file: File, options?: StorageUploadOptions): Promise<ByosFileEntry> {
-      const token = requireToken();
-      const { targetFileName, cleanRelativePath } = parseSafeRelativePath(
-        file.name,
-        options?.relativePath
-      );
-      options?.onProgress?.(15);
-      if (workspaceFolderSlug) {
-        await ensureDropboxFolder(token);
-      }
-      const isDeterministicAttachment = Boolean(options?.relativePath);
-      const targetPath = `${folderPath}/${cleanRelativePath}`;
-      options?.onProgress?.(40);
-      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/upload', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Dropbox-API-Arg': JSON.stringify(
-            isDeterministicAttachment
-              ? {
-                  path: targetPath,
-                  mode: 'overwrite',
-                  mute: true,
-                }
-              : {
-                  path: targetPath,
-                  mode: 'add',
-                  autorename: true,
-                  mute: true,
-                }
-          ),
-          'Content-Type': 'application/octet-stream',
-        },
-        body: file,
-      });
-      if (resp.status === 401) {
-        externalTokenStore.setDropboxToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Dropbox authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`Dropbox file upload failed (${resp.status}).`);
-      }
-      const meta = (await resp.json()) as {
-        name?: string;
-        path_display?: string;
-        path_lower?: string;
-        size?: number;
-        server_modified?: string;
-      };
-      options?.onProgress?.(100);
-      return {
-        id: meta.path_display || meta.path_lower || targetPath,
-        name: file.name || meta.name || targetFileName,
-        mimeType: file.type || 'application/octet-stream',
-        sizeBytes: Number(meta.size) || file.size,
-        modifiedAt: meta.server_modified || new Date().toISOString(),
-        provider: 'dropbox',
-        relativePath: options?.relativePath ? cleanRelativePath : undefined,
-      };
-    },
-    async downloadFileBlob(
-      externalId: string,
-      options?: { relativePath?: string }
-    ): Promise<Blob> {
-      const token = requireToken();
-      const targetPath =
-        externalId && externalId.startsWith('/')
-          ? externalId
-          : `${folderPath}/${(options?.relativePath || externalId).replace(/^\/+/, '')}`;
-      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/download', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Dropbox-API-Arg': JSON.stringify({ path: targetPath }),
-        },
-      });
-      if (resp.status === 401) {
-        externalTokenStore.setDropboxToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Dropbox authorization expired.');
-      }
-      if (!resp.ok) {
-        throw new Error(`Dropbox file download failed (${resp.status}).`);
-      }
-      return resp.blob();
-    },
-    async deleteFile(
-      externalId: string,
-      options?: { relativePath?: string }
-    ): Promise<void> {
-      const candidatePath =
-        externalId && externalId.startsWith('/')
-          ? externalId
-          : `${folderPath}/${(options?.relativePath || externalId).replace(/^\/+/, '')}`;
-      const normalizedRel = candidatePath.replace(new RegExp(`^${folderPath}/?`), '');
-      const protectedPaths = new Set([
-        `${folderPath}/${DRIVE_WORKSPACE_FILE_NAME}`,
-        `${folderPath}/${LEGACY_WORKSPACE_FILE_NAME}`,
-        `/${DRIVE_FOLDER_NAME}/${DRIVE_WORKSPACE_FILE_NAME}`,
-        `/${DRIVE_FOLDER_NAME}/${LEGACY_WORKSPACE_FILE_NAME}`,
-        `/${DRIVE_WORKSPACE_FILE_NAME}`,
-        `/${LEGACY_WORKSPACE_FILE_NAME}`,
-      ]);
-      if (protectedPaths.has(externalId) || protectedPaths.has(candidatePath) || isProtectedByosPath(normalizedRel)) {
-        throw new Error('Cannot delete CRM workspace snapshot file.');
-      }
-      const token = requireToken();
-      const resp = await fetchImpl('https://api.dropboxapi.com/2/files/delete_v2', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ path: candidatePath }),
-      });
-      if (resp.status === 401) {
-        externalTokenStore.setDropboxToken(null);
-        syncStatus = 'needs-reconnect';
-        throw new StorageAuthExpiredError('Dropbox authorization expired.');
-      }
-      if (!resp.ok && resp.status !== 409) {
-        throw new Error(`Dropbox file deletion failed (${resp.status}).`);
-      }
-    },
-  };
-}
-
 interface DirectoryPickerWindow extends Window {
   showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
 }
@@ -1945,10 +1178,6 @@ export function createStorageProvider(
   switch (providerId) {
     case 'none':
       return createUnconfiguredStorageProvider();
-    case 'onedrive':
-      return createOneDriveStorageProvider(fetchImpl, workspaceId);
-    case 'dropbox':
-      return createDropboxStorageProvider(fetchImpl, workspaceId);
     case 'local-folder':
       return createLocalFolderStorageProvider(workspaceId);
     case 'google-drive':

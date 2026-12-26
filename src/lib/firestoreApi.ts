@@ -76,7 +76,7 @@ const ADMIN_OVERSIGHT_COLLECTIONS = new Set([
 ]);
 
 const SYSTEM_TEAM_ROLES = new Set(['company_admin', 'company_staff']);
-const STORAGE_PROVIDERS = new Set(['none', 'google-drive', 'onedrive', 'dropbox', 'local-folder']);
+const STORAGE_PROVIDERS = new Set(['none', 'google-drive', 'local-folder']);
 const WORKSPACE_PLANS = new Set(['unactivated', 'starter', 'team', 'growth', 'enterprise', 'custom']);
 const WORKSPACE_LICENSE_STATUSES = new Set([
   'unactivated',

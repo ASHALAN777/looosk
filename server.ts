@@ -37,8 +37,9 @@ import {
   verifyFirebaseIdTokenSmart,
 } from './src/lib/firestoreApi.ts';
 import {
-  loadRedisConfigFromEnv,
+  inspectRedisEnvDiagnostics,
   parseRedisUrl,
+  type ParsedRedisConfig,
 } from './src/lib/redisConfig.ts';
 import {
   createRedisPool,
@@ -57,7 +58,9 @@ import {
 import {
   AiChatServiceError,
   AiChatServiceOptions,
+  classifyAiInfrastructureError,
   executeVeyloAiTask,
+  isGeminiApiKeyConfigured,
   scrubAiConfidentialDetails,
   toPublicAiError,
 } from './src/lib/aiChatService.ts';
@@ -221,14 +224,6 @@ import {
   toPublicCalendarStatus,
 } from './src/lib/googleCalendarService.ts';
 import {
-  createMicrosoftCalendarTokenStore,
-  listMicrosoftCalendars,
-  MICROSOFT_CALENDAR_OAUTH_SCOPES,
-  MicrosoftCalendarTokenStore,
-  resolveValidMicrosoftCalendarAccessToken,
-  toPublicMicrosoftCalendarStatus,
-} from './src/lib/microsoftCalendarService.ts';
-import {
   authorizeEmailSenderAccess,
   buildStaffInvitationEmailContent,
   EmailDeliveryError,
@@ -276,7 +271,11 @@ import {
   createPgPoolExecutor,
   type PostgresExecutor,
 } from './src/lib/postgresPool.ts';
-import { runPostgresSyncMigrations } from './src/lib/postgresMigrations.ts';
+import {
+  getPostgresMigrationStatus,
+  runPostgresSyncMigrations,
+} from './src/lib/postgresMigrations.ts';
+import { DriveFolderRepairError } from './src/lib/driveFolderRegistry.ts';
 import {
   createPostgresSyncHub,
   DEFAULT_ARCHIVE_INACTIVITY_MS,
@@ -387,11 +386,6 @@ export interface CreateAppOptions {
   appBaseUrl?: string;
   oauthFetch?: typeof fetch;
   oauthCredentials?: {
-    microsoftClientId?: string;
-    microsoftClientSecret?: string;
-    microsoftTenantId?: string;
-    dropboxClientId?: string;
-    dropboxClientSecret?: string;
     googleClientId?: string;
     googleClientSecret?: string;
   };
@@ -456,7 +450,6 @@ export interface CreateAppOptions {
   supportWidgetUidRateLimiter?: SlidingWindowRateLimiter;
   googleCalendarTokenStore?: GoogleCalendarTokenStore;
   googleCalendarBookingStore?: GoogleCalendarBookingStore;
-  microsoftCalendarTokenStore?: MicrosoftCalendarTokenStore;
   calendarFetch?: typeof fetch;
   calendarMeetPollMs?: number;
   postgresExecutor?: PostgresExecutor | null;
@@ -1122,24 +1115,50 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   app.use(compression({ threshold: 1024 }));
 
   let redisPool = options.redisPool;
-  const redisEnvPresent = Boolean(process.env.REDIS_URL && process.env.REDIS_URL.trim());
-  let redisConfigError: string | null = null;
+  const redisDiag = inspectRedisEnvDiagnostics(process.env);
+  const redisEnvPresent = redisDiag.nonEmpty;
+  let redisConfigError: string | null = redisDiag.error;
+  let resolvedAiRedisConfig: ParsedRedisConfig | undefined = options.redisPool
+    ? undefined
+    : redisDiag.config;
+
+  const isTestEnvForRedisLog = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
   if (!redisPool) {
-    try {
-      const redisConfig = loadRedisConfigFromEnv();
-      redisPool = createRedisPool({ config: redisConfig });
+    if (redisDiag.status === 'configured') {
+      redisPool = createRedisPool({ config: redisDiag.config });
+      if (!isTestEnvForRedisLog) {
+        console.log(
+          `[redis] Configured for ${redisDiag.config.sanitizedUrl} (tls=${redisDiag.config.tls}, min=${redisDiag.config.pool.minConnections}, max=${redisDiag.config.pool.maxConnections})`
+        );
+      }
       if (redisPool.isConfigured()) {
         void redisPool.warmup();
       }
-    } catch (err) {
+    } else if (redisDiag.status === 'invalid') {
       // Never leak raw credentials; log safe validation error and fall back to memory-LRU
-      redisConfigError = err instanceof Error ? err.message : 'Invalid REDIS_URL';
-      console.warn(
-        'Redis configuration invalid; falling back to bounded in-memory LRU rate limiting:',
-        redisConfigError
+      redisConfigError = redisDiag.error || 'Invalid REDIS_URL';
+      console.error(
+        `[redis] REDIS_URL is set but invalid (${redisConfigError}). Falling back to bounded in-memory mode.`
       );
       redisPool = createRedisPool({ config: parseRedisUrl(undefined) });
+    } else {
+      if (!isTestEnvForRedisLog) {
+        const altHint =
+          redisDiag.detectedAlternateKeys.length > 0
+            ? ` Detected alternate env key(s): ${redisDiag.detectedAlternateKeys.join(', ')}. The server reads REDIS_URL only.`
+            : '';
+        if (redisDiag.status === 'empty') {
+          console.warn(
+            `[redis] REDIS_URL is present but empty/whitespace; using bounded in-memory fallback.${altHint}`
+          );
+        } else if (altHint) {
+          console.warn(`[redis] REDIS_URL is not set; using bounded in-memory fallback.${altHint}`);
+        }
+      }
+      redisPool = createRedisPool({ config: parseRedisUrl(undefined) });
     }
+  } else {
+    redisConfigError = null;
   }
 
   const apiLimiter =
@@ -1186,8 +1205,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const normalizedDirectives = {
     'default-src': ["'self'"],
     'script-src': IS_PROD
-      ? ["'self'", "'unsafe-inline'", 'https://apis.google.com', 'https://*.firebaseapp.com', 'https://*.gstatic.com', 'https://tally.so', 'https://*.tally.so']
-      : ["'self'", "'unsafe-inline'", "'unsafe-eval'", 'https://apis.google.com', 'https://*.firebaseapp.com', 'https://*.gstatic.com', 'https://tally.so', 'https://*.tally.so'],
+      ? [
+          "'self'",
+          "'unsafe-inline'",
+          "'wasm-unsafe-eval'",
+          'https://apis.google.com',
+          'https://*.firebaseapp.com',
+          'https://*.gstatic.com',
+          'https://tally.so',
+          'https://*.tally.so',
+        ]
+      : [
+          "'self'",
+          "'unsafe-inline'",
+          "'unsafe-eval'",
+          "'wasm-unsafe-eval'",
+          'https://apis.google.com',
+          'https://*.firebaseapp.com',
+          'https://*.gstatic.com',
+          'https://tally.so',
+          'https://*.tally.so',
+        ],
+    'worker-src': ["'self'", 'blob:'],
     'style-src': ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
     'font-src': ["'self'", 'data:', 'https://fonts.gstatic.com'],
     'img-src': ["'self'", 'data:', 'blob:', 'https:'],
@@ -1201,10 +1240,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       'https://oauth2.googleapis.com',
       'https://apis.google.com',
       'https://*.gstatic.com',
-      'https://graph.microsoft.com',
-      'https://login.microsoftonline.com',
-      'https://api.dropboxapi.com',
-      'https://content.dropboxapi.com',
       'https://tally.so',
       'https://*.tally.so',
       'https://*.firebaseio.com',
@@ -1220,7 +1255,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       "'self'",
       'https://*.firebaseapp.com',
       'https://accounts.google.com',
-      'https://login.microsoftonline.com',
       'https://tally.so',
       'https://*.tally.so',
       'https://calendar.google.com',
@@ -1775,9 +1809,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   });
 
   app.get('/api/health', (_req, res) => {
-    const aiConfigured = Boolean(
-      options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || '').trim()
-    );
+    const aiConfigured = isGeminiApiKeyConfigured(options.aiChatOptions ?? options.aiChat);
     const pgStats = (app.locals.postgresExecutor as PostgresExecutor | null | undefined)?.getStats();
     res.json({
       ok: true,
@@ -1804,6 +1836,56 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             backendKind: 'unconfigured',
             configError: (app.locals.postgresConfigError as string | null | undefined) ?? null,
           },
+    });
+  });
+
+  app.get('/api/health/database', async (_req, res) => {
+    const exec = app.locals.postgresExecutor as PostgresExecutor | null | undefined;
+    const cfgErr = (app.locals.postgresConfigError as string | null | undefined) ?? null;
+    if (!exec) {
+      res.status(503).json({
+        ok: false,
+        configured: false,
+        connected: false,
+        backendKind: 'unconfigured',
+        errorCode: cfgErr ? 'POSTGRES_CONFIG_ERROR' : 'POSTGRES_UNCONFIGURED',
+        error: cfgErr || 'DATABASE_URL is not configured.',
+        migrations: null,
+        pool: null,
+      });
+      return;
+    }
+    const probe = await exec.healthCheck(5_000);
+    const stats = exec.getStats();
+    let migrations: Awaited<ReturnType<typeof getPostgresMigrationStatus>> | null = null;
+    let migrationError: string | null = null;
+    if (probe.ok) {
+      try {
+        migrations = await getPostgresMigrationStatus(exec);
+      } catch (err) {
+        migrationError = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+      }
+    }
+    const healthy = Boolean(probe.ok && migrations?.upToDate);
+    res.status(healthy ? 200 : 503).json({
+      ok: healthy,
+      configured: stats.configured,
+      connected: probe.ok,
+      backendKind: stats.backendKind,
+      latencyMs: probe.latencyMs,
+      host: stats.configSummary.host,
+      port: stats.configSummary.port,
+      database: stats.configSummary.database,
+      sslMode: stats.configSummary.pool.sslMode,
+      pool: {
+        minConnections: stats.configSummary.pool.minConnections,
+        maxConnections: stats.configSummary.pool.maxConnections,
+        totalCount: stats.totalCount,
+        idleCount: stats.idleCount,
+        waitingCount: stats.waitingCount,
+      },
+      migrations,
+      error: probe.ok ? migrationError : redactSecretsForLog(probe.error || 'Database unreachable.'),
     });
   });
 
@@ -1916,17 +1998,55 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const redisConfigured = apiLimiter.hasRedisConfigured();
     const redisHealthy = redisConfigured ? await apiLimiter.isRedisHealthy() : null;
     const poolStats = redisPool.getStats();
-    const aiConfigured = Boolean(
-      options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || '').trim()
+    const aiConfigured = isGeminiApiKeyConfigured(options.aiChatOptions ?? options.aiChat);
+    const aiSpoolSecretConfigured = Boolean(
+      process.env.VEYLO_SPOOL_SECRET?.trim() ||
+        process.env.APP_SECRET?.trim() ||
+        process.env.MASTER_SESSION_SECRET?.trim()
     );
+    const firebaseAdminConfigured = hasFirebaseAdminCredentials();
+    const aiQueueTelemetry = await (
+      app.locals.aiQueueManager as AiQueueManager | undefined
+    )
+      ?.getTelemetry()
+      .catch(() => null);
+    const redisConnectionError = redisPool.getLastError();
+    const redisConfigStatus:
+      | 'missing'
+      | 'empty'
+      | 'invalid'
+      | 'configured'
+      | 'connected'
+      | 'unreachable' = redisConfigured
+      ? redisHealthy === true
+        ? 'connected'
+        : redisHealthy === false
+          ? 'unreachable'
+          : 'configured'
+      : redisDiag.status;
     const ready = !isDraining && (!redisConfigured || redisHealthy === true);
     res.status(ready ? 200 : 503).json({
       ok: ready,
       status: isDraining ? 'draining' : ready ? 'ready' : 'degraded',
       aiConfigured,
+      aiSpoolSecretConfigured,
+      firebaseAdminConfigured,
+      aiQueue: aiQueueTelemetry
+        ? {
+            mode: aiQueueTelemetry.mode,
+            configured: aiQueueTelemetry.configured,
+            connected: aiQueueTelemetry.connected,
+            concurrency: aiQueueTelemetry.concurrency,
+            waiting: aiQueueTelemetry.waiting,
+            active: aiQueueTelemetry.active,
+          }
+        : null,
       rateLimiterBackend: redisConfigured ? (redisHealthy ? 'redis' : 'memory-fallback') : 'memory-lru',
       redisEnvPresent,
+      redisConfigStatus,
       redisConfigError,
+      redisConnectionError,
+      redisAlternateEnvKeysPresent: redisDiag.detectedAlternateKeys,
       redisHealthy,
       redisPool: poolStats,
       jobQueue: jobProcessor.getStats(),
@@ -2055,17 +2175,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const encryptedSpool = options.encryptedSpool ?? defaultEncryptedSpool;
   const oauthFetchImpl: typeof fetch = options.oauthFetch || fetch;
   const getOAuthCreds = () => ({
-    microsoftClientId:
-      (options.oauthCredentials?.microsoftClientId ?? process.env.MICROSOFT_CLIENT_ID ?? '').trim(),
-    microsoftClientSecret:
-      (options.oauthCredentials?.microsoftClientSecret ?? process.env.MICROSOFT_CLIENT_SECRET ?? '').trim(),
-    microsoftTenantId:
-      (options.oauthCredentials?.microsoftTenantId ?? process.env.MICROSOFT_TENANT_ID ?? 'common').trim() ||
-      'common',
-    dropboxClientId:
-      (options.oauthCredentials?.dropboxClientId ?? process.env.DROPBOX_CLIENT_ID ?? '').trim(),
-    dropboxClientSecret:
-      (options.oauthCredentials?.dropboxClientSecret ?? process.env.DROPBOX_CLIENT_SECRET ?? '').trim(),
     googleClientId: (
       options.oauthCredentials?.googleClientId ??
       process.env.GOOGLE_OAUTH_CLIENT_ID ??
@@ -2088,8 +2197,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     options.googleCalendarTokenStore ?? createGoogleCalendarTokenStore();
   const googleCalendarBookingStore: GoogleCalendarBookingStore =
     options.googleCalendarBookingStore ?? createGoogleCalendarBookingStore();
-  const microsoftCalendarTokenStore: MicrosoftCalendarTokenStore =
-    options.microsoftCalendarTokenStore ?? createMicrosoftCalendarTokenStore();
   const calendarFetchImpl: typeof fetch = options.calendarFetch || oauthFetchImpl;
   const byosCoordinator: ByosWorkspaceCoordinator =
     options.byosCoordinator ??
@@ -2137,14 +2244,39 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   }
 
   let pgMigrationsApplied = false;
-  if (postgresExecutor) {
-    try {
-      const mig = await runPostgresSyncMigrations(postgresExecutor);
+  let pgMigrationInFlight: Promise<void> | null = null;
+  const ensurePgMigrations = async (): Promise<void> => {
+    if (!postgresExecutor || pgMigrationsApplied) return;
+    if (pgMigrationInFlight) {
+      await pgMigrationInFlight;
+      return;
+    }
+    pgMigrationInFlight = (async () => {
+      const mig = await runPostgresSyncMigrations(postgresExecutor!);
       pgMigrationsApplied = true;
       if (mig.appliedVersions.length > 0) {
         console.log(
           `[postgres] Applied sync migrations [${mig.appliedVersions.join(', ')}] (schema v${mig.currentVersion})`
         );
+      }
+    })();
+    try {
+      await pgMigrationInFlight;
+    } finally {
+      pgMigrationInFlight = null;
+    }
+  };
+  if (postgresExecutor) {
+    try {
+      const startupProbe = await postgresExecutor.healthCheck(5_000);
+      if (!startupProbe.ok) {
+        console.error(
+          `[postgres] Startup connectivity probe failed (${startupProbe.latencyMs}ms):`,
+          redactSecretsForLog(startupProbe.error || 'Unknown connection error.')
+        );
+      } else {
+        await ensurePgMigrations();
+        console.log(`[postgres] Connected and verified in ${startupProbe.latencyMs}ms`);
       }
     } catch (err) {
       console.warn(
@@ -2596,11 +2728,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   // (Individual Per-UID Wallets, Zero BYOK, Zero CRM/Prompt Storage in Firestore)
   // ===========================================================================
   const aiLockManager: AiUserLockManager =
-    options.aiLockManager ?? createResilientAiLockManager();
+    options.aiLockManager ?? createResilientAiLockManager(undefined, resolvedAiRedisConfig);
   const aiSpool: EncryptedTtlSpool = options.encryptedSpool ?? defaultEncryptedSpool;
   const aiQueueManager: AiQueueManager =
     options.aiQueueManager ??
     createResilientAiQueueManager({
+      parsedConfigOverride: resolvedAiRedisConfig,
       startInProcessWorker: process.env.NODE_ENV !== 'test',
       processor: (data, attemptNumber, maxAttempts) =>
         processAiQueueJob(data, attemptNumber, maxAttempts, {
@@ -2759,8 +2892,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           : [],
         tasks: Object.values(VEYLO_AI_TASKS),
       });
-    } catch {
-      res.status(503).json({ error: 'Unable to load Veylo AI status right now.' });
+    } catch (err) {
+      const infraErr = classifyAiInfrastructureError(err);
+      console.error(
+        `[Veylo AI Status] workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: 'Unable to load Veylo AI status right now.',
+      });
     }
   });
 
@@ -2994,8 +3136,33 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           return;
         }
       }
-    } catch {
-      res.status(503).json({ error: 'Veylo AI is temporarily unavailable. No credit was deducted.' });
+    } catch (err) {
+      const infraErr = classifyAiInfrastructureError(err);
+      console.error(
+        `[Veylo AI Preflight] task=${taskType} workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: infraErr.message,
+      });
+      return;
+    }
+
+    // Fail fast in non-test production runtimes when GEMINI_API_KEY is unset (avoids reserving & refunding credits)
+    if (
+      !isTestRuntime &&
+      !options.aiChatOptions &&
+      !isGeminiApiKeyConfigured(options.aiChat)
+    ) {
+      console.error(
+        `[Veylo AI Preflight] task=${taskType} workspace=${ctx.workspaceId} code=AI_NOT_CONFIGURED detail=GEMINI_API_KEY is missing or placeholder`
+      );
+      res.status(503).json({
+        code: 'AI_NOT_CONFIGURED',
+        error: 'Veylo AI is not configured on this server yet. No credit was deducted.',
+      });
       return;
     }
 
@@ -3093,6 +3260,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     let reserved = false;
     let inputSpoolId: string | null = null;
+    let submitStage: 'reserve_credit' | 'spool_stage' | 'enqueue' | 'mark_queued' =
+      'reserve_credit';
     try {
       // 4. Transactional per-UID credit reservation (free_lifetime for Admin only, then own FIFO lots)
       const resv = await aiCreditStore.reserveCredit({
@@ -3127,6 +3296,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       // 5. Stage encrypted temporary input payload outside Redis & Firestore
+      submitStage = 'spool_stage';
       const staged = await aiSpool.stageAiJobInput({
         jobId,
         reservationId,
@@ -3139,6 +3309,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       inputSpoolId = staged.id;
 
       // 6. Enqueue minimal pointer onto BullMQ persistent queue
+      submitStage = 'enqueue';
       await aiQueueManager.enqueue({
         jobId,
         reservationId,
@@ -3152,6 +3323,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         enqueuedAtMs: Date.now(),
       });
 
+      submitStage = 'mark_queued';
       const queuedRec = await aiCreditStore.markQueued(ctx.workspaceId, reservationId, jobId);
 
       res.status(202).json({
@@ -3185,18 +3357,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
       if (err instanceof SpoolError) {
+        console.error(
+          `[Veylo AI Queue Submit] stage=${submitStage} task=${taskType} workspace=${ctx.workspaceId} code=${err.code} detail=${redactSecretsForLog(err.message)}`
+        );
         res.status(err.status).json({ error: err.message, code: err.code });
         return;
       }
-      const pub = toPublicAiError(err);
+      const infraErr = classifyAiInfrastructureError(err);
       console.error(
-        `[Veylo AI Queue Submit] task=${taskType} workspace=${ctx.workspaceId} code=${pub.code} detail=${redactSecretsForLog(
+        `[Veylo AI Queue Submit] stage=${submitStage} task=${taskType} workspace=${ctx.workspaceId} code=${infraErr.code} detail=${redactSecretsForLog(
           err instanceof Error ? err.message : String(err)
         )}`
       );
-      res.status(pub.status === 502 ? 503 : pub.status).json({
-        code: pub.code,
-        error: 'Unable to queue your Veylo AI request right now. No credit was deducted.',
+      res.status(infraErr.status).json({
+        code: infraErr.code,
+        error: infraErr.message,
       });
     }
   };
@@ -6071,25 +6246,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  // 9. Third-Party OAuth 2.0 + PKCE Popup Flows (OneDrive, Outlook / 365, Dropbox)
-  type SupportedOAuthProvider = 'onedrive' | 'outlook' | 'dropbox';
-  interface PendingOAuthState {
-    provider: SupportedOAuthProvider;
-    codeVerifier: string;
-    redirectUri: string;
-    openerOrigin: string;
-    expiresAtMs: number;
-    ownerUid?: string;
-    workspaceId?: string;
-    senderId?: string;
-    senderLabel?: string;
-  }
-
-  const pendingOAuthStates = new Map<string, PendingOAuthState>();
-
-  const isSupportedOAuthProvider = (raw: string): raw is SupportedOAuthProvider =>
-    raw === 'onedrive' || raw === 'outlook' || raw === 'dropbox';
-
+  // 9. OAuth Callback Helpers & Google OAuth Config Status
   const resolveAppBaseUrl = (req: express.Request): string => {
     const candidate = (options.appBaseUrl ?? process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
     if (candidate && candidate !== 'MY_APP_URL') {
@@ -6173,499 +6330,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 </html>`;
   };
 
-  app.get('/api/oauth/config', (req, res) => {
+  app.get('/api/oauth/config', (_req, res) => {
     const creds = getOAuthCreds();
-    const baseUrl = resolveAppBaseUrl(req);
     res.json({
-      microsoftConfigured: Boolean(creds.microsoftClientId && creds.microsoftClientSecret),
-      dropboxConfigured: Boolean(creds.dropboxClientId && creds.dropboxClientSecret),
-      redirectUris: {
-        outlook: `${baseUrl}/api/oauth/outlook/callback`,
-        dropbox: `${baseUrl}/api/oauth/dropbox/callback`,
-      },
+      googleConfigured: Boolean(creds.googleClientId && creds.googleClientSecret),
     });
   });
-
-  app.get('/api/oauth/:provider/url', requirePaidWorkspaceAccess, async (req, res) => {
-    const providerRaw = String(req.params.provider || '').toLowerCase();
-    if (providerRaw === 'onedrive') {
-      res.status(410).json({
-        code: 'BYOS_PROVIDER_DISCONTINUED',
-        supportedProviders: ['google-drive', 'dropbox', 'local-folder'],
-        error:
-          'Microsoft OneDrive is discontinued as a BYOS storage provider. Connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook email, and Microsoft Calendar remain supported.',
-      });
-      return;
-    }
-    if (!isSupportedOAuthProvider(providerRaw)) {
-      res.status(404).json({ error: 'Unsupported OAuth provider.' });
-      return;
-    }
-
-    const creds = getOAuthCreds();
-    const baseUrl = resolveAppBaseUrl(req);
-    const redirectUri = `${baseUrl}/api/oauth/${providerRaw}/callback`;
-
-    if (providerRaw === 'onedrive' || providerRaw === 'outlook') {
-      if (!creds.microsoftClientId || !creds.microsoftClientSecret) {
-        res.status(503).json({
-          setupRequired: true,
-          provider: 'microsoft',
-          redirectUri,
-          requiredSecrets: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
-          error:
-            'Microsoft OAuth is not configured yet. Add MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in Settings -> Secrets and register the callback URL in Microsoft Entra ID.',
-        });
-        return;
-      }
-    } else if (!creds.dropboxClientId || !creds.dropboxClientSecret) {
-      res.status(503).json({
-        setupRequired: true,
-        provider: 'dropbox',
-        redirectUri,
-        requiredSecrets: ['DROPBOX_CLIENT_ID', 'DROPBOX_CLIENT_SECRET'],
-        error:
-          'Dropbox OAuth is not configured yet. Add DROPBOX_CLIENT_ID and DROPBOX_CLIENT_SECRET in Settings -> Secrets and register the callback URL in the Dropbox App Console.',
-      });
-      return;
-    }
-
-    const authHeader = req.headers.authorization || '';
-    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
-    const headerWsId =
-      typeof req.headers['x-workspace-id'] === 'string'
-        ? req.headers['x-workspace-id'].trim()
-        : '';
-    const requestedWorkspaceId =
-      typeof req.query.workspaceId === 'string' && isValidFirestoreId(req.query.workspaceId.trim())
-        ? req.query.workspaceId.trim()
-        : isValidFirestoreId(headerWsId)
-          ? headerWsId
-          : '';
-    const requestedSenderId =
-      typeof req.query.senderId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim())
-        ? req.query.senderId.trim()
-        : undefined;
-    const requestedLabel =
-      typeof req.query.label === 'string' ? sanitizeExternalText(req.query.label, 120) : undefined;
-    let ownerUid: string | undefined;
-    let ownerWorkspaceId: string | undefined;
-
-    if (
-      (providerRaw === 'onedrive' || providerRaw === 'dropbox') &&
-      (enforcePaidPassOnRoutes || Boolean(bearerMatch?.[1]?.trim()) || Boolean(requestedWorkspaceId))
-    ) {
-      if (!bearerMatch?.[1]?.trim()) {
-        res.status(401).json({ error: 'Authentication required (verified workspace owner).' });
-        return;
-      }
-      const idToken = bearerMatch[1].trim();
-      const caller = await masterTokenVerifier(idToken);
-      if (!caller || !caller.emailVerified) {
-        res.status(403).json({ error: 'Verified workspace owner authentication is required.' });
-        return;
-      }
-      if (caller.role === 'company_staff' || caller.role === 'admin_staff') {
-        res.status(403).json({ error: 'Forbidden: only the verified workspace owner may connect Cloud BYOS storage.' });
-        return;
-      }
-      const resolvedWsId =
-        requestedWorkspaceId ||
-        (caller.role === 'company_admin' && caller.companyId ? caller.companyId : caller.uid);
-      if (!isValidFirestoreId(resolvedWsId)) {
-        res.status(400).json({ error: 'Invalid workspaceId format.' });
-        return;
-      }
-      const wsAccess = await resolveWorkspaceAccessState(resolvedWsId, idToken);
-      const isOwner = wsAccess.exists
-        ? wsAccess.ownerId === caller.uid || Boolean(caller.emailVerified && caller.admin === true && resolvedWsId === caller.uid)
-        : resolvedWsId === caller.uid;
-      if (!isOwner) {
-        res.status(403).json({ error: 'Forbidden: only the verified workspace owner may authorize workspace BYOS credentials.' });
-        return;
-      }
-      try {
-        await byosCoordinator.assertCanConnect(resolvedWsId, providerRaw);
-      } catch (err) {
-        if (err instanceof ByosExclusiveConflictError) {
-          res.status(409).json({
-            code: err.code,
-            activeProvider: err.activeProvider,
-            accountEmail: err.accountEmail,
-            error: err.message,
-          });
-          return;
-        }
-        throw err;
-      }
-      ownerUid = caller.uid;
-      ownerWorkspaceId = resolvedWsId;
-    } else if (providerRaw === 'outlook' && bearerMatch?.[1]?.trim()) {
-      const idToken = bearerMatch[1].trim();
-      const caller = await masterTokenVerifier(idToken);
-      if (caller && caller.emailVerified) {
-        const wsId =
-          requestedWorkspaceId ||
-          (caller.role === 'company_staff' && caller.companyId ? caller.companyId : caller.uid);
-        if (isValidFirestoreId(wsId) && (await verifyWorkspaceMemberAccess(caller, wsId, idToken))) {
-          ownerUid = caller.uid;
-          ownerWorkspaceId = wsId;
-        }
-      }
-    }
-
-    const now = Date.now();
-    for (const [key, entry] of pendingOAuthStates.entries()) {
-      if (entry.expiresAtMs <= now) pendingOAuthStates.delete(key);
-    }
-    if (pendingOAuthStates.size > 250) {
-      const oldestKey = pendingOAuthStates.keys().next().value;
-      if (oldestKey) pendingOAuthStates.delete(oldestKey);
-    }
-
-    const requestedOrigin =
-      typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
-    const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
-      ? requestedOrigin
-      : new URL(baseUrl).origin;
-
-    const state = crypto.randomBytes(24).toString('hex');
-    const codeVerifier = crypto.randomBytes(32).toString('base64url');
-    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-
-    pendingOAuthStates.set(state, {
-      provider: providerRaw,
-      codeVerifier,
-      redirectUri,
-      openerOrigin,
-      expiresAtMs: now + 10 * 60_000,
-      ownerUid,
-      workspaceId: ownerWorkspaceId,
-      senderId: requestedSenderId,
-      senderLabel: requestedLabel,
-    });
-
-    if (providerRaw === 'onedrive' || providerRaw === 'outlook') {
-      const scope =
-        providerRaw === 'onedrive'
-          ? ownerWorkspaceId
-            ? 'Files.ReadWrite.AppFolder User.Read offline_access'
-            : 'Files.ReadWrite.AppFolder User.Read'
-          : ownerWorkspaceId
-            ? 'Mail.Send Mail.Read User.Read offline_access'
-            : 'Mail.Send Mail.Read User.Read';
-      const params = new URLSearchParams({
-        client_id: creds.microsoftClientId,
-        response_type: 'code',
-        redirect_uri: redirectUri,
-        response_mode: 'query',
-        scope,
-        state,
-        code_challenge: codeChallenge,
-        code_challenge_method: 'S256',
-        prompt: 'select_account',
-      });
-      const authUrl = `https://login.microsoftonline.com/${encodeURIComponent(creds.microsoftTenantId)}/oauth2/v2.0/authorize?${params.toString()}`;
-      res.json({ url: authUrl, redirectUri });
-      return;
-    }
-
-    const dropboxParams = new URLSearchParams({
-      client_id: creds.dropboxClientId,
-      response_type: 'code',
-      redirect_uri: redirectUri,
-      token_access_type: ownerWorkspaceId ? 'offline' : 'online',
-      state,
-      code_challenge: codeChallenge,
-      code_challenge_method: 'S256',
-    });
-    const dropboxAuthUrl = `https://www.dropbox.com/oauth2/authorize?${dropboxParams.toString()}`;
-    res.json({ url: dropboxAuthUrl, redirectUri });
-  });
-
-  const handleOAuthCallback: express.RequestHandler = async (req, res) => {
-    const providerRaw = String(req.params.provider || '').toLowerCase();
-    if (providerRaw === 'onedrive') {
-      const targetOrigin = new URL(resolveAppBaseUrl(req)).origin;
-      res
-        .status(410)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: 'onedrive',
-              error:
-                'Microsoft OneDrive BYOS storage is discontinued. Connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook Email, and Microsoft Calendar remain supported.',
-            },
-            targetOrigin
-          )
-        );
-      return;
-    }
-    if (!isSupportedOAuthProvider(providerRaw)) {
-      res.status(404).type('text/plain').send('Unsupported OAuth provider.');
-      return;
-    }
-
-    const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
-    const pending = stateParam ? pendingOAuthStates.get(stateParam) : undefined;
-    if (stateParam) pendingOAuthStates.delete(stateParam);
-
-    const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
-
-    const oauthError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
-    if (oauthError) {
-      const desc =
-        typeof req.query.error_description === 'string'
-          ? req.query.error_description
-          : oauthError;
-      res
-        .status(200)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: providerRaw,
-              error: sanitizeExternalText(desc, 300) || 'Authorization was declined.',
-            },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    if (!pending || pending.provider !== providerRaw || pending.expiresAtMs <= Date.now()) {
-      res
-        .status(400)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: providerRaw,
-              error: 'OAuth session expired or state mismatch. Please click Connect again.',
-            },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-    if (!code) {
-      res
-        .status(400)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: providerRaw,
-              error: 'Missing authorization code from provider.',
-            },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    const creds = getOAuthCreds();
-    try {
-      let tokenResp: Response;
-      if (providerRaw === 'onedrive' || providerRaw === 'outlook') {
-        const body = new URLSearchParams({
-          client_id: creds.microsoftClientId,
-          client_secret: creds.microsoftClientSecret,
-          code,
-          redirect_uri: pending.redirectUri,
-          grant_type: 'authorization_code',
-          code_verifier: pending.codeVerifier,
-        });
-        tokenResp = await oauthFetchImpl(
-          `https://login.microsoftonline.com/${encodeURIComponent(creds.microsoftTenantId)}/oauth2/v2.0/token`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: body.toString(),
-          }
-        );
-      } else {
-        const body = new URLSearchParams({
-          client_id: creds.dropboxClientId,
-          client_secret: creds.dropboxClientSecret,
-          code,
-          redirect_uri: pending.redirectUri,
-          grant_type: 'authorization_code',
-          code_verifier: pending.codeVerifier,
-        });
-        tokenResp = await oauthFetchImpl('https://api.dropboxapi.com/oauth2/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: body.toString(),
-        });
-      }
-
-      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        error_description?: string;
-        error?: string;
-      };
-
-      if (!tokenResp.ok || !tokenData.access_token) {
-        const msg =
-          tokenData.error_description ||
-          tokenData.error ||
-          `Token exchange failed (${tokenResp.status}).`;
-        res
-          .status(400)
-          .type('text/html')
-          .send(
-            renderOAuthCallbackHtml(
-              {
-                type: 'KESTREL_OAUTH_ERROR',
-                provider: providerRaw,
-                error: sanitizeExternalText(msg, 300),
-              },
-              targetOrigin
-            )
-          );
-        return;
-      }
-
-      let accountEmail: string | null = null;
-      try {
-        if (providerRaw === 'onedrive' || providerRaw === 'outlook') {
-          const meResp = await oauthFetchImpl(
-            'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName',
-            { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
-          );
-          if (meResp.ok) {
-            const me = (await meResp.json()) as { mail?: string; userPrincipalName?: string };
-            accountEmail = sanitizeExternalText(me.mail || me.userPrincipalName || '', 200) || null;
-          }
-        } else {
-          const dbxResp = await oauthFetchImpl(
-            'https://api.dropboxapi.com/2/users/get_current_account',
-            {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${tokenData.access_token}` },
-            }
-          );
-          if (dbxResp.ok) {
-            const acc = (await dbxResp.json()) as { email?: string };
-            accountEmail = sanitizeExternalText(acc.email || '', 200) || null;
-          }
-        }
-      } catch {
-        // Non-fatal: email label is optional
-      }
-
-      let savedSenderId: string | null = null;
-      if (
-        providerRaw === 'outlook' &&
-        pending.workspaceId &&
-        pending.ownerUid &&
-        (tokenData.refresh_token || tokenData.access_token)
-      ) {
-        const expiresInSec = Number(tokenData.expires_in) || 3500;
-        const saved = await emailSenderStore.saveOAuthSender({
-          workspaceId: pending.workspaceId,
-          ownerUid: pending.ownerUid,
-          provider: 'outlook',
-          email: accountEmail || `${pending.ownerUid}@outlook.com`,
-          label: pending.senderLabel || accountEmail || 'Microsoft Outlook',
-          senderId: pending.senderId,
-          refreshToken: tokenData.refresh_token || '',
-          accessToken: tokenData.access_token,
-          accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
-        });
-        savedSenderId = saved.id;
-      }
-
-      if (
-        (providerRaw === 'onedrive' || providerRaw === 'dropbox') &&
-        pending.workspaceId &&
-        pending.ownerUid
-      ) {
-        const expiresInSec = Number(tokenData.expires_in) || 3500;
-        const wsId = pending.workspaceId;
-        const uid = pending.ownerUid;
-        await byosCoordinator.commitConnection(wsId, providerRaw, {
-          email: accountEmail,
-          onExclusiveReady: async () => {
-            if (tokenData.refresh_token || tokenData.access_token) {
-              await googleByosTokenStore.saveToken({
-                workspaceId: wsId,
-                uid,
-                provider: providerRaw,
-                credentialScope: 'owner_workspace_shared',
-                email: accountEmail,
-                refreshToken: tokenData.refresh_token || tokenData.access_token || '',
-                accessToken: tokenData.access_token,
-                accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
-              });
-            }
-          },
-        });
-      }
-
-      res
-        .status(200)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_SUCCESS',
-              provider: providerRaw,
-              accessToken: tokenData.access_token,
-              expiresIn: Number(tokenData.expires_in) || 3500,
-              accountEmail,
-              senderId: savedSenderId,
-              hasRefreshToken: Boolean(tokenData.refresh_token),
-            },
-            targetOrigin
-          )
-        );
-    } catch (err) {
-      if (err instanceof ByosExclusiveConflictError) {
-        res
-          .status(409)
-          .type('text/html')
-          .send(
-            renderOAuthCallbackHtml(
-              {
-                type: 'VEYLO_OAUTH_ERROR',
-                provider: providerRaw,
-                error: err.message,
-              },
-              targetOrigin
-            )
-          );
-        return;
-      }
-      const msg = err instanceof Error ? err.message : 'Unable to complete OAuth connection.';
-      console.warn('OAuth token exchange failed:', redactSecretsForLog(msg));
-      res
-        .status(502)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: providerRaw,
-              error: 'Unable to complete OAuth token exchange with provider.',
-            },
-            targetOrigin
-          )
-        );
-    }
-  };
-
-  app.get(['/api/oauth/:provider/callback', '/api/oauth/:provider/callback/'], handleOAuthCallback);
 
   // 9b. Server-Side Google Drive BYOS OAuth 2.0 + PKCE (offline refresh_token + silent access_token refresh)
 
@@ -7208,7 +6878,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  // 9b-2. Multi-Account Server-Encrypted Email Sender Accounts (Gmail, Outlook, SMTP) & Staff Invite Email Delivery
+  // 9b-2. Multi-Account Server-Encrypted Email Sender Accounts (Gmail, SMTP) & Staff Invite Email Delivery
   interface PendingGmailSenderState {
     uid: string;
     workspaceId: string;
@@ -8399,388 +8069,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.json({ ok: true, connection: toPublicCalendarStatus(null) });
     } catch {
       res.status(500).json({ error: 'Unable to disconnect Google Calendar.' });
-    }
-  });
-
-  // Independent Microsoft Calendar OAuth (Calendars.ReadWrite, Calendars.Read, User.Read, offline_access)
-  interface PendingMicrosoftCalendarState {
-    uid: string;
-    workspaceId: string;
-    nonceHash: string;
-    codeVerifier: string;
-    redirectUri: string;
-    openerOrigin: string;
-    expiresAtMs: number;
-  }
-  const pendingMicrosoftCalendarStates = new Map<string, PendingMicrosoftCalendarState>();
-  const MSCAL_NONCE_COOKIE = 'veylo_mscal_nonce';
-
-  app.get('/api/calendar/microsoft/auth-url', authInviteRouteLimiter, async (req, res) => {
-    const creds = getOAuthCreds();
-    const baseUrl = resolveAppBaseUrl(req);
-    const redirectUri = `${baseUrl}/api/calendar/microsoft/callback`;
-    if (!creds.microsoftClientId || !creds.microsoftClientSecret) {
-      res.status(503).json({
-        setupRequired: true,
-        provider: 'microsoft',
-        redirectUri,
-        requiredSecrets: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
-        error:
-          'Microsoft OAuth credentials are not configured. Set MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET in server environment.',
-      });
-      return;
-    }
-
-    const ctx = await resolveEmailWorkspaceCaller(req, res);
-    if (!ctx) return;
-
-    const now = Date.now();
-    for (const [k, entry] of pendingMicrosoftCalendarStates.entries()) {
-      if (entry.expiresAtMs <= now) pendingMicrosoftCalendarStates.delete(k);
-    }
-    if (pendingMicrosoftCalendarStates.size > 250) {
-      const oldest = pendingMicrosoftCalendarStates.keys().next().value;
-      if (oldest) pendingMicrosoftCalendarStates.delete(oldest);
-    }
-
-    const requestedOrigin =
-      typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
-    const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
-      ? requestedOrigin
-      : new URL(baseUrl).origin;
-
-    const state = crypto.randomBytes(24).toString('hex');
-    const rawNonce = crypto.randomBytes(24).toString('hex');
-    const nonceHash = crypto.createHash('sha256').update(rawNonce).digest('hex');
-    const codeVerifier = crypto.randomBytes(32).toString('base64url');
-    const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-
-    pendingMicrosoftCalendarStates.set(state, {
-      uid: ctx.caller.uid,
-      workspaceId: ctx.workspaceId,
-      nonceHash,
-      codeVerifier,
-      redirectUri,
-      openerOrigin,
-      expiresAtMs: now + 10 * 60_000,
-    });
-
-    const isHttps = baseUrl.startsWith('https://') || req.secure;
-    res.cookie(MSCAL_NONCE_COOKIE, rawNonce, {
-      httpOnly: true,
-      sameSite: isHttps ? 'none' : 'lax',
-      secure: isHttps,
-      maxAge: 10 * 60_000,
-      path: '/api/calendar/microsoft/callback',
-    });
-
-    const params = new URLSearchParams({
-      client_id: creds.microsoftClientId,
-      response_type: 'code',
-      redirect_uri: redirectUri,
-      response_mode: 'query',
-      scope: MICROSOFT_CALENDAR_OAUTH_SCOPES.join(' '),
-      state,
-      code_challenge: codeChallenge,
-      code_challenge_method: 'S256',
-      prompt: 'select_account',
-    });
-
-    res.json({
-      url: `https://login.microsoftonline.com/${encodeURIComponent(creds.microsoftTenantId || 'common')}/oauth2/v2.0/authorize?${params.toString()}`,
-      redirectUri,
-    });
-  });
-
-  app.get(['/api/calendar/microsoft/callback', '/api/calendar/microsoft/callback/'], async (req, res) => {
-    const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
-    const pending = stateParam ? pendingMicrosoftCalendarStates.get(stateParam) : undefined;
-    if (stateParam) pendingMicrosoftCalendarStates.delete(stateParam);
-    const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
-
-    const oauthError = typeof req.query.error === 'string' ? req.query.error.trim() : '';
-    if (oauthError) {
-      const desc = typeof req.query.error_description === 'string' ? req.query.error_description : oauthError;
-      res
-        .status(200)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: 'microsoft-calendar',
-              error: sanitizeExternalText(desc, 260) || 'Microsoft Calendar connection was cancelled.',
-            },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    if (!pending || pending.expiresAtMs <= Date.now()) {
-      res
-        .status(400)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: 'microsoft-calendar',
-              error: 'OAuth session expired or invalid. Click Connect Microsoft Calendar again.',
-            },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    const cookies = parseCookies(req.headers.cookie);
-    const cookieNonce = cookies[MSCAL_NONCE_COOKIE];
-    if (cookieNonce) {
-      const actualHash = crypto.createHash('sha256').update(cookieNonce).digest('hex');
-      if (actualHash !== pending.nonceHash) {
-        res
-          .status(403)
-          .type('text/html')
-          .send(
-            renderOAuthCallbackHtml(
-              {
-                type: 'VEYLO_OAUTH_ERROR',
-                provider: 'microsoft-calendar',
-                error: 'OAuth browser session mismatch (CSRF check failed).',
-              },
-              targetOrigin
-            )
-          );
-        return;
-      }
-      res.clearCookie(MSCAL_NONCE_COOKIE, { path: '/api/calendar/microsoft/callback' });
-    }
-
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-    if (!code) {
-      res
-        .status(400)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: 'microsoft-calendar',
-              error: 'Missing authorization code from Microsoft.',
-            },
-            targetOrigin
-          )
-        );
-      return;
-    }
-
-    try {
-      const creds = getOAuthCreds();
-      const tenantId = creds.microsoftTenantId || 'common';
-      const tokenResp = await calendarFetchImpl(
-        `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            client_id: creds.microsoftClientId,
-            client_secret: creds.microsoftClientSecret,
-            code,
-            redirect_uri: pending.redirectUri,
-            grant_type: 'authorization_code',
-            code_verifier: pending.codeVerifier,
-          }).toString(),
-        }
-      );
-      const tokenData = (await tokenResp.json().catch(() => ({}))) as {
-        access_token?: string;
-        refresh_token?: string;
-        expires_in?: number;
-        scope?: string;
-        error?: string;
-        error_description?: string;
-      };
-      if (!tokenResp.ok || !tokenData.access_token) {
-        throw new Error(
-          tokenData.error_description || tokenData.error || `Microsoft token exchange failed (${tokenResp.status}).`
-        );
-      }
-
-      let accountEmail = '';
-      const meResp = await calendarFetchImpl(
-        'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName',
-        { headers: { Authorization: `Bearer ${tokenData.access_token}` } }
-      ).catch(() => null);
-      if (meResp && meResp.ok) {
-        const me = (await meResp.json()) as { mail?: string; userPrincipalName?: string };
-        accountEmail = sanitizeExternalText(me.mail || me.userPrincipalName || '', 200);
-      }
-
-      let selectedCalendarId = 'primary';
-      let selectedCalendarSummary = 'Primary Calendar';
-      try {
-        const calendars = await listMicrosoftCalendars({
-          accessToken: tokenData.access_token,
-          fetchImpl: calendarFetchImpl,
-        });
-        const defCal = calendars.find((c) => c.isDefaultCalendar) || calendars[0];
-        if (defCal) {
-          selectedCalendarId = defCal.id;
-          selectedCalendarSummary = defCal.name;
-        }
-      } catch {
-        // Fallback to primary
-      }
-
-      const existing = await microsoftCalendarTokenStore.getToken({
-        workspaceId: pending.workspaceId,
-        uid: pending.uid,
-      });
-      const expiresInSec = Number(tokenData.expires_in) || 3500;
-      const grantedScopes = tokenData.scope
-        ? tokenData.scope.split(/\s+/).filter(Boolean)
-        : [...MICROSOFT_CALENDAR_OAUTH_SCOPES];
-
-      await microsoftCalendarTokenStore.saveToken({
-        workspaceId: pending.workspaceId,
-        uid: pending.uid,
-        email: accountEmail || existing?.email || null,
-        refreshToken: (tokenData.refresh_token || existing?.refreshToken || '').trim(),
-        accessToken: tokenData.access_token,
-        accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
-        selectedCalendarId: existing?.selectedCalendarId || selectedCalendarId,
-        selectedCalendarSummary: existing?.selectedCalendarSummary || selectedCalendarSummary,
-        grantedScopes,
-        status: 'connected',
-        lastError: null,
-      });
-
-      res
-        .status(200)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_SUCCESS',
-              provider: 'microsoft-calendar',
-              accountEmail: accountEmail || null,
-              expiresIn: expiresInSec,
-              accessToken: 'server_managed',
-            },
-            targetOrigin
-          )
-        );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to connect Microsoft Calendar.';
-      console.warn('Microsoft Calendar OAuth failed:', redactSecretsForLog(msg));
-      res
-        .status(err instanceof ByosCredentialStoreError ? err.status : 400)
-        .type('text/html')
-        .send(
-          renderOAuthCallbackHtml(
-            {
-              type: 'VEYLO_OAUTH_ERROR',
-              provider: 'microsoft-calendar',
-              error: sanitizeExternalText(msg, 240),
-            },
-            targetOrigin
-          )
-        );
-    }
-  });
-
-  app.get('/api/calendar/microsoft/status', readEndpointLimiter, async (req, res) => {
-    const ctx = await resolveEmailWorkspaceCaller(req, res);
-    if (!ctx) return;
-    try {
-      const stored = await microsoftCalendarTokenStore.getToken({
-        workspaceId: ctx.workspaceId,
-        uid: ctx.caller.uid,
-      });
-      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(stored) });
-    } catch (err) {
-      if (err instanceof ByosCredentialStoreError) {
-        res.status(err.status).json({ error: err.message });
-        return;
-      }
-      res.status(500).json({ error: 'Unable to check Microsoft Calendar connection.' });
-    }
-  });
-
-  app.get('/api/calendar/microsoft/calendars', readEndpointLimiter, async (req, res) => {
-    const ctx = await resolveEmailWorkspaceCaller(req, res);
-    if (!ctx) return;
-    try {
-      const creds = getOAuthCreds();
-      const { accessToken, token } = await resolveValidMicrosoftCalendarAccessToken({
-        workspaceId: ctx.workspaceId,
-        uid: ctx.caller.uid,
-        tokenStore: microsoftCalendarTokenStore,
-        fetchImpl: calendarFetchImpl,
-        microsoftClientId: creds.microsoftClientId,
-        microsoftClientSecret: creds.microsoftClientSecret,
-        microsoftTenantId: creds.microsoftTenantId,
-      });
-      const calendars = await listMicrosoftCalendars({
-        accessToken,
-        fetchImpl: calendarFetchImpl,
-      });
-      res.json({
-        ok: true,
-        calendars,
-        selectedCalendarId: token.selectedCalendarId,
-      });
-    } catch (err) {
-      if (err instanceof ByosCredentialStoreError) {
-        res.status(err.status).json({ code: err.code, error: err.message });
-        return;
-      }
-      res.status(502).json({ error: 'Unable to fetch Microsoft Calendar list.' });
-    }
-  });
-
-  app.post('/api/calendar/microsoft/select', authInviteRouteLimiter, async (req, res) => {
-    const ctx = await resolveEmailWorkspaceCaller(req, res);
-    if (!ctx) return;
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-      calendarId?: unknown;
-      calendarSummary?: unknown;
-    };
-    const calendarId = typeof body.calendarId === 'string' ? body.calendarId.trim() : '';
-    const calendarSummary = typeof body.calendarSummary === 'string' ? body.calendarSummary.trim() : calendarId;
-    if (!calendarId || calendarId.length > 256) {
-      res.status(400).json({ error: 'Valid calendarId is required.' });
-      return;
-    }
-    try {
-      const updated = await microsoftCalendarTokenStore.updateMetadata({
-        workspaceId: ctx.workspaceId,
-        uid: ctx.caller.uid,
-        selectedCalendarId: calendarId,
-        selectedCalendarSummary: calendarSummary || calendarId,
-      });
-      if (!updated) {
-        res.status(404).json({ error: 'Microsoft Calendar is not connected for your account.' });
-        return;
-      }
-      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(updated) });
-    } catch {
-      res.status(500).json({ error: 'Unable to update selected Microsoft Calendar.' });
-    }
-  });
-
-  app.post('/api/calendar/microsoft/disconnect', authInviteRouteLimiter, async (req, res) => {
-    const ctx = await resolveEmailWorkspaceCaller(req, res);
-    if (!ctx) return;
-    try {
-      await microsoftCalendarTokenStore.deleteToken({
-        workspaceId: ctx.workspaceId,
-        uid: ctx.caller.uid,
-      });
-      res.json({ ok: true, connection: toPublicMicrosoftCalendarStatus(null) });
-    } catch {
-      res.status(500).json({ error: 'Unable to disconnect Microsoft Calendar.' });
     }
   });
 
@@ -10200,8 +9488,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const rawProvider = String(req.params.provider || '').trim().toLowerCase();
     const provider: ConnectableByosProviderId | null =
       rawProvider === 'google-drive' ||
-      rawProvider === 'onedrive' ||
-      rawProvider === 'dropbox' ||
       rawProvider === 'local-folder'
         ? rawProvider
         : null;
@@ -10278,7 +9564,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     try {
       const statusSnapshot = await byosCoordinator.getStatus(workspaceId);
-      const providers: CloudByosProviderId[] = ['google-drive', 'onedrive', 'dropbox'];
+      const providers: CloudByosProviderId[] = ['google-drive'];
       const connections: Array<{
         provider: ConnectableByosProviderId;
         connected: boolean;
@@ -10314,9 +9600,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         accountEmail: statusSnapshot.accountEmail,
         deviceLabel: statusSnapshot.deviceLabel,
         persistenceMode: statusSnapshot.persistenceMode,
-        decommissioningRequired: Boolean(statusSnapshot.decommissioningRequired),
-        decommissioningReason: statusSnapshot.decommissioningReason ?? null,
-        supportedProviders: ['google-drive', 'dropbox', 'local-folder'],
+        supportedProviders: ['google-drive', 'local-folder'],
         connections,
       });
     } catch (err) {
@@ -10491,7 +9775,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .object({
           attachmentId: z.string().trim().min(4).max(80),
           workspaceKey: z.string().trim().min(1).max(128),
-          provider: z.enum(['google-drive', 'onedrive', 'dropbox', 'local-folder', 'demo-vault']),
+          provider: z.enum(['google-drive', 'local-folder', 'demo-vault']),
           externalId: z.string().trim().min(1).max(512),
           relativePath: z.string().trim().min(1).max(512),
           name: z.string().trim().min(1).max(240),
@@ -10558,7 +9842,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ...result,
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (
+        err instanceof ByosBrokerError ||
+        err instanceof ByosCredentialStoreError ||
+        err instanceof DriveFolderRepairError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -10665,7 +9953,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         });
         return;
       }
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (
+        err instanceof ByosBrokerError ||
+        err instanceof ByosCredentialStoreError ||
+        err instanceof DriveFolderRepairError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -10721,7 +10013,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ...result,
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (
+        err instanceof ByosBrokerError ||
+        err instanceof ByosCredentialStoreError ||
+        err instanceof DriveFolderRepairError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -10787,7 +10083,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       res.status(502).json({ error: 'Storage provider returned an empty attachment stream.' });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (
+        err instanceof ByosBrokerError ||
+        err instanceof ByosCredentialStoreError ||
+        err instanceof DriveFolderRepairError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -10845,7 +10145,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ...result,
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (
+        err instanceof ByosBrokerError ||
+        err instanceof ByosCredentialStoreError ||
+        err instanceof DriveFolderRepairError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -10886,7 +10190,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ...result,
       });
     } catch (err) {
-      if (err instanceof ByosBrokerError || err instanceof ByosCredentialStoreError) {
+      if (
+        err instanceof ByosBrokerError ||
+        err instanceof ByosCredentialStoreError ||
+        err instanceof DriveFolderRepairError
+      ) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -10917,7 +10225,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const migrationStartSchema = z
     .object({
-      targetProvider: z.enum(['google-drive', 'dropbox', 'local-folder']),
+      targetProvider: z.enum(['google-drive', 'local-folder']),
     })
     .strict();
 
@@ -13179,6 +12487,84 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  // Admin-only Google Drive canonical folder ID registry & non-destructive duplicate inspection
+  app.get('/api/byos/:workspaceId/drive/folders', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    try {
+      const record = await serverByosBroker.getFolderRegistry().getRecord(workspaceId);
+      res.json({ ok: true, registry: record });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to read folder registry.'),
+      });
+    }
+  });
+
+  app.get('/api/byos/:workspaceId/drive/duplicates', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    try {
+      const report = await serverByosBroker.inspectDuplicateDriveFolders(workspaceId);
+      res.json({ ok: true, report });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to inspect Google Drive folders.'),
+      });
+    }
+  });
+
+  app.post('/api/byos/:workspaceId/drive/folders/bind', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const rootFolderId =
+      typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
+    if (!rootFolderId || rootFolderId.length > 200) {
+      res.status(400).json({ error: 'A valid Google Drive rootFolderId is required.' });
+      return;
+    }
+    try {
+      const updated = await serverByosBroker.bindCanonicalRootFolderId(workspaceId, rootFolderId);
+      res.json({ ok: true, registry: updated });
+    } catch (err) {
+      if (err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to bind canonical Drive folder ID.'),
+      });
+    }
+  });
+
   // PostgreSQL-backed real-time CRM sync, SSE stream, return restore, and 4-hour archival routes
   app.use(async (req, _res, next) => {
     if (
@@ -13188,10 +12574,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       req.path.includes('/sync/')
     ) {
       try {
-        await runPostgresSyncMigrations(postgresExecutor);
-        pgMigrationsApplied = true;
-      } catch {
-        // Handled cleanly inside syncApiRouter via PostgresUnavailableError -> 503
+        await ensurePgMigrations();
+      } catch (err) {
+        console.warn(
+          '[postgres] Lazy sync migration retry failed:',
+          redactSecretsForLog(err instanceof Error ? err.message : String(err))
+        );
       }
     }
     next();

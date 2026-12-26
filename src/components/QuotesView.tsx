@@ -75,6 +75,7 @@ import {
   formatCurrency,
   formatShortDate,
   generateRecordId,
+  normalizeDateInputValue,
   offsetDaysISO,
   todayISO,
 } from '../utils/formatters';
@@ -378,8 +379,8 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     setFxSnapshot(q.exchangeRateSnapshot || null);
     setFxSource(q.exchangeRateSnapshot ? 'frozen' : 'live-cached');
     setLoadingFx(false);
-    setIssueDate(q.issueDate);
-    setDueDate(q.dueDate);
+    setIssueDate(normalizeDateInputValue(q.issueDate));
+    setDueDate(normalizeDateInputValue(q.dueDate));
     setTaxRate(String(q.taxRate));
     setDiscount(String(q.discount));
     setNotes(q.notes);
@@ -1304,7 +1305,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   <input
                     type="date"
                     required
-                    value={dueDate}
+                    value={normalizeDateInputValue(dueDate)}
                     onChange={(e) => setDueDate(e.target.value)}
                     className="w-full h-9 px-3 text-sm font-mono tabular-nums bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />

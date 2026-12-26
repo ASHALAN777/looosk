@@ -450,16 +450,16 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     });
     const conflictProvider: StorageProvider = {
       ...createUnconfiguredStorageProvider(),
-      id: 'onedrive',
-      label: 'Microsoft OneDrive',
+      id: 'google-drive',
+      label: 'Google Drive',
       isConnected: () => true,
       loadWorkspace: async () => ({
         snapshot: newerRemoteSnap,
-        remoteFileId: 'od_remote_1',
+        remoteFileId: 'gd_remote_1',
         remoteUpdatedAt: '2026-12-05T12:00:00.000Z',
       }),
       saveWorkspace: async () => ({
-        remoteFileId: 'od_remote_1',
+        remoteFileId: 'gd_remote_1',
         remoteUpdatedAt: '2026-12-05T12:01:00.000Z',
       }),
     };

@@ -274,3 +274,128 @@ export function getSanitizedRedisSummary(
     pool: { ...config.pool },
   };
 }
+
+export type RedisEnvConfigStatus = 'missing' | 'empty' | 'configured' | 'invalid';
+
+export interface RedisEnvDiagnostics {
+  envVarName: 'REDIS_URL';
+  present: boolean;
+  nonEmpty: boolean;
+  status: RedisEnvConfigStatus;
+  config: ParsedRedisConfig;
+  error: string | null;
+  /**
+   * Names only (never values) of Upstash/Railway/Redis-like environment keys present in env.
+   * Helps diagnose misnamed env vars without exposing any URL, token, or password.
+   */
+  detectedAlternateKeys: string[];
+}
+
+const KNOWN_ALTERNATE_REDIS_KEYS = [
+  'UPSTASH_REDIS_URL',
+  'UPSTASH_REDIS_REST_URL',
+  'UPSTASH_REDIS_REST_TOKEN',
+  'REDIS_PRIVATE_URL',
+  'REDIS_PUBLIC_URL',
+  'REDIS_TLS_URL',
+  'REDIS_CONNECTION_STRING',
+  'REDIS_URI',
+  'REDIS_HOST',
+  'KV_URL',
+];
+
+export function sanitizeRedisErrorMessage(
+  err: unknown,
+  config?: Pick<ParsedRedisConfig, 'password' | 'username'>
+): string {
+  let msg = err instanceof Error ? err.message : String(err ?? 'Unknown Redis error');
+  if (config?.password && config.password.length > 0) {
+    msg = msg.split(config.password).join('[REDACTED]');
+  }
+  if (config?.username && config.username.length > 0 && config.username !== 'default') {
+    msg = msg.split(config.username).join('[REDACTED]');
+  }
+  msg = msg
+    .replace(/rediss?:\/\/[^\s'"]+/gi, '[REDACTED_REDIS_URL]')
+    .replace(/https?:\/\/[^\s'"]*upstash[^\s'"]*/gi, '[REDACTED_UPSTASH_URL]')
+    .replace(/\bAUTH\s+\S+(?:\s+\S+)?/gi, 'AUTH [REDACTED]')
+    .slice(0, 240);
+  return msg;
+}
+
+export function detectAlternateRedisEnvKeys(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const found = new Set<string>();
+  const knownSet = new Set(KNOWN_ALTERNATE_REDIS_KEYS);
+  for (const key of Object.keys(env)) {
+    const val = env[key];
+    if (val === undefined || val === null || String(val).trim() === '') continue;
+    if (key === 'REDIS_URL') continue;
+    if (
+      knownSet.has(key) ||
+      (key.trim() === 'REDIS_URL' && key !== 'REDIS_URL') ||
+      key.toUpperCase() === 'REDIS_URL'
+    ) {
+      found.add(key);
+    }
+  }
+  return Array.from(found).sort();
+}
+
+export function inspectRedisEnvDiagnostics(
+  env: Record<string, string | undefined> = process.env
+): RedisEnvDiagnostics {
+  const raw = env.REDIS_URL;
+  const present = Object.prototype.hasOwnProperty.call(env, 'REDIS_URL') && raw !== undefined;
+  const nonEmpty = Boolean(raw && raw.trim().length > 0);
+  const detectedAlternateKeys = detectAlternateRedisEnvKeys(env);
+
+  if (!present) {
+    return {
+      envVarName: 'REDIS_URL',
+      present: false,
+      nonEmpty: false,
+      status: 'missing',
+      config: loadRedisConfigFromEnv({ ...env, REDIS_URL: undefined }),
+      error: null,
+      detectedAlternateKeys,
+    };
+  }
+
+  if (!nonEmpty) {
+    return {
+      envVarName: 'REDIS_URL',
+      present: true,
+      nonEmpty: false,
+      status: 'empty',
+      config: loadRedisConfigFromEnv({ ...env, REDIS_URL: undefined }),
+      error: 'REDIS_URL is present in environment but empty or whitespace.',
+      detectedAlternateKeys,
+    };
+  }
+
+  try {
+    const config = loadRedisConfigFromEnv(env);
+    return {
+      envVarName: 'REDIS_URL',
+      present: true,
+      nonEmpty: true,
+      status: config.configured ? 'configured' : 'empty',
+      config,
+      error: config.configured ? null : 'REDIS_URL resolved to an empty value after trimming.',
+      detectedAlternateKeys,
+    };
+  } catch (err) {
+    return {
+      envVarName: 'REDIS_URL',
+      present: true,
+      nonEmpty: true,
+      status: 'invalid',
+      config: loadRedisConfigFromEnv({ ...env, REDIS_URL: undefined }),
+      error: sanitizeRedisErrorMessage(err),
+      detectedAlternateKeys,
+    };
+  }
+}
+

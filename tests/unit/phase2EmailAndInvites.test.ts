@@ -98,7 +98,7 @@ describe('Phase 2 — Multi-Account Email Senders & Staff Email Invitations', ()
     }
   });
 
-  it('supports multiple Gmail/Outlook/SMTP sender accounts, never exposes secrets, and enforces SMTP SSRF protection', async () => {
+  it('supports multiple Gmail/SMTP sender accounts, never exposes secrets, and enforces SMTP SSRF protection', async () => {
     process.env.BYOS_TOKEN_ENCRYPTION_KEY = 'phase2-test-key-32-chars-minimum!';
     const { adminToken, verifyMasterToken, checkWorkspaceMember } = buildCallerConfig();
     const store = createEmailSenderStore({ useFirestore: false });

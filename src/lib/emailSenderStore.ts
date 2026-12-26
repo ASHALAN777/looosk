@@ -94,7 +94,7 @@ export interface EmailSenderStore {
   saveOAuthSender: (params: {
     workspaceId: string;
     ownerUid: string;
-    provider: 'gmail' | 'outlook';
+    provider: 'gmail';
     email: string;
     fromName?: string;
     label?: string;
@@ -556,7 +556,7 @@ export function createEmailSenderStore(
         throw new ByosCredentialStoreError(
           400,
           'EMAIL_OAUTH_REFRESH_MISSING',
-          `${provider === 'gmail' ? 'Gmail' : 'Outlook'} did not return an offline refresh token. Please remove prior consent or select consent prompt and reconnect.`
+          'Gmail did not return an offline refresh token. Please remove prior consent or select consent prompt and reconnect.'
         );
       }
 

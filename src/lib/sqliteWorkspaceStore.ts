@@ -227,7 +227,11 @@ export class SqliteWorkspaceStore {
       }
 
       this.db.exec({ sql: SQLITE_SCHEMA_SQL });
-    } catch {
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[sqlite-wasm] Falling back to IndexedDB cache:', msg);
+      }
       this.db = null;
       this.engineKind = 'indexeddb-fallback';
     }

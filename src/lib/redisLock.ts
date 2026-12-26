@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import Redis from 'ioredis';
-import { loadRedisConfigFromEnv } from './redisConfig.ts';
+import {
+  loadRedisConfigFromEnv,
+  sanitizeRedisErrorMessage,
+  type ParsedRedisConfig,
+} from './redisConfig.ts';
 
 export interface AiLockHandle {
   key: string;
@@ -78,26 +82,44 @@ export function buildUpstashRedisOptions(
   };
 }
 
-export function createIoRedisLockBackend(redisUrlOverride?: string): RedisLockBackend | null {
-  const url = (redisUrlOverride ?? process.env.REDIS_URL ?? '').trim();
-  if (!url) return null;
-
-  const cfg = loadRedisConfigFromEnv({
-    ...process.env,
-    REDIS_URL: url,
-  });
+export function createIoRedisLockBackend(
+  redisUrlOverride?: string,
+  parsedConfigOverride?: ParsedRedisConfig
+): RedisLockBackend | null {
+  let cfg: ParsedRedisConfig;
+  if (parsedConfigOverride) {
+    cfg = parsedConfigOverride;
+  } else {
+    const url = (redisUrlOverride ?? process.env.REDIS_URL ?? '').trim();
+    if (!url) return null;
+    try {
+      cfg = loadRedisConfigFromEnv({
+        ...process.env,
+        REDIS_URL: url,
+      });
+    } catch (err) {
+      console.error(
+        `[Veylo AI Lock] Invalid REDIS_URL; skipping Redis lock backend: ${sanitizeRedisErrorMessage(err)}`
+      );
+      return null;
+    }
+  }
   if (!cfg.configured) {
     return null;
   }
 
-  const isRediss = cfg.tls || /^rediss:\/\//i.test(url);
-  const client = new Redis(url, {
+  const client = new Redis({
+    host: cfg.host,
+    port: cfg.port,
+    ...(cfg.username ? { username: cfg.username } : {}),
+    ...(cfg.password ? { password: cfg.password } : {}),
+    db: cfg.db,
     maxRetriesPerRequest: null, // Upstash + serverless safe
     enableReadyCheck: false, // Required for Upstash Redis to avoid unnecessary INFO checks
     lazyConnect: true,
     connectTimeout: cfg.pool.connectTimeoutMs,
     commandTimeout: cfg.pool.commandTimeoutMs,
-    ...(isRediss
+    ...(cfg.tls
       ? {
           tls: {
             servername: cfg.host,
@@ -394,8 +416,11 @@ export class AiUserLockManager {
  * Production lock manager: uses Upstash Redis (rediss:// TLS) when REDIS_URL is set and reachable,
  * automatically falling back to an ownership-token in-memory lock if unset or unreachable.
  */
-export function createResilientAiLockManager(redisUrlOverride?: string): AiUserLockManager {
-  const redisBackend = createIoRedisLockBackend(redisUrlOverride);
+export function createResilientAiLockManager(
+  redisUrlOverride?: string,
+  parsedConfigOverride?: ParsedRedisConfig
+): AiUserLockManager {
+  const redisBackend = createIoRedisLockBackend(redisUrlOverride, parsedConfigOverride);
   const memoryFallback = createInMemoryLockBackend();
   return new AiUserLockManager(redisBackend, memoryFallback);
 }

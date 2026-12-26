@@ -1,7 +1,6 @@
 import type { EmailProviderId } from '../types/crm';
 import { getAuthRequestHeaders } from './authHeaders';
 import { getValidGoogleToken } from './googleWorkspaceAuth';
-import { launchOAuthPopup } from './oauthPopup';
 import { sanitizeEmailHeaderValue, sanitizeExternalText } from './sanitization';
 
 export interface EmailMessageInput {
@@ -54,42 +53,7 @@ export interface EmailProvider {
   syncContactEmails(contactEmail: string): Promise<SyncedEmailItem[]>;
 }
 
-let inMemoryOutlookEmailToken: string | null = null;
-let inMemoryOutlookEmailAddress: string | null = null;
 let inMemorySmtpConfig: SmtpSettingsConfig | null = null;
-
-export function setOutlookEmailToken(
-  token: string | null,
-  accountEmail?: string | null
-): void {
-  const clean = token?.trim() || null;
-  inMemoryOutlookEmailToken = clean;
-  if (!clean) {
-    inMemoryOutlookEmailAddress = null;
-  } else if (accountEmail !== undefined) {
-    inMemoryOutlookEmailAddress = accountEmail?.trim() || null;
-  }
-}
-
-export function getOutlookEmailToken(): string | null {
-  return inMemoryOutlookEmailToken;
-}
-
-export function getOutlookAccountEmail(): string | null {
-  return inMemoryOutlookEmailAddress;
-}
-
-export async function connectOutlookEmailWithPopup(): Promise<{
-  accountEmail: string | null;
-}> {
-  const result = await launchOAuthPopup('outlook');
-  setOutlookEmailToken(result.accessToken, result.accountEmail);
-  return { accountEmail: result.accountEmail };
-}
-
-export function disconnectOutlookEmail(): void {
-  setOutlookEmailToken(null, null);
-}
 
 export function setSmtpRuntimeConfig(config: SmtpSettingsConfig | null): void {
   inMemorySmtpConfig = config;
@@ -220,82 +184,6 @@ export function createGmailEmailProvider(fetchImpl: typeof fetch = fetch): Email
   };
 }
 
-export function createOutlookEmailProvider(fetchImpl: typeof fetch = fetch): EmailProvider {
-  return {
-    id: 'outlook',
-    label: 'Microsoft Outlook / 365',
-    isConfigured() {
-      return Boolean(inMemoryOutlookEmailToken);
-    },
-    async sendEmail(message: EmailMessageInput): Promise<EmailSendResult> {
-      if (!inMemoryOutlookEmailToken) {
-        throw new Error('Connect Microsoft Outlook / 365 (Mail.Send) before sending.');
-      }
-      const to = sanitizeEmailHeaderValue(message.to, 200);
-      const subject = sanitizeEmailHeaderValue(message.subject, 300);
-      const body = sanitizeExternalText(message.body, 20_000);
-
-      const resp = await fetchImpl('https://graph.microsoft.com/v1.0/me/sendMail', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${inMemoryOutlookEmailToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          message: {
-            subject,
-            body: { contentType: 'Text', content: body },
-            toRecipients: [{ emailAddress: { address: to } }],
-          },
-          saveToSentItems: true,
-        }),
-      });
-      if (!resp.ok) {
-        throw new Error(`Microsoft Outlook send failed (${resp.status}).`);
-      }
-      return {
-        provider: 'outlook',
-        messageId: `outlook_${Date.now()}`,
-        sentAt: new Date().toISOString(),
-      };
-    },
-    async syncContactEmails(contactEmail: string): Promise<SyncedEmailItem[]> {
-      if (!inMemoryOutlookEmailToken) {
-        throw new Error('Connect Microsoft Outlook / 365 (Mail.Read) to sync emails.');
-      }
-      const cleanEmail = sanitizeEmailHeaderValue(contactEmail, 200);
-      if (!cleanEmail) return [];
-      const searchQuery = encodeURIComponent(`"${cleanEmail}"`);
-      const resp = await fetchImpl(
-        `https://graph.microsoft.com/v1.0/me/messages?$search=${searchQuery}&$top=5&$select=id,subject,bodyPreview,receivedDateTime,from`,
-        {
-          headers: { Authorization: `Bearer ${inMemoryOutlookEmailToken}` },
-        }
-      );
-      if (!resp.ok) {
-        throw new Error(`Outlook mail sync failed (${resp.status}).`);
-      }
-      const data = (await resp.json()) as {
-        value?: Array<{
-          id?: string;
-          subject?: string;
-          bodyPreview?: string;
-          receivedDateTime?: string;
-          from?: { emailAddress?: { address?: string } };
-        }>;
-      };
-      return (data.value || []).map((item, idx) => ({
-        id: item.id || `outlook_${idx}`,
-        subject: sanitizeExternalText(item.subject || '(No Subject)', 240),
-        from: sanitizeExternalText(item.from?.emailAddress?.address || '', 200),
-        to: cleanEmail,
-        date: sanitizeExternalText(item.receivedDateTime || '', 80),
-        snippet: sanitizeExternalText(item.bodyPreview || '', 400),
-      }));
-    },
-  };
-}
-
 export function createSmtpEmailProvider(fetchImpl: typeof fetch = fetch): EmailProvider {
   return {
     id: 'smtp',
@@ -354,8 +242,6 @@ export function createEmailProvider(
   fetchImpl: typeof fetch = fetch
 ): EmailProvider {
   switch (providerId) {
-    case 'outlook':
-      return createOutlookEmailProvider(fetchImpl);
     case 'smtp':
       return createSmtpEmailProvider(fetchImpl);
     case 'gmail':

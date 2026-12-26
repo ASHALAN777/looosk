@@ -248,7 +248,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     expect(betaOps).toEqual([]);
   });
 
-  it('enforces the 4-hour continuous inactivity timer, resets on writes, verifies complete Drive/Dropbox archive, and cleans PG only after manifest read-back', async () => {
+  it('enforces the 4-hour continuous inactivity timer, resets on writes, verifies complete Google Drive archive, and cleans PG only after manifest read-back', async () => {
     const pglite = new PGlite();
     const executor = createPgliteExecutor(pglite);
     cleanups.push(() => executor.drain());
@@ -261,7 +261,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     });
     expect(DEFAULT_ARCHIVE_INACTIVITY_MS).toBe(14_400_000);
 
-    const { cloudBroker, files } = createMemoryCloudBroker({ provider: 'dropbox' });
+    const { cloudBroker, files } = createMemoryCloudBroker({ provider: 'google-drive' });
     const archiveEngine = createCloudArchiveEngine({
       executor,
       syncHub,
@@ -316,8 +316,8 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
           {
             id: 'att_1',
             name: 'contract.pdf',
-            provider: 'dropbox',
-            externalId: 'dbx_1',
+            provider: 'google-drive',
+            externalId: 'gd_1',
             linkedEntityType: 'company',
             linkedEntityId: 'cmp_1',
           },
@@ -364,7 +364,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     due = await archiveEngine.runDueArchivalCycle();
     expect(due).toHaveLength(1);
     expect(due[0]?.result.archived).toBe(true);
-    expect(due[0]?.result.provider).toBe('dropbox');
+    expect(due[0]?.result.provider).toBe('google-drive');
     expect(due[0]?.result.watermarkSeq).toBe(4);
     expect(due[0]?.result.deletedOpsCount).toBe(4);
 
@@ -373,7 +373,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     expect(manifestRaw).toBeTruthy();
     const manifest = JSON.parse(Buffer.from(manifestRaw!).toString('utf8'));
     expect(manifest.watermarkSeq).toBe(4);
-    expect(manifest.provider).toBe('dropbox');
+    expect(manifest.provider).toBe('google-drive');
     expect(manifest.counts.modules.contacts).toBe(1);
     expect(manifest.counts.modules.companies).toBe(1);
     expect(manifest.counts.modules.deals).toBe(1);

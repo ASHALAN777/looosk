@@ -35,7 +35,12 @@ import {
   roundCurrencyAmount,
 } from '../utils/currency';
 import { fetchExchangeRateToBase } from '../utils/fxRates';
-import { getStageProbability, getStageStatus, todayISO } from '../utils/formatters';
+import {
+  getStageProbability,
+  getStageStatus,
+  normalizeDateInputValue,
+  todayISO,
+} from '../utils/formatters';
 
 interface ModalWrapperProps {
   title: string;
@@ -137,7 +142,7 @@ const CustomFieldsInputs: React.FC<CustomFieldsInputsProps> = ({
                   step={field.type === 'currency' ? getCurrencyStep(currency) : undefined}
                   min={field.type === 'currency' ? '0' : undefined}
                   placeholder={field.type === 'currency' ? getCurrencyPlaceholder(currency) : undefined}
-                  value={val}
+                  value={field.type === 'date' ? normalizeDateInputValue(val) : val}
                   onChange={(e) => onChange({ ...values, [field.id]: e.target.value })}
                   className={`w-full h-9 px-3 text-sm studio-input ${
                     field.type === 'number' ||
@@ -726,7 +731,9 @@ export const DealModal: React.FC<DealModalProps> = ({
     String(initial?.probability ?? firstStage.defaultProbability)
   );
   const [priority, setPriority] = useState(initial?.priority || 'Medium');
-  const [expectedCloseDate, setExpectedCloseDate] = useState(initial?.expectedCloseDate || todayISO());
+  const [expectedCloseDate, setExpectedCloseDate] = useState(
+    initial ? normalizeDateInputValue(initial.expectedCloseDate) : todayISO()
+  );
   const [source, setSource] = useState(initial?.source || 'Inbound Form');
   const [lostReason, setLostReason] = useState(initial?.lostReason || '');
   const [notes, setNotes] = useState(initial?.notes || '');
@@ -1021,7 +1028,7 @@ export const DealModal: React.FC<DealModalProps> = ({
             <input
               type="date"
               required
-              value={expectedCloseDate}
+              value={normalizeDateInputValue(expectedCloseDate)}
               onChange={(e) => setExpectedCloseDate(e.target.value)}
               className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />
@@ -1208,7 +1215,7 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
             <input
               type="date"
               required
-              value={dueDate}
+              value={normalizeDateInputValue(dueDate)}
               onChange={(e) => setDueDate(e.target.value)}
               className="w-full h-9 px-3 text-sm font-mono tabular-nums studio-input"
             />

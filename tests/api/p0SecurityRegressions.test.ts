@@ -68,11 +68,11 @@ function makeMinimalBillingStore(): BillingPersistenceStore {
 function makeMemoryTokenStore(): GoogleByosTokenStore {
   const map = new Map<string, StoredGoogleByosToken>([
     [
-      'ws_p0::dropbox',
+      'ws_p0::google-drive',
       {
         workspaceId: 'ws_p0',
         uid: 'uid_admin',
-        provider: 'dropbox',
+        provider: 'google-drive',
         credentialScope: 'owner_workspace_shared',
         email: 'owner@p0test.example',
         refreshToken: 'ref_tok',
@@ -115,59 +115,94 @@ function makeMemoryTokenStore(): GoogleByosTokenStore {
   };
 }
 
-function createDropboxFetchMock() {
-  const files = new Map<string, { id: string; bytes: Uint8Array; rev: string; modified: string }>();
-  let seq = 1;
-  const toKey = (raw: string) =>
-    raw.replace(/^\/?Veylo CRM\//, '').replace(/^\/?veylo_crm\//, '').replace(/^\/+/, '');
+function createGoogleDriveFetchMock() {
+  const filesByKey = new Map<string, { id: string; name: string; bytes: Uint8Array; version: string; modifiedTime: string }>();
+  const filesById = new Map<string, { id: string; name: string; bytes: Uint8Array; version: string; modifiedTime: string }>();
+  const driveFoldersById = new Map<string, string>();
+  const driveFoldersByPath = new Map<string, string>();
+  let idCounter = 1;
+  let versionCounter = 1;
+
+  const ensureDriveFolder = (pathStr: string): string => {
+    const existing = driveFoldersByPath.get(pathStr);
+    if (existing) return existing;
+    const id = `gdir_${idCounter++}`;
+    driveFoldersByPath.set(pathStr, id);
+    driveFoldersById.set(id, pathStr);
+    return id;
+  };
+
   const fetchMock: typeof fetch = async (input, init) => {
     const url = String(input);
-    const hdrs = (init?.headers || {}) as Record<string, string>;
-    if (url.includes('/2/files/get_metadata')) {
-      const body = JSON.parse(String(init?.body || '{}')) as { path: string };
-      const item = files.get(toKey(body.path));
-      if (!item) return new Response(JSON.stringify({ error_summary: 'path/not_found' }), { status: 409 });
-      return new Response(
-        JSON.stringify({ id: item.id, rev: item.rev, size: item.bytes.byteLength, server_modified: item.modified }),
-        { status: 200 }
-      );
-    }
-    if (url.includes('/2/files/upload')) {
-      const arg = JSON.parse(hdrs['Dropbox-API-Arg']) as { path: string };
-      const key = toKey(arg.path);
-      const ab = await new Response(init?.body as BodyInit).arrayBuffer();
-      const item = {
-        id: `id:${arg.path}`,
-        bytes: new Uint8Array(ab),
-        rev: `rev_${seq++}`,
-        modified: new Date().toISOString(),
-      };
-      files.set(key, item);
+    const method = (init?.method || 'GET').toUpperCase();
+
+    if (url.includes('/drive/v3/files?q=')) {
+      const q = decodeURIComponent(new URL(url).searchParams.get('q') || '');
+      const nameMatch = q.match(/name='([^']+)'/);
+      const parentMatch = q.match(/'([^']+)' in parents/);
+      const parentPath = parentMatch ? driveFoldersById.get(parentMatch[1]) || '' : '';
+      const name = nameMatch ? nameMatch[1].replace(/\\'/g, "'") : '';
+      if (q.includes("mimeType='application/vnd.google-apps.folder'")) {
+        const folderRel = name === 'Veylo CRM' ? '' : parentPath ? `${parentPath}/${name}` : name;
+        const folderId = driveFoldersByPath.get(folderRel);
+        return new Response(JSON.stringify({ files: folderId ? [{ id: folderId }] : [] }), { status: 200 });
+      }
+      const key = parentPath ? `${parentPath}/${name}` : name;
+      const item = filesByKey.get(key);
       return new Response(
         JSON.stringify({
-          id: item.id,
-          rev: item.rev,
-          path_display: arg.path,
-          path_lower: arg.path.toLowerCase(),
-          size: item.bytes.byteLength,
-          server_modified: item.modified,
+          files: item
+            ? [{ id: item.id, name: item.name, modifiedTime: item.modifiedTime, version: item.version, headRevisionId: item.version }]
+            : [],
         }),
         { status: 200 }
       );
     }
-    if (url.includes('/2/files/download')) {
-      const arg = JSON.parse(hdrs['Dropbox-API-Arg']) as { path: string };
-      const key = toKey(arg.path.replace(/^id:/, ''));
-      const item = files.get(key);
-      if (!item) return new Response(JSON.stringify({ error_summary: 'path/not_found' }), { status: 409 });
-      return new Response(item.bytes.slice(), {
-        status: 200,
-        headers: {
-          'Dropbox-API-Result': JSON.stringify({ rev: item.rev, server_modified: item.modified }),
-          'Content-Length': String(item.bytes.byteLength),
-        },
-      });
+
+    if (url.endsWith('/drive/v3/files?fields=id') && method === 'POST') {
+      const body = JSON.parse(String(init?.body || '{}')) as { name: string; parents?: string[] };
+      const parentPath = body.parents?.[0] ? driveFoldersById.get(body.parents[0]) || '' : '';
+      const rel = body.name === 'Veylo CRM' ? '' : parentPath ? `${parentPath}/${body.name}` : body.name;
+      const id = ensureDriveFolder(rel);
+      return new Response(JSON.stringify({ id }), { status: 200 });
     }
+
+    if (url.includes('uploadType=multipart') && method === 'POST') {
+      const raw = String(init?.body || '');
+      const parts = raw.split('\r\n\r\n');
+      const meta = JSON.parse(parts[1].split('\r\n--')[0]) as { name: string; parents?: string[] };
+      const jsonBody = parts[2].split('\r\n--veylo_srv_boundary_8x2--')[0];
+      const parentPath = meta.parents?.[0] ? driveFoldersById.get(meta.parents[0]) || '' : '';
+      const key = parentPath ? `${parentPath}/${meta.name}` : meta.name;
+      const item = {
+        id: `gd_${idCounter++}`,
+        name: meta.name,
+        bytes: new TextEncoder().encode(jsonBody),
+        version: `v_${versionCounter++}`,
+        modifiedTime: new Date().toISOString(),
+      };
+      filesByKey.set(key, item);
+      filesById.set(item.id, item);
+      return new Response(JSON.stringify({ id: item.id, modifiedTime: item.modifiedTime, version: item.version, headRevisionId: item.version }), { status: 200 });
+    }
+
+    if (url.includes('uploadType=media') && method === 'PATCH') {
+      const id = decodeURIComponent(url.split('/files/')[1].split('?')[0]);
+      const item = filesById.get(id);
+      if (!item) return new Response('Not found', { status: 404 });
+      item.bytes = new TextEncoder().encode(String(init?.body || ''));
+      item.version = `v_${versionCounter++}`;
+      item.modifiedTime = new Date().toISOString();
+      return new Response(JSON.stringify({ id, modifiedTime: item.modifiedTime, version: item.version, headRevisionId: item.version }), { status: 200 });
+    }
+
+    if (url.includes('?alt=media') && method === 'GET') {
+      const id = decodeURIComponent(url.split('/files/')[1].split('?')[0]);
+      const item = filesById.get(id);
+      if (!item) return new Response('Not Found', { status: 404 });
+      return new Response(item.bytes.slice(), { status: 200, headers: { ETag: item.version } });
+    }
+
     return new Response(`Unhandled URL: ${url}`, { status: 500 });
   };
   return { fetchMock };
@@ -207,7 +242,7 @@ describe('P0 Security & Remediation Regressions', () => {
   });
 
   it('enforces admin-only attachment ownerId reassignment while preserving uploadedByUid and linkedEntity metadata', async () => {
-    const { fetchMock } = createDropboxFetchMock();
+    const { fetchMock } = createGoogleDriveFetchMock();
     const snapshot: WorkspaceBackupSnapshot = {
       schemaVersion: 1,
       exportedAt: '2026-12-19T00:00:00.000Z',
@@ -221,7 +256,7 @@ describe('P0 Security & Remediation Regressions', () => {
         pipelines: [],
         customFields: [],
         dashboardLayout: ['kpis'],
-        storageProvider: 'dropbox' as CloudByosProviderId,
+        storageProvider: 'google-drive' as CloudByosProviderId,
         staffVisibilityMode: 'all',
         fileLinks: [
           {
@@ -229,8 +264,8 @@ describe('P0 Security & Remediation Regressions', () => {
             name: 'signed-contract.pdf',
             mimeType: 'application/pdf',
             sizeBytes: 1024,
-            provider: 'dropbox',
-            externalId: 'id:/Veylo CRM/ws_p0/attachments/signed-contract.pdf',
+            provider: 'google-drive',
+            externalId: 'gd_att_1',
             uploadedByUid: 'uid_staff',
             uploadedByName: 'Workspace Staff',
             ownerId: 'uid_staff',
@@ -280,7 +315,7 @@ describe('P0 Security & Remediation Regressions', () => {
 
     const transport = createFullServerCloudByosTransport({
       workspaceId: 'ws_p0',
-      provider: 'dropbox',
+      provider: 'google-drive',
       accessToken: 'acc_tok',
       fetchImpl: fetchMock,
     });
@@ -302,7 +337,7 @@ describe('P0 Security & Remediation Regressions', () => {
               data: {
                 fields: {
                   ownerId: { stringValue: 'uid_admin' },
-                  storageProvider: { stringValue: 'dropbox' },
+                  storageProvider: { stringValue: 'google-drive' },
                   storageConnected: { booleanValue: true },
                   staffVisibilityMode: { stringValue: 'all' },
                 },

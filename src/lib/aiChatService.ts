@@ -204,12 +204,103 @@ function shouldFallbackToGenerateContent(err: unknown): boolean {
   );
 }
 
+/**
+ * Classifies non-Gemini infrastructure failures (Firebase Admin, Firestore, Spool I/O)
+ * during AI status and job enqueue pre-flight so they are never mislabeled as Gemini errors.
+ */
+export function classifyAiInfrastructureError(err: unknown): {
+  status: number;
+  code: string;
+  message: string;
+} {
+  const rawMessage = err instanceof Error ? err.message : String(err || '');
+  const rawCode =
+    err && typeof err === 'object' && 'code' in err
+      ? (err as { code?: unknown }).code
+      : undefined;
+  const codeStr = rawCode !== undefined ? String(rawCode).trim() : '';
+
+  if (
+    codeStr === '5' ||
+    /\bNOT_FOUND\b/i.test(codeStr) ||
+    /database\s+.*\s+does\s+not\s+exist|\b5 NOT_FOUND\b/i.test(rawMessage)
+  ) {
+    return {
+      status: 503,
+      code: 'FIRESTORE_DATABASE_NOT_FOUND',
+      message: 'Veylo AI wallet database is unavailable. No credit was deducted.',
+    };
+  }
+  if (
+    codeStr === '7' ||
+    /\bPERMISSION_DENIED\b/i.test(codeStr) ||
+    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(rawMessage)
+  ) {
+    return {
+      status: 503,
+      code: 'FIRESTORE_PERMISSION_DENIED',
+      message: 'Veylo AI wallet access was denied. No credit was deducted.',
+    };
+  }
+  if (
+    codeStr === '16' ||
+    /\bUNAUTHENTICATED\b/i.test(codeStr) ||
+    /Could not load the default credentials|GOOGLE_APPLICATION_CREDENTIALS|private_key|DECODER routines|PEM|Unexpected token .*JSON|invalid_grant|service.?account|UNAUTHENTICATED/i.test(
+      rawMessage
+    )
+  ) {
+    return {
+      status: 503,
+      code: 'FIREBASE_ADMIN_UNAVAILABLE',
+      message: 'Veylo AI wallet service credentials are unavailable. No credit was deducted.',
+    };
+  }
+  if (
+    codeStr === 'EACCES' ||
+    codeStr === 'EPERM' ||
+    codeStr === 'EROFS' ||
+    codeStr === 'ENOSPC' ||
+    codeStr === 'ENOENT'
+  ) {
+    return {
+      status: 503,
+      code: 'AI_SPOOL_IO_ERROR',
+      message: 'Veylo AI temporary staging storage is unavailable. No credit was deducted.',
+    };
+  }
+  if (
+    codeStr === '4' ||
+    codeStr === '8' ||
+    codeStr === '14' ||
+    /\b(UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED)\b/i.test(codeStr) ||
+    /UNAVAILABLE|DEADLINE_EXCEEDED|RESOURCE_EXHAUSTED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed/i.test(
+      rawMessage
+    )
+  ) {
+    return {
+      status: 503,
+      code: 'FIRESTORE_UNAVAILABLE',
+      message: 'Veylo AI wallet service is temporarily unreachable. No credit was deducted.',
+    };
+  }
+  return {
+    status: 503,
+    code: 'AI_PREFLIGHT_UNAVAILABLE',
+    message: 'Veylo AI is temporarily unavailable. No credit was deducted.',
+  };
+}
+
 let cachedDefaultClient: { key: string; client: GoogleGenAI } | null = null;
 let cachedV1BetaClient: { key: string; client: GoogleGenAI } | null = null;
 
+export function isGeminiApiKeyConfigured(options: AiChatServiceOptions = {}): boolean {
+  const key = (options.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
+  return Boolean(key && key !== 'MY_GEMINI_API_KEY');
+}
+
 function resolveServerApiKey(options: AiChatServiceOptions = {}): string {
   const key = (options.apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
-  if (!key || key === 'MY_GEMINI_API_KEY') {
+  if (!isGeminiApiKeyConfigured({ apiKey: key })) {
     throw new AiChatServiceError(
       503,
       'Veylo AI is not configured on this server yet (missing server key). Your credit was refunded.',

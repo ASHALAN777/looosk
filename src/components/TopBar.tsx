@@ -460,7 +460,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   data-testid="topbar-sync-status"
                   data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                   onClick={onReconnectStorage}
-                  title="Stored on this device only — connect Google Drive, Dropbox, or Local Folder in Settings to save and synchronize your CRM data."
+                  title="Stored on this device only — connect Google Drive or Local Folder in Settings to save and synchronize your CRM data."
                   className="h-9 px-2 2xl:px-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <HardDrive className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
@@ -489,11 +489,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                           : `Reconnect ${
                               storageProvider === 'google-drive'
                                 ? 'Google Drive'
-                                : storageProvider === 'onedrive'
-                                  ? 'OneDrive (Legacy)'
-                                  : storageProvider === 'dropbox'
-                                    ? 'Dropbox'
-                                    : 'Folder'
+                                : 'Folder'
                             }`
                 }
                 className="h-9 px-2 2xl:px-2.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-900 dark:text-amber-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
@@ -511,11 +507,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                           : `Reconnect ${
                               storageProvider === 'google-drive'
                                 ? 'Drive'
-                                : storageProvider === 'onedrive'
-                                  ? 'OneDrive (Legacy)'
-                                  : storageProvider === 'dropbox'
-                                    ? 'Dropbox'
-                                    : 'Folder'
+                                : 'Folder'
                             }`}
                 </span>
               </button>
@@ -546,11 +538,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 title={
                   storageProvider === 'google-drive'
                     ? 'Saved to Google Drive'
-                    : storageProvider === 'onedrive'
-                      ? 'OneDrive (Legacy)'
-                      : storageProvider === 'dropbox'
-                        ? 'Saved to Dropbox'
-                        : 'Saved to Local Folder'
+                    : 'Saved to Local Folder'
                 }
                 className="h-9 px-2 2xl:px-2.5 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
@@ -558,11 +546,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <span className="hidden 2xl:inline">
                   {storageProvider === 'google-drive'
                     ? 'Drive Saved'
-                    : storageProvider === 'onedrive'
-                      ? 'OneDrive (Legacy)'
-                      : storageProvider === 'dropbox'
-                        ? 'Dropbox Saved'
-                        : 'Folder Saved'}
+                    : 'Folder Saved'}
                 </span>
               </span>
             )}

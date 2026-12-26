@@ -220,7 +220,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       { id: 'campaigns', title: 'Go to Lead Forms', subtitle: 'Website lead capture forms', completeOnly: true },
       { id: 'companies', title: 'Go to Companies', subtitle: 'Account hierarchy & revenue totals', completeOnly: true },
       { id: 'scheduler', title: 'Go to Meeting Scheduler', subtitle: 'Booking links & self-serve calendar', completeOnly: true },
-      { id: 'files', title: 'Go to BYOS Files', subtitle: 'Browse, upload & preview PDFs & contracts in Drive, Dropbox or Local Folder', completeOnly: true },
+      { id: 'files', title: 'Go to BYOS Files', subtitle: 'Browse, upload & preview PDFs & contracts in Google Drive or Local Folder', completeOnly: true },
       { id: 'settings', title: 'Go to Settings & JSON Backup', subtitle: 'Drag builders, blueprints & 1-click export', completeOnly: true },
     ];
 

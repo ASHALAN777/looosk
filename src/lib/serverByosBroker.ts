@@ -26,6 +26,10 @@ import {
 export type { CloudByosProviderId };
 import type { ByosWorkspaceCoordinator } from './byosExclusivity.ts';
 import {
+  createDriveFolderRegistry,
+  type DriveFolderRegistry,
+} from './driveFolderRegistry.ts';
+import {
   DRIVE_FOLDER_NAME,
   parseSafeRelativePath,
   sanitizeWorkspaceFolderSlug,
@@ -118,15 +122,11 @@ export interface ServerCloudByosTransport extends ByosFileTransport {
 export interface ServerByosBrokerOptions {
   tokenStore: GoogleByosTokenStore;
   byosCoordinator?: ByosWorkspaceCoordinator;
+  folderRegistry?: DriveFolderRegistry;
   oauthFetch?: typeof fetch;
   getOAuthCreds?: () => {
     googleClientId?: string;
     googleClientSecret?: string;
-    microsoftClientId?: string;
-    microsoftClientSecret?: string;
-    microsoftTenantId?: string;
-    dropboxClientId?: string;
-    dropboxClientSecret?: string;
   };
   transportFactory?: (
     workspaceId: string,
@@ -290,18 +290,6 @@ const providerSemaphores: Record<CloudByosProviderId, ProviderConcurrencySemapho
     BYOS_PROVIDER_MAX_WAIT_QUEUE,
     BYOS_PROVIDER_QUEUE_TIMEOUT_MS
   ),
-  onedrive: new ProviderConcurrencySemaphore(
-    'onedrive',
-    BYOS_PROVIDER_CONCURRENCY,
-    BYOS_PROVIDER_MAX_WAIT_QUEUE,
-    BYOS_PROVIDER_QUEUE_TIMEOUT_MS
-  ),
-  dropbox: new ProviderConcurrencySemaphore(
-    'dropbox',
-    BYOS_PROVIDER_CONCURRENCY,
-    BYOS_PROVIDER_MAX_WAIT_QUEUE,
-    BYOS_PROVIDER_QUEUE_TIMEOUT_MS
-  ),
 };
 
 function isRetryableStatus(status: number): boolean {
@@ -399,6 +387,8 @@ export function createFullServerCloudByosTransport(params: {
   provider: CloudByosProviderId;
   accessToken: string;
   fetchImpl?: typeof fetch;
+  folderRegistry?: DriveFolderRegistry;
+  driveAccountEmail?: string | null;
 }): ServerCloudByosTransport {
   const rawFetchImpl = params.fetchImpl ?? fetch;
   const slug = sanitizeWorkspaceFolderSlug(params.workspaceId);
@@ -415,10 +405,30 @@ export function createFullServerCloudByosTransport(params: {
       BYOS_FOLDER_CACHE_MAX_ENTRIES,
       BYOS_FOLDER_CACHE_TTL_MS
     );
-    const findOrCreateFolder = async (name: string, parentId?: string): Promise<string> => {
+    const registry = params.folderRegistry;
+    const findOrCreateFolder = async (
+      name: string,
+      parentId?: string,
+      nodeKey?: 'root' | 'workspace' | 'shared_workspace' | `member:${string}` | `sub:${string}`
+    ): Promise<string> => {
       const key = `${parentId || 'root'}/${name}`;
       const cached = folderIdCache.get(key);
       if (cached) return cached;
+
+      if (registry && nodeKey) {
+        const canonicalId = await registry.resolveOrCreateCanonicalFolder({
+          workspaceId: params.workspaceId,
+          nodeKey,
+          folderName: name,
+          parentId,
+          driveAccountEmail: params.driveAccountEmail ?? null,
+          fetchImpl: (url, init) => fetchImpl(String(url), init),
+          accessToken: params.accessToken,
+        });
+        folderIdCache.set(key, canonicalId);
+        return canonicalId;
+      }
+
       const parts = [
         `name='${name.replace(/'/g, "\\'")}'`,
         `mimeType='application/vnd.google-apps.folder'`,
@@ -426,7 +436,7 @@ export function createFullServerCloudByosTransport(params: {
       ];
       if (parentId) parts.push(`'${parentId}' in parents`);
       const listResp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(' and '))}&spaces=drive&fields=files(id)&pageSize=1`,
+        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(' and '))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id)&pageSize=2`,
         { headers: { Authorization: `Bearer ${params.accessToken}` } }
       );
       if (listResp.status === 401) {
@@ -461,11 +471,20 @@ export function createFullServerCloudByosTransport(params: {
     };
 
     const resolveDirId = async (dirParts: string[]): Promise<string> => {
-      let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME);
-      if (slug) cur = await findOrCreateFolder(slug, cur);
+      let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, undefined, 'root');
+      if (slug) cur = await findOrCreateFolder(slug, cur, 'workspace');
+      const pathAcc: string[] = [];
       for (const part of dirParts) {
         if (!part) continue;
-        cur = await findOrCreateFolder(part, cur);
+        pathAcc.push(part);
+        const relKey = pathAcc.join('/');
+        const nodeKey: 'shared_workspace' | `member:${string}` | `sub:${string}` =
+          relKey === 'Shared_Workspace'
+            ? 'shared_workspace'
+            : pathAcc.length === 1 && part.startsWith('user_')
+              ? `member:${part.slice('user_'.length)}`
+              : `sub:${relKey}`;
+        cur = await findOrCreateFolder(part, cur, nodeKey);
       }
       return cur;
     };
@@ -728,401 +747,11 @@ export function createFullServerCloudByosTransport(params: {
     };
   }
 
-  if (params.provider === 'onedrive') {
-    const basePath = slug ? `${DRIVE_FOLDER_NAME}/${slug}` : DRIVE_FOLDER_NAME;
-    const verifiedFolderPaths = new BoundedLruTtlCache<true>(
-      BYOS_FOLDER_CACHE_MAX_ENTRIES,
-      BYOS_FOLDER_CACHE_TTL_MS
-    );
-    return {
-      providerId: 'onedrive',
-      async listFiles(prefix?: string) {
-        const target = prefix ? `${basePath}/${prefix.replace(/^\/+|\/+$/g, '')}` : basePath;
-        const resp = await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${target}:/children?$top=1000`,
-          { headers: { Authorization: `Bearer ${params.accessToken}` } }
-        );
-        if (resp.status === 404) return [];
-        if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-        if (!resp.ok) return [];
-        const json = (await resp.json()) as {
-          value?: Array<{ name?: string; size?: number; eTag?: string; lastModifiedDateTime?: string; folder?: unknown }>;
-        };
-        const pClean = prefix ? `${prefix.replace(/^\/+|\/+$/g, '')}/` : '';
-        return (json.value || [])
-          .filter((f) => Boolean(f.name && !f.folder))
-          .map((f) => ({
-            path: `${pClean}${f.name}`,
-            sizeBytes: Number(f.size) || 0,
-            versionToken: f.eTag,
-            modifiedAt: f.lastModifiedDateTime,
-          }));
-      },
-      async readFile(relPath) {
-        const cleanPath = relPath.replace(/^\/+/, '');
-        const resp = await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanPath}:/content`,
-          { headers: { Authorization: `Bearer ${params.accessToken}` } }
-        );
-        if (resp.status === 404) return null;
-        if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-        if (!resp.ok) throw new Error(`OneDrive read failed (${resp.status}).`);
-        return {
-          content: await resp.text(),
-          versionToken: resp.headers.get('ETag') || undefined,
-        };
-      },
-      async writeFileConditional(relPath, content, expectedVersionToken) {
-        const cleanPath = relPath.replace(/^\/+/, '');
-        const headers: Record<string, string> = {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Content-Type': 'application/json',
-        };
-        if (typeof expectedVersionToken === 'string') headers['If-Match'] = expectedVersionToken;
-        else if (expectedVersionToken === null) headers['If-None-Match'] = '*';
-        const resp = await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanPath}:/content`,
-          { method: 'PUT', headers, body: content }
-        );
-        if (resp.status === 412) throw new ByosTransportError('conflict', 'OneDrive ETag conflict.');
-        if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-        if (!resp.ok) throw new Error(`OneDrive write failed (${resp.status}).`);
-        const meta = (await resp.json()) as { eTag?: string; lastModifiedDateTime?: string };
-        return { versionToken: meta.eTag, modifiedAt: meta.lastModifiedDateTime };
-      },
-      async deleteFile(relPath) {
-        const cleanPath = relPath.replace(/^\/+/, '');
-        await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanPath}`,
-          { method: 'DELETE', headers: { Authorization: `Bearer ${params.accessToken}` } }
-        );
-      },
-      async uploadBinaryStream(upload): Promise<ServerBinaryUploadResult> {
-        const { dirParts, cleanRelativePath } = parseSafeRelativePath(
-          upload.relativePath,
-          upload.relativePath
-        );
-        // Ensure nested folder path under AppFolder (cached per transport instance)
-        let curPath = '';
-        const ensureSegs = [DRIVE_FOLDER_NAME, ...(slug ? [slug] : []), ...dirParts];
-        for (const seg of ensureSegs) {
-          const nextPath = curPath ? `${curPath}/${seg}` : seg;
-          if (!verifiedFolderPaths.get(nextPath)) {
-            const checkResp = await fetchImpl(
-              `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${nextPath
-                .split('/')
-                .map(encodeURIComponent)
-                .join('/')}`,
-              { headers: { Authorization: `Bearer ${params.accessToken}` } }
-            );
-            if (checkResp.status === 401) {
-              throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-            }
-            if (checkResp.status === 404) {
-              const parentEndpoint = curPath
-                ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${curPath
-                    .split('/')
-                    .map(encodeURIComponent)
-                    .join('/')}:/children`
-                : 'https://graph.microsoft.com/v1.0/me/drive/special/approot/children';
-              await fetchImpl(parentEndpoint, {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${params.accessToken}`,
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  name: seg,
-                  folder: {},
-                  '@microsoft.graph.conflictBehavior': 'fail',
-                }),
-              });
-            }
-            if (checkResp.ok || checkResp.status === 404) {
-              verifiedFolderPaths.set(nextPath, true);
-            }
-          }
-          curPath = nextPath;
-        }
-        const encodedRel = cleanRelativePath.split('/').map(encodeURIComponent).join('/');
-        const resp = await fetchImpl(
-          `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${encodedRel}:/content`,
-          {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${params.accessToken}`,
-              'Content-Type': upload.mimeType,
-              'Content-Length': String(upload.sizeBytes),
-            },
-            body: upload.bodyStream as unknown as BodyInit,
-            duplex: 'half',
-          } as RequestInit,
-          false
-        );
-        if (resp.status === 401) {
-          throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-        }
-        if (!resp.ok) {
-          throw new Error(`OneDrive binary upload failed (${resp.status}).`);
-        }
-        const meta = (await resp.json()) as {
-          id?: string;
-          size?: number;
-          lastModifiedDateTime?: string;
-        };
-        if (!meta.id) {
-          throw new Error('OneDrive did not return an item identifier for the uploaded attachment.');
-        }
-        return {
-          externalId: meta.id,
-          relativePath: cleanRelativePath,
-          sizeBytes: Number(meta.size) || upload.sizeBytes,
-          modifiedAt: meta.lastModifiedDateTime || new Date().toISOString(),
-        };
-      },
-      async downloadBinaryStream({ externalId, relativePath }): Promise<ServerBinaryDownloadResult> {
-        const cleanRel = relativePath ? relativePath.replace(/^\/+/, '') : '';
-        const url =
-          (!externalId || externalId.startsWith('attachments/')) && cleanRel
-            ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanRel
-                .split('/')
-                .map(encodeURIComponent)
-                .join('/')}:/content`
-            : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}/content`;
-        const resp = await fetchImpl(url, {
-          headers: { Authorization: `Bearer ${params.accessToken}` },
-        });
-        if (resp.status === 401) {
-          throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-        }
-        if (resp.status === 404) {
-          throw new ByosTransportError('not_found', 'Attachment binary not found on OneDrive.');
-        }
-        if (!resp.ok) {
-          throw new Error(`OneDrive attachment download failed (${resp.status}).`);
-        }
-        return {
-          stream: resp.body,
-          arrayBufferFallback: () => resp.arrayBuffer(),
-          contentType: resp.headers.get('content-type') || undefined,
-          contentLength: Number(resp.headers.get('content-length')) || undefined,
-        };
-      },
-      async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
-        const cleanRel = relativePath ? relativePath.replace(/^\/+/, '') : '';
-        const url =
-          (!externalId || externalId.startsWith('attachments/')) && cleanRel
-            ? `https://graph.microsoft.com/v1.0/me/drive/special/approot:/${basePath}/${cleanRel
-                .split('/')
-                .map(encodeURIComponent)
-                .join('/')}`
-            : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(externalId)}`;
-        const resp = await fetchImpl(url, {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${params.accessToken}` },
-        });
-        if (resp.status === 401) {
-          throw new ByosTransportError('auth_expired', 'Owner OneDrive session expired.');
-        }
-        if (!resp.ok && resp.status !== 404) {
-          throw new Error(`OneDrive attachment deletion failed (${resp.status}).`);
-        }
-      },
-    };
-  }
-
-  const dbxBase = slug ? `/${DRIVE_FOLDER_NAME}/${slug}` : `/${DRIVE_FOLDER_NAME}`;
-  return {
-    providerId: 'dropbox',
-    async listFiles(prefix?: string) {
-      const target = prefix ? `${dbxBase}/${prefix.replace(/^\/+|\/+$/g, '')}` : dbxBase;
-      const resp = await fetchImpl('https://api.dropboxapi.com/2/files/list_folder', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ path: target, recursive: true }),
-      });
-      if (resp.status === 409) return [];
-      if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
-      if (!resp.ok) return [];
-      const json = (await resp.json()) as {
-        entries?: Array<{ '.tag'?: string; path_display?: string; size?: number; rev?: string; server_modified?: string }>;
-      };
-      return (json.entries || [])
-        .filter((e) => e['.tag'] === 'file' && e.path_display)
-        .map((e) => ({
-          path: String(e.path_display).replace(new RegExp(`^${dbxBase}/?`, 'i'), ''),
-          sizeBytes: e.size,
-          versionToken: e.rev,
-          modifiedAt: e.server_modified,
-        }));
-    },
-    async readFile(relPath) {
-      const targetPath = `${dbxBase}/${relPath.replace(/^\/+/, '')}`;
-      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/download', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Dropbox-API-Arg': JSON.stringify({ path: targetPath }),
-        },
-      });
-      if (resp.status === 409) {
-        const body = await resp.text().catch(() => '');
-        if (!body || body.includes('not_found')) return null;
-      }
-      if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
-      if (!resp.ok) throw new Error(`Dropbox read failed (${resp.status}).`);
-      const apiResult = resp.headers.get('Dropbox-API-Result');
-      let meta: { rev?: string; server_modified?: string } = {};
-      if (apiResult) {
-        try {
-          meta = JSON.parse(apiResult) as { rev?: string; server_modified?: string };
-        } catch {
-          meta = {};
-        }
-      }
-      return { content: await resp.text(), versionToken: meta.rev, modifiedAt: meta.server_modified };
-    },
-    async writeFileConditional(relPath, content, expectedVersionToken) {
-      const targetPath = `${dbxBase}/${relPath.replace(/^\/+/, '')}`;
-      const mode: unknown =
-        typeof expectedVersionToken === 'string' && expectedVersionToken
-          ? { '.tag': 'update', update: expectedVersionToken }
-          : expectedVersionToken === null
-            ? 'add'
-            : 'overwrite';
-      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/upload', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Dropbox-API-Arg': JSON.stringify({ path: targetPath, mode, mute: true }),
-          'Content-Type': 'application/octet-stream',
-        },
-        body: content,
-      });
-      if (resp.status === 409) throw new ByosTransportError('conflict', 'Dropbox revision conflict.');
-      if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
-      if (!resp.ok) throw new Error(`Dropbox write failed (${resp.status}).`);
-      const meta = (await resp.json()) as { rev?: string; server_modified?: string };
-      return { versionToken: meta.rev, modifiedAt: meta.server_modified };
-    },
-    async deleteFile(relPath) {
-      const targetPath = `${dbxBase}/${relPath.replace(/^\/+/, '')}`;
-      await fetchImpl('https://api.dropboxapi.com/2/files/delete_v2', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ path: targetPath }),
-      });
-    },
-    async uploadBinaryStream(upload): Promise<ServerBinaryUploadResult> {
-      const { cleanRelativePath } = parseSafeRelativePath(
-        upload.relativePath,
-        upload.relativePath
-      );
-      const targetPath = `${dbxBase}/${cleanRelativePath}`;
-      const resp = await fetchImpl(
-        'https://content.dropboxapi.com/2/files/upload',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${params.accessToken}`,
-            'Dropbox-API-Arg': JSON.stringify({
-              path: targetPath,
-              mode: 'overwrite',
-              mute: true,
-            }),
-            'Content-Type': 'application/octet-stream',
-            'Content-Length': String(upload.sizeBytes),
-          },
-          body: upload.bodyStream as unknown as BodyInit,
-          duplex: 'half',
-        } as RequestInit,
-        false
-      );
-      if (resp.status === 401) {
-        throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
-      }
-      if (resp.status === 429) {
-        const ra = Number(resp.headers.get('Retry-After')) || 30;
-        throw new ByosTransportError('rate_limited', 'Dropbox rate limit exceeded.', { retryAfterMs: ra * 1000 });
-      }
-      if (resp.status === 507) {
-        throw new ByosTransportError('quota_exceeded', 'Dropbox storage quota exceeded.');
-      }
-      if (!resp.ok) {
-        throw new Error(`Dropbox binary upload failed (${resp.status}).`);
-      }
-      const meta = (await resp.json()) as {
-        path_display?: string;
-        path_lower?: string;
-        size?: number;
-        server_modified?: string;
-      };
-      return {
-        externalId: meta.path_display || meta.path_lower || targetPath,
-        relativePath: cleanRelativePath,
-        sizeBytes: Number(meta.size) || upload.sizeBytes,
-        modifiedAt: meta.server_modified || new Date().toISOString(),
-      };
-    },
-    async downloadBinaryStream({ externalId, relativePath }): Promise<ServerBinaryDownloadResult> {
-      const targetPath =
-        externalId && externalId.startsWith('/')
-          ? externalId
-          : `${dbxBase}/${(relativePath || externalId).replace(/^\/+/, '')}`;
-      const resp = await fetchImpl('https://content.dropboxapi.com/2/files/download', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Dropbox-API-Arg': JSON.stringify({ path: targetPath }),
-        },
-      });
-      if (resp.status === 401) {
-        throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
-      }
-      if (resp.status === 409) {
-        const errText = await resp.text().catch(() => '');
-        if (!errText || errText.includes('not_found')) {
-          throw new ByosTransportError('not_found', 'Attachment binary not found on Dropbox.');
-        }
-        throw new Error(`Dropbox download failed (409): ${errText.slice(0, 120)}`);
-      }
-      if (!resp.ok) {
-        throw new Error(`Dropbox attachment download failed (${resp.status}).`);
-      }
-      return {
-        stream: resp.body,
-        arrayBufferFallback: () => resp.arrayBuffer(),
-        contentType: resp.headers.get('content-type') || undefined,
-        contentLength: Number(resp.headers.get('content-length')) || undefined,
-      };
-    },
-    async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
-      const targetPath =
-        externalId && externalId.startsWith('/')
-          ? externalId
-          : `${dbxBase}/${(relativePath || externalId).replace(/^\/+/, '')}`;
-      const resp = await fetchImpl('https://api.dropboxapi.com/2/files/delete_v2', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ path: targetPath }),
-      });
-      if (resp.status === 401) {
-        throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
-      }
-      if (!resp.ok && resp.status !== 409) {
-        throw new Error(`Dropbox attachment deletion failed (${resp.status}).`);
-      }
-    },
-  };
+  throw new ByosBrokerError(
+    400,
+    'BYOS_UNSUPPORTED_PROVIDER',
+    `Unsupported cloud BYOS provider: ${String(params.provider)}. Only Google Drive is supported.`
+  );
 }
 
 export function filterSnapshotForCallerVisibility(
@@ -1214,6 +843,7 @@ const TEAM_SETTINGS_PATH = 'meta/teamSettings.json';
 
 export function createServerByosBroker(options: ServerByosBrokerOptions) {
   const fetchImpl = options.oauthFetch ?? fetch;
+  const folderRegistry = options.folderRegistry ?? createDriveFolderRegistry();
 
   const refreshInFlight = new Map<string, Promise<string | null>>();
 
@@ -1264,59 +894,6 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
             refreshedExpiresIn = Number(data.expires_in) || 3500;
           }
         }
-      } else if (stored.provider === 'onedrive' && creds.microsoftClientId && stored.refreshToken) {
-        const tenant = creds.microsoftTenantId || 'common';
-        const resp = await serverFetchWithByosRetry(
-          fetchImpl,
-          `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-              client_id: creds.microsoftClientId,
-              ...(creds.microsoftClientSecret ? { client_secret: creds.microsoftClientSecret } : {}),
-              refresh_token: stored.refreshToken,
-              grant_type: 'refresh_token',
-            }).toString(),
-          },
-          { provider: 'onedrive', maxRetries: 2, perAttemptTimeoutMs: 10_000, totalDeadlineMs: 18_000 }
-        );
-        if (resp.ok) {
-          const data = (await resp.json().catch(() => ({}))) as {
-            access_token?: string;
-            expires_in?: number;
-          };
-          if (data.access_token) {
-            refreshedToken = data.access_token;
-            refreshedExpiresIn = Number(data.expires_in) || 3500;
-          }
-        }
-      } else if (stored.provider === 'dropbox' && creds.dropboxClientId && creds.dropboxClientSecret && stored.refreshToken) {
-        const resp = await serverFetchWithByosRetry(
-          fetchImpl,
-          'https://api.dropboxapi.com/oauth2/token',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-              client_id: creds.dropboxClientId,
-              client_secret: creds.dropboxClientSecret,
-              refresh_token: stored.refreshToken,
-              grant_type: 'refresh_token',
-            }).toString(),
-          },
-          { provider: 'dropbox', maxRetries: 2, perAttemptTimeoutMs: 10_000, totalDeadlineMs: 18_000 }
-        );
-        if (resp.ok) {
-          const data = (await resp.json().catch(() => ({}))) as {
-            access_token?: string;
-            expires_in?: number;
-          };
-          if (data.access_token) {
-            refreshedToken = data.access_token;
-            refreshedExpiresIn = Number(data.expires_in) || 3500;
-          }
-        }
       }
 
       if (refreshedToken) {
@@ -1349,20 +926,14 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
   const resolveActiveCloudConnection = async (
     workspaceId: string
   ): Promise<{ provider: CloudByosProviderId; transport: ByosFileTransport } | null> => {
-    let orderedProviders: CloudByosProviderId[] = ['google-drive', 'onedrive', 'dropbox'];
+    const orderedProviders: CloudByosProviderId[] = ['google-drive'];
     if (options.byosCoordinator) {
       const status = await options.byosCoordinator.getStatus(workspaceId).catch(() => null);
       if (status) {
         if (status.activeProvider === 'local-folder') {
           return null;
         }
-        if (
-          status.activeProvider === 'google-drive' ||
-          status.activeProvider === 'onedrive' ||
-          status.activeProvider === 'dropbox'
-        ) {
-          orderedProviders = [status.activeProvider];
-        } else if (status.activeProvider === 'none' && !options.transportFactory) {
+        if (status.activeProvider !== 'google-drive' && !options.transportFactory) {
           return null;
         }
       }
@@ -1385,6 +956,8 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           provider,
           accessToken,
           fetchImpl,
+          folderRegistry,
+          driveAccountEmail: stored.email,
         }),
       };
     }
@@ -1664,7 +1237,7 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         throw new ByosBrokerError(
           404,
           'BYOS_CLOUD_DISCONNECTED',
-          'Workspace owner Cloud BYOS storage is not connected. Ask the workspace owner to connect Google Drive or Dropbox.'
+          'Workspace owner Google Drive BYOS storage is not connected. Ask the workspace owner to connect Google Drive.'
         );
       }
       const loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
@@ -2220,6 +1793,65 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         deletedAttachmentId: params.attachmentId,
         manifestVersionToken: committed.manifestVersionToken,
       };
+    },
+
+    getFolderRegistry() {
+      return folderRegistry;
+    },
+
+    async inspectDuplicateDriveFolders(workspaceId: string) {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_DISCONNECTED',
+          'Google Drive is not connected for this workspace.'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          'BYOS_AUTH_EXPIRED',
+          'Google Drive authorization expired. Reconnect Google Drive in Settings.'
+        );
+      }
+      return folderRegistry.inspectDuplicateRootFolders({
+        workspaceId,
+        rootFolderName: DRIVE_FOLDER_NAME,
+        fetchImpl,
+        accessToken,
+      });
+    },
+
+    async bindCanonicalRootFolderId(workspaceId: string, rootFolderId: string) {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_DISCONNECTED',
+          'Google Drive is not connected for this workspace.'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          'BYOS_AUTH_EXPIRED',
+          'Google Drive authorization expired. Reconnect Google Drive in Settings.'
+        );
+      }
+      return folderRegistry.bindCanonicalRootFolderId({
+        workspaceId,
+        rootFolderId,
+        driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken,
+      });
     },
   };
 }
