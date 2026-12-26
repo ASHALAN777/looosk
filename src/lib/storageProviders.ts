@@ -89,12 +89,31 @@ export function parseSafeRelativePath(
   };
 }
 
-export function sanitizeWorkspaceFolderSlug(workspaceId?: string | null): string | null {
+/**
+ * Strips any browser-local IndexedDB/SQLite partition prefix (`${uid}::${workspaceId}`)
+ * so remote Google Drive folder names and server lookup keys never mix Firebase UID
+ * with workspaceId (which previously produced `ws_<uid>__<workspaceId>` duplicate folders).
+ */
+export function extractCanonicalWorkspaceId(workspaceId?: string | null): string | null {
   if (!workspaceId) return null;
-  const cleaned = workspaceId.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const trimmed = workspaceId.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes('::')) {
+    const parts = trimmed.split('::').map((p) => p.trim()).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1]! : null;
+  }
+  return trimmed;
+}
+
+export function sanitizeWorkspaceFolderSlug(workspaceId?: string | null): string | null {
+  const canonical = extractCanonicalWorkspaceId(workspaceId);
+  if (!canonical) return null;
+  const cleaned = canonical.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
   if (!cleaned) return null;
   return `ws_${cleaned}`;
 }
+
+const sharedDriveInFlightFolderLookups = new Map<string, Promise<string | null>>();
 
 function isLegacySnapshotCompatibleWithWorkspace(
   snapshot: WorkspaceBackupSnapshot,
@@ -170,7 +189,8 @@ export function createGoogleDriveStorageProvider(
   fetchImpl: typeof fetch = fetch,
   workspaceId?: string
 ): StorageProvider {
-  const workspaceFolderSlug = sanitizeWorkspaceFolderSlug(workspaceId);
+  const canonicalWorkspaceId = extractCanonicalWorkspaceId(workspaceId) ?? undefined;
+  const workspaceFolderSlug = sanitizeWorkspaceFolderSlug(canonicalWorkspaceId);
   let syncStatus: SyncStatus = getValidGoogleToken() ? 'idle' : 'needs-reconnect';
   let cachedRootFolderId: string | null = null;
   let cachedWorkspaceFolderId: string | null = null;
@@ -212,15 +232,14 @@ export function createGoogleDriveStorageProvider(
     }
   };
 
-  const inFlightFolderLookups = new Map<string, Promise<string>>();
-
   const findOrCreateFolderByName = async (
     token: string,
     folderName: string,
-    parentId?: string
-  ): Promise<string> => {
-    const lockKey = `${parentId || 'root'}::${folderName}`;
-    const existingPromise = inFlightFolderLookups.get(lockKey);
+    parentId?: string,
+    createIfMissing = true
+  ): Promise<string | null> => {
+    const scopeKey = `${canonicalWorkspaceId || 'default'}::${parentId || 'root'}::${folderName}::${createIfMissing ? 'rw' : 'ro'}`;
+    const existingPromise = sharedDriveInFlightFolderLookups.get(scopeKey);
     if (existingPromise) return existingPromise;
 
     const promise = (async () => {
@@ -249,14 +268,21 @@ export function createGoogleDriveStorageProvider(
       }
       const listJson = (await listResp.json()) as { files?: Array<{ id?: string }> };
       const matches = (listJson.files || []).filter((f) => Boolean(f.id));
-      if (!parentId && folderName === DRIVE_FOLDER_NAME && matches.length > 1) {
+      if (
+        ((!parentId && folderName === DRIVE_FOLDER_NAME) ||
+          (parentId && workspaceFolderSlug && folderName === workspaceFolderSlug)) &&
+        matches.length > 1
+      ) {
         throw new Error(
-          `Multiple (${matches.length}) Google Drive folders named "${DRIVE_FOLDER_NAME}" were found. Open Workspace Settings to inspect and bind the canonical folder ID.`
+          `Multiple (${matches.length}) Google Drive folders named "${folderName}" were found. Open Workspace Settings to inspect and bind the canonical folder ID.`
         );
       }
       const existingId = matches[0]?.id;
       if (existingId) {
         return existingId;
+      }
+      if (!createIfMissing) {
+        return null;
       }
 
       const createPayload: Record<string, unknown> = {
@@ -281,19 +307,30 @@ export function createGoogleDriveStorageProvider(
       return created.id;
     })();
 
-    inFlightFolderLookups.set(lockKey, promise);
+    sharedDriveInFlightFolderLookups.set(scopeKey, promise);
     try {
       return await promise;
     } finally {
-      inFlightFolderLookups.delete(lockKey);
+      sharedDriveInFlightFolderLookups.delete(scopeKey);
     }
   };
 
   const subFolderIdCache = new Map<string, string>();
 
-  const findOrCreateDriveFolder = async (token: string): Promise<string> => {
+  const findOrCreateDriveFolder = async (
+    token: string,
+    createIfMissing = true
+  ): Promise<string | null> => {
     if (!cachedRootFolderId) {
-      cachedRootFolderId = await findOrCreateFolderByName(token, DRIVE_FOLDER_NAME);
+      cachedRootFolderId = await findOrCreateFolderByName(
+        token,
+        DRIVE_FOLDER_NAME,
+        undefined,
+        createIfMissing
+      );
+    }
+    if (!cachedRootFolderId) {
+      return null;
     }
     if (!workspaceFolderSlug) {
       return cachedRootFolderId;
@@ -302,7 +339,8 @@ export function createGoogleDriveStorageProvider(
       cachedWorkspaceFolderId = await findOrCreateFolderByName(
         token,
         workspaceFolderSlug,
-        cachedRootFolderId
+        cachedRootFolderId,
+        createIfMissing
       );
     }
     return cachedWorkspaceFolderId;
@@ -310,9 +348,11 @@ export function createGoogleDriveStorageProvider(
 
   const resolveNestedDriveFolder = async (
     token: string,
-    dirParts: string[]
-  ): Promise<string> => {
-    let parentId = await findOrCreateDriveFolder(token);
+    dirParts: string[],
+    createIfMissing = true
+  ): Promise<string | null> => {
+    let parentId = await findOrCreateDriveFolder(token, createIfMissing);
+    if (!parentId) return null;
     for (const part of dirParts) {
       if (!part) continue;
       const cacheKey = `${parentId}/${part}`;
@@ -320,7 +360,13 @@ export function createGoogleDriveStorageProvider(
       if (cached) {
         parentId = cached;
       } else {
-        const createdOrFound = await findOrCreateFolderByName(token, part, parentId);
+        const createdOrFound = await findOrCreateFolderByName(
+          token,
+          part,
+          parentId,
+          createIfMissing
+        );
+        if (!createdOrFound) return null;
         subFolderIdCache.set(cacheKey, createdOrFound);
         parentId = createdOrFound;
       }
@@ -417,12 +463,14 @@ export function createGoogleDriveStorageProvider(
               throw new Error('Google Drive connection cancelled.');
             }
           }
-          await launchGoogleDriveOAuthPopup(workspaceId);
+          await launchGoogleDriveOAuthPopup(canonicalWorkspaceId);
         }
       }
       await withDriveTokenRetry(async (token) => {
-        const folderId = await findOrCreateDriveFolder(token);
-        await findWorkspaceFile(token, folderId);
+        const folderId = await findOrCreateDriveFolder(token, true);
+        if (folderId) {
+          await findWorkspaceFile(token, folderId);
+        }
       });
       syncStatus = 'saved';
     },
@@ -431,12 +479,15 @@ export function createGoogleDriveStorageProvider(
       cachedWorkspaceFolderId = null;
       cachedFileId = null;
       subFolderIdCache.clear();
-      await disconnectGoogleDriveServerSession(fetchImpl, workspaceId);
+      await disconnectGoogleDriveServerSession(fetchImpl, canonicalWorkspaceId);
       syncStatus = 'needs-reconnect';
     },
     async loadWorkspace(): Promise<StorageLoadResult> {
       return withDriveTokenRetry(async (token) => {
-        const folderId = await findOrCreateDriveFolder(token);
+        const folderId = await findOrCreateDriveFolder(token, false);
+        if (!folderId) {
+          return { snapshot: null };
+        }
         const file = await findWorkspaceFile(token, folderId);
         if (!file) {
           return { snapshot: null };
@@ -462,7 +513,7 @@ export function createGoogleDriveStorageProvider(
         if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || !snapshot.workspace) {
           throw new Error(`Remote ${DRIVE_WORKSPACE_FILE_NAME} is malformed.`);
         }
-        if (file.isLegacyRoot && !isLegacySnapshotCompatibleWithWorkspace(snapshot, workspaceId)) {
+        if (file.isLegacyRoot && !isLegacySnapshotCompatibleWithWorkspace(snapshot, canonicalWorkspaceId)) {
           return { snapshot: null };
         }
         syncStatus = 'saved';
@@ -477,7 +528,10 @@ export function createGoogleDriveStorageProvider(
       syncStatus = 'syncing';
       try {
         return await withDriveTokenRetry(async (token) => {
-          const folderId = await findOrCreateDriveFolder(token);
+          const folderId = await findOrCreateDriveFolder(token, true);
+          if (!folderId) {
+            throw new Error('Unable to resolve canonical Google Drive workspace folder.');
+          }
           const existingFile = cachedFileId
             ? { id: cachedFileId }
             : await findWorkspaceFile(token, folderId, false);
@@ -556,7 +610,8 @@ export function createGoogleDriveStorageProvider(
     },
     async listFiles(): Promise<ByosFileEntry[]> {
       return withDriveTokenRetry(async (token) => {
-        const folderId = await findOrCreateDriveFolder(token);
+        const folderId = await findOrCreateDriveFolder(token, false);
+        if (!folderId) return [];
         const query = encodeURIComponent(
           `'${folderId}' in parents and name != '${DRIVE_WORKSPACE_FILE_NAME}' and name != '${LEGACY_WORKSPACE_FILE_NAME}' and mimeType != 'application/vnd.google-apps.folder' and trashed=false`
         );
@@ -604,8 +659,11 @@ export function createGoogleDriveStorageProvider(
         options?.onProgress?.(15);
         const folderId =
           dirParts.length > 0
-            ? await resolveNestedDriveFolder(token, dirParts)
-            : await findOrCreateDriveFolder(token);
+            ? await resolveNestedDriveFolder(token, dirParts, true)
+            : await findOrCreateDriveFolder(token, true);
+        if (!folderId) {
+          throw new Error('Unable to resolve canonical Google Drive upload folder.');
+        }
         const mimeType = file.type || 'application/octet-stream';
 
         // If a deterministic attachment path already exists (retry after interrupted attempt), overwrite cleanly
@@ -689,9 +747,11 @@ export function createGoogleDriveStorageProvider(
         let targetId = externalId;
         if ((!targetId || targetId.startsWith('attachments/')) && options?.relativePath) {
           const { dirParts, targetFileName } = parseSafeRelativePath('file', options.relativePath);
-          const folderId = await resolveNestedDriveFolder(token, dirParts);
-          const found = await findWorkspaceFileByName(token, folderId, targetFileName, false);
-          if (found?.id) targetId = found.id;
+          const folderId = await resolveNestedDriveFolder(token, dirParts, false);
+          if (folderId) {
+            const found = await findWorkspaceFileByName(token, folderId, targetFileName, false);
+            if (found?.id) targetId = found.id;
+          }
         }
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?alt=media`,
@@ -719,7 +779,8 @@ export function createGoogleDriveStorageProvider(
         let targetId = externalId;
         if ((!targetId || targetId.startsWith('attachments/')) && options?.relativePath) {
           const { dirParts, targetFileName } = parseSafeRelativePath('file', options.relativePath);
-          const folderId = await resolveNestedDriveFolder(token, dirParts);
+          const folderId = await resolveNestedDriveFolder(token, dirParts, false);
+          if (!folderId) return;
           const found = await findWorkspaceFileByName(token, folderId, targetFileName, false);
           if (!found?.id) return;
           targetId = found.id;

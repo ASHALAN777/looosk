@@ -9488,12 +9488,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     (id: StorageProviderId): PartitionedStorageProvider =>
       createPartitionedStorageProvider({
         providerId: id,
-        workspaceId: workspaceKey,
+        workspaceId: activeWorkspaceId || user?.uid || 'local',
+        localPartitionKey: workspaceKey,
         accountId: user?.uid,
         fetchImpl: fetch,
         onLegacyDetected: handleLegacyDetected,
       }),
-    [workspaceKey, user?.uid, handleLegacyDetected]
+    [activeWorkspaceId, workspaceKey, user?.uid, handleLegacyDetected]
   );
 
   // Silently hydrate Google Drive access_token from server-side encrypted refresh_token on page reload

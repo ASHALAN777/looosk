@@ -554,7 +554,7 @@ export function createServerCloudByosTransport(params: {
       ];
       if (parentId) parts.push(`'${parentId}' in parents`);
       const resp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(' and '))}&spaces=drive&fields=files(id)&pageSize=1`,
+        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(' and '))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id)&pageSize=2`,
         { headers: { Authorization: `Bearer ${params.accessToken}` } }
       );
       if (!resp.ok) {

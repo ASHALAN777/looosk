@@ -32,6 +32,7 @@ import {
 import {
   ByosFileEntry,
   createStorageProvider,
+  extractCanonicalWorkspaceId,
   hydrateLocalFolderHandleConnection,
 } from './storageProviders';
 
@@ -355,10 +356,11 @@ export async function uploadCrmAttachment(params: {
   const isCloud = connection.provider === 'google-drive';
   const authHeaders = await getAuthRequestHeaders();
 
+  const canonicalWsId = extractCanonicalWorkspaceId(params.workspaceId);
   if (
     isCloud &&
     Boolean(authHeaders.Authorization) &&
-    Boolean(params.workspaceId) &&
+    Boolean(canonicalWsId) &&
     !params.preferDirectProvider
   ) {
     const uploadHeaders: Record<string, string> = {
@@ -373,7 +375,7 @@ export async function uploadCrmAttachment(params: {
       ...(entityName ? { 'x-linked-entity-name': encodeURIComponent(entityName) } : {}),
     };
     const res = await uploadViaXhrOrFetch({
-      url: `/api/workspaces/${encodeURIComponent(params.workspaceId!)}/byos/files/upload`,
+      url: `/api/workspaces/${encodeURIComponent(canonicalWsId!)}/byos/files/upload`,
       file: params.file,
       headers: uploadHeaders,
       onProgress: params.onProgress,
@@ -569,7 +571,7 @@ export async function retryOrphanAttachmentRecovery(params: {
     return { link, manifestVersionToken: null };
   }
 
-  const wsId = params.workspaceId || rec.workspaceKey;
+  const wsId = extractCanonicalWorkspaceId(params.workspaceId || rec.workspaceKey);
   const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
   if ((!headers.Authorization || !wsId) && params.commitLocalMetadata) {
     await params.commitLocalMetadata(link);
@@ -667,9 +669,10 @@ export async function fetchCrmFileBlob(
     rawBlob = await provider.downloadFileBlob(link.externalId);
   } else {
     const authHeaders = await getAuthRequestHeaders();
-    if (authHeaders.Authorization && workspaceId) {
+    const canonicalWsId = extractCanonicalWorkspaceId(workspaceId);
+    if (authHeaders.Authorization && canonicalWsId) {
       const resp = await fetch(
-        `/api/workspaces/${encodeURIComponent(workspaceId)}/byos/files/${encodeURIComponent(link.id)}/content`,
+        `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(link.id)}/content`,
         { headers: authHeaders }
       );
       if (!resp.ok) {
@@ -726,11 +729,12 @@ export async function relinkCrmAttachmentRemote(params: {
     return { manifestVersionToken: null };
   }
   const headers = await getAuthRequestHeaders({ 'Content-Type': 'application/json' });
-  if (!headers.Authorization || !params.workspaceId) {
+  const canonicalWsId = extractCanonicalWorkspaceId(params.workspaceId);
+  if (!headers.Authorization || !canonicalWsId) {
     return { manifestVersionToken: null };
   }
   const resp = await fetch(
-    `/api/workspaces/${encodeURIComponent(params.workspaceId)}/byos/files/${encodeURIComponent(params.attachmentId)}`,
+    `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(params.attachmentId)}`,
     {
       method: 'PATCH',
       headers,
@@ -797,9 +801,10 @@ export async function deleteCrmFileRemote(
   }
 
   const authHeaders = await getAuthRequestHeaders();
-  if (authHeaders.Authorization && workspaceId) {
+  const canonicalWsId = extractCanonicalWorkspaceId(workspaceId);
+  if (authHeaders.Authorization && canonicalWsId) {
     const resp = await fetch(
-      `/api/workspaces/${encodeURIComponent(workspaceId)}/byos/files/${encodeURIComponent(link.id)}`,
+      `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(link.id)}`,
       {
         method: 'DELETE',
         headers: authHeaders,
@@ -850,9 +855,10 @@ export async function syncRemoteByosFiles(params: {
 
   if (params.activeProviderId !== 'local-folder') {
     const authHeaders = await getAuthRequestHeaders();
-    if (authHeaders.Authorization && params.workspaceId) {
+    const canonicalWsId = extractCanonicalWorkspaceId(params.workspaceId);
+    if (authHeaders.Authorization && canonicalWsId) {
       const resp = await fetch(
-        `/api/workspaces/${encodeURIComponent(params.workspaceId)}/byos/files`,
+        `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files`,
         { headers: authHeaders }
       );
       if (resp.ok) {

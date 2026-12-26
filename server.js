@@ -23502,9 +23502,20 @@ function parseSafeRelativePath(fileName, relativePath) {
     cleanRelativePath
   };
 }
-function sanitizeWorkspaceFolderSlug(workspaceId) {
+function extractCanonicalWorkspaceId(workspaceId) {
   if (!workspaceId) return null;
-  const cleaned = workspaceId.trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  const trimmed = workspaceId.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes("::")) {
+    const parts = trimmed.split("::").map((p) => p.trim()).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : null;
+  }
+  return trimmed;
+}
+function sanitizeWorkspaceFolderSlug(workspaceId) {
+  const canonical = extractCanonicalWorkspaceId(workspaceId);
+  if (!canonical) return null;
+  const cleaned = canonical.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
   if (!cleaned) return null;
   return `ws_${cleaned}`;
 }
@@ -23833,7 +23844,7 @@ function createServerCloudByosTransport(params) {
       ];
       if (parentId) parts.push(`'${parentId}' in parents`);
       const resp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(" and "))}&spaces=drive&fields=files(id)&pageSize=1`,
+        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(" and "))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id)&pageSize=2`,
         { headers: { Authorization: `Bearer ${params.accessToken}` } }
       );
       if (!resp.ok) {
@@ -25274,7 +25285,44 @@ function createDriveFolderRegistry(options = {}) {
         return this.saveRecord(next);
       });
     },
+    async bindCanonicalWorkspaceFolderId(params) {
+      const currentBefore = await this.getRecord(params.workspaceId);
+      const expectedParentId = params.expectedRootFolderId ?? currentBefore.rootFolderId ?? void 0;
+      const check = await this.verifyFolderId({
+        fetchImpl: params.fetchImpl,
+        accessToken: params.accessToken,
+        folderId: params.workspaceFolderId,
+        expectedParentId,
+        expectedAccountEmail: params.driveAccountEmail ?? currentBefore.driveAccountEmail ?? null
+      });
+      if (!check.ok) {
+        throw new DriveFolderRepairError("DRIVE_FOLDER_REPAIR_REQUIRED", check.reason, {
+          folderId: params.workspaceFolderId
+        });
+      }
+      return withLock(`${params.workspaceId}::workspace`, async () => {
+        const current = await this.getRecord(params.workspaceId);
+        const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+        const wsChanged = Boolean(current.workspaceFolderId) && current.workspaceFolderId !== params.workspaceFolderId;
+        const parentFromMeta = Array.isArray(check.meta.parents) ? check.meta.parents[0] : void 0;
+        const next = {
+          ...current,
+          driveAccountEmail: params.driveAccountEmail?.trim().toLowerCase() || current.driveAccountEmail || check.meta.owners?.find((o) => o.me)?.emailAddress?.trim().toLowerCase() || null,
+          rootFolderId: current.rootFolderId || parentFromMeta || null,
+          workspaceFolderId: params.workspaceFolderId,
+          sharedWorkspaceFolderId: wsChanged ? null : current.sharedWorkspaceFolderId,
+          memberFolderIds: wsChanged ? {} : current.memberFolderIds,
+          subfolders: wsChanged ? {} : current.subfolders,
+          status: "healthy",
+          repairReason: null,
+          lastVerifiedAtIso: nowIso2,
+          updatedAtIso: nowIso2
+        };
+        return this.saveRecord(next);
+      });
+    },
     async resolveOrCreateCanonicalFolder(params) {
+      const createIfMissing = params.createIfMissing !== false;
       return withLock(`${params.workspaceId}::${params.nodeKey}`, async () => {
         const record = await this.getRecord(params.workspaceId);
         const expectedEmail = params.driveAccountEmail ?? record.driveAccountEmail;
@@ -25335,12 +25383,12 @@ function createDriveFolderRegistry(options = {}) {
         }
         const listJson = await listResp.json();
         const matches = (listJson.files || []).filter((f) => Boolean(f.id));
-        if (params.nodeKey === "root" && matches.length > 1) {
+        if ((params.nodeKey === "root" || params.nodeKey === "workspace" || params.nodeKey.startsWith("member:")) && matches.length > 1) {
           const dupIds = matches.map((f) => f.id);
           await this.saveRecord({
             ...record,
             status: "repair_required",
-            duplicateRootFolderIds: dupIds,
+            ...params.nodeKey === "root" ? { duplicateRootFolderIds: dupIds } : {},
             repairReason: `Found ${matches.length} folders named "${params.folderName}". Inspect and bind a canonical folder ID before creating or overwriting data.`
           });
           throw new DriveFolderRepairError(
@@ -25352,6 +25400,8 @@ function createDriveFolderRegistry(options = {}) {
         let targetId;
         if (matches.length >= 1) {
           targetId = matches[0].id;
+        } else if (!createIfMissing) {
+          return "";
         } else {
           const createResp = await params.fetchImpl(
             "https://www.googleapis.com/drive/v3/files?fields=id,name,parents,owners(emailAddress,me)",
@@ -25429,7 +25479,7 @@ function createDriveFolderRegistry(options = {}) {
       for (const rf of rootFolders) {
         const childQ = encodeURIComponent(`'${rf.id}' in parents and trashed=false`);
         const childResp = await params.fetchImpl(
-          `https://www.googleapis.com/drive/v3/files?q=${childQ}&spaces=drive&fields=files(id,name,mimeType,size,modifiedTime)&pageSize=200`,
+          `https://www.googleapis.com/drive/v3/files?q=${childQ}&spaces=drive&fields=files(id,name,mimeType,size,parents,createdTime,modifiedTime,owners(emailAddress,me))&pageSize=200`,
           { headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
         const childJson = childResp.ok ? await childResp.json() : { files: [] };
@@ -25493,13 +25543,18 @@ function createDriveFolderRegistry(options = {}) {
           wsSummaries.push({
             folderId: wd.id,
             name: wd.name,
+            parentId: wd.parents?.[0] || rf.id,
+            createdTime: wd.createdTime || null,
+            modifiedTime: wd.modifiedTime || null,
+            ownerEmails: (wd.owners || []).map((o) => o.emailAddress).filter((e) => Boolean(e)),
             hasManifest,
             manifestVersion,
             watermarkSeq,
             manifestVerifiedAt,
             totalActiveRecords,
             hasLegacyWorkspaceFile: hasLegacy,
-            fileCount: innerFiles.length
+            fileCount: innerFiles.length,
+            matchesStoredCanonicalId: record.workspaceFolderId === wd.id
           });
         }
         summaries.push({
@@ -25515,31 +25570,71 @@ function createDriveFolderRegistry(options = {}) {
           matchesStoredCanonicalId: record.rootFolderId === rf.id
         });
       }
-      const ranked = [...summaries].sort((a, b) => {
-        if (b.latestManifestWatermark !== a.latestManifestWatermark) {
-          return b.latestManifestWatermark - a.latestManifestWatermark;
+      const cleanWsSlug = params.workspaceId.trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+      const exactWsSlug = cleanWsSlug ? `ws_${cleanWsSlug}` : null;
+      const wsCandidates = [];
+      for (const rf of summaries) {
+        for (const wf of rf.workspaceFolders) {
+          const matchesThisWorkspace = Boolean(exactWsSlug) && (wf.name === exactWsSlug || wf.name.startsWith(`${exactWsSlug}__`) || wf.name.endsWith(`__${cleanWsSlug}`) || wf.folderId === record.workspaceFolderId);
+          if (matchesThisWorkspace) {
+            wsCandidates.push({
+              folderId: wf.folderId,
+              parentId: wf.parentId || rf.folderId,
+              name: wf.name,
+              createdTime: wf.createdTime ?? null,
+              modifiedTime: wf.modifiedTime ?? null,
+              ownerEmails: wf.ownerEmails ?? [],
+              hasManifest: wf.hasManifest,
+              manifestVersion: wf.manifestVersion,
+              watermarkSeq: wf.watermarkSeq,
+              manifestVerifiedAt: wf.manifestVerifiedAt,
+              totalActiveRecords: wf.totalActiveRecords,
+              hasLegacyWorkspaceFile: wf.hasLegacyWorkspaceFile,
+              fileCount: wf.fileCount,
+              matchesStoredCanonicalId: wf.folderId === record.workspaceFolderId
+            });
+          }
         }
-        const aTime = a.latestManifestVerifiedAt ? Date.parse(a.latestManifestVerifiedAt) : 0;
-        const bTime = b.latestManifestVerifiedAt ? Date.parse(b.latestManifestVerifiedAt) : 0;
+      }
+      const rankByEvidence = (a, b) => {
+        const aWm = a.latestManifestWatermark ?? a.watermarkSeq ?? 0;
+        const bWm = b.latestManifestWatermark ?? b.watermarkSeq ?? 0;
+        if (bWm !== aWm) return bWm - aWm;
+        const aTimeStr = a.latestManifestVerifiedAt ?? a.manifestVerifiedAt;
+        const bTimeStr = b.latestManifestVerifiedAt ?? b.manifestVerifiedAt;
+        const aTime = aTimeStr ? Date.parse(aTimeStr) : 0;
+        const bTime = bTimeStr ? Date.parse(bTimeStr) : 0;
         if (bTime !== aTime) return bTime - aTime;
         if (a.matchesStoredCanonicalId !== b.matchesStoredCanonicalId) {
           return a.matchesStoredCanonicalId ? -1 : 1;
         }
-        return b.totalFilesCount - a.totalFilesCount;
-      });
+        return (b.totalFilesCount ?? b.fileCount ?? 0) - (a.totalFilesCount ?? a.fileCount ?? 0);
+      };
+      const ranked = [...summaries].sort(rankByEvidence);
+      const rankedWs = [...wsCandidates].sort(rankByEvidence);
+      const hasWorkspaceDuplicates = wsCandidates.length > 1;
+      const wsWinner = rankedWs[0] || null;
       const winner = ranked[0] || null;
-      const reason = !winner ? `No "${folderName}" folder exists yet.` : summaries.length === 1 ? "Single canonical folder found." : winner.latestManifestWatermark > 0 ? `Folder ${winner.folderId} holds the highest verified archive watermark (seq ${winner.latestManifestWatermark}).` : `Folder ${winner.folderId} contains the most files (${winner.totalFilesCount}); verify contents before binding.`;
-      if (summaries.length > 1) {
+      const reason = !winner ? `No "${folderName}" folder exists yet.` : summaries.length === 1 && !hasWorkspaceDuplicates ? "Single canonical folder found." : hasWorkspaceDuplicates && wsWinner ? `Detected ${wsCandidates.length} workspace folders for ${params.workspaceId}. ${(wsWinner.watermarkSeq ?? 0) > 0 ? `Workspace folder ${wsWinner.folderId} (${wsWinner.name}) holds the highest verified manifest watermark (seq ${wsWinner.watermarkSeq}).` : `Workspace folder ${wsWinner.folderId} (${wsWinner.name}) contains ${wsWinner.fileCount} files; verify both folders before binding or reconciling.`}` : winner.latestManifestWatermark > 0 ? `Folder ${winner.folderId} holds the highest verified archive watermark (seq ${winner.latestManifestWatermark}).` : `Folder ${winner.folderId} contains the most files (${winner.totalFilesCount}); verify contents before binding.`;
+      if (summaries.length > 1 || hasWorkspaceDuplicates) {
         await this.saveRecord({
           ...record,
-          duplicateRootFolderIds: summaries.map((s) => s.folderId)
+          duplicateRootFolderIds: summaries.length > 1 ? summaries.map((s) => s.folderId) : record.duplicateRootFolderIds,
+          ...hasWorkspaceDuplicates ? {
+            status: "repair_required",
+            repairReason: reason
+          } : {}
         });
       }
       return {
         workspaceId: params.workspaceId,
         canonicalRootFolderId: record.rootFolderId,
+        canonicalWorkspaceFolderId: record.workspaceFolderId,
         duplicateCount: summaries.length,
-        hasDuplicates: summaries.length > 1,
+        hasDuplicates: summaries.length > 1 || hasWorkspaceDuplicates,
+        hasWorkspaceDuplicates,
+        duplicateWorkspaceFolders: wsCandidates,
+        recommendedWorkspaceFolderId: wsWinner?.folderId ?? null,
         folders: summaries,
         recommendedCanonicalFolderId: winner?.folderId ?? null,
         recommendedReason: reason,
@@ -25756,7 +25851,8 @@ async function serverFetchWithByosRetry(fetchImpl, url, init, options) {
 }
 function createFullServerCloudByosTransport(params) {
   const rawFetchImpl = params.fetchImpl ?? fetch;
-  const slug = sanitizeWorkspaceFolderSlug(params.workspaceId);
+  const canonicalWorkspaceId = extractCanonicalWorkspaceId(params.workspaceId) || params.workspaceId;
+  const slug = sanitizeWorkspaceFolderSlug(canonicalWorkspaceId);
   const fetchImpl = (url, init = {}, retryable = true) => serverFetchWithByosRetry(rawFetchImpl, url, init, {
     provider: params.provider,
     retryable,
@@ -25768,74 +25864,103 @@ function createFullServerCloudByosTransport(params) {
       BYOS_FOLDER_CACHE_MAX_ENTRIES,
       BYOS_FOLDER_CACHE_TTL_MS
     );
+    const inFlightFolders = /* @__PURE__ */ new Map();
     const registry = params.folderRegistry;
-    const findOrCreateFolder = async (name, parentId, nodeKey) => {
+    const findOrCreateFolder = async (name, parentId, nodeKey, createIfMissing = true) => {
       const key = `${parentId || "root"}/${name}`;
       const cached = folderIdCache.get(key);
       if (cached) return cached;
-      if (registry && nodeKey) {
-        const canonicalId = await registry.resolveOrCreateCanonicalFolder({
-          workspaceId: params.workspaceId,
-          nodeKey,
-          folderName: name,
-          parentId,
-          driveAccountEmail: params.driveAccountEmail ?? null,
-          fetchImpl: (url, init) => fetchImpl(String(url), init),
-          accessToken: params.accessToken
+      const lockKey = `${key}::${createIfMissing ? "rw" : "ro"}`;
+      const existingPromise = inFlightFolders.get(lockKey);
+      if (existingPromise) return existingPromise;
+      const run = (async () => {
+        if (registry && nodeKey) {
+          const canonicalId = await registry.resolveOrCreateCanonicalFolder({
+            workspaceId: canonicalWorkspaceId,
+            nodeKey,
+            folderName: name,
+            parentId,
+            driveAccountEmail: params.driveAccountEmail ?? null,
+            createIfMissing,
+            fetchImpl: (url, init) => fetchImpl(String(url), init),
+            accessToken: params.accessToken
+          });
+          if (!canonicalId) return null;
+          folderIdCache.set(key, canonicalId);
+          return canonicalId;
+        }
+        const parts = [
+          `name='${name.replace(/'/g, "\\'")}'`,
+          `mimeType='application/vnd.google-apps.folder'`,
+          `trashed=false`
+        ];
+        if (parentId) parts.push(`'${parentId}' in parents`);
+        const listResp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(" and "))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id)&pageSize=20`,
+          { headers: { Authorization: `Bearer ${params.accessToken}` } }
+        );
+        if (listResp.status === 401) {
+          throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
+        }
+        if (!listResp.ok) {
+          throw new Error(`Google Drive folder lookup failed (${listResp.status}).`);
+        }
+        const listJson = await listResp.json();
+        const matches = (listJson.files || []).filter((f) => Boolean(f.id));
+        if ((nodeKey === "root" || nodeKey === "workspace" || nodeKey?.startsWith("member:")) && matches.length > 1) {
+          throw new ByosTransportError(
+            "conflict",
+            `Multiple (${matches.length}) Google Drive folders named "${name}" were detected. None were deleted or modified.`
+          );
+        }
+        if (matches[0]?.id) {
+          folderIdCache.set(key, matches[0].id);
+          return matches[0].id;
+        }
+        if (!createIfMissing) {
+          return null;
+        }
+        const createResp = await fetchImpl("https://www.googleapis.com/drive/v3/files?fields=id", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            name,
+            mimeType: "application/vnd.google-apps.folder",
+            ...parentId ? { parents: [parentId] } : {}
+          })
         });
-        folderIdCache.set(key, canonicalId);
-        return canonicalId;
+        if (!createResp.ok) {
+          throw new Error(`Google Drive folder creation failed (${createResp.status}).`);
+        }
+        const created = await createResp.json();
+        folderIdCache.set(key, created.id);
+        return created.id;
+      })();
+      inFlightFolders.set(lockKey, run);
+      try {
+        return await run;
+      } finally {
+        inFlightFolders.delete(lockKey);
       }
-      const parts = [
-        `name='${name.replace(/'/g, "\\'")}'`,
-        `mimeType='application/vnd.google-apps.folder'`,
-        `trashed=false`
-      ];
-      if (parentId) parts.push(`'${parentId}' in parents`);
-      const listResp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(" and "))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id)&pageSize=2`,
-        { headers: { Authorization: `Bearer ${params.accessToken}` } }
-      );
-      if (listResp.status === 401) {
-        throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
-      }
-      if (!listResp.ok) {
-        throw new Error(`Google Drive folder lookup failed (${listResp.status}).`);
-      }
-      const listJson = await listResp.json();
-      if (listJson.files?.[0]?.id) {
-        folderIdCache.set(key, listJson.files[0].id);
-        return listJson.files[0].id;
-      }
-      const createResp = await fetchImpl("https://www.googleapis.com/drive/v3/files?fields=id", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          name,
-          mimeType: "application/vnd.google-apps.folder",
-          ...parentId ? { parents: [parentId] } : {}
-        })
-      });
-      if (!createResp.ok) {
-        throw new Error(`Google Drive folder creation failed (${createResp.status}).`);
-      }
-      const created = await createResp.json();
-      folderIdCache.set(key, created.id);
-      return created.id;
     };
-    const resolveDirId = async (dirParts) => {
-      let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, void 0, "root");
-      if (slug) cur = await findOrCreateFolder(slug, cur, "workspace");
+    const resolveDirId = async (dirParts, createIfMissing = true) => {
+      let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, void 0, "root", createIfMissing);
+      if (!cur) return null;
+      if (slug) {
+        cur = await findOrCreateFolder(slug, cur, "workspace", createIfMissing);
+        if (!cur) return null;
+      }
       const pathAcc = [];
       for (const part of dirParts) {
         if (!part) continue;
         pathAcc.push(part);
         const relKey = pathAcc.join("/");
         const nodeKey = relKey === "Shared_Workspace" ? "shared_workspace" : pathAcc.length === 1 && part.startsWith("user_") ? `member:${part.slice("user_".length)}` : `sub:${relKey}`;
-        cur = await findOrCreateFolder(part, cur, nodeKey);
+        cur = await findOrCreateFolder(part, cur, nodeKey, createIfMissing);
+        if (!cur) return null;
       }
       return cur;
     };
@@ -25845,9 +25970,12 @@ function createFullServerCloudByosTransport(params) {
       const fileName = parts.pop() || clean;
       return { dirParts: parts, fileName };
     };
-    const lookup = async (relPath) => {
+    const lookup = async (relPath, createIfMissing = false) => {
       const { dirParts, fileName } = parseRel(relPath);
-      const parentId = await resolveDirId(dirParts);
+      const parentId = await resolveDirId(dirParts, createIfMissing);
+      if (!parentId) {
+        return { parentId: null, fileName, file: null };
+      }
       const q = encodeURIComponent(
         `name='${fileName.replace(/'/g, "\\'")}' and '${parentId}' in parents and trashed=false`
       );
@@ -25873,7 +26001,8 @@ function createFullServerCloudByosTransport(params) {
       providerId: "google-drive",
       async listFiles(prefix) {
         const parts = prefix ? prefix.replace(/\/+$/, "").split("/").filter(Boolean) : [];
-        const folderId = await resolveDirId(parts);
+        const folderId = await resolveDirId(parts, false);
+        if (!folderId) return [];
         const q = encodeURIComponent(
           `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed=false`
         );
@@ -25893,7 +26022,7 @@ function createFullServerCloudByosTransport(params) {
         }));
       },
       async readFile(relPath) {
-        const { file } = await lookup(relPath);
+        const { file } = await lookup(relPath, false);
         if (!file) return null;
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`,
@@ -25909,7 +26038,10 @@ function createFullServerCloudByosTransport(params) {
         };
       },
       async writeFileConditional(relPath, content, expectedVersionToken) {
-        const { parentId, fileName, file } = await lookup(relPath);
+        const { parentId, fileName, file } = await lookup(relPath, true);
+        if (!parentId) {
+          throw new Error("Unable to resolve canonical Google Drive parent folder.");
+        }
         if (expectedVersionToken === null && file) {
           throw new ByosTransportError("conflict", `File ${relPath} already exists.`);
         }
@@ -25959,7 +26091,7 @@ ${content}\r
         return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
       },
       async deleteFile(relPath) {
-        const { file } = await lookup(relPath);
+        const { file } = await lookup(relPath, false);
         if (!file) return;
         await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}`,
@@ -25971,8 +26103,11 @@ ${content}\r
           upload.relativePath,
           upload.relativePath
         );
-        const parentId = await resolveDirId(dirParts);
-        const existing = await lookup(cleanRelativePath);
+        const parentId = await resolveDirId(dirParts, true);
+        if (!parentId) {
+          throw new Error("Unable to resolve canonical Google Drive upload folder.");
+        }
+        const existing = await lookup(cleanRelativePath, true);
         const initUrl = existing.file ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.file.id)}?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime` : "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime";
         const initResp = await fetchImpl(initUrl, {
           method: existing.file ? "PATCH" : "POST",
@@ -26989,6 +27124,32 @@ function createServerByosBroker(options) {
       return folderRegistry.bindCanonicalRootFolderId({
         workspaceId,
         rootFolderId,
+        driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken
+      });
+    },
+    async bindCanonicalWorkspaceFolderId(workspaceId, workspaceFolderId, expectedRootFolderId) {
+      const stored = await options.tokenStore.getWorkspaceSharedToken({ workspaceId, provider: "google-drive" }).catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          "BYOS_DISCONNECTED",
+          "Google Drive is not connected for this workspace."
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          "BYOS_AUTH_EXPIRED",
+          "Google Drive authorization expired. Reconnect Google Drive in Settings."
+        );
+      }
+      return folderRegistry.bindCanonicalWorkspaceFolderId({
+        workspaceId,
+        workspaceFolderId,
+        expectedRootFolderId,
         driveAccountEmail: stored.email,
         fetchImpl,
         accessToken
@@ -28219,7 +28380,7 @@ function classifyPostgresError(err) {
     // connection_failure
     "40001"
     // serialization_failure
-  ].includes(errCode) || lower.includes("connection terminated") || lower.includes("timeout exceeded when trying to connect") || lower.includes("connect econnrefused") || lower.includes("enetunreach") || lower.includes("ehostunreach") || lower.includes("eaddrnotavail") || lower.includes("terminating connection") || lower.includes("no pg_hba.conf entry")) {
+  ].includes(errCode) || lower.includes("connection terminated") || lower.includes("timeout exceeded when trying to connect") || lower.includes("connect econnrefused") || lower.includes("client has encountered a connection error") || lower.includes("connection error") || lower.includes("socket closed") || lower.includes("failed to connect") || lower.includes("could not connect") || lower.includes("cannot connect") || lower.includes("temporary failure in name resolution") || lower.includes("getaddrinfo") || lower.includes("enetunreach") || lower.includes("ehostunreach") || lower.includes("eaddrnotavail") || lower.includes("terminating connection") || lower.includes("no pg_hba.conf entry")) {
     const isUnreachableIpv6 = (errCode === "ENETUNREACH" || lower.includes("enetunreach")) && (lower.includes("supabase") || lower.includes(":::0") || /[0-9a-f]{1,4}:[0-9a-f]{0,4}:/i.test(safeMsg));
     const hint = isUnreachableIpv6 ? " This host appears to require outbound IPv6 routing which is unavailable here; switch DATABASE_URL to an IPv4-compatible URI (for Supabase, use the Session Pooler host on port 5432)." : "";
     return {
@@ -30814,7 +30975,7 @@ function handleSyncRouteError(res, err, fallbackMsg) {
   if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
     console.error("[sync-api] Unhandled sync error:", msg || fallbackMsg);
   }
-  res.status(500).json({ error: fallbackMsg });
+  res.status(500).json({ code: "SYNC_INTERNAL_ERROR", error: fallbackMsg });
 }
 function createSyncApiRouter(deps) {
   const router = express3.Router({ mergeParams: true });
@@ -41444,12 +41605,20 @@ View details in Veylo CRM.`,
     });
     if (!auth2) return;
     const rootFolderId = typeof req.body?.rootFolderId === "string" ? req.body.rootFolderId.trim() : "";
-    if (!rootFolderId || rootFolderId.length > 200) {
-      res.status(400).json({ error: "A valid Google Drive rootFolderId is required." });
+    const workspaceFolderId = typeof req.body?.workspaceFolderId === "string" ? req.body.workspaceFolderId.trim() : "";
+    if (!rootFolderId && !workspaceFolderId || rootFolderId.length > 200 || workspaceFolderId.length > 200) {
+      res.status(400).json({ error: "A valid Google Drive rootFolderId or workspaceFolderId is required." });
       return;
     }
     try {
-      const updated = await serverByosBroker.bindCanonicalRootFolderId(workspaceId, rootFolderId);
+      let updated = rootFolderId ? await serverByosBroker.bindCanonicalRootFolderId(workspaceId, rootFolderId) : await serverByosBroker.getFolderRegistry().getRecord(workspaceId);
+      if (workspaceFolderId) {
+        updated = await serverByosBroker.bindCanonicalWorkspaceFolderId(
+          workspaceId,
+          workspaceFolderId,
+          rootFolderId || void 0
+        );
+      }
       res.json({ ok: true, registry: updated });
     } catch (err) {
       if (err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {

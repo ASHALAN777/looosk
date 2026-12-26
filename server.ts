@@ -12609,12 +12609,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!auth) return;
     const rootFolderId =
       typeof req.body?.rootFolderId === 'string' ? req.body.rootFolderId.trim() : '';
-    if (!rootFolderId || rootFolderId.length > 200) {
-      res.status(400).json({ error: 'A valid Google Drive rootFolderId is required.' });
+    const workspaceFolderId =
+      typeof req.body?.workspaceFolderId === 'string' ? req.body.workspaceFolderId.trim() : '';
+    if ((!rootFolderId && !workspaceFolderId) || rootFolderId.length > 200 || workspaceFolderId.length > 200) {
+      res.status(400).json({ error: 'A valid Google Drive rootFolderId or workspaceFolderId is required.' });
       return;
     }
     try {
-      const updated = await serverByosBroker.bindCanonicalRootFolderId(workspaceId, rootFolderId);
+      let updated = rootFolderId
+        ? await serverByosBroker.bindCanonicalRootFolderId(workspaceId, rootFolderId)
+        : await serverByosBroker.getFolderRegistry().getRecord(workspaceId);
+      if (workspaceFolderId) {
+        updated = await serverByosBroker.bindCanonicalWorkspaceFolderId(
+          workspaceId,
+          workspaceFolderId,
+          rootFolderId || undefined
+        );
+      }
       res.json({ ok: true, registry: updated });
     } catch (err) {
       if (err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {

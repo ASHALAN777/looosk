@@ -31,6 +31,7 @@ import {
 } from './driveFolderRegistry.ts';
 import {
   DRIVE_FOLDER_NAME,
+  extractCanonicalWorkspaceId,
   parseSafeRelativePath,
   sanitizeWorkspaceFolderSlug,
 } from './storageProviders.ts';
@@ -391,7 +392,8 @@ export function createFullServerCloudByosTransport(params: {
   driveAccountEmail?: string | null;
 }): ServerCloudByosTransport {
   const rawFetchImpl = params.fetchImpl ?? fetch;
-  const slug = sanitizeWorkspaceFolderSlug(params.workspaceId);
+  const canonicalWorkspaceId = extractCanonicalWorkspaceId(params.workspaceId) || params.workspaceId;
+  const slug = sanitizeWorkspaceFolderSlug(canonicalWorkspaceId);
   const fetchImpl = (url: string, init: RequestInit = {}, retryable = true) =>
     serverFetchWithByosRetry(rawFetchImpl, url, init, {
       provider: params.provider,
@@ -405,74 +407,111 @@ export function createFullServerCloudByosTransport(params: {
       BYOS_FOLDER_CACHE_MAX_ENTRIES,
       BYOS_FOLDER_CACHE_TTL_MS
     );
+    const inFlightFolders = new Map<string, Promise<string | null>>();
     const registry = params.folderRegistry;
     const findOrCreateFolder = async (
       name: string,
       parentId?: string,
-      nodeKey?: 'root' | 'workspace' | 'shared_workspace' | `member:${string}` | `sub:${string}`
-    ): Promise<string> => {
+      nodeKey?: 'root' | 'workspace' | 'shared_workspace' | `member:${string}` | `sub:${string}`,
+      createIfMissing = true
+    ): Promise<string | null> => {
       const key = `${parentId || 'root'}/${name}`;
       const cached = folderIdCache.get(key);
       if (cached) return cached;
 
-      if (registry && nodeKey) {
-        const canonicalId = await registry.resolveOrCreateCanonicalFolder({
-          workspaceId: params.workspaceId,
-          nodeKey,
-          folderName: name,
-          parentId,
-          driveAccountEmail: params.driveAccountEmail ?? null,
-          fetchImpl: (url, init) => fetchImpl(String(url), init),
-          accessToken: params.accessToken,
-        });
-        folderIdCache.set(key, canonicalId);
-        return canonicalId;
-      }
+      const lockKey = `${key}::${createIfMissing ? 'rw' : 'ro'}`;
+      const existingPromise = inFlightFolders.get(lockKey);
+      if (existingPromise) return existingPromise;
 
-      const parts = [
-        `name='${name.replace(/'/g, "\\'")}'`,
-        `mimeType='application/vnd.google-apps.folder'`,
-        `trashed=false`,
-      ];
-      if (parentId) parts.push(`'${parentId}' in parents`);
-      const listResp = await fetchImpl(
-        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(' and '))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id)&pageSize=2`,
-        { headers: { Authorization: `Bearer ${params.accessToken}` } }
-      );
-      if (listResp.status === 401) {
-        throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+      const run = (async (): Promise<string | null> => {
+        if (registry && nodeKey) {
+          const canonicalId = await registry.resolveOrCreateCanonicalFolder({
+            workspaceId: canonicalWorkspaceId,
+            nodeKey,
+            folderName: name,
+            parentId,
+            driveAccountEmail: params.driveAccountEmail ?? null,
+            createIfMissing,
+            fetchImpl: (url, init) => fetchImpl(String(url), init),
+            accessToken: params.accessToken,
+          });
+          if (!canonicalId) return null;
+          folderIdCache.set(key, canonicalId);
+          return canonicalId;
+        }
+
+        const parts = [
+          `name='${name.replace(/'/g, "\\'")}'`,
+          `mimeType='application/vnd.google-apps.folder'`,
+          `trashed=false`,
+        ];
+        if (parentId) parts.push(`'${parentId}' in parents`);
+        const listResp = await fetchImpl(
+          `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(parts.join(' and '))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id)&pageSize=20`,
+          { headers: { Authorization: `Bearer ${params.accessToken}` } }
+        );
+        if (listResp.status === 401) {
+          throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+        }
+        if (!listResp.ok) {
+          throw new Error(`Google Drive folder lookup failed (${listResp.status}).`);
+        }
+        const listJson = (await listResp.json()) as { files?: Array<{ id?: string }> };
+        const matches = (listJson.files || []).filter((f) => Boolean(f.id));
+        if (
+          (nodeKey === 'root' || nodeKey === 'workspace' || nodeKey?.startsWith('member:')) &&
+          matches.length > 1
+        ) {
+          throw new ByosTransportError(
+            'conflict',
+            `Multiple (${matches.length}) Google Drive folders named "${name}" were detected. None were deleted or modified.`
+          );
+        }
+        if (matches[0]?.id) {
+          folderIdCache.set(key, matches[0].id);
+          return matches[0].id;
+        }
+        if (!createIfMissing) {
+          return null;
+        }
+        const createResp = await fetchImpl('https://www.googleapis.com/drive/v3/files?fields=id', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${params.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name,
+            mimeType: 'application/vnd.google-apps.folder',
+            ...(parentId ? { parents: [parentId] } : {}),
+          }),
+        });
+        if (!createResp.ok) {
+          throw new Error(`Google Drive folder creation failed (${createResp.status}).`);
+        }
+        const created = (await createResp.json()) as { id: string };
+        folderIdCache.set(key, created.id);
+        return created.id;
+      })();
+
+      inFlightFolders.set(lockKey, run);
+      try {
+        return await run;
+      } finally {
+        inFlightFolders.delete(lockKey);
       }
-      if (!listResp.ok) {
-        throw new Error(`Google Drive folder lookup failed (${listResp.status}).`);
-      }
-      const listJson = (await listResp.json()) as { files?: Array<{ id?: string }> };
-      if (listJson.files?.[0]?.id) {
-        folderIdCache.set(key, listJson.files[0].id);
-        return listJson.files[0].id;
-      }
-      const createResp = await fetchImpl('https://www.googleapis.com/drive/v3/files?fields=id', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${params.accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          name,
-          mimeType: 'application/vnd.google-apps.folder',
-          ...(parentId ? { parents: [parentId] } : {}),
-        }),
-      });
-      if (!createResp.ok) {
-        throw new Error(`Google Drive folder creation failed (${createResp.status}).`);
-      }
-      const created = (await createResp.json()) as { id: string };
-      folderIdCache.set(key, created.id);
-      return created.id;
     };
 
-    const resolveDirId = async (dirParts: string[]): Promise<string> => {
-      let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, undefined, 'root');
-      if (slug) cur = await findOrCreateFolder(slug, cur, 'workspace');
+    const resolveDirId = async (
+      dirParts: string[],
+      createIfMissing = true
+    ): Promise<string | null> => {
+      let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, undefined, 'root', createIfMissing);
+      if (!cur) return null;
+      if (slug) {
+        cur = await findOrCreateFolder(slug, cur, 'workspace', createIfMissing);
+        if (!cur) return null;
+      }
       const pathAcc: string[] = [];
       for (const part of dirParts) {
         if (!part) continue;
@@ -484,7 +523,8 @@ export function createFullServerCloudByosTransport(params: {
             : pathAcc.length === 1 && part.startsWith('user_')
               ? `member:${part.slice('user_'.length)}`
               : `sub:${relKey}`;
-        cur = await findOrCreateFolder(part, cur, nodeKey);
+        cur = await findOrCreateFolder(part, cur, nodeKey, createIfMissing);
+        if (!cur) return null;
       }
       return cur;
     };
@@ -496,9 +536,12 @@ export function createFullServerCloudByosTransport(params: {
       return { dirParts: parts, fileName };
     };
 
-    const lookup = async (relPath: string) => {
+    const lookup = async (relPath: string, createIfMissing = false) => {
       const { dirParts, fileName } = parseRel(relPath);
-      const parentId = await resolveDirId(dirParts);
+      const parentId = await resolveDirId(dirParts, createIfMissing);
+      if (!parentId) {
+        return { parentId: null, fileName, file: null };
+      }
       const q = encodeURIComponent(
         `name='${fileName.replace(/'/g, "\\'")}' and '${parentId}' in parents and trashed=false`
       );
@@ -529,7 +572,8 @@ export function createFullServerCloudByosTransport(params: {
       providerId: 'google-drive',
       async listFiles(prefix?: string): Promise<ByosTransportFileEntry[]> {
         const parts = prefix ? prefix.replace(/\/+$/, '').split('/').filter(Boolean) : [];
-        const folderId = await resolveDirId(parts);
+        const folderId = await resolveDirId(parts, false);
+        if (!folderId) return [];
         const q = encodeURIComponent(
           `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed=false`
         );
@@ -553,7 +597,7 @@ export function createFullServerCloudByosTransport(params: {
           }));
       },
       async readFile(relPath): Promise<ByosReadResult | null> {
-        const { file } = await lookup(relPath);
+        const { file } = await lookup(relPath, false);
         if (!file) return null;
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`,
@@ -569,7 +613,10 @@ export function createFullServerCloudByosTransport(params: {
         };
       },
       async writeFileConditional(relPath, content, expectedVersionToken): Promise<ByosWriteResult> {
-        const { parentId, fileName, file } = await lookup(relPath);
+        const { parentId, fileName, file } = await lookup(relPath, true);
+        if (!parentId) {
+          throw new Error('Unable to resolve canonical Google Drive parent folder.');
+        }
         if (expectedVersionToken === null && file) {
           throw new ByosTransportError('conflict', `File ${relPath} already exists.`);
         }
@@ -617,7 +664,7 @@ export function createFullServerCloudByosTransport(params: {
         return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
       },
       async deleteFile(relPath): Promise<void> {
-        const { file } = await lookup(relPath);
+        const { file } = await lookup(relPath, false);
         if (!file) return;
         await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}`,
@@ -629,8 +676,11 @@ export function createFullServerCloudByosTransport(params: {
           upload.relativePath,
           upload.relativePath
         );
-        const parentId = await resolveDirId(dirParts);
-        const existing = await lookup(cleanRelativePath);
+        const parentId = await resolveDirId(dirParts, true);
+        if (!parentId) {
+          throw new Error('Unable to resolve canonical Google Drive upload folder.');
+        }
+        const existing = await lookup(cleanRelativePath, true);
         const initUrl = existing.file
           ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.file.id)}?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime`
           : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime';
@@ -1848,6 +1898,39 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       return folderRegistry.bindCanonicalRootFolderId({
         workspaceId,
         rootFolderId,
+        driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken,
+      });
+    },
+
+    async bindCanonicalWorkspaceFolderId(
+      workspaceId: string,
+      workspaceFolderId: string,
+      expectedRootFolderId?: string
+    ) {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_DISCONNECTED',
+          'Google Drive is not connected for this workspace.'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          'BYOS_AUTH_EXPIRED',
+          'Google Drive authorization expired. Reconnect Google Drive in Settings.'
+        );
+      }
+      return folderRegistry.bindCanonicalWorkspaceFolderId({
+        workspaceId,
+        workspaceFolderId,
+        expectedRootFolderId,
         driveAccountEmail: stored.email,
         fetchImpl,
         accessToken,

@@ -26,12 +26,21 @@ import {
 import {
   createStorageProvider,
   DRIVE_FOLDER_NAME,
+  extractCanonicalWorkspaceId,
   sanitizeWorkspaceFolderSlug,
   StorageAuthExpiredError,
   StorageLoadResult,
   StorageProvider,
   StorageSaveResult,
 } from './storageProviders';
+
+const sharedTransportFolderCache = new Map<string, string>();
+const sharedTransportInFlightFolders = new Map<string, Promise<string | null>>();
+
+export function clearGoogleDriveTransportFolderCache(): void {
+  sharedTransportFolderCache.clear();
+  sharedTransportInFlightFolders.clear();
+}
 
 const RESUMABLE_THRESHOLD_BYTES = 256 * 1024;
 
@@ -136,8 +145,9 @@ export function createGoogleDriveByosTransport(
   fetchImpl: typeof fetch = fetch,
   workspaceId?: string
 ): ByosFileTransport {
-  const slug = sanitizeWorkspaceFolderSlug(workspaceId);
-  const folderIdCache = new Map<string, string>();
+  const canonicalWorkspaceId = extractCanonicalWorkspaceId(workspaceId) ?? undefined;
+  const slug = sanitizeWorkspaceFolderSlug(canonicalWorkspaceId);
+  const cacheNamespace = canonicalWorkspaceId || 'default';
   const fileMetaCache = new Map<string, { id: string; etag?: string }>();
 
   const getTokenDeduplicated = async (forceRefresh = false): Promise<string> => {
@@ -184,60 +194,95 @@ export function createGoogleDriveByosTransport(
   const findOrCreateFolder = async (
     token: string,
     name: string,
-    parentId?: string
-  ): Promise<string> => {
-    const cacheKey = `${parentId || 'root'}/${name}`;
-    const cached = folderIdCache.get(cacheKey);
+    parentId?: string,
+    createIfMissing = true
+  ): Promise<string | null> => {
+    const cacheKey = `${cacheNamespace}::${parentId || 'root'}/${name}`;
+    const cached = sharedTransportFolderCache.get(cacheKey);
     if (cached) return cached;
 
-    const qParts = [
-      `name='${name.replace(/'/g, "\\'")}'`,
-      `mimeType='application/vnd.google-apps.folder'`,
-      `trashed=false`,
-    ];
-    if (parentId) qParts.push(`'${parentId}' in parents`);
-    const resp = await fetchWithByosRetry(
-      fetchImpl,
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qParts.join(' and '))}&spaces=drive&fields=files(id,name)&pageSize=1`,
-      { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (!resp.ok) await classifyHttpFailure(resp, 'Google Drive');
-    const json = (await resp.json()) as { files?: Array<{ id?: string }> };
-    if (json.files?.[0]?.id) {
-      folderIdCache.set(cacheKey, json.files[0].id);
-      return json.files[0].id;
-    }
+    const lockKey = `${cacheKey}::${createIfMissing ? 'rw' : 'ro'}`;
+    const inFlight = sharedTransportInFlightFolders.get(lockKey);
+    if (inFlight) return inFlight;
 
-    const createResp = await fetchWithByosRetry(
-      fetchImpl,
-      'https://www.googleapis.com/drive/v3/files?fields=id',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          name,
-          mimeType: 'application/vnd.google-apps.folder',
-          ...(parentId ? { parents: [parentId] } : {}),
-        }),
+    const run = (async (): Promise<string | null> => {
+      const qParts = [
+        `name='${name.replace(/'/g, "\\'")}'`,
+        `mimeType='application/vnd.google-apps.folder'`,
+        `trashed=false`,
+      ];
+      if (parentId) qParts.push(`'${parentId}' in parents`);
+      const resp = await fetchWithByosRetry(
+        fetchImpl,
+        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qParts.join(' and '))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id,name)&pageSize=20`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!resp.ok) await classifyHttpFailure(resp, 'Google Drive');
+      const json = (await resp.json()) as { files?: Array<{ id?: string }> };
+      const matches = (json.files || []).filter((f) => Boolean(f.id));
+      if (
+        ((!parentId && name === DRIVE_FOLDER_NAME) ||
+          (parentId && slug && name === slug)) &&
+        matches.length > 1
+      ) {
+        throw new ByosTransportError(
+          'conflict',
+          `Multiple (${matches.length}) Google Drive folders named "${name}" were detected. None were deleted or modified. Open Workspace Settings to inspect and bind the canonical folder ID.`
+        );
       }
-    );
-    if (!createResp.ok) await classifyHttpFailure(createResp, 'Google Drive');
-    const created = (await createResp.json()) as { id: string };
-    folderIdCache.set(cacheKey, created.id);
-    return created.id;
+      if (matches[0]?.id) {
+        sharedTransportFolderCache.set(cacheKey, matches[0].id);
+        return matches[0].id;
+      }
+      if (!createIfMissing) {
+        return null;
+      }
+
+      const createResp = await fetchWithByosRetry(
+        fetchImpl,
+        'https://www.googleapis.com/drive/v3/files?fields=id',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name,
+            mimeType: 'application/vnd.google-apps.folder',
+            ...(parentId ? { parents: [parentId] } : {}),
+          }),
+        }
+      );
+      if (!createResp.ok) await classifyHttpFailure(createResp, 'Google Drive');
+      const created = (await createResp.json()) as { id: string };
+      sharedTransportFolderCache.set(cacheKey, created.id);
+      return created.id;
+    })();
+
+    sharedTransportInFlightFolders.set(lockKey, run);
+    try {
+      return await run;
+    } finally {
+      sharedTransportInFlightFolders.delete(lockKey);
+    }
   };
 
-  const resolveFolderPath = async (token: string, relativeDirParts: string[]): Promise<string> => {
-    let current = await findOrCreateFolder(token, DRIVE_FOLDER_NAME);
+  const resolveFolderPath = async (
+    token: string,
+    relativeDirParts: string[],
+    createIfMissing = true
+  ): Promise<string | null> => {
+    let current = await findOrCreateFolder(token, DRIVE_FOLDER_NAME, undefined, createIfMissing);
+    if (!current) return null;
     if (slug) {
-      current = await findOrCreateFolder(token, slug, current);
+      current = await findOrCreateFolder(token, slug, current, createIfMissing);
+      if (!current) return null;
     }
     for (const part of relativeDirParts) {
       if (!part) continue;
-      current = await findOrCreateFolder(token, part, current);
+      current = await findOrCreateFolder(token, part, current, createIfMissing);
+      if (!current) return null;
     }
     return current;
   };
@@ -251,10 +296,12 @@ export function createGoogleDriveByosTransport(
 
   const lookupFile = async (
     token: string,
-    relativePath: string
+    relativePath: string,
+    createIfMissing = false
   ): Promise<{ id: string; modifiedTime?: string; versionToken?: string } | null> => {
     const { dirParts, fileName } = parseRelPath(relativePath);
-    const parentId = await resolveFolderPath(token, dirParts);
+    const parentId = await resolveFolderPath(token, dirParts, createIfMissing);
+    if (!parentId) return null;
     const q = encodeURIComponent(
       `name='${fileName.replace(/'/g, "\\'")}' and '${parentId}' in parents and trashed=false`
     );
@@ -279,7 +326,8 @@ export function createGoogleDriveByosTransport(
     async listFiles(prefix?: string): Promise<ByosTransportFileEntry[]> {
       return withToken(async (token) => {
         const prefixParts = prefix ? prefix.replace(/\/+$/, '').split('/').filter(Boolean) : [];
-        const folderId = await resolveFolderPath(token, prefixParts);
+        const folderId = await resolveFolderPath(token, prefixParts, false);
+        if (!folderId) return [];
         const q = encodeURIComponent(
           `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed=false`
         );
@@ -330,8 +378,11 @@ export function createGoogleDriveByosTransport(
     ): Promise<ByosWriteResult> {
       return withToken(async (token) => {
         const { dirParts, fileName } = parseRelPath(relativePath);
-        const parentId = await resolveFolderPath(token, dirParts);
-        const existing = await lookupFile(token, relativePath);
+        const parentId = await resolveFolderPath(token, dirParts, true);
+        if (!parentId) {
+          throw new Error('Unable to resolve canonical Google Drive folder path.');
+        }
+        const existing = await lookupFile(token, relativePath, true);
 
         if (expectedVersionToken === null && existing) {
           throw new ByosTransportError('conflict', `File ${relativePath} already exists on Google Drive.`);
@@ -448,7 +499,7 @@ export function createGoogleDriveByosTransport(
     },
     async deleteFile(relativePath: string): Promise<void> {
       await withToken(async (token) => {
-        const existing = await lookupFile(token, relativePath);
+        const existing = await lookupFile(token, relativePath, false);
         if (!existing) return;
         const resp = await fetchWithByosRetry(
           fetchImpl,
@@ -683,16 +734,22 @@ export interface PartitionedStorageProvider extends StorageProvider {
 export function createPartitionedStorageProvider(params: {
   providerId: StorageProviderId;
   workspaceId: string;
+  localPartitionKey?: string;
   accountId?: string;
   fetchImpl?: typeof fetch;
   onLegacyDetected?: (discovery: FolderDiscoveryResult) => void;
 }): PartitionedStorageProvider {
   const fetchImpl = params.fetchImpl ?? fetch;
-  const baseProvider = createStorageProvider(params.providerId, fetchImpl, params.workspaceId);
+  const canonicalWorkspaceId = extractCanonicalWorkspaceId(params.workspaceId) || params.workspaceId;
+  const effectiveProviderKey =
+    params.providerId === 'local-folder' && params.localPartitionKey
+      ? params.localPartitionKey
+      : canonicalWorkspaceId;
+  const baseProvider = createStorageProvider(params.providerId, fetchImpl, effectiveProviderKey);
   const transport = createByosTransportForProvider(
     params.providerId,
     fetchImpl,
-    params.workspaceId
+    effectiveProviderKey
   );
   let lastManifestVersionToken: string | null = null;
   let recoveredOnBoot = false;

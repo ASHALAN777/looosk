@@ -63,6 +63,23 @@ export interface DriveFileMetadata {
   size?: string;
 }
 
+export interface DuplicateWorkspaceFolderCandidate {
+  folderId: string;
+  parentId: string;
+  name: string;
+  createdTime: string | null;
+  modifiedTime: string | null;
+  ownerEmails: string[];
+  hasManifest: boolean;
+  manifestVersion: number | null;
+  watermarkSeq: number | null;
+  manifestVerifiedAt: string | null;
+  totalActiveRecords: number | null;
+  hasLegacyWorkspaceFile: boolean;
+  fileCount: number;
+  matchesStoredCanonicalId: boolean;
+}
+
 export interface DuplicateRootFolderSummary {
   folderId: string;
   name: string;
@@ -72,6 +89,10 @@ export interface DuplicateRootFolderSummary {
   workspaceFolders: Array<{
     folderId: string;
     name: string;
+    parentId?: string;
+    createdTime?: string | null;
+    modifiedTime?: string | null;
+    ownerEmails?: string[];
     hasManifest: boolean;
     manifestVersion: number | null;
     watermarkSeq: number | null;
@@ -79,6 +100,7 @@ export interface DuplicateRootFolderSummary {
     totalActiveRecords: number | null;
     hasLegacyWorkspaceFile: boolean;
     fileCount: number;
+    matchesStoredCanonicalId?: boolean;
   }>;
   latestManifestWatermark: number;
   latestManifestVerifiedAt: string | null;
@@ -89,8 +111,12 @@ export interface DuplicateRootFolderSummary {
 export interface DuplicateFolderInspectionReport {
   workspaceId: string;
   canonicalRootFolderId: string | null;
+  canonicalWorkspaceFolderId?: string | null;
   duplicateCount: number;
   hasDuplicates: boolean;
+  hasWorkspaceDuplicates?: boolean;
+  duplicateWorkspaceFolders?: DuplicateWorkspaceFolderCandidate[];
+  recommendedWorkspaceFolderId?: string | null;
   folders: DuplicateRootFolderSummary[];
   recommendedCanonicalFolderId: string | null;
   recommendedReason: string;
@@ -444,15 +470,67 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
       });
     },
 
+    async bindCanonicalWorkspaceFolderId(params: {
+      workspaceId: string;
+      workspaceFolderId: string;
+      expectedRootFolderId?: string;
+      driveAccountEmail?: string | null;
+      fetchImpl: typeof fetch;
+      accessToken: string;
+    }): Promise<DriveFolderRegistryRecord> {
+      const currentBefore = await this.getRecord(params.workspaceId);
+      const expectedParentId = params.expectedRootFolderId ?? currentBefore.rootFolderId ?? undefined;
+      const check = await this.verifyFolderId({
+        fetchImpl: params.fetchImpl,
+        accessToken: params.accessToken,
+        folderId: params.workspaceFolderId,
+        expectedParentId,
+        expectedAccountEmail: params.driveAccountEmail ?? currentBefore.driveAccountEmail ?? null,
+      });
+      if (!check.ok) {
+        throw new DriveFolderRepairError('DRIVE_FOLDER_REPAIR_REQUIRED', check.reason, {
+          folderId: params.workspaceFolderId,
+        });
+      }
+      return withLock(`${params.workspaceId}::workspace`, async () => {
+        const current = await this.getRecord(params.workspaceId);
+        const nowIso = new Date().toISOString();
+        const wsChanged =
+          Boolean(current.workspaceFolderId) &&
+          current.workspaceFolderId !== params.workspaceFolderId;
+        const parentFromMeta = Array.isArray(check.meta.parents) ? check.meta.parents[0] : undefined;
+        const next: DriveFolderRegistryRecord = {
+          ...current,
+          driveAccountEmail:
+            params.driveAccountEmail?.trim().toLowerCase() ||
+            current.driveAccountEmail ||
+            check.meta.owners?.find((o) => o.me)?.emailAddress?.trim().toLowerCase() ||
+            null,
+          rootFolderId: current.rootFolderId || parentFromMeta || null,
+          workspaceFolderId: params.workspaceFolderId,
+          sharedWorkspaceFolderId: wsChanged ? null : current.sharedWorkspaceFolderId,
+          memberFolderIds: wsChanged ? {} : current.memberFolderIds,
+          subfolders: wsChanged ? {} : current.subfolders,
+          status: 'healthy',
+          repairReason: null,
+          lastVerifiedAtIso: nowIso,
+          updatedAtIso: nowIso,
+        };
+        return this.saveRecord(next);
+      });
+    },
+
     async resolveOrCreateCanonicalFolder(params: {
       workspaceId: string;
       nodeKey: 'root' | 'workspace' | 'shared_workspace' | `member:${string}` | `sub:${string}`;
       folderName: string;
       parentId?: string;
       driveAccountEmail?: string | null;
+      createIfMissing?: boolean;
       fetchImpl: typeof fetch;
       accessToken: string;
     }): Promise<string> {
+      const createIfMissing = params.createIfMissing !== false;
       return withLock(`${params.workspaceId}::${params.nodeKey}`, async () => {
         const record = await this.getRecord(params.workspaceId);
         const expectedEmail = params.driveAccountEmail ?? record.driveAccountEmail;
@@ -529,12 +607,17 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
         const listJson = (await listResp.json()) as { files?: DriveFileMetadata[] };
         const matches = (listJson.files || []).filter((f) => Boolean(f.id));
 
-        if (params.nodeKey === 'root' && matches.length > 1) {
+        if (
+          (params.nodeKey === 'root' ||
+            params.nodeKey === 'workspace' ||
+            params.nodeKey.startsWith('member:')) &&
+          matches.length > 1
+        ) {
           const dupIds = matches.map((f) => f.id);
           await this.saveRecord({
             ...record,
             status: 'repair_required',
-            duplicateRootFolderIds: dupIds,
+            ...(params.nodeKey === 'root' ? { duplicateRootFolderIds: dupIds } : {}),
             repairReason: `Found ${matches.length} folders named "${params.folderName}". Inspect and bind a canonical folder ID before creating or overwriting data.`,
           });
           throw new DriveFolderRepairError(
@@ -547,6 +630,8 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
         let targetId: string;
         if (matches.length >= 1) {
           targetId = matches[0]!.id;
+        } else if (!createIfMissing) {
+          return '';
         } else {
           const createResp = await params.fetchImpl(
             'https://www.googleapis.com/drive/v3/files?fields=id,name,parents,owners(emailAddress,me)',
@@ -633,7 +718,7 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
       for (const rf of rootFolders) {
         const childQ = encodeURIComponent(`'${rf.id}' in parents and trashed=false`);
         const childResp = await params.fetchImpl(
-          `https://www.googleapis.com/drive/v3/files?q=${childQ}&spaces=drive&fields=files(id,name,mimeType,size,modifiedTime)&pageSize=200`,
+          `https://www.googleapis.com/drive/v3/files?q=${childQ}&spaces=drive&fields=files(id,name,mimeType,size,parents,createdTime,modifiedTime,owners(emailAddress,me))&pageSize=200`,
           { headers: { Authorization: `Bearer ${params.accessToken}` } }
         );
         const childJson = childResp.ok
@@ -717,6 +802,12 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
           wsSummaries.push({
             folderId: wd.id,
             name: wd.name,
+            parentId: wd.parents?.[0] || rf.id,
+            createdTime: wd.createdTime || null,
+            modifiedTime: wd.modifiedTime || null,
+            ownerEmails: (wd.owners || [])
+              .map((o) => o.emailAddress)
+              .filter((e): e is string => Boolean(e)),
             hasManifest,
             manifestVersion,
             watermarkSeq,
@@ -724,6 +815,7 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
             totalActiveRecords,
             hasLegacyWorkspaceFile: hasLegacy,
             fileCount: innerFiles.length,
+            matchesStoredCanonicalId: record.workspaceFolderId === wd.id,
           });
         }
 
@@ -743,41 +835,113 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
         });
       }
 
-      // Rank candidates: stored canonical match > highest verified manifest watermark > latest verified timestamp > most files
-      const ranked = [...summaries].sort((a, b) => {
-        if (b.latestManifestWatermark !== a.latestManifestWatermark) {
-          return b.latestManifestWatermark - a.latestManifestWatermark;
+      // Detect duplicate workspace folders for THIS workspaceId inside any root
+      // (including legacy partition-key variants like `ws_<wsId>__<uid>` or `ws_<uid>__<wsId>`).
+      const cleanWsSlug = params.workspaceId.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+      const exactWsSlug = cleanWsSlug ? `ws_${cleanWsSlug}` : null;
+      const wsCandidates: DuplicateWorkspaceFolderCandidate[] = [];
+      for (const rf of summaries) {
+        for (const wf of rf.workspaceFolders) {
+          const matchesThisWorkspace =
+            Boolean(exactWsSlug) &&
+            (wf.name === exactWsSlug ||
+              wf.name.startsWith(`${exactWsSlug}__`) ||
+              wf.name.endsWith(`__${cleanWsSlug}`) ||
+              wf.folderId === record.workspaceFolderId);
+          if (matchesThisWorkspace) {
+            wsCandidates.push({
+              folderId: wf.folderId,
+              parentId: wf.parentId || rf.folderId,
+              name: wf.name,
+              createdTime: wf.createdTime ?? null,
+              modifiedTime: wf.modifiedTime ?? null,
+              ownerEmails: wf.ownerEmails ?? [],
+              hasManifest: wf.hasManifest,
+              manifestVersion: wf.manifestVersion,
+              watermarkSeq: wf.watermarkSeq,
+              manifestVerifiedAt: wf.manifestVerifiedAt,
+              totalActiveRecords: wf.totalActiveRecords,
+              hasLegacyWorkspaceFile: wf.hasLegacyWorkspaceFile,
+              fileCount: wf.fileCount,
+              matchesStoredCanonicalId: wf.folderId === record.workspaceFolderId,
+            });
+          }
         }
-        const aTime = a.latestManifestVerifiedAt ? Date.parse(a.latestManifestVerifiedAt) : 0;
-        const bTime = b.latestManifestVerifiedAt ? Date.parse(b.latestManifestVerifiedAt) : 0;
+      }
+
+      const rankByEvidence = <
+        T extends {
+          matchesStoredCanonicalId: boolean;
+          hasManifest?: boolean;
+          watermarkSeq?: number | null;
+          manifestVerifiedAt?: string | null;
+          latestManifestWatermark?: number;
+          latestManifestVerifiedAt?: string | null;
+          fileCount?: number;
+          totalFilesCount?: number;
+        },
+      >(
+        a: T,
+        b: T
+      ) => {
+        const aWm = a.latestManifestWatermark ?? a.watermarkSeq ?? 0;
+        const bWm = b.latestManifestWatermark ?? b.watermarkSeq ?? 0;
+        if (bWm !== aWm) return bWm - aWm;
+        const aTimeStr = a.latestManifestVerifiedAt ?? a.manifestVerifiedAt;
+        const bTimeStr = b.latestManifestVerifiedAt ?? b.manifestVerifiedAt;
+        const aTime = aTimeStr ? Date.parse(aTimeStr) : 0;
+        const bTime = bTimeStr ? Date.parse(bTimeStr) : 0;
         if (bTime !== aTime) return bTime - aTime;
         if (a.matchesStoredCanonicalId !== b.matchesStoredCanonicalId) {
           return a.matchesStoredCanonicalId ? -1 : 1;
         }
-        return b.totalFilesCount - a.totalFilesCount;
-      });
+        return (b.totalFilesCount ?? b.fileCount ?? 0) - (a.totalFilesCount ?? a.fileCount ?? 0);
+      };
+
+      // Rank candidates: highest verified manifest watermark > latest verified timestamp > stored canonical match > most files
+      const ranked = [...summaries].sort(rankByEvidence);
+      const rankedWs = [...wsCandidates].sort(rankByEvidence);
+      const hasWorkspaceDuplicates = wsCandidates.length > 1;
+      const wsWinner = rankedWs[0] || null;
 
       const winner = ranked[0] || null;
       const reason = !winner
         ? `No "${folderName}" folder exists yet.`
-        : summaries.length === 1
+        : summaries.length === 1 && !hasWorkspaceDuplicates
           ? 'Single canonical folder found.'
-          : winner.latestManifestWatermark > 0
-            ? `Folder ${winner.folderId} holds the highest verified archive watermark (seq ${winner.latestManifestWatermark}).`
-            : `Folder ${winner.folderId} contains the most files (${winner.totalFilesCount}); verify contents before binding.`;
+          : hasWorkspaceDuplicates && wsWinner
+            ? `Detected ${wsCandidates.length} workspace folders for ${params.workspaceId}. ${
+                (wsWinner.watermarkSeq ?? 0) > 0
+                  ? `Workspace folder ${wsWinner.folderId} (${wsWinner.name}) holds the highest verified manifest watermark (seq ${wsWinner.watermarkSeq}).`
+                  : `Workspace folder ${wsWinner.folderId} (${wsWinner.name}) contains ${wsWinner.fileCount} files; verify both folders before binding or reconciling.`
+              }`
+            : winner.latestManifestWatermark > 0
+              ? `Folder ${winner.folderId} holds the highest verified archive watermark (seq ${winner.latestManifestWatermark}).`
+              : `Folder ${winner.folderId} contains the most files (${winner.totalFilesCount}); verify contents before binding.`;
 
-      if (summaries.length > 1) {
+      if (summaries.length > 1 || hasWorkspaceDuplicates) {
         await this.saveRecord({
           ...record,
-          duplicateRootFolderIds: summaries.map((s) => s.folderId),
+          duplicateRootFolderIds:
+            summaries.length > 1 ? summaries.map((s) => s.folderId) : record.duplicateRootFolderIds,
+          ...(hasWorkspaceDuplicates
+            ? {
+                status: 'repair_required' as const,
+                repairReason: reason,
+              }
+            : {}),
         });
       }
 
       return {
         workspaceId: params.workspaceId,
         canonicalRootFolderId: record.rootFolderId,
+        canonicalWorkspaceFolderId: record.workspaceFolderId,
         duplicateCount: summaries.length,
-        hasDuplicates: summaries.length > 1,
+        hasDuplicates: summaries.length > 1 || hasWorkspaceDuplicates,
+        hasWorkspaceDuplicates,
+        duplicateWorkspaceFolders: wsCandidates,
+        recommendedWorkspaceFolderId: wsWinner?.folderId ?? null,
         folders: summaries,
         recommendedCanonicalFolderId: winner?.folderId ?? null,
         recommendedReason: reason,
