@@ -581,8 +581,25 @@ export function createGoogleByosTokenStore(
         keyVersion: targetKeyVersion,
         updatedAtIso: envelope.updatedAtIso,
       };
-    } catch {
-      return null;
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        throw err;
+      }
+      if (!isTestRuntime()) {
+        console.warn(
+          '[BYOS Credential Store] Failed to decrypt stored credential envelope; verify BYOS_TOKEN_ENCRYPTION_KEY / key version:',
+          {
+            provider: envelope.provider,
+            keyVersion: envelope.keyVersion,
+            errorName: err instanceof Error ? err.name : 'UnknownError',
+          }
+        );
+      }
+      throw new ByosCredentialStoreError(
+        503,
+        'BYOS_CREDENTIAL_DECRYPT_FAILED',
+        'Stored Google Drive credentials could not be decrypted with the current server encryption key. Verify BYOS_TOKEN_ENCRYPTION_KEY or reconnect Google Drive.'
+      );
     }
   };
 

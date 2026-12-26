@@ -55,6 +55,14 @@ export interface RestoreApiResponse {
   cloudError: { code: string; message: string } | null;
 }
 
+export function isPermanentSyncErrorStatus(status: number): boolean {
+  return status === 400 || status === 401 || status === 403 || status === 404 || status === 422;
+}
+
+export function isTransientSyncErrorStatus(status: number): boolean {
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
 export function deriveDetailedSyncState(params: {
   restoring: boolean;
   isOnline: boolean;
@@ -131,15 +139,92 @@ export class WorkspaceSyncController {
   private pendingTemporaryOpsCount = 0;
   private openConflicts: SyncConflictUiRecord[] = [];
   private processedOpIds = new Set<string>();
+  private sseConnecting = false;
+  private sseRetryAttempt = 0;
+  private readonly maxSseRetries = 6;
+  private sseExhausted = false;
+  private ssePausedForAuth = false;
+  private syncPausedForPermanentError = false;
+  private permanentErrorCode: number | null = null;
+  private restoreRetryAttempt = 0;
+  private restoreRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly maxRestoreRetries = 6;
+  private restoreExhausted = false;
 
   constructor(opts: WorkspaceSyncControllerOptions) {
     this.opts = opts;
     this.fetchImpl = opts.fetchImpl ?? fetch.bind(globalThis);
   }
 
+  computeBackoffDelayWithJitter(attempt: number, baseMs = 2000, maxMs = 60000): number {
+    const exponential = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt - 1)));
+    const jitterFactor = 0.75 + Math.random() * 0.5;
+    return Math.floor(exponential * jitterFactor);
+  }
+
+  getWorkspaceId(): string {
+    return this.opts.workspaceId;
+  }
+
+  isDestroyed(): boolean {
+    return this.destroyed;
+  }
+
+  isSseConnecting(): boolean {
+    return this.sseConnecting;
+  }
+
+  isSseExhausted(): boolean {
+    return this.sseExhausted;
+  }
+
+  isRestoreExhausted(): boolean {
+    return this.restoreExhausted;
+  }
+
+  isPausedForPermanentError(): boolean {
+    return this.syncPausedForPermanentError;
+  }
+
+  getPermanentErrorCode(): number | null {
+    return this.permanentErrorCode;
+  }
+
+  getSseRetryAttempt(): number {
+    return this.sseRetryAttempt;
+  }
+
+  getRestoreRetryAttempt(): number {
+    return this.restoreRetryAttempt;
+  }
+
+  retryConnection(): void {
+    if (this.destroyed) return;
+    this.sseRetryAttempt = 0;
+    this.sseExhausted = false;
+    this.restoreRetryAttempt = 0;
+    this.restoreExhausted = false;
+    this.syncPausedForPermanentError = false;
+    this.permanentErrorCode = null;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.restoreRetryTimer) {
+      clearTimeout(this.restoreRetryTimer);
+      this.restoreRetryTimer = null;
+    }
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    void this.refreshStatus();
+    void this.initializeAndRestore();
+  }
+
   private emitUiState(pendingOutboxCount = 0): void {
     if (this.destroyed) return;
-    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+    const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
     const detailedState = deriveDetailedSyncState({
       restoring: this.restoring,
       isOnline,
@@ -173,13 +258,25 @@ export class WorkspaceSyncController {
   }
 
   async initializeAndRestore(): Promise<void> {
-    if (this.destroyed) return;
+    if (
+      this.destroyed ||
+      this.syncPausedForPermanentError ||
+      this.restoreExhausted ||
+      this.restoring
+    ) {
+      return;
+    }
     this.restoring = true;
+    if (this.restoreRetryTimer) {
+      clearTimeout(this.restoreRetryTimer);
+      this.restoreRetryTimer = null;
+    }
     const pendingBefore = await this.opts.sqliteStore
       .getPendingOutboxOperations(this.opts.workspaceKey)
       .catch(() => []);
     this.emitUiState(pendingBefore.length);
 
+    let restoreSucceeded = false;
     try {
       await this.opts.sqliteStore.migrateFromIndexedDbIfNeeded(this.opts.workspaceKey);
       const meta = await this.opts.sqliteStore.getMeta(this.opts.workspaceKey);
@@ -208,15 +305,29 @@ export class WorkspaceSyncController {
         { headers }
       );
 
-      if (resp.status === 503) {
-        this.postgresAvailable = false;
+      if (isPermanentSyncErrorStatus(resp.status)) {
+        this.syncPausedForPermanentError = true;
+        this.permanentErrorCode = resp.status;
         this.restoring = false;
         this.emitUiState(pendingBefore.length);
         return;
       }
 
+      if (isTransientSyncErrorStatus(resp.status)) {
+        this.postgresAvailable = false;
+        this.restoring = false;
+        this.emitUiState(pendingBefore.length);
+        this.scheduleRestoreRetry();
+        return;
+      }
+
       if (resp.ok) {
+        restoreSucceeded = true;
         this.postgresAvailable = true;
+        this.restoreRetryAttempt = 0;
+        this.restoreExhausted = false;
+        this.syncPausedForPermanentError = false;
+        this.permanentErrorCode = null;
         const data = (await resp.json()) as RestoreApiResponse;
         this.applyStatusStateFromServer(data.state, data.openConflicts || []);
 
@@ -260,12 +371,36 @@ export class WorkspaceSyncController {
       }
     } catch {
       this.postgresAvailable = false;
+      this.scheduleRestoreRetry();
     } finally {
       this.restoring = false;
     }
 
+    if (!restoreSucceeded || this.destroyed || this.syncPausedForPermanentError) return;
+
     await this.flushOutbox();
     await this.connectSseStream();
+  }
+
+  private scheduleRestoreRetry(): void {
+    if (
+      this.destroyed ||
+      this.restoreRetryTimer ||
+      this.syncPausedForPermanentError ||
+      this.restoreExhausted
+    ) {
+      return;
+    }
+    if (this.restoreRetryAttempt >= this.maxRestoreRetries) {
+      this.restoreExhausted = true;
+      return;
+    }
+    this.restoreRetryAttempt += 1;
+    const delayMs = this.computeBackoffDelayWithJitter(this.restoreRetryAttempt);
+    this.restoreRetryTimer = setTimeout(() => {
+      this.restoreRetryTimer = null;
+      void this.initializeAndRestore();
+    }, delayMs);
   }
 
   private applyStatusStateFromServer(
@@ -284,7 +419,7 @@ export class WorkspaceSyncController {
   }
 
   async refreshStatus(): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed || this.syncPausedForPermanentError) return;
     try {
       const headers = await this.opts.getAuthHeaders();
       if (!headers.Authorization) return;
@@ -295,7 +430,16 @@ export class WorkspaceSyncController {
       const pending = await this.opts.sqliteStore.getPendingOutboxOperations(
         this.opts.workspaceKey
       );
-      if (resp.status === 503) {
+      if (isPermanentSyncErrorStatus(resp.status)) {
+        this.syncPausedForPermanentError = true;
+        this.permanentErrorCode = resp.status;
+        if (resp.status === 401 || resp.status === 403) {
+          this.ssePausedForAuth = true;
+        }
+        this.emitUiState(pending.length);
+        return;
+      }
+      if (isTransientSyncErrorStatus(resp.status)) {
         this.postgresAvailable = false;
         this.emitUiState(pending.length);
         return;
@@ -303,6 +447,13 @@ export class WorkspaceSyncController {
       if (resp.ok) {
         const data = (await resp.json()) as SyncStatusApiResponse;
         this.postgresAvailable = data.postgresAvailable;
+        if (data.postgresAvailable) {
+          this.sseRetryAttempt = 0;
+          this.sseExhausted = false;
+          this.ssePausedForAuth = false;
+          this.syncPausedForPermanentError = false;
+          this.permanentErrorCode = null;
+        }
         this.pendingTemporaryOpsCount = data.pendingTemporaryOpsCount;
         this.msUntilArchival = data.msUntilArchival;
         this.applyStatusStateFromServer(data.state, data.openConflicts || []);
@@ -314,7 +465,7 @@ export class WorkspaceSyncController {
   }
 
   scheduleFlush(delayMs = 150): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.syncPausedForPermanentError) return;
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flushTimer = setTimeout(() => {
       void this.flushOutbox();
@@ -322,7 +473,7 @@ export class WorkspaceSyncController {
   }
 
   async flushOutbox(): Promise<void> {
-    if (this.destroyed || this.flushing) return;
+    if (this.destroyed || this.flushing || this.syncPausedForPermanentError) return;
     this.flushing = true;
     try {
       const pending = await this.opts.sqliteStore.getPendingOutboxOperations(
@@ -331,7 +482,7 @@ export class WorkspaceSyncController {
       this.emitUiState(pending.length);
       if (pending.length === 0) return;
 
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         this.emitUiState(pending.length);
         return;
       }
@@ -340,10 +491,10 @@ export class WorkspaceSyncController {
       if (!headers.Authorization) return;
 
       for (const op of pending) {
-        if (this.destroyed) return;
+        if (this.destroyed || this.syncPausedForPermanentError) return;
         const sent = await this.sendSingleOutboxOp(op, headers);
         if (!sent) {
-          // Stop flushing further ops if PostgreSQL/network unavailable; backoff retry
+          // Stop flushing further ops if PostgreSQL/network unavailable; ops remain preserved in SQLite
           break;
         }
       }
@@ -385,12 +536,26 @@ export class WorkspaceSyncController {
         }
       );
 
-      if (resp.status === 503) {
+      if (isPermanentSyncErrorStatus(resp.status)) {
+        this.syncPausedForPermanentError = true;
+        this.permanentErrorCode = resp.status;
+        await this.opts.sqliteStore.markOutboxOperationFailed({
+          workspaceKey: this.opts.workspaceKey,
+          operationId: op.operationId,
+          errorMessage: `Permanent sync error (${resp.status}). Sync paused.`,
+        });
+        return false;
+      }
+
+      if (isTransientSyncErrorStatus(resp.status)) {
         this.postgresAvailable = false;
         await this.opts.sqliteStore.markOutboxOperationFailed({
           workspaceKey: this.opts.workspaceKey,
           operationId: op.operationId,
-          errorMessage: 'PostgreSQL temporary sync unavailable.',
+          errorMessage:
+            resp.status === 503
+              ? 'PostgreSQL temporary sync unavailable.'
+              : `PostgreSQL temporary sync error (${resp.status}).`,
         });
         return false;
       }
@@ -568,12 +733,22 @@ export class WorkspaceSyncController {
   }
 
   async connectSseStream(): Promise<void> {
-    if (this.destroyed || typeof EventSource === 'undefined') return;
+    if (
+      this.destroyed ||
+      this.sseConnecting ||
+      this.ssePausedForAuth ||
+      this.syncPausedForPermanentError ||
+      this.sseExhausted ||
+      typeof EventSource === 'undefined'
+    ) {
+      return;
+    }
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
     }
 
+    this.sseConnecting = true;
     try {
       const headers = await this.opts.getAuthHeaders();
       if (!headers.Authorization || this.destroyed) return;
@@ -590,8 +765,30 @@ export class WorkspaceSyncController {
         }
       );
       if (!ticketResp.ok || this.destroyed) {
-        if (ticketResp.status === 503) this.postgresAvailable = false;
-        this.scheduleSseReconnect(8000);
+        if (this.destroyed) return;
+        this.sseConnected = false;
+        if (isPermanentSyncErrorStatus(ticketResp.status)) {
+          this.syncPausedForPermanentError = true;
+          this.permanentErrorCode = ticketResp.status;
+          if (ticketResp.status === 401 || ticketResp.status === 403) {
+            this.ssePausedForAuth = true;
+          }
+          const pending = await this.opts.sqliteStore
+            .getPendingOutboxOperations(this.opts.workspaceKey)
+            .catch(() => []);
+          this.emitUiState(pending.length);
+          return;
+        }
+        if (isTransientSyncErrorStatus(ticketResp.status)) {
+          this.postgresAvailable = false;
+          const pending = await this.opts.sqliteStore
+            .getPendingOutboxOperations(this.opts.workspaceKey)
+            .catch(() => []);
+          this.emitUiState(pending.length);
+          this.scheduleSseReconnect();
+          return;
+        }
+        this.scheduleSseReconnect();
         return;
       }
 
@@ -608,10 +805,16 @@ export class WorkspaceSyncController {
       es.addEventListener('sync.ready', async () => {
         this.sseConnected = true;
         this.postgresAvailable = true;
+        this.sseRetryAttempt = 0;
+        this.sseExhausted = false;
+        this.ssePausedForAuth = false;
+        this.syncPausedForPermanentError = false;
+        this.permanentErrorCode = null;
         const pending = await this.opts.sqliteStore.getPendingOutboxOperations(
           this.opts.workspaceKey
         );
         this.emitUiState(pending.length);
+        void this.flushOutbox();
       });
 
       es.addEventListener('sync.operation', async (event) => {
@@ -720,16 +923,33 @@ export class WorkspaceSyncController {
         this.sseConnected = false;
         es.close();
         this.eventSource = null;
-        this.scheduleSseReconnect(6000);
+        this.scheduleSseReconnect();
       };
     } catch {
       this.sseConnected = false;
-      this.scheduleSseReconnect(8000);
+      this.scheduleSseReconnect();
+    } finally {
+      this.sseConnecting = false;
     }
   }
 
-  private scheduleSseReconnect(delayMs: number): void {
-    if (this.destroyed || this.reconnectTimer) return;
+  private scheduleSseReconnect(overrideDelayMs?: number): void {
+    if (
+      this.destroyed ||
+      this.reconnectTimer ||
+      this.ssePausedForAuth ||
+      this.syncPausedForPermanentError ||
+      this.sseExhausted
+    ) {
+      return;
+    }
+    if (this.sseRetryAttempt >= this.maxSseRetries) {
+      this.sseExhausted = true;
+      return;
+    }
+    this.sseRetryAttempt += 1;
+    const delayMs =
+      overrideDelayMs ?? this.computeBackoffDelayWithJitter(this.sseRetryAttempt);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.connectSseStream();
@@ -739,6 +959,7 @@ export class WorkspaceSyncController {
   destroy(): void {
     this.destroyed = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.restoreRetryTimer) clearTimeout(this.restoreRetryTimer);
     if (this.flushTimer) clearTimeout(this.flushTimer);
     if (this.eventSource) {
       this.eventSource.close();

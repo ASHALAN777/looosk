@@ -40,6 +40,9 @@ export interface AiQueueTelemetry {
   delayed: number;
   failed: number;
   completed: number;
+  workerRunning?: boolean;
+  workerReady?: boolean;
+  workerError?: string | null;
   error?: string;
 }
 
@@ -253,6 +256,9 @@ export function createInMemoryAiQueueManager(options: {
         delayed: delayedCount,
         failed: failedCount,
         completed: completedCount,
+        workerRunning: !closed && Boolean(processor),
+        workerReady: !closed && Boolean(processor),
+        workerError: null,
       };
     },
 
@@ -320,12 +326,24 @@ export function createBullMqAiQueueManager(
         )
       : null;
 
+  let workerReady = false;
+  let lastWorkerError: string | null = null;
+
   if (worker) {
+    worker.on('ready', () => {
+      workerReady = true;
+      lastWorkerError = null;
+    });
+    worker.on('closed', () => {
+      workerReady = false;
+    });
     worker.on('failed', (_job, err) => {
       console.error('[Veylo AI In-Process Worker] Job failed:', err?.message || 'unknown error');
     });
-    worker.on('error', () => {
-      // Transient Upstash reconnects should never crash the web server process
+    worker.on('error', (err) => {
+      const safeErr = sanitizeRedisErrorMessage(err);
+      lastWorkerError = safeErr;
+      console.error('[Veylo AI In-Process Worker] Worker error:', safeErr);
     });
   }
 
@@ -389,6 +407,9 @@ export function createBullMqAiQueueManager(
           delayed: 0,
           failed: 0,
           completed: 0,
+          workerRunning: false,
+          workerReady: false,
+          workerError: null,
           error: 'Redis queue not configured',
         };
       }
@@ -411,6 +432,9 @@ export function createBullMqAiQueueManager(
           delayed: counts.delayed || 0,
           failed: counts.failed || 0,
           completed: counts.completed || 0,
+          workerRunning: worker ? worker.isRunning() : false,
+          workerReady,
+          workerError: lastWorkerError,
         };
       } catch {
         return {
@@ -424,6 +448,9 @@ export function createBullMqAiQueueManager(
           delayed: 0,
           failed: 0,
           completed: 0,
+          workerRunning: worker ? worker.isRunning() : false,
+          workerReady,
+          workerError: lastWorkerError,
           error: 'Queue telemetry temporarily unavailable',
         };
       }

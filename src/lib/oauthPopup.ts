@@ -151,7 +151,7 @@ export async function launchOAuthPopup(
 
     popup.location.href = data.url;
   } catch (err) {
-    if (!popup.closed) popup.close();
+    safeClosePopup(popup);
     throw err;
   }
 
@@ -202,7 +202,7 @@ export async function launchOAuthPopup(
 
     const closedCheckTimer = window.setInterval(() => {
       if (settled) return;
-      if (popup.closed) {
+      if (safeIsPopupClosed(popup)) {
         settled = true;
         cleanup();
         reject(new Error('Sign-in popup was closed before finishing connection.'));
@@ -213,10 +213,26 @@ export async function launchOAuthPopup(
       if (settled) return;
       settled = true;
       cleanup();
-      if (!popup.closed) popup.close();
+      safeClosePopup(popup);
       reject(new Error('Sign-in timed out. Please try connecting again.'));
     }, 180_000);
 
     window.addEventListener('message', handleMessage);
   });
+}
+
+export function safeIsPopupClosed(popup: Pick<Window, 'closed'>): boolean {
+  try {
+    return Boolean(popup.closed);
+  } catch {
+    return false;
+  }
+}
+
+export function safeClosePopup(popup: Pick<Window, 'closed' | 'close'>): void {
+  try {
+    if (!safeIsPopupClosed(popup)) popup.close();
+  } catch {
+    // COOP may restrict cross-origin popup access while popup navigates on provider origin.
+  }
 }

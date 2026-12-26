@@ -138,7 +138,7 @@ function handleSyncRouteError(res: express.Response, err: unknown, fallbackMsg: 
   if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
     console.error('[sync-api] Unhandled sync error:', msg || fallbackMsg);
   }
-  res.status(500).json({ error: fallbackMsg });
+  res.status(500).json({ code: 'SYNC_INTERNAL_ERROR', error: fallbackMsg });
 }
 
 export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Router {
