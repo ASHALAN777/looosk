@@ -130,9 +130,14 @@ describe('Exclusive Active BYOS Provider & Independent Microsoft/Google Calendar
     expect(blockedGoogleRes.body.code).toBe('BYOS_PROVIDER_ALREADY_ACTIVE');
     expect(blockedGoogleRes.body.activeProvider).toBe('local-folder');
 
-    // Coordinator also prevents concurrent overwrite from another provider
+    // Attempting to connect discontinued OneDrive must return 410 ByosProviderDiscontinuedError
     await expect(
       byosCoordinator.commitConnection('ws_byos', 'onedrive', { email: 'user@ms.test' })
+    ).rejects.toMatchObject({ status: 410, code: 'BYOS_PROVIDER_DISCONTINUED' });
+
+    // Coordinator also prevents concurrent overwrite from another supported provider
+    await expect(
+      byosCoordinator.commitConnection('ws_byos', 'dropbox', { email: 'user@dbx.test' })
     ).rejects.toBeInstanceOf(ByosExclusiveConflictError);
 
     // Status endpoint reports strictly one active provider

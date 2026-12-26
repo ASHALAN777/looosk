@@ -1,7 +1,6 @@
 import { getAuthRequestHeaders } from './authHeaders';
 
 export type PopupOAuthProvider =
-  | 'onedrive'
   | 'outlook'
   | 'dropbox'
   | 'google-drive'
@@ -27,7 +26,6 @@ export interface OAuthAvailabilityConfig {
   microsoftConfigured: boolean;
   dropboxConfigured: boolean;
   redirectUris: {
-    onedrive: string;
     outlook: string;
     dropbox: string;
   };

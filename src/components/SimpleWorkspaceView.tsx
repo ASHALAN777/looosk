@@ -50,6 +50,7 @@ import {
 } from '../utils/formatters';
 import { SelectedRecord } from './RecordDetailDrawer';
 import { ExpiryWarningBanner } from './ExpiryWarningBanner';
+import { SectionHeader } from './SectionHeader';
 
 interface SimpleWorkspaceViewProps {
   workspace: Workspace | null;
@@ -74,6 +75,10 @@ interface SimpleWorkspaceViewProps {
   currentUid?: string;
   teamMembers?: TeamMember[];
   teamDirectoryMembers?: TeamMemberDirectoryEntry[];
+  canCreateLeads?: boolean;
+  canCreateContacts?: boolean;
+  canManageDeals?: boolean;
+  canViewCompanyRevenue?: boolean;
 }
 
 interface RadarAlert {
@@ -149,7 +154,12 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
   currentUid = 'local',
   teamMembers = [],
   teamDirectoryMembers = [],
+  canCreateLeads = true,
+  canCreateContacts = true,
+  canManageDeals = true,
+  canViewCompanyRevenue = true,
 }) => {
+  const canCreateContactOrLead = canCreateLeads || canCreateContacts;
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
   const pipelines = workspace?.pipelines || DEFAULT_PIPELINES;
   const aiDisabledByOptIn = !isDemoMode && !aiEnabled;
@@ -836,6 +846,35 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
 
   return (
     <div className="space-y-5">
+      <SectionHeader
+        flushTop
+        icon={CalendarClock}
+        title="Today"
+        subtitle="Your daily focus for tasks, scheduled meetings, active deals, and quick follow-ups"
+        rightContent={
+          <>
+            <button
+              type="button"
+              onClick={() => onQuickCreate('activity')}
+              className="studio-press h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Task</span>
+            </button>
+            <button
+              type="button"
+              disabled={!canManageDeals}
+              title={!canManageDeals ? 'Permission required: Manage Deals' : undefined}
+              onClick={() => canManageDeals && onQuickCreate('deal')}
+              className="studio-press h-8 px-3.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Deal</span>
+            </button>
+          </>
+        }
+      />
+
       <ExpiryWarningBanner
         workspaceId={workspace?.id}
         billingSummary={billingSummary}
@@ -888,13 +927,15 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
               <span aria-hidden="true" className="opacity-60">
                 ·
               </span>{' '}
-              {formatCurrency(stats.wonVal, currency)} won
+              {canViewCompanyRevenue ? `${formatCurrency(stats.wonVal, currency)} won` : 'Revenue restricted'}
             </p>
           </div>
           <button
             type="button"
-            onClick={() => onQuickCreate('deal')}
-            className="h-9 px-3 text-xs font-medium text-white bg-light-primary hover:opacity-95 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary"
+            disabled={!canManageDeals}
+            title={!canManageDeals ? 'Permission required: Manage Deals' : undefined}
+            onClick={() => canManageDeals && onQuickCreate('deal')}
+            className="h-9 px-3 text-xs font-medium text-white bg-light-primary hover:opacity-95 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Deal</span>
@@ -915,8 +956,10 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => onQuickCreate('contact')}
-            className="h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary"
+            disabled={!canCreateContactOrLead}
+            title={!canCreateContactOrLead ? 'Permission required: Create Leads or Create Contacts' : undefined}
+            onClick={() => canCreateContactOrLead && onQuickCreate('contact')}
+            className="h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Contact</span>
@@ -1391,8 +1434,10 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                 </p>
                 <button
                   type="button"
-                  onClick={() => onQuickCreate('deal')}
-                  className="h-8 px-3.5 text-xs font-medium text-white bg-light-primary dark:bg-blue-600 hover:opacity-95 rounded-lg cursor-pointer studio-press"
+                  disabled={!canManageDeals}
+                  title={!canManageDeals ? 'Permission required: Manage Deals' : undefined}
+                  onClick={() => canManageDeals && onQuickCreate('deal')}
+                  className="h-8 px-3.5 text-xs font-medium text-white bg-light-primary dark:bg-blue-600 hover:opacity-95 rounded-lg cursor-pointer studio-press disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Create Deal
                 </button>
@@ -1432,9 +1477,10 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
                         {nextStage && (
                           <button
                             type="button"
-                            onClick={() => actions.moveDealStage(deal.id, nextStage)}
-                            title={`Move to ${nextStage}`}
-                            className="h-7 px-2 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:border-light-primary dark:hover:border-dark-primary hover:text-light-primary dark:hover:text-dark-primary rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press"
+                            disabled={!canManageDeals}
+                            title={!canManageDeals ? 'Permission required: Manage Deals' : `Move to ${nextStage}`}
+                            onClick={() => canManageDeals && actions.moveDealStage(deal.id, nextStage)}
+                            className="h-7 px-2 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:border-light-primary dark:hover:border-dark-primary hover:text-light-primary dark:hover:text-dark-primary rounded-md inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer studio-press disabled:opacity-50 disabled:cursor-not-allowed"
                           >
                             <span className="max-w-[84px] truncate">{nextStage}</span>
                             <ArrowRight className="w-3 h-3" />
@@ -1495,8 +1541,10 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             {contacts.length === 0 && (
               <button
                 type="button"
-                onClick={() => onQuickCreate('contact')}
-                className="h-9 px-4 text-xs font-semibold text-white bg-light-primary dark:bg-blue-600 hover:opacity-95 rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press"
+                disabled={!canCreateContactOrLead}
+                title={!canCreateContactOrLead ? 'Permission required: Create Leads or Create Contacts' : undefined}
+                onClick={() => canCreateContactOrLead && onQuickCreate('contact')}
+                className="h-9 px-4 text-xs font-semibold text-white bg-light-primary dark:bg-blue-600 hover:opacity-95 rounded-lg inline-flex items-center gap-1.5 cursor-pointer studio-press disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add First Contact</span>

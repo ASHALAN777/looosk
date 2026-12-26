@@ -1,0 +1,199 @@
+import type { PostgresExecutor } from './postgresPool.ts';
+
+export interface PostgresMigrationDefinition {
+  version: number;
+  name: string;
+  statements: readonly string[];
+}
+
+export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = [
+  {
+    version: 1,
+    name: '001_initial_sync_hub',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS sync_workspace_state (
+        workspace_id TEXT PRIMARY KEY,
+        next_seq_no BIGINT NOT NULL DEFAULT 1,
+        last_accepted_seq_no BIGINT NOT NULL DEFAULT 0,
+        last_accepted_change_at TIMESTAMPTZ,
+        archive_due_at TIMESTAMPTZ,
+        archival_status TEXT NOT NULL DEFAULT 'idle',
+        active_archive_id TEXT,
+        active_archive_watermark BIGINT,
+        last_verified_archive_id TEXT,
+        last_verified_manifest_version INTEGER NOT NULL DEFAULT 0,
+        last_verified_seq_watermark BIGINT NOT NULL DEFAULT 0,
+        last_verified_drive_provider TEXT,
+        last_verified_drive_path TEXT,
+        last_verified_manifest_sha256 TEXT,
+        last_verified_at TIMESTAMPTZ,
+        schema_version INTEGER NOT NULL DEFAULT 2,
+        last_error TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ws_archive_due
+        ON sync_workspace_state (archive_due_at, archival_status)`,
+      `CREATE TABLE IF NOT EXISTS sync_operations (
+        id BIGSERIAL PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        seq_no BIGINT NOT NULL,
+        actor_uid TEXT NOT NULL,
+        actor_name TEXT NOT NULL DEFAULT '',
+        module TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        op_type TEXT NOT NULL,
+        base_revision INTEGER NOT NULL DEFAULT 0,
+        resulting_revision INTEGER NOT NULL DEFAULT 1,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        changed_fields_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        schema_version INTEGER NOT NULL DEFAULT 2,
+        client_created_at TIMESTAMPTZ NOT NULL,
+        server_received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        idempotency_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'accepted',
+        archive_id TEXT,
+        drive_verified_at TIMESTAMPTZ,
+        CONSTRAINT uq_sync_ops_workspace_op UNIQUE (workspace_id, operation_id),
+        CONSTRAINT uq_sync_ops_workspace_seq UNIQUE (workspace_id, seq_no),
+        CONSTRAINT uq_sync_ops_workspace_idem UNIQUE (workspace_id, idempotency_key)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ops_ws_seq
+        ON sync_operations (workspace_id, seq_no ASC)`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ops_ws_status
+        ON sync_operations (workspace_id, status, seq_no ASC)`,
+      `CREATE TABLE IF NOT EXISTS sync_records (
+        workspace_id TEXT NOT NULL,
+        module TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        current_revision INTEGER NOT NULL DEFAULT 1,
+        owner_uid TEXT,
+        data_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        field_revisions_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+        deleted_at TIMESTAMPTZ,
+        last_seq_no BIGINT NOT NULL,
+        last_operation_id TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, module, record_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_records_ws_seq
+        ON sync_records (workspace_id, last_seq_no ASC)`,
+      `CREATE TABLE IF NOT EXISTS sync_conflicts (
+        conflict_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        module TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        conflict_type TEXT NOT NULL,
+        base_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        local_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        remote_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        conflicting_fields_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        local_op_id TEXT NOT NULL,
+        remote_op_id TEXT NOT NULL,
+        local_actor_uid TEXT NOT NULL,
+        remote_actor_uid TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolution_json JSONB,
+        resolved_by_uid TEXT,
+        resolved_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_conflicts_ws_status
+        ON sync_conflicts (workspace_id, status, created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS sync_archives (
+        archive_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        manifest_version INTEGER NOT NULL,
+        watermark_seq BIGINT NOT NULL,
+        op_count INTEGER NOT NULL DEFAULT 0,
+        record_count INTEGER NOT NULL DEFAULT 0,
+        tombstone_count INTEGER NOT NULL DEFAULT 0,
+        schema_version INTEGER NOT NULL DEFAULT 2,
+        manifest_sha256 TEXT,
+        checksums_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        drive_files_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        status TEXT NOT NULL DEFAULT 'building',
+        attempt_count INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        verified_at TIMESTAMPTZ,
+        cleaned_at TIMESTAMPTZ
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_archives_ws_ver
+        ON sync_archives (workspace_id, manifest_version DESC)`,
+      `CREATE TABLE IF NOT EXISTS sync_consumer_cursors (
+        workspace_id TEXT NOT NULL,
+        consumer_id TEXT NOT NULL,
+        user_uid TEXT NOT NULL,
+        last_acked_seq BIGINT NOT NULL DEFAULT 0,
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, consumer_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS sync_sse_tickets (
+        ticket_hash TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        user_uid TEXT NOT NULL,
+        role TEXT NOT NULL,
+        is_master BOOLEAN NOT NULL DEFAULT FALSE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        consumed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_sse_tickets_exp
+        ON sync_sse_tickets (expires_at)`,
+    ],
+  },
+];
+
+export async function runPostgresSyncMigrations(
+  executor: PostgresExecutor
+): Promise<{ appliedVersions: number[]; currentVersion: number }> {
+  await executor.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  const appliedRes = await executor.query<{ version: number }>(
+    'SELECT version FROM schema_migrations ORDER BY version ASC'
+  );
+  const alreadyApplied = new Set(appliedRes.rows.map((r) => Number(r.version)));
+  const newlyApplied: number[] = [];
+
+  for (const migration of POSTGRES_SYNC_MIGRATIONS) {
+    if (alreadyApplied.has(migration.version)) {
+      continue;
+    }
+    await executor.transaction(async (tx) => {
+      const checkAgain = await tx.query<{ version: number }>(
+        'SELECT version FROM schema_migrations WHERE version = $1',
+        [migration.version]
+      );
+      if (checkAgain.rows.length > 0) {
+        return;
+      }
+      for (const stmt of migration.statements) {
+        await tx.query(stmt);
+      }
+      await tx.query(
+        'INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING',
+        [migration.version, migration.name]
+      );
+      newlyApplied.push(migration.version);
+    });
+  }
+
+  const latestVersion = POSTGRES_SYNC_MIGRATIONS.reduce(
+    (max, item) => Math.max(max, item.version),
+    0
+  );
+  return {
+    appliedVersions: newlyApplied,
+    currentVersion: latestVersion,
+  };
+}

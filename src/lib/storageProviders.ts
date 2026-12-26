@@ -880,13 +880,14 @@ export function createOneDriveStorageProvider(
     async connect(options?: StorageConnectOptions) {
       if (options?.accessToken) {
         externalTokenStore.setOneDriveToken(options.accessToken);
-      } else if (!externalTokenStore.getOneDriveToken()) {
-        const result = await launchOAuthPopup('onedrive', workspaceId ? { workspaceId } : {});
-        externalTokenStore.setOneDriveToken(result.accessToken, result.accountEmail);
+        const token = requireToken();
+        await ensureOneDriveFolder(token);
+        syncStatus = 'saved';
+        return;
       }
-      const token = requireToken();
-      await ensureOneDriveFolder(token);
-      syncStatus = 'saved';
+      throw new Error(
+        'Microsoft OneDrive is no longer supported as a BYOS storage provider. Please connect Google Drive, Dropbox, or a Local Folder in Settings. Microsoft Sign-in, Outlook Email, and Microsoft Calendar remain supported.'
+      );
     },
     async disconnect() {
       cachedWorkspaceItemId = null;

@@ -14,7 +14,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Sun,
 } from 'lucide-react';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
@@ -27,7 +26,9 @@ import {
   NavSection,
   StorageProviderId,
   SyncStatus,
+  WorkspaceSyncUiState,
 } from '../types/crm';
+import { SyncStatusControl } from './SyncStatusControl';
 import { formatCurrency } from '../utils/formatters';
 
 interface TopBarProps {
@@ -63,6 +64,10 @@ interface TopBarProps {
   onNavigateBilling?: () => void;
   isDarkMode?: boolean;
   onToggleTheme?: () => void;
+  syncUiState?: WorkspaceSyncUiState;
+  onRetrySync?: () => Promise<void> | void;
+  onArchiveNow?: () => Promise<{ ok: boolean; message?: string }>;
+  onOpenConflicts?: () => void;
 }
 
 const COMPLETE_TITLES: Record<NavSection, string> = {
@@ -78,7 +83,6 @@ const COMPLETE_TITLES: Record<NavSection, string> = {
   scheduler: 'Meeting Scheduler',
   files: 'BYOS Files & Contracts',
   history: 'CRM Record History',
-  reports: 'Sales & Funnel Reports',
   'team-overview': 'Team Hub · Overview',
   'team-members': 'Team Hub · Members & Invites',
   'team-roles': 'Team Hub · Roles & Permissions',
@@ -102,7 +106,6 @@ const SIMPLE_TITLES: Record<NavSection, string> = {
   scheduler: 'Scheduler',
   files: 'Files',
   history: 'CRM Record History',
-  reports: 'Reports',
   'team-overview': 'Team Overview',
   'team-members': 'Members & Invites',
   'team-roles': 'Roles & Permissions',
@@ -127,7 +130,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenAuth,
   onOpenMobileMenu,
   onQuickCreate,
-  onOpenAiCopilot,
+  onOpenAiCopilot: _onOpenAiCopilot,
   onOpenCommandPalette,
   onJumpToContact,
   onJumpToCompany,
@@ -146,6 +149,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onNavigateBilling,
   isDarkMode = true,
   onToggleTheme,
+  syncUiState,
+  onRetrySync,
+  onArchiveNow,
+  onOpenConflicts,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -204,9 +211,9 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Menu className="w-4 h-4 sm:w-5 sm:h-5" />
         </button>
-        <h1 className="font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate text-sm md:text-[15px] min-w-0">
+        <span className="font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate text-sm md:text-[15px] min-w-0">
           {title}
-        </h1>
+        </span>
       </div>
 
       {/* Center (Row 2 on <sm so full title stays readable at 390px) */}
@@ -424,7 +431,17 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {isAuthenticated && (
           <div className="hidden xl:flex items-center shrink-0">
-            {!storageConnected || storageProvider === 'none' || syncStatus === 'local-only' ? (
+            {syncUiState && storageProvider !== 'local-folder' ? (
+              <SyncStatusControl
+                syncUiState={syncUiState}
+                storageProvider={storageProvider}
+                isCompanyAdmin={isCompanyAdmin}
+                onRetrySync={onRetrySync || (() => undefined)}
+                onArchiveNow={onArchiveNow || (async () => ({ ok: false }))}
+                onOpenConflicts={onOpenConflicts || (() => undefined)}
+                onOpenStorageSettings={onReconnectStorage || (() => undefined)}
+              />
+            ) : !storageConnected || storageProvider === 'none' || syncStatus === 'local-only' ? (
               syncStatus === 'offline-queued' ? (
                 <button
                   type="button"
@@ -443,7 +460,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   data-testid="topbar-sync-status"
                   data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                   onClick={onReconnectStorage}
-                  title="Stored on this device only — connect Google Drive, OneDrive, Dropbox, or Local Folder in Settings to save and synchronize your CRM data."
+                  title="Stored on this device only — connect Google Drive, Dropbox, or Local Folder in Settings to save and synchronize your CRM data."
                   className="h-9 px-2 2xl:px-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <HardDrive className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
@@ -473,7 +490,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                               storageProvider === 'google-drive'
                                 ? 'Google Drive'
                                 : storageProvider === 'onedrive'
-                                  ? 'OneDrive'
+                                  ? 'OneDrive (Legacy)'
                                   : storageProvider === 'dropbox'
                                     ? 'Dropbox'
                                     : 'Folder'
@@ -495,7 +512,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                               storageProvider === 'google-drive'
                                 ? 'Drive'
                                 : storageProvider === 'onedrive'
-                                  ? 'OneDrive'
+                                  ? 'OneDrive (Legacy)'
                                   : storageProvider === 'dropbox'
                                     ? 'Dropbox'
                                     : 'Folder'
@@ -530,7 +547,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   storageProvider === 'google-drive'
                     ? 'Saved to Google Drive'
                     : storageProvider === 'onedrive'
-                      ? 'Saved to OneDrive'
+                      ? 'OneDrive (Legacy)'
                       : storageProvider === 'dropbox'
                         ? 'Saved to Dropbox'
                         : 'Saved to Local Folder'
@@ -542,7 +559,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   {storageProvider === 'google-drive'
                     ? 'Drive Saved'
                     : storageProvider === 'onedrive'
-                      ? 'OneDrive Saved'
+                      ? 'OneDrive (Legacy)'
                       : storageProvider === 'dropbox'
                         ? 'Dropbox Saved'
                         : 'Folder Saved'}
@@ -613,19 +630,6 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
           );
         })()}
-
-        {!isPlanLocked && (
-          <button
-            type="button"
-            data-testid="topbar-ai-copilot-button"
-            onClick={() => onOpenAiCopilot()}
-            className="h-7 w-7 min-[375px]:h-8 min-[375px]:w-8 sm:w-auto sm:h-9 sm:px-2 2xl:px-3 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:border-blue-400 text-light-on-surface dark:text-dark-on-surface text-xs font-medium rounded-md inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Veylo AI — Chat or extract CRM records from notes, audio & photos"
-          >
-            <Sparkles className="w-3.5 h-3.5 text-light-primary dark:text-dark-primary shrink-0" />
-            <span className="hidden 2xl:inline">Veylo AI</span>
-          </button>
-        )}
 
         {onOpenAuth && isAuthenticated && needsEmailVerification && (
           <button

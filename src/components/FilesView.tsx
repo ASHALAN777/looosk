@@ -45,6 +45,7 @@ import type {
 import { formatShortDate } from '../utils/formatters';
 import { FilePreviewModal } from './FilePreviewModal';
 import { SelectedRecord } from './RecordDetailDrawer';
+import { SectionHeader } from './SectionHeader';
 
 interface FilesViewProps {
   fileLinks: CrmFileLink[];
@@ -204,7 +205,7 @@ export const FilesView: React.FC<FilesViewProps> = ({
   const handleRefreshFiles = async () => {
     if (isDemoMode) {
       setNotice(
-        `Sample Demo Vault (In-Memory) is active (${fileLinks.length} files). Sign up to connect Google Drive, OneDrive, Dropbox, or a Local Folder.`
+        `Sample Demo Vault (In-Memory) is active (${fileLinks.length} files). Sign up to connect Google Drive, Dropbox, or a Local Folder.`
       );
       return;
     }
@@ -342,82 +343,79 @@ export const FilesView: React.FC<FilesViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Header & Destination Strip */}
-      <div className="studio-card p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-base font-bold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">
-              BYOS File Manager &amp; Contracts
-            </h2>
-            <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusTone}`}>
-              <span className="text-[#94A3B8] dark:text-slate-500">·</span>
-              <HardDrive className="w-3.5 h-3.5 shrink-0" />
-              <span>{effectiveConnection.label}</span>
-            </span>
-          </div>
-          <p className="text-xs text-[#64748B] dark:text-slate-400">
-            {isDemoMode
-              ? 'Sample attachments stay strictly in ephemeral browser memory during this live demo. Sign up to connect Google Drive, OneDrive, Dropbox, or a Local Folder.'
-              : effectiveConnection.canUpload
-                ? `Files stream directly to your connected ${effectiveConnection.label} workspace without permanent server or Firestore copies. Max 25 MB per file (${SUPPORTED_ATTACHMENT_FORMAT_LABEL}).`
-                : effectiveConnection.message ||
-                  'Connect Google Drive, OneDrive, Dropbox, or a Local Folder in Settings before uploading attachments.'}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {effectiveConnection.mode === 'local-reauth-needed' && (
+      <SectionHeader
+        flushTop
+        icon={HardDrive}
+        title="BYOS Files"
+        titleMeta={
+          <span className={`inline-flex items-center gap-1 text-[11px] font-medium ${statusTone}`}>
+            <span className="text-slate-300 dark:text-slate-600">·</span>
+            <span>{effectiveConnection.label}</span>
+          </span>
+        }
+        subtitle={
+          isDemoMode
+            ? 'Sample attachments stay strictly in ephemeral browser memory during this live demo. Sign up to connect Google Drive, Dropbox, or a Local Folder.'
+            : effectiveConnection.canUpload
+              ? `Files stream directly to your connected ${effectiveConnection.label} workspace without permanent server or Firestore copies. Max 25 MB per file (${SUPPORTED_ATTACHMENT_FORMAT_LABEL}).`
+              : effectiveConnection.message ||
+                'Connect Google Drive, Dropbox, or a Local Folder in Settings before uploading attachments.'
+        }
+        rightContent={
+          <>
+            {effectiveConnection.mode === 'local-reauth-needed' && (
+              <button
+                type="button"
+                onClick={() => void actions.reconnectLocalFolder()}
+                className="studio-press h-8 px-3 text-xs font-medium text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Reconnect Local Folder
+              </button>
+            )}
+            {!effectiveConnection.canUpload && effectiveConnection.mode !== 'local-reauth-needed' && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (isDemoMode) {
+                    onRequireAuth?.('Cloud & Local Storage Sync (BYOS)');
+                  } else {
+                    onNavigateSettings();
+                  }
+                }}
+                className="studio-press h-8 px-3 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Connect BYOS Storage
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => void actions.reconnectLocalFolder()}
-              className="studio-press h-9 px-3 text-xs font-medium text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={syncing}
+              onClick={() => void handleRefreshFiles()}
+              className="studio-press h-8 px-3 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
             >
-              Reconnect Local Folder
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span>{syncing ? 'Syncing...' : 'Refresh Files'}</span>
             </button>
-          )}
-          {!effectiveConnection.canUpload && effectiveConnection.mode !== 'local-reauth-needed' && (
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept={ATTACHMENT_FILE_INPUT_ACCEPT}
+              className="hidden"
+              onChange={(e) => void handleUploadFiles(e.target.files)}
+            />
             <button
               type="button"
-              onClick={() => {
-                if (isDemoMode) {
-                  onRequireAuth?.('Cloud & Local Storage Sync (BYOS)');
-                } else {
-                  onNavigateSettings();
-                }
-              }}
-              className="studio-press h-9 px-3 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={uploading || !canUpload}
+              onClick={() => fileInputRef.current?.click()}
+              className="studio-press h-8 px-3.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              Connect BYOS Storage
+              <Upload className="w-3.5 h-3.5" />
+              <span>{uploading ? 'Uploading...' : 'Upload Files'}</span>
             </button>
-          )}
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={() => void handleRefreshFiles()}
-            className="studio-press h-9 px-3 text-xs font-medium text-[#475569] dark:text-slate-200 bg-white dark:bg-slate-800 border border-[rgba(15,23,42,0.1)] dark:border-slate-700 hover:bg-[#F4F7FA] dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            <span>{syncing ? 'Syncing...' : 'Refresh Files'}</span>
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept={ATTACHMENT_FILE_INPUT_ACCEPT}
-            className="hidden"
-            onChange={(e) => void handleUploadFiles(e.target.files)}
-          />
-          <button
-            type="button"
-            disabled={uploading || !canUpload}
-            onClick={() => fileInputRef.current?.click()}
-            className="studio-press h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>{uploading ? 'Uploading...' : 'Upload Files'}</span>
-          </button>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {effectiveConnection.isSingleDevice && effectiveConnection.mode === 'local-folder' && (
         <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-900 dark:text-amber-200">

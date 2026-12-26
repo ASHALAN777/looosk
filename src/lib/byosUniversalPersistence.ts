@@ -29,8 +29,6 @@ export function getSourceCategoryLabel(category?: CrmFileSourceCategory): string
       return 'AI Input File';
     case 'generated_export':
       return 'Export';
-    case 'generated_report':
-      return 'Report';
     case 'attachment':
     default:
       return 'Attachment';

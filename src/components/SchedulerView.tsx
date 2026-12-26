@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
+import { SectionHeader } from './SectionHeader';
 import {
   detectBookingProvider,
   toCalendarEmbedSrc,
@@ -861,19 +862,62 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
       className="w-full max-w-none flex flex-col gap-2.5 md:h-[calc(100vh-6.5rem)] lg:h-[calc(100vh-7rem)] min-h-0"
       data-testid="crm-scheduler-view"
     >
-      {/* 1. Compact Header + Google Calendar Account Strip */}
+      {/* 1. Canonical Section Header + Google Calendar Account Strip */}
       <div className="shrink-0 space-y-2">
-        <div className="studio-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <CalendarCheck2 className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6] shrink-0" />
-              <h1 className="text-sm font-semibold font-display text-slate-900 dark:text-[#F8FAFC] whitespace-nowrap">
-                Meeting Scheduler
-              </h1>
-            </div>
-
-            <span className="text-slate-300 dark:text-slate-700 hidden sm:inline">·</span>
-
+        <SectionHeader
+          flushTop
+          icon={CalendarCheck2}
+          title="Meeting Scheduler"
+          subtitle="Manage booking links, sync calendar availability, and log scheduled calls"
+          rightContent={
+            <>
+              {!isDemoMode && (
+                <button
+                  type="button"
+                  aria-label="Refresh calendar bookings"
+                  onClick={() => void loadBackendScheduler()}
+                  disabled={loadingBackend}
+                  className="h-8 w-8 studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-[#64748B] dark:text-[#94A3B8] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingBackend ? 'animate-spin' : ''}`} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setManualBookedResult(null);
+                  setLogMeetingOpen(true);
+                }}
+                className="h-8 px-2.5 text-xs font-medium studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-slate-700 dark:text-[#F8FAFC] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <CalendarCheck2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Log Meeting</span>
+              </button>
+              <button
+                type="button"
+                data-testid="scheduler-manage-links-btn"
+                onClick={() => {
+                  setLinkFormMode('none');
+                  setLinksDrawerOpen(true);
+                }}
+                className="h-8 px-2.5 text-xs font-medium studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-slate-700 dark:text-[#F8FAFC] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="tabular-nums">Booking Links ({totalLinksCount})</span>
+              </button>
+              <button
+                type="button"
+                data-testid="scheduler-new-link-btn"
+                onClick={openCreateLinkForm}
+                className="studio-press h-8 px-3 text-xs font-semibold text-white bg-[#2563EB] dark:bg-[#3B82F6] dark:text-[#090D16] rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>New Link</span>
+              </button>
+            </>
+          }
+        >
+          <div className="px-4 sm:px-5 lg:px-6 py-2 flex flex-wrap items-center gap-2 border-t border-slate-100 dark:border-[#1E293B]">
             {isDemoMode ? (
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className="text-[#64748B] dark:text-[#94A3B8]">
@@ -953,53 +997,7 @@ export const SchedulerView: React.FC<SchedulerViewProps> = ({
               </div>
             )}
           </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full lg:shrink-0">
-            {!isDemoMode && (
-              <button
-                type="button"
-                aria-label="Refresh calendar bookings"
-                onClick={() => void loadBackendScheduler()}
-                disabled={loadingBackend}
-                className="h-8 w-8 studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-[#64748B] dark:text-[#94A3B8] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingBackend ? 'animate-spin' : ''}`} />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setManualBookedResult(null);
-                setLogMeetingOpen(true);
-              }}
-              className="h-8 px-2.5 text-xs font-medium studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-slate-700 dark:text-[#F8FAFC] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <CalendarCheck2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span>Log Meeting</span>
-            </button>
-            <button
-              type="button"
-              data-testid="scheduler-manage-links-btn"
-              onClick={() => {
-                setLinkFormMode('none');
-                setLinksDrawerOpen(true);
-              }}
-              className="h-8 px-2.5 text-xs font-medium studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-slate-700 dark:text-[#F8FAFC] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span className="tabular-nums">Booking Links ({totalLinksCount})</span>
-            </button>
-            <button
-              type="button"
-              data-testid="scheduler-new-link-btn"
-              onClick={openCreateLinkForm}
-              className="studio-press h-8 px-3 text-xs font-semibold text-white bg-[#2563EB] dark:bg-[#3B82F6] dark:text-[#090D16] rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>New Link</span>
-            </button>
-          </div>
-        </div>
+        </SectionHeader>
 
         {(backendError || statusNotice) && (
           <div

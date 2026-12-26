@@ -15,7 +15,11 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getFirebaseServerConfig } from './src/lib/firebaseServerConfig.ts';
-import { getFirebaseAdminAuth, getFirebaseAdminFirestore } from './src/lib/firebaseAdmin.ts';
+import {
+  getFirebaseAdminAuth,
+  getFirebaseAdminFirestore,
+  hasFirebaseAdminCredentials,
+} from './src/lib/firebaseAdmin.ts';
 import { validateDodoCheckoutUrl } from './src/lib/checkoutUrlSecurity.ts';
 import {
   createRateLimiter,
@@ -83,6 +87,11 @@ import {
   sanitizeExternalText,
   wrapUntrustedPromptContext,
 } from './src/lib/sanitization.ts';
+import {
+  createApiErrorHandler,
+  createApiRequestLogger,
+  type ApiRequestLogEntry,
+} from './src/lib/httpSecurityMiddleware.ts';
 import {
   deliverOutboundWebhook,
   OutboundWebhookHttpError,
@@ -254,6 +263,34 @@ import {
   DealLockError,
   validateAndReconcileSnapshotDealSecurity,
 } from './src/lib/dealLockSecurity.ts';
+import {
+  CustomRolePermissionError,
+  assertCustomRolePermission,
+  assertCustomRoleSnapshotPermissions,
+} from './src/lib/customRoleEnforcement.ts';
+import {
+  loadPostgresConfigFromEnv,
+  PostgresConfigurationError,
+} from './src/lib/postgresConfig.ts';
+import {
+  createPgPoolExecutor,
+  type PostgresExecutor,
+} from './src/lib/postgresPool.ts';
+import { runPostgresSyncMigrations } from './src/lib/postgresMigrations.ts';
+import {
+  createPostgresSyncHub,
+  DEFAULT_ARCHIVE_INACTIVITY_MS,
+  type PostgresSyncHub,
+} from './src/lib/postgresSyncHub.ts';
+import {
+  createSyncSseBroker,
+  type SyncSseBroker,
+} from './src/lib/syncSseBroker.ts';
+import {
+  createCloudArchiveEngine,
+  type CloudArchiveEngine,
+} from './src/lib/cloudArchiveEngine.ts';
+import { createSyncApiRouter } from './src/lib/syncApiRouter.ts';
 import { AttachmentOrphanRecoveryRecord, WorkspaceBackupSnapshot } from './src/types/crm.ts';
 import {
   BASELINE_UNITS_PER_USD,
@@ -382,6 +419,8 @@ export interface CreateAppOptions {
     callerUid: string;
     deleteAuthAccount: boolean;
   }) => Promise<{ deletedWorkspace: boolean; deletedAuthAccount: boolean }>;
+  revokeUserRefreshTokens?: (uid: string) => Promise<void>;
+  apiRequestLoggerSink?: (entry: ApiRequestLogEntry) => void;
   publicFormFetcher?: (workspaceId: string, formId: string) => Promise<PublicFormFetchResult>;
   outboundWebhookFetch?: typeof fetch;
   feedbackService?: FeedbackService;
@@ -420,6 +459,11 @@ export interface CreateAppOptions {
   microsoftCalendarTokenStore?: MicrosoftCalendarTokenStore;
   calendarFetch?: typeof fetch;
   calendarMeetPollMs?: number;
+  postgresExecutor?: PostgresExecutor | null;
+  syncClock?: () => number;
+  archiveInactivityMs?: number;
+  syncSseBroker?: SyncSseBroker;
+  startArchiveScheduler?: boolean;
 }
 
 const workspaceBootstrapSchema = z
@@ -1239,6 +1283,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     ).map((origin) => origin.replace(/\/+$/, ''))
   );
 
+  // Structured HTTP request audit logger for /api (redacts sensitive tokens/fields)
+  app.use('/api', createApiRequestLogger({ sink: options.apiRequestLoggerSink }));
+
   // Enforce explicit CORS allowlisting (no wildcard *), distributed rate limits, and JSON checks on /api
   app.use('/api', async (req, res, next) => {
     const requestOrigin =
@@ -1303,8 +1350,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     const isBinaryAttachmentUpload =
       req.method === 'POST' && /^\/workspaces\/[^/]+\/byos\/files\/upload$/.test(req.path);
+    const isEmptyBodySyncAction =
+      req.method === 'POST' &&
+      /^\/workspaces\/[^/]+\/sync\/(?:archive-now|sse-ticket)$/.test(req.path) &&
+      !req.headers['content-type'] &&
+      (!req.headers['content-length'] || req.headers['content-length'] === '0') &&
+      !req.headers['transfer-encoding'];
     if (
       !isBinaryAttachmentUpload &&
+      !isEmptyBodySyncAction &&
       (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH')
     ) {
       const contentType = req.headers['content-type'] || '';
@@ -1724,6 +1778,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const aiConfigured = Boolean(
       options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || '').trim()
     );
+    const pgStats = (app.locals.postgresExecutor as PostgresExecutor | null | undefined)?.getStats();
     res.json({
       ok: true,
       status: 'healthy',
@@ -1731,6 +1786,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       timestamp: new Date().toISOString(),
       aiConfigured,
       rateLimiterBackend: apiLimiter.hasRedisConfigured() ? 'redis' : 'memory-lru',
+      postgres: pgStats
+        ? {
+            configured: pgStats.configured,
+            connected: pgStats.connected,
+            backendKind: pgStats.backendKind,
+            totalCount: pgStats.totalCount,
+            idleCount: pgStats.idleCount,
+            waitingCount: pgStats.waitingCount,
+            database: pgStats.configSummary.database,
+            host: pgStats.configSummary.host,
+            port: pgStats.configSummary.port,
+          }
+        : {
+            configured: false,
+            connected: false,
+            backendKind: 'unconfigured',
+            configError: (app.locals.postgresConfigError as string | null | undefined) ?? null,
+          },
     });
   });
 
@@ -2039,6 +2112,121 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   const handoverPersistenceStore: HandoverPersistenceStore =
     options.handoverPersistenceStore ?? createFirestoreHandoverStore();
+
+  // Initialize PostgreSQL Temporary Sync Hub + SSE Broker + 4-Hour Verified Cloud Archive Engine
+  let postgresExecutor: PostgresExecutor | null = null;
+  let postgresConfigError: string | null = null;
+  if (options.postgresExecutor !== undefined) {
+    postgresExecutor = options.postgresExecutor;
+  } else {
+    try {
+      const pgConfig = loadPostgresConfigFromEnv(process.env);
+      if (pgConfig.configured) {
+        postgresExecutor = createPgPoolExecutor(pgConfig);
+        console.log(
+          `[postgres] Initialized bounded pool for ${pgConfig.sanitizedUrl} (min=${pgConfig.pool.minConnections}, max=${pgConfig.pool.maxConnections})`
+        );
+      }
+    } catch (err) {
+      postgresConfigError =
+        err instanceof PostgresConfigurationError
+          ? err.message
+          : redactSecretsForLog(err instanceof Error ? err.message : String(err));
+      console.error('[postgres] Configuration error:', postgresConfigError);
+    }
+  }
+
+  let pgMigrationsApplied = false;
+  if (postgresExecutor) {
+    try {
+      const mig = await runPostgresSyncMigrations(postgresExecutor);
+      pgMigrationsApplied = true;
+      if (mig.appliedVersions.length > 0) {
+        console.log(
+          `[postgres] Applied sync migrations [${mig.appliedVersions.join(', ')}] (schema v${mig.currentVersion})`
+        );
+      }
+    } catch (err) {
+      console.warn(
+        '[postgres] Initial migration check failed (will retry when PostgreSQL is reachable):',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+    }
+  }
+
+  const parsedEnvInactivityMs = Number(process.env.SYNC_ARCHIVE_INACTIVITY_MS);
+  const resolvedArchiveInactivityMs =
+    typeof options.archiveInactivityMs === 'number' && options.archiveInactivityMs > 0
+      ? options.archiveInactivityMs
+      : Number.isFinite(parsedEnvInactivityMs) && parsedEnvInactivityMs >= 1_000
+        ? parsedEnvInactivityMs
+        : DEFAULT_ARCHIVE_INACTIVITY_MS;
+
+  const syncHub: PostgresSyncHub | null = postgresExecutor
+    ? createPostgresSyncHub(postgresExecutor, {
+        nowMs: options.syncClock,
+        archiveInactivityMs: resolvedArchiveInactivityMs,
+      })
+    : null;
+  const syncSseBroker: SyncSseBroker | null = postgresExecutor
+    ? (options.syncSseBroker ?? createSyncSseBroker())
+    : null;
+  const archiveRedisLock = redisPool.isConfigured()
+    ? {
+        async withLock<T>(
+          key: string,
+          fn: () => Promise<T>,
+          ttlMs = 120_000
+        ): Promise<{ acquired: boolean; result?: T }> {
+          const token = crypto.randomBytes(16).toString('hex');
+          const [setRes] = await redisPool
+            .executePipeline([['SET', key, token, 'PX', String(ttlMs), 'NX']])
+            .catch(() => [null]);
+          if (setRes !== 'OK') {
+            return { acquired: false };
+          }
+          try {
+            const result = await fn();
+            return { acquired: true, result };
+          } finally {
+            await redisPool
+              .executePipeline([
+                [
+                  'EVAL',
+                  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
+                  '1',
+                  key,
+                  token,
+                ],
+              ])
+              .catch(() => undefined);
+          }
+        },
+      }
+    : undefined;
+  const cloudArchiveEngine: CloudArchiveEngine | null =
+    postgresExecutor && syncHub
+      ? createCloudArchiveEngine({
+          executor: postgresExecutor,
+          syncHub,
+          cloudBroker: serverByosBroker,
+          sseBroker: syncSseBroker ?? undefined,
+          nowMs: options.syncClock,
+          redisLock: archiveRedisLock,
+        })
+      : null;
+
+  app.locals.postgresExecutor = postgresExecutor;
+  app.locals.postgresConfigError = postgresConfigError;
+  app.locals.syncSseBroker = syncSseBroker;
+  app.locals.cloudArchiveEngine = cloudArchiveEngine;
+
+  const shouldStartArchiveScheduler =
+    options.startArchiveScheduler ??
+    (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true');
+  if (cloudArchiveEngine && shouldStartArchiveScheduler) {
+    cloudArchiveEngine.startBackgroundScheduler();
+  }
   const masterTokenVerifier =
     options.verifyMasterToken ||
     options.firestoreApi?.verifyToken ||
@@ -5992,7 +6180,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       microsoftConfigured: Boolean(creds.microsoftClientId && creds.microsoftClientSecret),
       dropboxConfigured: Boolean(creds.dropboxClientId && creds.dropboxClientSecret),
       redirectUris: {
-        onedrive: `${baseUrl}/api/oauth/onedrive/callback`,
         outlook: `${baseUrl}/api/oauth/outlook/callback`,
         dropbox: `${baseUrl}/api/oauth/dropbox/callback`,
       },
@@ -6001,6 +6188,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.get('/api/oauth/:provider/url', requirePaidWorkspaceAccess, async (req, res) => {
     const providerRaw = String(req.params.provider || '').toLowerCase();
+    if (providerRaw === 'onedrive') {
+      res.status(410).json({
+        code: 'BYOS_PROVIDER_DISCONTINUED',
+        supportedProviders: ['google-drive', 'dropbox', 'local-folder'],
+        error:
+          'Microsoft OneDrive is discontinued as a BYOS storage provider. Connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook email, and Microsoft Calendar remain supported.',
+      });
+      return;
+    }
     if (!isSupportedOAuthProvider(providerRaw)) {
       res.status(404).json({ error: 'Unsupported OAuth provider.' });
       return;
@@ -6189,6 +6385,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const handleOAuthCallback: express.RequestHandler = async (req, res) => {
     const providerRaw = String(req.params.provider || '').toLowerCase();
+    if (providerRaw === 'onedrive') {
+      const targetOrigin = new URL(resolveAppBaseUrl(req)).origin;
+      res
+        .status(410)
+        .type('text/html')
+        .send(
+          renderOAuthCallbackHtml(
+            {
+              type: 'VEYLO_OAUTH_ERROR',
+              provider: 'onedrive',
+              error:
+                'Microsoft OneDrive BYOS storage is discontinued. Connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook Email, and Microsoft Calendar remain supported.',
+            },
+            targetOrigin
+          )
+        );
+      return;
+    }
     if (!isSupportedOAuthProvider(providerRaw)) {
       res.status(404).type('text/plain').send('Unsupported OAuth provider.');
       return;
@@ -9649,8 +9863,34 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(400).json({ error: 'Invalid inviteId format.' });
       return;
     }
-    const ctx = await resolveEmailWorkspaceCaller(req, res, { requireAdmin: true });
+    const ctx = await resolveEmailWorkspaceCaller(req, res, { requireAdmin: false });
     if (!ctx) return;
+    if (!ctx.isAdmin) {
+      try {
+        await teamHubService.hydrateWorkspace(ctx.workspaceId);
+        const effective = teamHubService.getEffectivePermissions(ctx.workspaceId, {
+          uid: ctx.caller.uid,
+          email: ctx.caller.email,
+          displayName: ctx.caller.displayName,
+          role: 'company_staff',
+          companyId: ctx.workspaceId,
+        });
+        assertCustomRolePermission(effective, 'invite_team_members', {
+          denyIfNoCustomRole: true,
+        });
+      } catch (err) {
+        if (err instanceof CustomRolePermissionError) {
+          res.status(err.status).json({
+            code: err.code,
+            permission: err.permission,
+            error: err.message,
+          });
+          return;
+        }
+        res.status(403).json({ error: 'Forbidden: invite permission required.' });
+        return;
+      }
+    }
 
     const parsed = sendInviteEmailSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -9835,7 +10075,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           subject,
           body,
           fromName: workspaceName,
-          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin },
+          actor: { uid: ctx.caller.uid, isAdmin: true },
         },
         emailDeliveryDeps
       );
@@ -10074,6 +10314,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         accountEmail: statusSnapshot.accountEmail,
         deviceLabel: statusSnapshot.deviceLabel,
         persistenceMode: statusSnapshot.persistenceMode,
+        decommissioningRequired: Boolean(statusSnapshot.decommissioningRequired),
+        decommissioningReason: statusSnapshot.decommissioningReason ?? null,
+        supportedProviders: ['google-drive', 'dropbox', 'local-folder'],
         connections,
       });
     } catch (err) {
@@ -10157,12 +10400,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const verifiedActorName =
         auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || auth.caller.uid;
 
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth.teamCaller
+      );
+
       const result = await serverByosBroker.writeBrokeredSnapshot({
         workspaceId,
         snapshot: incoming,
         expectedManifestVersionToken: parsed.data.expectedManifestVersionToken,
-        transformBeforeSave: (existingSnapshot) =>
-          validateAndReconcileSnapshotDealSecurity({
+        transformBeforeSave: (existingSnapshot) => {
+          assertCustomRoleSnapshotPermissions({
+            existingSnapshot,
+            incomingSnapshot: incoming,
+            effectivePermissions,
+          });
+          return validateAndReconcileSnapshotDealSecurity({
             workspaceId,
             existingSnapshot,
             incomingSnapshot: incoming,
@@ -10172,7 +10426,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
               role: auth.teamCaller.role,
               isMaster: Boolean(auth.teamCaller.isMaster),
             },
-          }),
+          });
+        },
       });
       res.json({
         ok: true,
@@ -10181,6 +10436,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ...result,
       });
     } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message,
+        });
+        return;
+      }
       if (err instanceof DealLockError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
@@ -10654,7 +10917,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const migrationStartSchema = z
     .object({
-      targetProvider: z.enum(['google-drive', 'onedrive', 'dropbox', 'local-folder']),
+      targetProvider: z.enum(['google-drive', 'dropbox', 'local-folder']),
     })
     .strict();
 
@@ -11121,6 +11384,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
 
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        caller.teamCaller
+      );
+      assertCustomRolePermission(effectivePermissions, 'export_reports');
+
       const share = await defaultPublicQuoteStore.createOrRotateShare({
         workspaceId,
         quote: quoteSnapshot,
@@ -11130,6 +11400,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
       res.json({ ok: true, share });
     } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message,
+        });
+        return;
+      }
       if (err instanceof PublicQuoteHttpError) {
         res.status(err.status).json({ error: err.message, code: err.code });
         return;
@@ -11364,6 +11642,119 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.status(500).json({ error: fallback });
   };
 
+  const syncTeamHubAuthoritativeBilling = async (
+    workspaceId: string,
+    idToken?: string
+  ): Promise<void> => {
+    try {
+      const db = getFirebaseAdminFirestore();
+      const wsRef = db.collection('workspaces').doc(workspaceId);
+      const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
+        wsRef.get(),
+        wsRef.collection('members').get(),
+        wsRef.collection('inviteCodes').get(),
+        wsRef.collection('entitlements').get(),
+      ]);
+      if (!wsSnap.exists) return;
+      const wsData = wsSnap.data() || {};
+      const ownerId = String(wsData.ownerId || workspaceId);
+      const nowMs = Date.now();
+      let activeStaffCount = 0;
+      let suspendedMembersCount = 0;
+      for (const mDoc of membersSnap.docs) {
+        const m = mDoc.data() || {};
+        if (mDoc.id === ownerId || m.uid === ownerId) continue;
+        if (m.status === 'active') activeStaffCount += 1;
+        else if (m.status === 'suspended') suspendedMembersCount += 1;
+      }
+      let pendingInvitesCount = 0;
+      for (const iDoc of invitesSnap.docs) {
+        const inv = iDoc.data() || {};
+        const exp = coerceDateOrNull(inv.expiresAt);
+        if (inv.status === 'pending' && (!exp || exp.getTime() > nowMs)) {
+          pendingInvitesCount += 1;
+        }
+      }
+      const entitlements = entSnap.docs.map((d) => {
+        const data = d.data() || {};
+        return {
+          ...data,
+          id: d.id,
+          startsAt: coerceDateOrNull(data.startsAt),
+          expiresAt: coerceDateOrNull(data.expiresAt),
+          graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+          activatedAt: coerceDateOrNull(data.activatedAt),
+          createdAt: coerceDateOrNull(data.createdAt),
+        } as unknown as Parameters<typeof computeWorkspaceBillingSummary>[5] extends Array<infer T> ? T : never;
+      });
+      teamHubService.syncWorkspaceBilling(workspaceId, {
+        ownerId,
+        ownerEmail: typeof wsData.ownerEmail === 'string' ? wsData.ownerEmail : undefined,
+        ownerName: typeof wsData.ownerName === 'string' ? wsData.ownerName : undefined,
+        plan: typeof wsData.plan === 'string' ? wsData.plan : undefined,
+        licenseStatus: typeof wsData.licenseStatus === 'string' ? wsData.licenseStatus : undefined,
+        baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
+        extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
+        licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+        licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+        suspended: Boolean(wsData.suspended),
+        activeStaffCount,
+        pendingInvitesCount,
+        suspendedMembersCount,
+        entitlements: entitlements.length > 0 ? entitlements : undefined,
+      });
+      return;
+    } catch {
+      // Fall through to caller-token REST read if Admin SDK credentials are absent
+    }
+    if (!idToken) return;
+    const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+    if (!projectId) return;
+    try {
+      const resp = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        }
+      );
+      if (!resp.ok) return;
+      const docJson = (await resp.json().catch(() => null)) as {
+        fields?: Record<
+          string,
+          {
+            stringValue?: string;
+            integerValue?: string;
+            doubleValue?: number;
+            booleanValue?: boolean;
+            timestampValue?: string;
+          }
+        >;
+      } | null;
+      const fields = docJson?.fields || {};
+      teamHubService.syncWorkspaceBilling(workspaceId, {
+        ownerId: fields.ownerId?.stringValue || workspaceId,
+        ownerEmail: fields.ownerEmail?.stringValue || undefined,
+        ownerName: fields.ownerName?.stringValue || undefined,
+        plan: fields.plan?.stringValue || undefined,
+        licenseStatus: fields.licenseStatus?.stringValue || undefined,
+        baseSeats: Math.max(
+          0,
+          Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
+        ),
+        extraSeats: Math.max(
+          0,
+          Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
+        ),
+        licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
+        licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
+        suspended: Boolean(fields.suspended?.booleanValue),
+      });
+    } catch {
+      // Non-fatal: keep existing Team Hub state
+    }
+  };
+
   app.get('/api/workspaces/:workspaceId/team/seats', authInviteRouteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
@@ -11374,6 +11765,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!auth) return;
     try {
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth.idToken);
       const seats = teamHubService.getSeatBreakdown(workspaceId, auth.teamCaller);
       res.json({ ok: true, seats, persistenceMode: persistence.mode, storageProvider: persistence.provider });
     } catch (err) {
@@ -11391,6 +11783,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!auth) return;
     try {
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth.idToken);
       if (handoverPersistenceStore.isConfigured()) {
         const fsHandoverState = await handoverPersistenceStore.listWorkspaceHandoverState(workspaceId);
         teamHubService.applyAuthoritativeHandoverSnapshot(workspaceId, fsHandoverState);
@@ -11441,7 +11834,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false,
     });
     if (!auth) return;
@@ -11458,6 +11851,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth.idToken);
       const invite = teamHubService.createInvite(workspaceId, auth.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       res.status(201).json({ ok: true, invite, persistenceMode: persisted.mode });
@@ -11474,12 +11868,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false,
     });
     if (!auth) return;
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth.idToken);
       const invite = teamHubService.revokeInvite(workspaceId, auth.teamCaller, inviteId);
       res.json({ ok: true, invite });
     } catch (err) {
@@ -11499,7 +11894,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
     if (!caller || !caller.emailVerified) {
       res.status(401).json({ error: 'Verified authentication token required.' });
       return;
@@ -11517,6 +11913,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, idToken);
       const member = teamHubService.acceptInvite(workspaceId, parsed.data.code, {
         uid: caller.uid,
         email: caller.email,
@@ -11537,7 +11934,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false,
     });
     if (!auth) return;
@@ -11845,7 +12242,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false,
     });
     if (!auth) return;
@@ -11880,7 +12277,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false,
     });
     if (!auth) return;
@@ -12245,10 +12642,59 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!auth) return;
     try {
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      const exportFlag =
+        req.query.export === '1' ||
+        req.query.export === 'true' ||
+        req.query.format === 'csv' ||
+        req.query.format === 'pdf';
+      if (exportFlag) {
+        const effectivePermissions = teamHubService.getEffectivePermissions(
+          workspaceId,
+          auth.teamCaller
+        );
+        assertCustomRolePermission(effectivePermissions, 'export_reports');
+      }
       const summary = teamHubService.getTeamPerformanceSummary(workspaceId, auth.teamCaller);
       res.json({ ok: true, ...summary, persistenceMode: persistence.mode });
     } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message,
+        });
+        return;
+      }
       handleTeamRouteError(res, err, 'Unable to load team performance.');
+    }
+  });
+
+  app.post('/api/workspaces/:workspaceId/reports/authorize-export', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth) return;
+    try {
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth.teamCaller
+      );
+      assertCustomRolePermission(effectivePermissions, 'export_reports');
+      res.json({ ok: true, allowed: true, permission: 'export_reports' });
+    } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message,
+        });
+        return;
+      }
+      handleTeamRouteError(res, err, 'Unable to authorize report export.');
     }
   });
 
@@ -12688,6 +13134,99 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  // User-facing "Sign out all devices" endpoint — revokes all Firebase Auth refresh tokens
+  app.post('/api/auth/revoke-all-sessions', authInviteRouteLimiter, async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+      const idToken = bearerMatch?.[1]?.trim() || '';
+      if (!idToken) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const caller = await criticalTokenVerifier(idToken);
+      if (!caller || !caller.uid) {
+        res.status(401).json({ error: 'Your session is invalid or has already been revoked.' });
+        return;
+      }
+
+      res.locals.authUserId = caller.uid;
+      if (typeof req.headers['x-workspace-id'] === 'string' && req.headers['x-workspace-id'].trim()) {
+        res.locals.workspaceId = req.headers['x-workspace-id'].trim().slice(0, 128);
+      }
+
+      if (options.revokeUserRefreshTokens) {
+        await options.revokeUserRefreshTokens(caller.uid);
+      } else if (hasFirebaseAdminCredentials()) {
+        await getFirebaseAdminAuth().revokeRefreshTokens(caller.uid);
+      } else {
+        res.status(503).json({
+          error: 'Session revocation requires Firebase Admin credentials on the server.',
+        });
+        return;
+      }
+
+      const revokedAtIso = new Date().toISOString();
+      res.status(200).json({
+        ok: true,
+        revokedAtIso,
+        message: 'All active sessions have been revoked. Please sign in again on each device.',
+      });
+    } catch (err) {
+      console.error('[auth/revoke-all-sessions] Failed:', redactSecretsForLog(err));
+      res.status(500).json({ error: 'Unable to revoke active sessions right now.' });
+    }
+  });
+
+  // PostgreSQL-backed real-time CRM sync, SSE stream, return restore, and 4-hour archival routes
+  app.use(async (req, _res, next) => {
+    if (
+      postgresExecutor &&
+      !pgMigrationsApplied &&
+      req.path.startsWith('/api/workspaces/') &&
+      req.path.includes('/sync/')
+    ) {
+      try {
+        await runPostgresSyncMigrations(postgresExecutor);
+        pgMigrationsApplied = true;
+      } catch {
+        // Handled cleanly inside syncApiRouter via PostgresUnavailableError -> 503
+      }
+    }
+    next();
+  });
+
+  app.use(
+    createSyncApiRouter({
+      syncHub,
+      sseBroker: syncSseBroker,
+      archiveEngine: cloudArchiveEngine,
+      postgresConfigured: Boolean(postgresExecutor),
+      postgresConfigError,
+      enforcePaidPass: enforcePaidPassOnRoutes,
+      isValidWorkspaceId: isValidFirestoreId,
+      verifyWorkspaceCaller: verifyWorkspaceCallerHelper,
+      getEffectivePermissions: async (workspaceId, teamCaller) => {
+        await teamHubService.hydrateWorkspace(workspaceId);
+        return teamHubService.getEffectivePermissions(workspaceId, teamCaller);
+      },
+      getWorkspaceStaffVisibilityMode: async (workspaceId) => {
+        try {
+          const snapRes = await serverByosBroker.readBrokeredSnapshot({
+            workspaceId,
+            caller: { uid: 'system', role: 'company_admin', isMaster: true },
+          });
+          return snapRes.snapshot?.workspace?.staffVisibilityMode === 'assigned'
+            ? 'assigned'
+            : 'all';
+        } catch {
+          return 'all';
+        }
+      },
+    })
+  );
+
   app.all('/api/*', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
@@ -12831,6 +13370,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     });
   }
 
+  // Final catch-all error handler — never leaks stack traces or internals in production
+  app.use(createApiErrorHandler({ isProduction: IS_PROD }));
+
   return app;
 }
 
@@ -12895,6 +13437,18 @@ async function startServer() {
     const aiLock = app.locals.aiLockManager as AiUserLockManager | undefined;
     if (aiLock) {
       await aiLock.close().catch(() => undefined);
+    }
+    const archiveEngineRef = app.locals.cloudArchiveEngine as CloudArchiveEngine | null | undefined;
+    if (archiveEngineRef) {
+      archiveEngineRef.stopBackgroundScheduler();
+    }
+    const sseBrokerRef = app.locals.syncSseBroker as SyncSseBroker | null | undefined;
+    if (sseBrokerRef) {
+      await sseBrokerRef.close().catch(() => undefined);
+    }
+    const pgExecutorRef = app.locals.postgresExecutor as PostgresExecutor | null | undefined;
+    if (pgExecutorRef) {
+      await pgExecutorRef.drain().catch(() => undefined);
     }
     const pool = app.locals.redisPool as RedisConnectionPool | undefined;
     if (pool) {

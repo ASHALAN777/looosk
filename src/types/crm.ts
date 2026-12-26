@@ -100,8 +100,7 @@ export type CrmFileSourceCategory =
   | 'audio_recording'
   | 'audio_upload'
   | 'ai_input'
-  | 'generated_export'
-  | 'generated_report';
+  | 'generated_export';
 
 export interface CrmFileReference {
   entityType: CrmFileLinkedEntityType;
@@ -365,6 +364,53 @@ export type SyncStatus =
   | 'quota-exceeded'
   | 'error';
 
+export type DetailedSyncState =
+  | 'saved-device'
+  | 'shared-team'
+  | 'waiting-archive'
+  | 'archiving'
+  | 'verifying-backup'
+  | 'backed-up'
+  | 'conflict'
+  | 'pg-unavailable'
+  | 'drive-needs-reconnect'
+  | 'restoring';
+
+export interface SyncConflictUiRecord {
+  conflictId: string;
+  workspaceId: string;
+  module: string;
+  recordId: string;
+  conflictType: 'same_field' | 'delete_vs_edit' | 'relationship' | 'ownership';
+  baseData: Record<string, unknown>;
+  localData: Record<string, unknown>;
+  remoteData: Record<string, unknown>;
+  conflictingFields: string[];
+  localOpId: string;
+  remoteOpId: string;
+  localActorUid: string;
+  remoteActorUid: string;
+  status: 'open' | 'resolved';
+  createdAt: string;
+}
+
+export interface WorkspaceSyncUiState {
+  detailedState: DetailedSyncState;
+  storageEngine: 'sqlite-opfs' | 'sqlite-memory-idb' | 'indexeddb-fallback';
+  pendingOutboxCount: number;
+  lastAcceptedSeqNo: number;
+  lastVerifiedSeqWatermark: number;
+  lastVerifiedBackupAt: string | null;
+  lastVerifiedProvider: 'google-drive' | 'dropbox' | null;
+  archiveDueAt: string | null;
+  msUntilArchival: number | null;
+  archivalStatus: 'idle' | 'archiving' | 'verifying' | 'error' | 'auth_expired';
+  archivalError: string | null;
+  postgresAvailable: boolean;
+  sseConnected: boolean;
+  openConflicts: SyncConflictUiRecord[];
+}
+
 export type WorkspacePlanId =
   | 'unactivated'
   | 'starter'
@@ -437,7 +483,6 @@ export type NavSection =
   | 'scheduler'
   | 'files'
   | 'history'
-  | 'reports'
   | 'team-overview'
   | 'team-members'
   | 'team-roles'
@@ -1703,7 +1748,7 @@ export const CUSTOM_ROLE_PERMISSION_GROUPS: readonly CustomRolePermissionGroup[]
       {
         key: 'export_reports',
         label: 'Export CRM Reports',
-        description: 'Download quote, invoice, and executive PDF exports.',
+        description: 'Download CSV, quote, and invoice PDF exports.',
       },
     ],
   },

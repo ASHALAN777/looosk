@@ -256,9 +256,9 @@ function getByosBadgeMeta(
       };
     case 'onedrive':
       return {
-        label: 'OneDrive',
+        label: 'OneDrive (Legacy)',
         isConnected: true,
-        badgeClass: 'bg-sky-50 text-sky-800 border-sky-200',
+        badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
       };
     case 'dropbox':
       return {
@@ -2787,8 +2787,8 @@ export const AdminConsole: React.FC = () => {
                 </p>
               </div>
               <div className="sm:border-r border-slate-100 sm:pr-3">
-                <p className="text-[11px] font-medium text-slate-500">OneDrive AppFolder</p>
-                <p className="text-lg font-mono tabular-nums font-bold text-sky-700 mt-0.5">
+                <p className="text-[11px] font-medium text-slate-500">OneDrive (Legacy)</p>
+                <p className="text-lg font-mono tabular-nums font-bold text-amber-700 mt-0.5">
                   {kpis.storageBreakdown.oneDrive}
                 </p>
               </div>

@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Lock, Plus, Search, Trash2 } from 'lucide-react';
+import { Check, CheckSquare, Lock, Plus, Search, Trash2 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import { ACTIVITY_TYPES, Activity, ActivityType } from '../types/crm';
 import { formatShortDate, isDueToday, isOverdue } from '../utils/formatters';
 import { SelectedRecord } from './RecordDetailDrawer';
+import { SectionHeader } from './SectionHeader';
 
 interface ActivitiesViewProps {
   activities: Activity[];
@@ -68,6 +69,27 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <SectionHeader
+        flushTop
+        icon={CheckSquare}
+        title="Activities"
+        subtitle="Stay ahead of calls, follow-ups, tasks, and completed customer interactions"
+        titleMeta={
+          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            · {filtered.length} {filtered.length === 1 ? 'item' : 'items'}
+          </span>
+        }
+        rightContent={
+          <button
+            type="button"
+            onClick={onNewActivity}
+            className="studio-press h-8 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Log Activity</span>
+          </button>
+        }
+      />
       <div className="studio-card p-3.5 flex flex-col xl:flex-row xl:items-center justify-between gap-3.5">
         <div className="studio-segmented flex flex-wrap items-center gap-1 self-start">
           {(['Open', 'Overdue', 'Completed', 'All'] as ActivityTab[]).map((t) => (
@@ -111,15 +133,6 @@ export const ActivitiesView: React.FC<ActivitiesViewProps> = ({
               </option>
             ))}
           </select>
-
-          <button
-            type="button"
-            onClick={onNewActivity}
-            className="studio-press h-9 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Log Activity</span>
-          </button>
         </div>
       </div>
 

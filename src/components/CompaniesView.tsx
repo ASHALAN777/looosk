@@ -1,5 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Download, Plus, Search, Trash2, Upload } from 'lucide-react';
+import { AlertTriangle, Building2, Download, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { AccessibleDialog } from './AccessibleDialog';
@@ -22,6 +22,7 @@ import { convertToBaseCurrency } from '../utils/currency';
 import { downloadCSV, formatCurrency, generateRecordId, todayISO } from '../utils/formatters';
 import { SelectedRecord } from './RecordDetailDrawer';
 import { SavedViewsBar } from './SavedViewsBar';
+import { SectionHeader } from './SectionHeader';
 import { VirtualizedTable } from './VirtualizedTable';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 
@@ -41,6 +42,8 @@ interface CompaniesViewProps {
   actions?: CrmActions;
   onSelectRecord: (record: SelectedRecord) => void;
   onNewCompany: () => void;
+  canCreateCompanies?: boolean;
+  canExportReports?: boolean;
 }
 
 export const CompaniesView: React.FC<CompaniesViewProps> = ({
@@ -55,8 +58,11 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
   actions,
   onSelectRecord,
   onNewCompany,
+  canCreateCompanies = true,
+  canExportReports = true,
 }) => {
   usePerformanceMonitor('CompaniesView');
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<'All' | AccountType>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
@@ -184,7 +190,19 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
       });
   }, [companies, contacts, deals, typeFilter, debouncedQuery, currency]);
 
-  const handleExport = () => {
+  const handleExport = async () => {
+    if (!canExportReports) {
+      setActionNotice('Your assigned role does not allow exporting reports or CSVs.');
+      return;
+    }
+    if (actions?.authorizeReportExport) {
+      const authorized = await actions.authorizeReportExport().catch(() => false);
+      if (!authorized) {
+        setActionNotice('Your assigned role does not allow exporting reports or CSVs.');
+        return;
+      }
+    }
+    setActionNotice(null);
     const filename = `veylo-companies-${todayISO()}.csv`;
     const headers = [
       'Company Name',
@@ -224,6 +242,17 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <SectionHeader
+        flushTop
+        icon={Building2}
+        title="Companies"
+        subtitle="Track customer accounts, partners, linked contacts, and total open deal value"
+        titleMeta={
+          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            · {enriched.length} {enriched.length === 1 ? 'company' : 'companies'}
+          </span>
+        }
+      />
       <div className="studio-card p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
         <div className="studio-segmented flex flex-wrap items-center gap-1 self-start">
           {(['All', ...ACCOUNT_TYPES] as const).map((t) => (
@@ -260,9 +289,18 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
           {actions && (
             <button
               type="button"
-              onClick={() => setImportOpen(true)}
+              disabled={!canCreateCompanies}
+              title={!canCreateCompanies ? 'Permission required: Create Companies' : undefined}
+              onClick={() => {
+                if (!canCreateCompanies) {
+                  setActionNotice('Your assigned role does not allow creating companies.');
+                  return;
+                }
+                setActionNotice(null);
+                setImportOpen(true);
+              }}
               data-testid="companies-open-csv-import"
-              className="studio-press h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="studio-press h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Upload className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
               <span>Smart Import CSV</span>
@@ -271,8 +309,10 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
 
           <button
             type="button"
-            onClick={handleExport}
-            className="studio-press h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            disabled={!canExportReports}
+            title={!canExportReports ? 'Permission required: Export Reports' : undefined}
+            onClick={() => void handleExport()}
+            className="studio-press h-9 px-3 text-xs font-medium text-slate-700 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
             <span>Export CSV</span>
@@ -280,14 +320,39 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
 
           <button
             type="button"
-            onClick={onNewCompany}
-            className="studio-press h-9 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            disabled={!canCreateCompanies}
+            title={!canCreateCompanies ? 'Permission required: Create Companies' : undefined}
+            onClick={() => {
+              if (!canCreateCompanies) {
+                setActionNotice('Your assigned role does not allow creating companies.');
+                return;
+              }
+              setActionNotice(null);
+              onNewCompany();
+            }}
+            className="studio-press h-9 px-3.5 bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Plus className="w-4 h-4" />
             <span>Add Company</span>
           </button>
         </div>
       </div>
+
+      {actionNotice && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-800 dark:text-red-200 flex items-center justify-between gap-2"
+        >
+          <span>{actionNotice}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="underline font-medium cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {actions && (
         <SavedViewsBar
@@ -478,8 +543,10 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
               </p>
               <button
                 type="button"
-                onClick={onNewCompany}
-                className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer"
+                disabled={!canCreateCompanies}
+                title={!canCreateCompanies ? 'Permission required: Create Companies' : undefined}
+                onClick={() => canCreateCompanies && onNewCompany()}
+                className="studio-press mt-3 px-4 py-2 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Add Company
               </button>

@@ -19,6 +19,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { WhatsAppOutreachView } from './WhatsAppOutreachView';
+import { SectionHeader } from './SectionHeader';
 import {
   OUTREACH_HISTORY_CAMPAIGN_NAME,
   type BackgroundJobRecord,
@@ -975,39 +976,49 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
 
   return (
     <div className="space-y-4 min-w-0" data-testid="outreach-page">
-      {/* Unified Outreach Tabs */}
-      <div className="flex items-center gap-2 border-b border-light-outline-variant dark:border-dark-outline-variant pb-3">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={outreachTab === 'email'}
-          data-testid="outreach-tab-email"
-          onClick={() => setOutreachTab('email')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-2 transition-colors cursor-pointer ${
-            outreachTab === 'email'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
-              : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-white'
-          }`}
-        >
-          <Mail className="w-4 h-4" />
-          <span>Email</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={outreachTab === 'whatsapp'}
-          data-testid="outreach-tab-whatsapp"
-          onClick={() => setOutreachTab('whatsapp')}
-          className={`px-4 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-2 transition-colors cursor-pointer ${
-            outreachTab === 'whatsapp'
-              ? 'bg-light-primary text-light-on-primary dark:bg-dark-primary dark:text-dark-on-primary'
-              : 'bg-light-surface-container-low dark:bg-dark-surface-container-low text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-white'
-          }`}
-        >
-          <MessageCircle className="w-4 h-4" />
-          <span>WhatsApp</span>
-        </button>
-      </div>
+      <SectionHeader
+        flushTop
+        icon={outreachTab === 'whatsapp' ? MessageCircle : Mail}
+        title="Outreach"
+        subtitle={
+          outreachTab === 'whatsapp'
+            ? 'Send personalized manual WhatsApp follow-ups and track customer replies'
+            : 'Select contacts, pick a template, personalize with CRM fields, and send'
+        }
+      >
+        <div className="px-4 sm:px-5 lg:px-6 flex items-stretch gap-1 border-t border-slate-100 dark:border-[#1E293B]">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={outreachTab === 'email'}
+            data-testid="outreach-tab-email"
+            onClick={() => setOutreachTab('email')}
+            className={`min-h-[40px] px-3.5 py-2 text-xs font-medium border-b-2 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              outreachTab === 'email'
+                ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400'
+                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <Mail className="w-3.5 h-3.5" />
+            <span>Email</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={outreachTab === 'whatsapp'}
+            data-testid="outreach-tab-whatsapp"
+            onClick={() => setOutreachTab('whatsapp')}
+            className={`min-h-[40px] px-3.5 py-2 text-xs font-medium border-b-2 inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              outreachTab === 'whatsapp'
+                ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400'
+                : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+            }`}
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>WhatsApp</span>
+          </button>
+        </div>
+      </SectionHeader>
 
       {outreachTab === 'whatsapp' ? (
         <WhatsAppOutreachView
@@ -1018,20 +1029,8 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
         />
       ) : (
         <div className="space-y-4 min-w-0">
-          {/* Compact Header Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-light-outline-variant dark:border-dark-outline-variant">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <Mail className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0" />
-                <h2 className="text-base font-semibold text-light-on-surface dark:text-dark-on-surface font-headline truncate">
-                  Email Outreach
-                </h2>
-              </div>
-              <p className="text-xs text-light-on-surface-variant dark:text-light-on-surface-variant/75 mt-0.5">
-                Select contacts, pick a template, personalize with CRM fields, and send.
-              </p>
-            </div>
-
+          {/* Sender & Mode Toolbar */}
+          <div className="flex flex-wrap items-center justify-end gap-2 pb-1">
             <div className="flex flex-wrap items-center gap-2">
           {/* Sender Account Selector */}
           {connectedSenders.length > 0 ? (

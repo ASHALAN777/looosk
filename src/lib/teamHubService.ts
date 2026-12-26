@@ -217,6 +217,14 @@ export interface WorkspaceTeamState {
   teamSettings: TeamSettingsDoc;
   roundRobinEnabled: boolean;
   roundRobinCursor: number;
+  authoritativeBilling?: {
+    synced: boolean;
+    activeStaffCount?: number;
+    pendingInvitesCount?: number;
+    suspendedMembersCount?: number;
+    entitlements?: Parameters<typeof computeAuthoritativeSeatBreakdown>[0]['entitlements'];
+    syncedAt?: string;
+  };
 }
 
 function nowIso(now = new Date()): string {
@@ -393,6 +401,83 @@ export class TeamHubService {
     });
     this.workspaces.set(workspaceId, newState);
     return newState;
+  }
+
+  public syncWorkspaceBilling(
+    workspaceId: string,
+    billing: {
+      ownerId?: string;
+      ownerEmail?: string;
+      ownerName?: string;
+      plan?: string;
+      licenseStatus?: string;
+      baseSeats?: number;
+      extraSeats?: number;
+      licenseExpiresAt?: Date | null;
+      licenseGraceEndsAt?: Date | null;
+      suspended?: boolean;
+      activeStaffCount?: number;
+      pendingInvitesCount?: number;
+      suspendedMembersCount?: number;
+      entitlements?: Parameters<typeof computeAuthoritativeSeatBreakdown>[0]['entitlements'];
+      syncedAt?: string;
+    }
+  ): WorkspaceTeamState {
+    const state = this.getOrSeedWorkspace(workspaceId, {
+      ...(billing.ownerId ? { ownerId: billing.ownerId } : {}),
+      ...(billing.ownerEmail ? { ownerEmail: billing.ownerEmail.toLowerCase() } : {}),
+      ...(billing.ownerName ? { ownerName: billing.ownerName } : {}),
+      ...(billing.plan !== undefined ? { plan: billing.plan } : {}),
+      ...(billing.licenseStatus !== undefined ? { licenseStatus: billing.licenseStatus } : {}),
+      ...(billing.baseSeats !== undefined ? { baseSeats: Math.max(0, Math.floor(billing.baseSeats)) } : {}),
+      ...(billing.extraSeats !== undefined ? { extraSeats: Math.max(0, Math.floor(billing.extraSeats)) } : {}),
+      ...(billing.licenseExpiresAt !== undefined ? { licenseExpiresAt: billing.licenseExpiresAt } : {}),
+      ...(billing.licenseGraceEndsAt !== undefined ? { licenseGraceEndsAt: billing.licenseGraceEndsAt } : {}),
+      ...(billing.suspended !== undefined ? { suspended: billing.suspended } : {}),
+    });
+
+    if (billing.ownerId) {
+      const existingOwner = state.members.get(billing.ownerId);
+      if (!existingOwner) {
+        state.members.set(billing.ownerId, {
+          uid: billing.ownerId,
+          email: (billing.ownerEmail || state.workspace.ownerEmail || 'owner@veylo-crm.local').toLowerCase(),
+          displayName: billing.ownerName || state.workspace.ownerName || 'Workspace Owner',
+          workspaceId,
+          companyId: workspaceId,
+          systemRole: 'company_admin',
+          status: 'active',
+          joinedAt: nowIso(),
+          updatedAt: nowIso(),
+        });
+      } else {
+        existingOwner.systemRole = 'company_admin';
+        existingOwner.status = 'active';
+      }
+    }
+
+    state.authoritativeBilling = {
+      synced: true,
+      activeStaffCount:
+        billing.activeStaffCount !== undefined
+          ? Math.max(0, Math.floor(billing.activeStaffCount))
+          : state.authoritativeBilling?.activeStaffCount,
+      pendingInvitesCount:
+        billing.pendingInvitesCount !== undefined
+          ? Math.max(0, Math.floor(billing.pendingInvitesCount))
+          : state.authoritativeBilling?.pendingInvitesCount,
+      suspendedMembersCount:
+        billing.suspendedMembersCount !== undefined
+          ? Math.max(0, Math.floor(billing.suspendedMembersCount))
+          : state.authoritativeBilling?.suspendedMembersCount,
+      entitlements:
+        billing.entitlements !== undefined
+          ? billing.entitlements
+          : state.authoritativeBilling?.entitlements,
+      syncedAt: billing.syncedAt || nowIso(),
+    };
+
+    return state;
   }
 
   public async hydrateWorkspace(
@@ -689,29 +774,48 @@ export class TeamHubService {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
 
-    let activeStaffCount = 0;
-    let suspendedMembersCount = 0;
+    let inMemoryActiveStaff = 0;
+    let inMemorySuspended = 0;
     for (const m of state.members.values()) {
       if (m.uid === state.workspace.ownerId) continue;
-      if (m.status === 'active') activeStaffCount += 1;
-      else if (m.status === 'suspended') suspendedMembersCount += 1;
+      if (m.status === 'active') inMemoryActiveStaff += 1;
+      else if (m.status === 'suspended') inMemorySuspended += 1;
     }
 
-    let reservedPendingInvitesCount = 0;
+    let inMemoryPendingInvites = 0;
     for (const inv of state.invites.values()) {
       const exp = new Date(inv.expiresAt).getTime();
       if (inv.status === 'pending' && (!Number.isFinite(exp) || exp > now.getTime())) {
-        reservedPendingInvitesCount += 1;
+        inMemoryPendingInvites += 1;
       }
     }
 
-    return computeAuthoritativeSeatBreakdown({
+    const auth = state.authoritativeBilling;
+    const activeStaffCount =
+      auth?.synced && auth.activeStaffCount !== undefined
+        ? auth.activeStaffCount
+        : inMemoryActiveStaff;
+    const reservedPendingInvitesCount =
+      auth?.synced && auth.pendingInvitesCount !== undefined
+        ? auth.pendingInvitesCount
+        : inMemoryPendingInvites;
+    const suspendedMembersCount =
+      auth?.synced && auth.suspendedMembersCount !== undefined
+        ? auth.suspendedMembersCount
+        : inMemorySuspended;
+
+    const breakdown = computeAuthoritativeSeatBreakdown({
       workspace: state.workspace,
       activeStaffCount,
       reservedPendingInvitesCount,
       suspendedMembersCount,
+      entitlements: auth?.entitlements,
       now,
     });
+    return {
+      ...breakdown,
+      ...(auth?.synced ? { entitlementSynced: true } : { entitlementSynced: false }),
+    };
   }
 
   public listMembersAndInvites(
@@ -953,14 +1057,14 @@ export class TeamHubService {
     if (!member) {
       throw new BillingHttpError(404, 'Team member not found in this workspace.');
     }
-    if (memberUid === state.workspace.ownerId && patch.status && patch.status !== 'active') {
-      throw new BillingHttpError(400, 'Cannot suspend or remove the Company Owner.');
-    }
     if (!isAdmin && member.systemRole === 'company_admin') {
       throw new BillingHttpError(
         403,
         'Forbidden: delegated permissions cannot modify Company Admin accounts.'
       );
+    }
+    if (memberUid === state.workspace.ownerId && patch.status && patch.status !== 'active') {
+      throw new BillingHttpError(400, 'Cannot suspend or remove the Company Owner.');
     }
     if (patch.customRoleId !== undefined) {
       if (patch.customRoleId !== null) {

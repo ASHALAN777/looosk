@@ -4,6 +4,7 @@ import {
   Building2,
   CheckCircle2,
   Layers,
+  LayoutDashboard,
   Plus,
   Users,
   Verified,
@@ -28,6 +29,7 @@ import {
 } from '../utils/formatters';
 import { ExpiryWarningBanner } from './ExpiryWarningBanner';
 import { SelectedRecord } from './RecordDetailDrawer';
+import { SectionHeader } from './SectionHeader';
 
 interface DashboardViewProps {
   workspace: Workspace | null;
@@ -44,6 +46,11 @@ interface DashboardViewProps {
   isDemoMode?: boolean;
   isAuthenticated?: boolean;
   onOpenUpgradeModal?: () => void;
+  canCreateLeads?: boolean;
+  canCreateContacts?: boolean;
+  canCreateCompanies?: boolean;
+  canManageDeals?: boolean;
+  canViewCompanyRevenue?: boolean;
 }
 
 const CARD_SURFACE_CLASS =
@@ -64,7 +71,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   isDemoMode = false,
   isAuthenticated = false,
   onOpenUpgradeModal,
+  canCreateLeads = true,
+  canCreateContacts = true,
+  canCreateCompanies: _canCreateCompanies = true,
+  canManageDeals = true,
+  canViewCompanyRevenue = true,
 }) => {
+  const canCreateContactOrLead = canCreateLeads || canCreateContacts;
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
   const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(5);
 
@@ -86,6 +99,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   return (
     <div className="space-y-4 sm:space-y-5">
+      <SectionHeader
+        flushTop
+        icon={LayoutDashboard}
+        title="Dashboard"
+        subtitle="Pipeline velocity, revenue performance, and priority follow-ups across your workspace"
+        rightContent={
+          <>
+            <button
+              type="button"
+              disabled={!canCreateContactOrLead}
+              title={!canCreateContactOrLead ? 'Permission required: Create Leads or Create Contacts' : undefined}
+              onClick={() => canCreateContactOrLead && onQuickCreate('contact')}
+              className="studio-press h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Contact</span>
+            </button>
+            <button
+              type="button"
+              disabled={!canManageDeals}
+              title={!canManageDeals ? 'Permission required: Manage Deals' : undefined}
+              onClick={() => canManageDeals && onQuickCreate('deal')}
+              className="studio-press h-8 px-3.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New Deal</span>
+            </button>
+          </>
+        }
+      />
+
       <ExpiryWarningBanner
         workspaceId={workspace?.id}
         billingSummary={billingSummary}
@@ -117,16 +161,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => onQuickCreate('contact')}
-                className="h-8 sm:h-9 px-3.5 text-xs font-semibold text-light-on-primary dark:text-dark-on-primary bg-light-primary dark:bg-dark-primary hover:brightness-110 rounded-sm inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                disabled={!canCreateContactOrLead}
+                title={!canCreateContactOrLead ? 'Permission required: Create Leads or Create Contacts' : undefined}
+                onClick={() => canCreateContactOrLead && onQuickCreate('contact')}
+                className="h-8 sm:h-9 px-3.5 text-xs font-semibold text-light-on-primary dark:text-dark-on-primary bg-light-primary dark:bg-dark-primary hover:brightness-110 rounded-sm inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Add First Contact</span>
               </button>
               <button
                 type="button"
-                onClick={() => onQuickCreate('deal')}
-                className="h-8 sm:h-9 px-3.5 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-sm inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                disabled={!canManageDeals}
+                title={!canManageDeals ? 'Permission required: Manage Deals' : undefined}
+                onClick={() => canManageDeals && onQuickCreate('deal')}
+                className="h-8 sm:h-9 px-3.5 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container rounded-sm inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Create First Deal</span>
@@ -173,10 +221,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
           <div>
             <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {formatCurrency(metrics.wonRevenue, currency)}
+              {canViewCompanyRevenue ? formatCurrency(metrics.wonRevenue, currency) : 'Restricted'}
             </p>
             <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {metrics.monthlyGoal !== null && metrics.goalProgress !== null ? (
+              {!canViewCompanyRevenue ? (
+                'Requires View Company Revenue permission'
+              ) : metrics.monthlyGoal !== null && metrics.goalProgress !== null ? (
                 <>
                   {metrics.goalProgress}% of {formatCompactCurrency(metrics.monthlyGoal, currency)} goal
                 </>
@@ -294,7 +344,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 Last 6 UTC months from won deals
               </p>
             </div>
-            {activeMonth && (
+            {canViewCompanyRevenue && activeMonth && (
               <span className="font-mono text-xs sm:text-sm font-semibold text-light-primary dark:text-dark-primary tabular-nums">
                 {activeMonth.month} · {formatCurrency(activeMonth.raw, currency)} ({activeMonth.dealsCount}{' '}
                 {activeMonth.dealsCount === 1 ? 'deal' : 'deals'})
@@ -302,7 +352,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             )}
           </header>
 
-          {!metrics.hasAny6MonthWonRevenue ? (
+          {!canViewCompanyRevenue ? (
+            <div
+              data-testid="dashboard-monthly-revenue-restricted"
+              className="h-48 sm:h-56 flex flex-col items-center justify-center text-center px-4 border-b border-light-outline-variant dark:border-dark-outline-variant"
+            >
+              <p className="text-xs font-medium text-light-on-surface dark:text-dark-on-surface">
+                Company revenue metrics restricted
+              </p>
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
+                Ask your Company Admin for the View Company Revenue permission to view closed revenue totals.
+              </p>
+            </div>
+          ) : !metrics.hasAny6MonthWonRevenue ? (
             <div
               data-testid="dashboard-monthly-revenue-empty"
               className="h-48 sm:h-56 flex flex-col items-center justify-center text-center px-4 border-b border-light-outline-variant dark:border-dark-outline-variant"
@@ -555,9 +617,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </h2>
             <button
               type="button"
-              onClick={() => onQuickCreate('deal')}
-              className="p-1 rounded text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer"
-              title="Add Deal"
+              disabled={!canManageDeals}
+              onClick={() => canManageDeals && onQuickCreate('deal')}
+              className="p-1 rounded text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title={!canManageDeals ? 'Permission required: Manage Deals' : 'Add Deal'}
               aria-label="Add Deal"
             >
               <Plus className="w-3.5 h-3.5" />

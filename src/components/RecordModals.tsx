@@ -163,6 +163,8 @@ interface ContactModalProps {
   customFields?: CustomFieldDefinition[];
   onClose: () => void;
   onSave: (data: Omit<Contact, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>) => Promise<void>;
+  canCreateLeads?: boolean;
+  canCreateContacts?: boolean;
 }
 
 export const ContactModal: React.FC<ContactModalProps> = ({
@@ -171,7 +173,16 @@ export const ContactModal: React.FC<ContactModalProps> = ({
   customFields = [],
   onClose,
   onSave,
+  canCreateLeads = true,
+  canCreateContacts = true,
 }) => {
+  const allowedLifecycleStages = initial
+    ? LIFECYCLE_STAGES
+    : LIFECYCLE_STAGES.filter((stage) =>
+        stage === 'Lead' ? canCreateLeads : canCreateContacts
+      );
+  const selectableLifecycleStages =
+    allowedLifecycleStages.length > 0 ? allowedLifecycleStages : LIFECYCLE_STAGES;
   const contactCustomFields = customFields.filter((f) => f.entity === 'contact');
   const [firstName, setFirstName] = useState(initial?.firstName || '');
   const [lastName, setLastName] = useState(initial?.lastName || '');
@@ -179,7 +190,9 @@ export const ContactModal: React.FC<ContactModalProps> = ({
   const [phone, setPhone] = useState(initial?.phone || '');
   const [jobTitle, setJobTitle] = useState(initial?.jobTitle || '');
   const [companyId, setCompanyId] = useState(initial?.companyId || '');
-  const [lifecycleStage, setLifecycleStage] = useState(initial?.lifecycleStage || 'Lead');
+  const [lifecycleStage, setLifecycleStage] = useState(
+    initial?.lifecycleStage || selectableLifecycleStages[0] || 'Lead'
+  );
   const [leadStatus, setLeadStatus] = useState(initial?.leadStatus || 'New');
   const initialScoreDisplay = initial ? resolveContactLeadScoreDisplay(initial) : null;
   const [source, setSource] = useState(initial?.source || 'Inbound Form');
@@ -325,7 +338,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({
               onChange={(e) => setLifecycleStage(e.target.value as Contact['lifecycleStage'])}
               className="w-full h-9 px-3 text-sm studio-input"
             >
-              {LIFECYCLE_STAGES.map((s) => (
+              {selectableLifecycleStages.map((s) => (
                 <option key={s} value={s}>
                   {s}
                 </option>

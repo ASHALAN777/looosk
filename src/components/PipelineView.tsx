@@ -1,5 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useState } from 'react';
-import { GripVertical, Lock, Plus, Search, Sliders, Trash2, X } from 'lucide-react';
+import { GripVertical, Kanban, Lock, Plus, Search, Sliders, Trash2, X } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import {
   CurrencyCode,
@@ -28,6 +28,7 @@ import { SelectedRecord } from './RecordDetailDrawer';
 import { AccessibleDialog } from './AccessibleDialog';
 import { ReopenDealModal } from './ReopenDealModal';
 import { SavedViewsBar } from './SavedViewsBar';
+import { SectionHeader } from './SectionHeader';
 import { lazyWithRetry } from '../utils/lazyWithRetry';
 
 const DealsTableView = lazyWithRetry(() =>
@@ -46,6 +47,8 @@ interface PipelineViewProps {
   onNewDeal: (pipelineId: string) => void;
   currentUid?: string;
   isCompanyAdmin?: boolean;
+  canManageDeals?: boolean;
+  canManageSalesPipeline?: boolean;
 }
 
 export const PipelineView: React.FC<PipelineViewProps> = ({
@@ -60,6 +63,8 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   onNewDeal,
   currentUid = 'local',
   isCompanyAdmin = false,
+  canManageDeals = true,
+  canManageSalesPipeline = true,
 }) => {
   const [activePipelineId, setActivePipelineId] = useState<string>(
     pipelines[0]?.id || 'pipe_sales'
@@ -103,7 +108,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   const [laneLimits, setLaneLimits] = useState<Record<string, number>>({});
 
   const handleInlineStageChange = async (deal: Deal, nextStageName: string) => {
-    if (deal.status !== 'Open' || deal.stage === nextStageName) return;
+    if (!canManageDeals || deal.status !== 'Open' || deal.stage === nextStageName) return;
     const targetCfg = stages.find((s) => s.stage === nextStageName);
     if (targetCfg?.kind === 'lost') {
       setPendingLostDeal({
@@ -118,6 +123,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   };
 
   const openStageEditor = () => {
+    if (!canManageSalesPipeline) return;
     setDraftStages(stages.map((s) => ({ ...s })));
     setEditingStages(true);
   };
@@ -159,7 +165,10 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
   const handleDropOnStage = async (targetStageConfig: PipelineStageConfig) => {
     setDragOverStage(null);
-    if (!draggedDealId) return;
+    if (!canManageDeals || !draggedDealId) {
+      setDraggedDealId(null);
+      return;
+    }
     const deal = deals.find((d) => d.id === draggedDealId);
     setDraggedDealId(null);
     if (!deal || deal.status !== 'Open' || deal.stage === targetStageConfig.stage) return;
@@ -222,6 +231,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   };
 
   const handleSaveStages = async () => {
+    if (!canManageSalesPipeline) return;
     setSavingStages(true);
     try {
       await actions.updateCustomStages(draftStages, activePipeline?.id);
@@ -233,7 +243,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
   const handleCreatePipeline = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPipelineName.trim() || pipelines.length >= 8) return;
+    if (!canManageSalesPipeline || !newPipelineName.trim() || pipelines.length >= 8) return;
     const newId = generateRecordId('pipe');
     const created: PipelineDefinition = {
       id: newId,
@@ -254,6 +264,12 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <SectionHeader
+        flushTop
+        icon={Kanban}
+        title="Deals & Pipeline"
+        subtitle="Move opportunities across stages, inspect deal values, and keep closing momentum"
+      />
       {/* Multi-Pipeline Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -291,8 +307,10 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
           {interfaceMode === 'complete' && !addingPipeline && pipelines.length < 8 && (
             <button
               type="button"
-              onClick={() => setAddingPipeline(true)}
-              className="px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={!canManageSalesPipeline}
+              title={!canManageSalesPipeline ? 'Permission required: Manage Sales Pipeline' : undefined}
+              onClick={() => canManageSalesPipeline && setAddingPipeline(true)}
+              className="px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-blue-700/70 hover:bg-blue-50 dark:hover:bg-slate-700 rounded-lg inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>New Pipeline</span>
@@ -300,7 +318,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
           )}
         </div>
 
-        {addingPipeline && (
+        {addingPipeline && canManageSalesPipeline && (
           <form onSubmit={handleCreatePipeline} className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <input
               type="text"
@@ -416,8 +434,10 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
           {interfaceMode === 'complete' && (
             <button
               type="button"
+              disabled={!canManageSalesPipeline}
+              title={!canManageSalesPipeline ? 'Permission required: Manage Sales Pipeline' : undefined}
               onClick={openStageEditor}
-              className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Sliders className="w-3.5 h-3.5" />
               <span>Customize Stages</span>
@@ -426,8 +446,10 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
 
           <button
             type="button"
-            onClick={() => onNewDeal(activePipeline?.id || 'pipe_sales')}
-            className="h-8 sm:h-9 px-3.5 bg-light-primary dark:bg-dark-primary hover:brightness-110 text-light-on-primary dark:text-dark-on-primary text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            disabled={!canManageDeals}
+            title={!canManageDeals ? 'Permission required: Manage Deals' : undefined}
+            onClick={() => canManageDeals && onNewDeal(activePipeline?.id || 'pipe_sales')}
+            className="h-8 sm:h-9 px-3.5 bg-light-primary dark:bg-dark-primary hover:brightness-110 text-light-on-primary dark:text-dark-on-primary text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Plus className="w-4 h-4" />
             <span>Add Deal</span>
@@ -695,8 +717,10 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                           return (
                             <div
                               key={deal.id}
-                              draggable={!isLocked}
-                              onDragStart={() => setDraggedDealId(deal.id)}
+                              draggable={!isLocked && canManageDeals}
+                              onDragStart={() => {
+                                if (canManageDeals) setDraggedDealId(deal.id);
+                              }}
                               onDragEnd={() => {
                                 setDraggedDealId(null);
                                 setDragOverStage(null);
@@ -711,7 +735,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                                   {deal.title}
                                 </p>
                                 {isLocked &&
-                                  (canReopenDeal({ uid: currentUid, isCompanyAdmin }, deal) ? (
+                                  (canManageDeals && canReopenDeal({ uid: currentUid, isCompanyAdmin }, deal) ? (
                                     <button
                                       type="button"
                                       data-testid={`reopen-deal-lock-${deal.id}`}
@@ -815,7 +839,8 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             onInlineStageChange={handleInlineStageChange}
             currentUid={currentUid}
             isCompanyAdmin={isCompanyAdmin}
-            onRequestReopenDeal={(d) => setPendingReopenDeal(d)}
+            canManageDeals={canManageDeals}
+            onRequestReopenDeal={(d) => canManageDeals && setPendingReopenDeal(d)}
           />
         </Suspense>
       )}

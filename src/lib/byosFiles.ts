@@ -85,7 +85,7 @@ export function getProviderDisplayLabel(provider: CrmFileLink['provider'] | Stor
     case 'google-drive':
       return 'Google Drive';
     case 'onedrive':
-      return 'OneDrive';
+      return 'OneDrive (Legacy · Discontinued)';
     case 'dropbox':
       return 'Dropbox';
     case 'local-folder':
@@ -138,6 +138,18 @@ export async function resolveByosConnectionState(params: {
         ? navigator.onLine
         : true;
 
+  if (effectiveProvider === 'onedrive') {
+    return {
+      mode: 'disconnected',
+      provider: 'onedrive',
+      label: 'Microsoft OneDrive (Discontinued)',
+      isSingleDevice: false,
+      canUpload: false,
+      message:
+        'Microsoft OneDrive BYOS storage support is being discontinued. Export or safely migrate this workspace to Google Drive, Dropbox, or a Local Folder in Settings before uploading new files.',
+    };
+  }
+
   if (effectiveProvider === 'none') {
     return {
       mode: 'disconnected',
@@ -146,7 +158,7 @@ export async function resolveByosConnectionState(params: {
       isSingleDevice: false,
       canUpload: false,
       message:
-        'Connect Google Drive, OneDrive, Dropbox, or a Local Folder in Settings before uploading files.',
+        'Connect Google Drive, Dropbox, or a Local Folder in Settings before uploading files.',
     };
   }
 

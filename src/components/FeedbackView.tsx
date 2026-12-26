@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { Workspace } from '../types/crm';
 import { AccessibleDialog } from './AccessibleDialog';
+import { SectionHeader } from './SectionHeader';
 
 export interface ClientFeedbackReport {
   id: string;
@@ -301,37 +302,40 @@ export const FeedbackView: React.FC<FeedbackViewProps> = ({
 
   return (
     <div className="w-full max-w-none space-y-4" data-testid="feedback-view">
-      {/* Warm Personalized Greeting */}
-      <div className="studio-card p-4 sm:p-5">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-          <div className="space-y-2">
-            <div className="inline-flex items-center gap-2 text-xs font-semibold text-[#1D4ED8] dark:text-blue-400">
-              <MessageSquarePlus className="w-4 h-4" />
-              <span>Bug Reports &amp; Feedback</span>
-            </div>
-            <h1 className="text-lg sm:text-xl font-bold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em] leading-snug">
-              Hey {greetingName}, if you find any bug, UI error, or glitch anywhere in Veylo CRM,
-              please tell us where it happened and attach a screenshot if possible—it goes straight
-              to our team.
-            </h1>
-          </div>
-          {!isDemoMode && user && (
+      {/* Canonical Section Header */}
+      <SectionHeader
+        icon={MessageSquarePlus}
+        title="Bug Reports & Feedback"
+        subtitle="Share bugs, UI glitches, or ideas directly with our team with optional screenshots."
+        flush
+        flushTop
+        rightContent={
+          !isDemoMode && user ? (
             <button
               type="button"
               onClick={() => void loadReports()}
               disabled={loadingReports}
-              className="studio-press h-9 px-3 text-xs font-medium text-[#475569] dark:text-slate-200 bg-[#F4F7FA] dark:bg-[#161F30] hover:bg-slate-200/70 dark:hover:bg-slate-800 border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="studio-press h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-[#161F30] hover:bg-slate-100 dark:hover:bg-[#1E293B] border border-slate-200 dark:border-[#1E293B] rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingReports ? 'animate-spin' : ''}`} />
               <span>Refresh Status</span>
             </button>
-          )}
-        </div>
+          ) : undefined
+        }
+      />
+
+      {/* Warm Personalized Greeting */}
+      <div className="studio-card p-3.5 sm:p-4">
+        <p className="text-xs sm:text-sm font-medium text-[#0F172A] dark:text-slate-100 leading-snug">
+          Hey {greetingName}, if you find any bug, UI error, or glitch anywhere in Veylo CRM,
+          please tell us where it happened and attach a screenshot if possible—it goes straight
+          to our team.
+        </p>
 
         {/* Bug Bounty Reward Note */}
-        <div className="mt-4 bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-xl p-4 flex items-start gap-3">
-          <span className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300 flex items-center justify-center shrink-0">
-            <Gift className="w-4 h-4" />
+        <div className="mt-3 bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 rounded-lg p-3 flex items-start gap-2.5">
+          <span className="w-7 h-7 rounded-md bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-300 flex items-center justify-center shrink-0">
+            <Gift className="w-3.5 h-3.5" />
           </span>
           <div className="text-xs text-amber-950 dark:text-amber-200 leading-relaxed">
             <p className="font-semibold">Bug Bounty Appreciation</p>
