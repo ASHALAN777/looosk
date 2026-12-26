@@ -29,6 +29,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -45,6 +46,7 @@ import { VEYLO_AI_BRAND_NAME } from '../lib/aiModels';
 import { WorkspaceBillingSummary } from '../lib/billingPlans';
 import { AccessibleDialog } from './AccessibleDialog';
 import { AiTopUpModal } from './AiTopUpModal';
+import { SectionHeader } from './SectionHeader';
 import { INDUSTRY_BLUEPRINTS, IndustryBlueprint } from '../lib/blueprints';
 import {
   SMTP_PRESETS,
@@ -435,6 +437,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [confirmEmptyTrashOpen, setConfirmEmptyTrashOpen] = useState(false);
   const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [deleteFullAccount, setDeleteFullAccount] = useState(false);
+  const [revokeSessionsConfirm, setRevokeSessionsConfirm] = useState(false);
+  const [revokingSessions, setRevokingSessions] = useState(false);
+  const [revokeSessionsNotice, setRevokeSessionsNotice] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  const handleRevokeAllSessions = async () => {
+    if (isDemoMode) return;
+    setRevokingSessions(true);
+    setRevokeSessionsNotice(null);
+    try {
+      const headers = await getAuthRequestHeaders(
+        workspace?.id ? { 'X-Workspace-Id': workspace.id } : {}
+      );
+      const resp = await fetch('/api/auth/revoke-all-sessions', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        error?: string;
+      };
+      if (!resp.ok) {
+        setRevokeSessionsNotice({
+          kind: 'err',
+          text: data.error || 'Could not revoke active sessions.',
+        });
+        return;
+      }
+      setRevokeSessionsConfirm(false);
+      setRevokeSessionsNotice({
+        kind: 'ok',
+        text: data.message || 'All active sessions have been revoked.',
+      });
+    } catch {
+      setRevokeSessionsNotice({
+        kind: 'err',
+        text: 'Network error while revoking sessions. Please try again.',
+      });
+    } finally {
+      setRevokingSessions(false);
+    }
+  };
   const [deleteForfeitAck, setDeleteForfeitAck] = useState(false);
   const [conflictBusyId, setConflictBusyId] = useState<string | null>(null);
 
@@ -445,6 +496,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     accountEmail: string | null;
     deviceLabel: string | null;
     persistenceMode: string | null;
+    decommissioningRequired?: boolean;
+    decommissioningReason?: string | null;
   } | null>(null);
   const [byosSwitchDialog, setByosSwitchDialog] = useState<{
     mode: 'disconnect' | 'switch';
@@ -1017,13 +1070,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       icon: Cloud,
     },
     {
-      id: 'onedrive',
-      name: 'Microsoft OneDrive',
-      description: `Syncs CRM snapshots & attachments inside your sandboxed Microsoft OneDrive App Folder (${DRIVE_FOLDER_NAME}).`,
-      shortScope: 'Files.ReadWrite.AppFolder · Multi-device team sync',
-      icon: Cloud,
-    },
-    {
       id: 'dropbox',
       name: 'Dropbox',
       description: `Syncs CRM snapshots & attachments inside your isolated Dropbox App Folder (${DRIVE_FOLDER_NAME}).`,
@@ -1040,6 +1086,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   ];
 
   const getByosProviderLabel = (id: StorageProviderId): string => {
+    if (id === 'onedrive') return 'Microsoft OneDrive (Legacy · Discontinued)';
     const found = BYOS_PROVIDER_CATALOG.find((p) => p.id === id);
     return found?.name || (id === 'none' ? 'None' : id);
   };
@@ -1409,6 +1456,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
       </div>
 
+      {!isDemoMode &&
+        (effectiveActiveByosProvider === 'onedrive' || serverByosStatus?.decommissioningRequired) && (
+          <div
+            role="alert"
+            data-testid="onedrive-decommissioning-banner"
+            className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 rounded-xl text-xs text-amber-950 dark:text-amber-100 space-y-2.5"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="space-y-1">
+                <p className="font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                  <span>Legacy Microsoft OneDrive BYOS Connection — Decommissioning Required</span>
+                </p>
+                <p className="text-amber-900 dark:text-amber-200 leading-relaxed">
+                  {serverByosStatus?.decommissioningReason ||
+                    'Microsoft OneDrive is being discontinued as a BYOS storage provider. Your existing workspace records and OneDrive credentials are preserved until you complete a verified backup/export and explicitly disconnect OneDrive. Microsoft Sign-in, Outlook Email, and Microsoft Calendar are unaffected.'}
+                </p>
+                {hasUnsyncedChanges && (
+                  <p className="font-semibold text-rose-800 dark:text-rose-300">
+                    Pending unsynchronized changes detected — export a backup or finish syncing before disconnecting.
+                  </p>
+                )}
+              </div>
+              {allowStorageManagement && (
+                <button
+                  type="button"
+                  data-testid="onedrive-safe-disconnect-btn"
+                  onClick={() => openByosDisconnectOrSwitchDialog('disconnect', 'onedrive')}
+                  className="studio-press h-9 px-3.5 text-xs font-semibold bg-amber-900 hover:bg-amber-800 dark:bg-amber-700 dark:hover:bg-amber-600 text-white rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Review &amp; Disconnect OneDrive
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
       <div className="border border-slate-200 dark:border-[#1E293B] rounded-xl divide-y divide-slate-200 dark:divide-[#1E293B] bg-white dark:bg-[#0F1623] overflow-hidden">
         {BYOS_PROVIDER_CATALOG.map((provider) => {
           const Icon = provider.icon;
@@ -1745,41 +1829,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="w-full max-w-none space-y-4">
-      {/* Flush Zero-Gap Sticky Equal-Width In-Page Tab Bar */}
-      <div
-        role="tablist"
-        aria-label="Settings sections"
-        data-testid="settings-tab-bar"
-        className="relative sm:sticky sm:top-16 z-20 -mt-4 sm:-mt-5 lg:-mt-6 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto no-scrollbar border-b border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
+      <SectionHeader
+        flushTop
+        sticky
+        icon={SlidersHorizontal}
+        title="Settings"
+        subtitle="Workspace preferences, connected storage, email accounts, security, and integrations"
+        testId="settings-section-header"
       >
-        {visibleTabs.map((tab) => {
-          const Icon = tab.icon;
-          const active = currentTab === tab.id;
-          const countLabel =
-            tab.id === 'trash' && trashedItems.length > 0 ? ` (${trashedItems.length})` : '';
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              data-testid={`settings-tab-${tab.id}`}
-              onClick={() => selectTab(tab.id)}
-              className={`min-h-[44px] flex-none md:flex-1 px-3.5 py-2.5 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-                active
-                  ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
-                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span className="tabular-nums">
-                {tab.label}
-                {countLabel}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          data-testid="settings-tab-bar"
+          className="flex items-stretch overflow-x-auto no-scrollbar border-t border-slate-100 dark:border-[#1E293B]"
+        >
+          {visibleTabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = currentTab === tab.id;
+            const countLabel =
+              tab.id === 'trash' && trashedItems.length > 0 ? ` (${trashedItems.length})` : '';
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`settings-tab-${tab.id}`}
+                onClick={() => selectTab(tab.id)}
+                className={`min-h-[42px] flex-none md:flex-1 px-3.5 py-2 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                  active
+                    ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30]'
+                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span className="tabular-nums">
+                  {tab.label}
+                  {countLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </SectionHeader>
 
       {/* Unpaid / Expired Notice inside Settings */}
       {workspaceLocked && (
@@ -1793,7 +1885,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <span>Workspace Pass Required for CRM Features, Storage Sync &amp; Team Management</span>
             </p>
             <p className="text-xs text-amber-900 dark:text-amber-200/85 leading-relaxed">
-              General settings, read-only BYOS storage status, and Security &amp; Account Deletion remain accessible while locked. If you connected Google Drive, OneDrive, Dropbox, or a Local Folder before expiry, your files remain accessible directly inside your own Drive or Folder.
+              General settings, read-only BYOS storage status, and Security &amp; Account Deletion remain accessible while locked. If you connected Google Drive, Dropbox, or a Local Folder before expiry, your files remain accessible directly inside your own Drive or Folder.
             </p>
           </div>
           {goBilling && (
@@ -2145,7 +2237,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {workspaceLocked && (
               <p className="text-xs text-slate-600 dark:text-slate-300 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg p-3 leading-relaxed">
-                If you connected Google Drive, Microsoft OneDrive, Dropbox, or a Local Folder before expiry, your files remain directly accessible inside your own Drive or Folder. Purchase a pass in Pricing &amp; Billing to unlock workspace sync and exports.
+                If you connected Google Drive, Dropbox, or a Local Folder before expiry, your files remain directly accessible inside your own Drive or Folder. Purchase a pass in Pricing &amp; Billing to unlock workspace sync and exports.
               </p>
             )}
 
@@ -2278,7 +2370,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>Bring Your Own Storage (BYOS)</span>
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Customer-owned storage in your Google Drive, OneDrive, Dropbox, or Local Folder with automatic local recovery on this device.
+                  Customer-owned storage in your Google Drive, Dropbox, or Local Folder with automatic local recovery on this device.
                 </p>
               </div>
               <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
@@ -2295,7 +2387,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <p className="font-semibold">Your data is stored locally</p>
                   <p className="text-amber-900 dark:text-amber-200/85 leading-relaxed">
-                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, OneDrive, Dropbox or Local Folder below to permanently save and synchronize your CRM data.
+                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, Dropbox, or Local Folder below to permanently save and synchronize your CRM data.
                     {hasUnsyncedChanges ? ' You have local changes ready to upload once connected.' : ''}
                   </p>
                 </div>
@@ -2570,7 +2662,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       {activeStorageProvider === 'google-drive'
                         ? 'Google Drive'
                         : activeStorageProvider === 'onedrive'
-                          ? 'Microsoft OneDrive'
+                          ? 'Microsoft OneDrive (Legacy · Discontinued)'
                           : activeStorageProvider === 'dropbox'
                             ? 'Dropbox'
                             : activeStorageProvider === 'local-folder'
@@ -2592,7 +2684,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Modifying BYOS connections or triggering workspace snapshots requires an active workspace pass. Any files synced to your own Google Drive, Microsoft OneDrive, Dropbox, or Local Folder remain directly accessible in your storage account.
+                  Modifying BYOS connections or triggering workspace snapshots requires an active workspace pass. Any files synced to your own Google Drive, Dropbox, or Local Folder remain directly accessible in your storage account.
                 </p>
               </div>
             ) : (
@@ -2784,9 +2876,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
             )}
-
-            {/* A. BYOS Storage */}
-            {renderByosRowsSection()}
 
             {/* B. Email Connections */}
             <div data-testid="integrations-section-email" className="space-y-3">
@@ -3734,7 +3823,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
                 <p className="font-semibold text-slate-900 dark:text-slate-100">Customer-Controlled Partitioned BYOS</p>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  All CRM records and attachments persist exclusively inside your chosen Google Drive (<code className="font-mono">drive.file</code>), OneDrive App Folder, Dropbox App Folder, or Local Folder as partitioned JSON chunks (<code className="font-mono">500 records / 512 KB</code>) with journaled recovery.
+                  All CRM records and attachments persist exclusively inside your chosen Google Drive (<code className="font-mono">drive.file</code>), Dropbox App Folder, or Local Folder as partitioned JSON chunks (<code className="font-mono">500 records / 512 KB</code>) with journaled recovery.
                 </p>
               </div>
               <div className="p-3 bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg space-y-1">
@@ -3751,6 +3840,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Active Sessions & Sign Out All Devices */}
+          {!isDemoMode && (
+            <div
+              data-testid="settings-active-sessions"
+              className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] rounded-xl p-5 sm:p-6 space-y-3"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 font-display flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA] shrink-0" />
+                    <span>Active Sessions</span>
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Revoke all signed-in sessions across every browser and device immediately. You will need to sign in again.
+                  </p>
+                </div>
+                {!revokeSessionsConfirm ? (
+                  <button
+                    type="button"
+                    data-testid="settings-revoke-all-sessions-btn"
+                    onClick={() => {
+                      setRevokeSessionsNotice(null);
+                      setRevokeSessionsConfirm(true);
+                    }}
+                    className="studio-press h-8 px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+                  >
+                    Sign out all devices
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={revokingSessions}
+                      data-testid="settings-revoke-all-sessions-cancel"
+                      onClick={() => setRevokeSessionsConfirm(false)}
+                      className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={revokingSessions}
+                      data-testid="settings-revoke-all-sessions-confirm"
+                      onClick={() => void handleRevokeAllSessions()}
+                      className="h-8 px-3 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    >
+                      {revokingSessions ? 'Revoking…' : 'Confirm sign out'}
+                    </button>
+                  </div>
+                )}
+              </div>
+              {revokeSessionsNotice && (
+                <p
+                  className={`text-xs ${
+                    revokeSessionsNotice.kind === 'ok'
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-red-700 dark:text-rose-400'
+                  }`}
+                >
+                  {revokeSessionsNotice.text}
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Account Deletion inside Security & Account Deletion */}
           {allowWorkspaceDeletion && onDeleteWorkspace && (

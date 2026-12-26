@@ -445,26 +445,6 @@ html.dark .studio-divider,
     box-shadow: none !important;
     border: none !important;
   }
-  body:not(:has(> .quote-print-portal)) * {
-    visibility: hidden !important;
-  }
-  body:not(:has(> .quote-print-portal)) .printable-report-content,
-  body:not(:has(> .quote-print-portal)) .printable-report-content * {
-    visibility: visible !important;
-  }
-  body:not(:has(> .quote-print-portal)) .printable-report-content {
-    position: absolute !important;
-    left: 0 !important;
-    top: 0 !important;
-    width: 100% !important;
-    max-height: none !important;
-    overflow: visible !important;
-    background: #ffffff !important;
-    box-shadow: none !important;
-    border: none !important;
-    margin: 0 !important;
-    padding: 1rem !important;
-  }
   .print\:hidden {
     display: none !important;
   }

@@ -28,6 +28,7 @@ import {
 } from '../lib/crmHistory';
 import { Activity, Company, Contact, Deal, Quote } from '../types/crm';
 import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
+import { SectionHeader } from './SectionHeader';
 
 interface HistoryViewProps {
   workspaceId: string;
@@ -389,51 +390,49 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       className="w-full max-w-none flex flex-col gap-2 md:h-[calc(100vh-6.5rem)] lg:h-[calc(100vh-7rem)] min-h-0"
       data-testid="crm-history-view"
     >
-      {/* 1. Compact Header + Inline Summary Metrics + Export */}
+      {/* 1. Canonical Section Header + Inline Summary Metrics + Export */}
       <div className="shrink-0 space-y-2">
-        <div className="studio-card px-3.5 py-2 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-3 min-w-0">
-            <h1 className="text-sm font-semibold font-display text-slate-900 dark:text-[#F8FAFC] flex items-center gap-1.5 whitespace-nowrap">
-              <History className="w-4 h-4 text-[#2563EB] dark:text-[#3B82F6]" />
-              <span>CRM History</span>
-            </h1>
-
-            {/* Compact Clickable Summary Strip */}
-            <div
-              className="flex flex-wrap items-center gap-1.5"
-              data-testid="history-kpi-grid"
+        <SectionHeader
+          flushTop
+          icon={History}
+          title="CRM History"
+          subtitle="Unified chronological timeline of deals, contacts, companies, quotes, and logged activities"
+          rightContent={
+            <button
+              type="button"
+              data-testid="history-export-csv-btn"
+              onClick={handleExportCsv}
+              className="h-8 px-3 studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-xs font-medium text-slate-800 dark:text-[#F8FAFC] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
-              {kpiCards.map((card) => (
-                <button
-                  key={card.id}
-                  type="button"
-                  data-testid={`history-kpi-${card.id}`}
-                  onClick={card.onClick}
-                  className={`px-2 py-1 rounded-md border text-[11px] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                    card.active
-                      ? 'border-[#2563EB] dark:border-[#3B82F6] bg-[#EFF6FF] dark:bg-[#172554]/60'
-                      : 'border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-[#F4F7FA]/70 dark:bg-[#161F30]/60 hover:bg-[#F4F7FA] dark:hover:bg-[#161F30]'
-                  }`}
-                >
-                  <span className="text-[#64748B] dark:text-[#94A3B8]">{card.label}</span>
-                  <span className={`font-mono tabular-nums font-semibold ${card.tone}`}>
-                    {card.value}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <button
-            type="button"
-            data-testid="history-export-csv-btn"
-            onClick={handleExportCsv}
-            className="h-7 px-2.5 studio-btn border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] bg-white dark:bg-[#0F1623] text-xs font-medium text-slate-800 dark:text-[#F8FAFC] hover:bg-[#F4F7FA] dark:hover:bg-[#161F30] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              <Download className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+          }
+        >
+          <div
+            className="px-4 sm:px-5 lg:px-6 py-2 flex flex-wrap items-center gap-1.5 border-t border-slate-100 dark:border-[#1E293B]"
+            data-testid="history-kpi-grid"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>Export CSV</span>
-          </button>
-        </div>
+            {kpiCards.map((card) => (
+              <button
+                key={card.id}
+                type="button"
+                data-testid={`history-kpi-${card.id}`}
+                onClick={card.onClick}
+                className={`px-2 py-1 rounded-md border text-[11px] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                  card.active
+                    ? 'border-[#2563EB] dark:border-[#3B82F6] bg-[#EFF6FF] dark:bg-[#172554]/60'
+                    : 'border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-[#F4F7FA]/70 dark:bg-[#161F30]/60 hover:bg-[#F4F7FA] dark:hover:bg-[#161F30]'
+                }`}
+              >
+                <span className="text-[#64748B] dark:text-[#94A3B8]">{card.label}</span>
+                <span className={`font-mono tabular-nums font-semibold ${card.tone}`}>
+                  {card.value}
+                </span>
+              </button>
+            ))}
+          </div>
+        </SectionHeader>
 
         {/* 2. Compact Streamlined Search & Filter Bar */}
         <div

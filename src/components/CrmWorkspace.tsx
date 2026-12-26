@@ -20,6 +20,7 @@ import {
   ContactModal,
   DealModal,
 } from './RecordModals';
+import { ConflictResolutionDrawer } from './ConflictResolutionDrawer';
 import { Sidebar } from './Sidebar';
 import { SupportTallyWidget } from './SupportTallyWidget';
 import { TopBar } from './TopBar';
@@ -86,9 +87,6 @@ const FilesView = lazyWithRetry(() =>
 );
 const HistoryView = lazyWithRetry(() =>
   import('./HistoryView').then((m) => ({ default: m.HistoryView }))
-);
-const ReportsView = lazyWithRetry(() =>
-  import('./ReportsView').then((m) => ({ default: m.ReportsView }))
 );
 const TeamHubView = lazyWithRetry(() =>
   import('./TeamHubView').then((m) => ({ default: m.TeamHubView }))
@@ -170,6 +168,7 @@ const SIMPLE_ALLOWED_SECTIONS: NavSection[] = [
   'quotes',
   'activities',
   'outreach',
+  'campaigns',
   'team-overview',
   'team-members',
   'team-roles',
@@ -193,7 +192,6 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'scheduler',
   'files',
   'history',
-  'reports',
   'team-overview',
   'team-members',
   'team-roles',
@@ -204,20 +202,21 @@ const VALID_NAV_SECTIONS: ReadonlySet<NavSection> = new Set([
   'settings',
 ]);
 
-function isLegacyAutomationsLocation(): boolean {
+function isLegacyRemovedSectionLocation(): boolean {
   if (typeof window === 'undefined') return false;
   const normalizedPath = window.location.pathname.replace(/\/+$/, '').toLowerCase();
-  if (normalizedPath === '/automations') return true;
+  if (normalizedPath === '/automations' || normalizedPath === '/reports') return true;
   const params = new URLSearchParams(window.location.search);
-  if ((params.get('section') || '').toLowerCase() === 'automations') return true;
+  const querySection = (params.get('section') || '').toLowerCase();
+  if (querySection === 'automations' || querySection === 'reports') return true;
   const hashClean = window.location.hash.replace(/^#\/?/, '').toLowerCase();
-  if (hashClean === 'automations') return true;
+  if (hashClean === 'automations' || hashClean === 'reports') return true;
   return false;
 }
 
 function parseSectionFromLocation(): NavSection | null {
   if (typeof window === 'undefined') return null;
-  if (isLegacyAutomationsLocation()) return 'dashboard';
+  if (isLegacyRemovedSectionLocation()) return 'dashboard';
   const params = new URLSearchParams(window.location.search);
   const queryRaw = params.get('section');
   if (queryRaw === 'team-settings') return 'team-overview';
@@ -296,8 +295,12 @@ export function CrmWorkspace() {
     pendingLegacyMigration,
     attachmentOrphans,
     byosConnectionState,
+    syncUiState,
+    effectivePermissions,
+    canPerformPermission,
     actions,
   } = useCrmData({ isDemoMode: demoEntryActive });
+  const [conflictDrawerOpen, setConflictDrawerOpen] = useState(false);
 
   const backgroundJobs = useBackgroundJobs({
     actions,
@@ -427,6 +430,7 @@ export function CrmWorkspace() {
   const [quoteDealIdToCreate, setQuoteDealIdToCreate] = useState<string | null>(null);
   const [pendingBookingSnippet, setPendingBookingSnippet] = useState<string | null>(null);
   const [backupToast, setBackupToast] = useState<string | null>(null);
+  const [permissionDeniedNotice, setPermissionDeniedNotice] = useState<string | null>(null);
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
   const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
   const [signingOutDiscard, setSigningOutDiscard] = useState(false);
@@ -606,18 +610,21 @@ export function CrmWorkspace() {
 
   useEffect(() => {
     const syncSectionFromLocation = () => {
-      if (isLegacyAutomationsLocation()) {
+      if (isLegacyRemovedSectionLocation()) {
         const normalizedPath = window.location.pathname.replace(/\/+$/, '').toLowerCase();
-        const basePath = normalizedPath === '/automations' ? '/dashboard' : window.location.pathname;
+        const basePath =
+          normalizedPath === '/automations' || normalizedPath === '/reports'
+            ? '/dashboard'
+            : window.location.pathname;
         const params = new URLSearchParams(window.location.search);
-        if ((params.get('section') || '').toLowerCase() === 'automations') {
+        const querySection = (params.get('section') || '').toLowerCase();
+        if (querySection === 'automations' || querySection === 'reports') {
           params.delete('section');
         }
         const remainingQuery = params.toString();
+        const cleanHash = window.location.hash.replace(/^#\/?/, '').toLowerCase();
         const nextHash =
-          window.location.hash.replace(/^#\/?/, '').toLowerCase() === 'automations'
-            ? ''
-            : window.location.hash;
+          cleanHash === 'automations' || cleanHash === 'reports' ? '' : window.location.hash;
         const targetUrl = `${basePath}${remainingQuery ? `?${remainingQuery}` : ''}${nextHash}`;
         if (targetUrl !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
           window.history.replaceState(null, '', targetUrl);
@@ -935,6 +942,10 @@ export function CrmWorkspace() {
       },
       verifyDepartureAttachmentBinary: async () => false,
       emergencySuspendMember: actions.emergencySuspendMember,
+      authorizeReportExport: async () => {
+        setUpgradeModalOpen(true);
+        return false;
+      },
       completeDepartureHandover: async () => {
         setUpgradeModalOpen(true);
         throw new Error('Activate a workspace pass to finalize departure handover.');
@@ -1019,6 +1030,46 @@ export function CrmWorkspace() {
   const effectiveCurrentUid =
     accessContext.uid || user?.uid || (demoEntryActive ? 'local' : workspace?.ownerId || 'local');
   const effectiveIsAdmin = demoEntryActive || isCompanyAdmin;
+  const canCreateLeadsPerm = demoEntryActive || canPerformPermission('create_leads');
+  const canCreateContactsPerm = demoEntryActive || canPerformPermission('create_contacts');
+  const canCreateCompaniesPerm = demoEntryActive || canPerformPermission('create_companies');
+  const canManageDealsPerm = demoEntryActive || canPerformPermission('manage_deals');
+  const canManageSalesPipelinePerm = demoEntryActive || canPerformPermission('manage_sales_pipeline');
+  const canShareRecordsPerm = demoEntryActive || canPerformPermission('share_records');
+  const canAcceptAssignmentsPerm = demoEntryActive || canPerformPermission('accept_assignments');
+  const canTransferRecordsPerm = demoEntryActive || canPerformPermission('transfer_records');
+  const canViewCompanyRevenuePerm = demoEntryActive || canPerformPermission('view_company_revenue');
+  const canExportReportsPerm = demoEntryActive || canPerformPermission('export_reports');
+
+  const handleGuardedQuickCreate = useCallback(
+    (type: 'contact' | 'company' | 'deal' | 'activity') => {
+      if (isPassLocked) {
+        setUpgradeModalOpen(true);
+        return;
+      }
+      if (type === 'contact' && !canCreateLeadsPerm && !canCreateContactsPerm) {
+        setPermissionDeniedNotice('Your custom role does not allow creating Leads or Contacts.');
+        return;
+      }
+      if (type === 'company' && !canCreateCompaniesPerm) {
+        setPermissionDeniedNotice('Your custom role does not allow creating Companies.');
+        return;
+      }
+      if (type === 'deal' && !canManageDealsPerm) {
+        setPermissionDeniedNotice('Your custom role does not allow creating or managing Deals.');
+        return;
+      }
+      setPermissionDeniedNotice(null);
+      setActiveModal({ kind: type });
+    },
+    [
+      isPassLocked,
+      canCreateLeadsPerm,
+      canCreateContactsPerm,
+      canCreateCompaniesPerm,
+      canManageDealsPerm,
+    ]
+  );
   const visibleFileLinks = useMemo(() => {
     const rawLinks = workspace?.fileLinks || [];
     if (!workspace || demoEntryActive) return rawLinks;
@@ -1321,13 +1372,7 @@ export function CrmWorkspace() {
           isPlanLocked={isPassLocked}
           onOpenAuth={(mode = 'login') => openAuthPortal(mode)}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onQuickCreate={(type) => {
-            if (isPassLocked) {
-              setUpgradeModalOpen(true);
-              return;
-            }
-            setActiveModal({ kind: type });
-          }}
+          onQuickCreate={handleGuardedQuickCreate}
           onOpenAiCopilot={() => {
             if (isPassLocked) {
               setUpgradeModalOpen(true);
@@ -1363,6 +1408,10 @@ export function CrmWorkspace() {
           }}
           isDarkMode={isDarkMode}
           onToggleTheme={() => setIsDarkMode((prev) => !prev)}
+          syncUiState={syncUiState}
+          onRetrySync={actions.refreshSyncState}
+          onArchiveNow={actions.triggerArchiveNow}
+          onOpenConflicts={() => setConflictDrawerOpen(true)}
         />
 
         {billingSuccessBanner && (
@@ -1459,7 +1508,7 @@ export function CrmWorkspace() {
                     Your data is stored locally
                   </p>
                   <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
-                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, OneDrive, Dropbox or Local Folder to permanently save and synchronize your CRM data.
+                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive, Dropbox, or Local Folder to permanently save and synchronize your CRM data.
                   </p>
                 </div>
               </div>
@@ -1578,6 +1627,35 @@ export function CrmWorkspace() {
                 {retryingByosSync ? 'Resuming...' : 'Resume Sync'}
               </button>
             )}
+          </div>
+        )}
+
+        {!demoEntryActive && syncUiState.openConflicts.length > 0 && (
+          <div
+            role="alert"
+            data-testid="sync-conflicts-banner"
+            className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 rounded-xl text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+              <div className="min-w-0">
+                <p className="font-semibold text-amber-950 dark:text-amber-100">
+                  {syncUiState.openConflicts.length} synchronization conflict
+                  {syncUiState.openConflicts.length === 1 ? '' : 's'} need your review
+                </p>
+                <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
+                  Disjoint field edits were auto-merged cleanly, but overlapping changes require you to pick a winning value.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="open-conflict-drawer-banner-btn"
+              onClick={() => setConflictDrawerOpen(true)}
+              className="studio-press h-8 px-3.5 bg-amber-900 hover:bg-amber-950 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Review conflicts ({syncUiState.openConflicts.length})
+            </button>
           </div>
         )}
 
@@ -1745,6 +1823,23 @@ export function CrmWorkspace() {
           );
         })}
 
+        {permissionDeniedNotice && (
+          <div
+            role="alert"
+            data-testid="permission-denied-banner"
+            className="mx-4 lg:mx-6 mt-4 p-3 bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 rounded-lg text-xs font-medium text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2"
+          >
+            <span>{permissionDeniedNotice}</span>
+            <button
+              type="button"
+              onClick={() => setPermissionDeniedNotice(null)}
+              className="text-amber-800 dark:text-amber-300 hover:text-amber-950 dark:hover:text-amber-100 font-semibold cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {backupToast && (
           <div className="mx-4 lg:mx-6 mt-4 p-3 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
             <span>{backupToast}</span>
@@ -1861,13 +1956,7 @@ export function CrmWorkspace() {
                     actions={workspaceActions}
                     onNavigate={handleSelectSection}
                     onSelectRecord={(rec) => setSelectedRecord(rec)}
-                    onQuickCreate={(type) => {
-                      if (isPassLocked) {
-                        setUpgradeModalOpen(true);
-                        return;
-                      }
-                      setActiveModal({ kind: type });
-                    }}
+                    onQuickCreate={handleGuardedQuickCreate}
                     onOpenAiCopilot={() => {
                       if (isPassLocked) {
                         setUpgradeModalOpen(true);
@@ -1887,6 +1976,10 @@ export function CrmWorkspace() {
                     currentUid={effectiveCurrentUid}
                     teamMembers={teamMembers}
                     teamDirectoryMembers={teamDirectoryMembers}
+                    canCreateLeads={canCreateLeadsPerm}
+                    canCreateContacts={canCreateContactsPerm}
+                    canManageDeals={canManageDealsPerm}
+                    canViewCompanyRevenue={canViewCompanyRevenuePerm}
                   />
                 ) : (
                   <DashboardView
@@ -1898,18 +1991,17 @@ export function CrmWorkspace() {
                     actions={workspaceActions}
                     onNavigate={handleSelectSection}
                     onSelectRecord={(rec) => setSelectedRecord(rec)}
-                    onQuickCreate={(type) => {
-                      if (isPassLocked) {
-                        setUpgradeModalOpen(true);
-                        return;
-                      }
-                      setActiveModal({ kind: type });
-                    }}
+                    onQuickCreate={handleGuardedQuickCreate}
                     billingSummary={billingSummary}
                     isCompanyAdmin={isCompanyAdmin}
                     isDemoMode={demoEntryActive}
                     isAuthenticated={Boolean(user)}
                     onOpenUpgradeModal={() => setUpgradeModalOpen(true)}
+                    canCreateLeads={canCreateLeadsPerm}
+                    canCreateContacts={canCreateContactsPerm}
+                    canCreateCompanies={canCreateCompaniesPerm}
+                    canManageDeals={canManageDealsPerm}
+                    canViewCompanyRevenue={canViewCompanyRevenuePerm}
                   />
                 ))}
 
@@ -1932,10 +2024,16 @@ export function CrmWorkspace() {
                             setUpgradeModalOpen(true);
                             return;
                           }
+                          if (!canManageDealsPerm) {
+                            setPermissionDeniedNotice('Your custom role does not allow creating Deals.');
+                            return;
+                          }
                           setActiveModal({ kind: 'deal', defaultPipelineId: pipelineId });
                         }}
                         currentUid={effectiveCurrentUid}
                         isCompanyAdmin={effectiveIsAdmin}
+                        canManageDeals={canManageDealsPerm}
+                        canManageSalesPipeline={canManageSalesPipelinePerm}
                       />
                     )}
 
@@ -1958,8 +2056,15 @@ export function CrmWorkspace() {
                             setUpgradeModalOpen(true);
                             return;
                           }
+                          if (!canCreateLeadsPerm && !canCreateContactsPerm) {
+                            setPermissionDeniedNotice('Your custom role does not allow creating Leads or Contacts.');
+                            return;
+                          }
                           setActiveModal({ kind: 'contact' });
                         }}
+                        canCreateLeads={canCreateLeadsPerm}
+                        canCreateContacts={canCreateContactsPerm}
+                        canExportReports={canExportReportsPerm}
                       />
                     )}
 
@@ -1980,8 +2085,14 @@ export function CrmWorkspace() {
                             setUpgradeModalOpen(true);
                             return;
                           }
+                          if (!canCreateCompaniesPerm) {
+                            setPermissionDeniedNotice('Your custom role does not allow creating Companies.');
+                            return;
+                          }
                           setActiveModal({ kind: 'company' });
                         }}
+                        canCreateCompanies={canCreateCompaniesPerm}
+                        canExportReports={canExportReportsPerm}
                       />
                     )}
 
@@ -2012,6 +2123,7 @@ export function CrmWorkspace() {
                         currentUid={effectiveCurrentUid}
                         isCompanyAdmin={effectiveIsAdmin}
                         onNavigateSettings={() => handleOpenSettingsTab('byos')}
+                        canExportReports={canExportReportsPerm}
                       />
                     )}
 
@@ -2122,28 +2234,6 @@ export function CrmWorkspace() {
                       />
                     )}
 
-                    {effectiveSection === 'reports' && (
-                      <ReportsView
-                        deals={deals}
-                        stages={customStages}
-                        contacts={contacts}
-                        companies={companies}
-                        activities={activities}
-                        teamMembers={teamMembers}
-                        currency={currency}
-                        workspaceName={workspace?.name || (demoEntryActive || !user ? 'Veylo CRM' : 'Business Workspace')}
-                        onPersistExport={(file) => {
-                          void workspaceActions
-                            .uploadAttachment({
-                              file,
-                              linkedEntityType: 'workspace',
-                              sourceCategory: 'generated_report',
-                            })
-                            .catch(() => undefined);
-                        }}
-                      />
-                    )}
-
                     {effectiveSection === 'veylo-ai' && (
                       <VeyloAiWorkspaceView
                         workspaceId={workspace?.id || 'local'}
@@ -2211,6 +2301,7 @@ export function CrmWorkspace() {
                         onSelectSection={handleSelectSection}
                         workspace={workspace}
                         accessContext={accessContext}
+                        effectivePermissions={demoEntryActive ? undefined : effectivePermissions}
                         billingSummary={billingSummary}
                         workspaceMembers={workspaceMembers}
                         inviteCodes={inviteCodes}
@@ -2299,11 +2390,19 @@ export function CrmWorkspace() {
                 setUpgradeModalOpen(true);
                 return;
               }
+              if (!canManageDealsPerm) {
+                setPermissionDeniedNotice('Your custom role does not allow editing Deals.');
+                return;
+              }
               setActiveModal({ kind: 'deal', editing: deal });
             }}
             onNewDealForContext={(ctx) => {
               if (isPassLocked) {
                 setUpgradeModalOpen(true);
+                return;
+              }
+              if (!canManageDealsPerm) {
+                setPermissionDeniedNotice('Your custom role does not allow creating Deals.');
                 return;
               }
               setActiveModal({
@@ -2344,6 +2443,10 @@ export function CrmWorkspace() {
             byosConnectionState={byosConnectionState}
             attachmentOrphans={attachmentOrphans}
             onNavigateSettings={() => handleOpenSettingsTab('byos')}
+            canShareRecords={canShareRecordsPerm}
+            canTransferRecords={canTransferRecordsPerm}
+            canAcceptAssignments={canAcceptAssignmentsPerm}
+            canManageDeals={canManageDealsPerm}
           />
         )}
 
@@ -2382,13 +2485,7 @@ export function CrmWorkspace() {
             onNavigate={handleSelectSection}
             onChangeInterfaceMode={handleChangeInterfaceMode}
             onSelectRecord={setSelectedRecord}
-            onQuickCreate={(type) => {
-              if (isPassLocked) {
-                setUpgradeModalOpen(true);
-                return;
-              }
-              setActiveModal({ kind: type });
-            }}
+            onQuickCreate={handleGuardedQuickCreate}
             onOpenAiCopilot={() => {
               if (isPassLocked) {
                 setUpgradeModalOpen(true);
@@ -2425,6 +2522,8 @@ export function CrmWorkspace() {
           initial={activeModal.editing}
           companies={companies}
           customFields={customFields}
+          canCreateLeads={canCreateLeadsPerm}
+          canCreateContacts={canCreateContactsPerm}
           onClose={() => setActiveModal(null)}
           onSave={async (payload) => {
             if (activeModal.editing) {
@@ -2681,7 +2780,7 @@ export function CrmWorkspace() {
                 You have CRM changes stored only on this device that have not been saved to your personal storage provider yet.
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                Connect Google Drive, OneDrive, Dropbox, or a Local Folder and finish synchronizing before leaving so you do not lose recent work.
+                Connect Google Drive, Dropbox, or a Local Folder and finish synchronizing before leaving so you do not lose recent work.
               </p>
             </div>
             <div className="shrink-0 px-5 sm:px-6 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex flex-wrap items-center justify-end gap-2">
@@ -2739,6 +2838,15 @@ export function CrmWorkspace() {
           customerEmail={user?.email || null}
           getAuthToken={user ? (forceRefresh) => user.getIdToken(forceRefresh) : undefined}
           onOpenFeedback={() => handleSelectSection('feedback')}
+        />
+      )}
+
+      {!demoEntryActive && (
+        <ConflictResolutionDrawer
+          open={conflictDrawerOpen}
+          conflicts={syncUiState.openConflicts}
+          onClose={() => setConflictDrawerOpen(false)}
+          onResolveConflict={actions.resolveSyncConflict}
         />
       )}
 

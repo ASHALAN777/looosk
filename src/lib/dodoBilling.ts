@@ -392,6 +392,7 @@ export interface AuthoritativeSeatBreakdown {
   availableSeats: number;
   excessSeatsCount: number;
   isPlanActive: boolean;
+  entitlementSynced?: boolean;
 }
 
 export function computeAuthoritativeSeatBreakdown(params: {

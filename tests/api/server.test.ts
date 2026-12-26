@@ -600,17 +600,21 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       microsoftConfigured: false,
       dropboxConfigured: false,
       redirectUris: {
-        onedrive: 'https://crm.kestrel.example.com/api/oauth/onedrive/callback',
         outlook: 'https://crm.kestrel.example.com/api/oauth/outlook/callback',
         dropbox: 'https://crm.kestrel.example.com/api/oauth/dropbox/callback',
       },
     });
 
-    const onedriveSetup = await request(app).get('/api/oauth/onedrive/url').expect(503);
-    expect(onedriveSetup.body).toMatchObject({
+    const onedriveRemoved = await request(app).get('/api/oauth/onedrive/url').expect(410);
+    expect(onedriveRemoved.body).toMatchObject({
+      code: 'BYOS_PROVIDER_DISCONTINUED',
+    });
+
+    const outlookSetup = await request(app).get('/api/oauth/outlook/url').expect(503);
+    expect(outlookSetup.body).toMatchObject({
       setupRequired: true,
       provider: 'microsoft',
-      redirectUri: 'https://crm.kestrel.example.com/api/oauth/onedrive/callback',
+      redirectUri: 'https://crm.kestrel.example.com/api/oauth/outlook/callback',
       requiredSecrets: ['MICROSOFT_CLIENT_ID', 'MICROSOFT_CLIENT_SECRET'],
     });
 
@@ -623,7 +627,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     });
   });
 
-  it('generates PKCE authorize URLs and completes OneDrive, Outlook, and Dropbox OAuth callbacks safely', async () => {
+  it('blocks discontinued OneDrive OAuth (410) and completes Outlook and Dropbox PKCE OAuth callbacks safely', async () => {
     const fetchCalls: Array<{ url: string; method?: string; body?: string }> = [];
     const app = await createApp({
       enableVite: false,
@@ -674,43 +678,51 @@ describe('Express API Security, Rate Limiting & Validation', () => {
     const cfg = await request(app).get('/api/oauth/config').expect(200);
     expect(cfg.body.microsoftConfigured).toBe(true);
     expect(cfg.body.dropboxConfigured).toBe(true);
+    expect(cfg.body.redirectUris.onedrive).toBeUndefined();
 
-    // 1. OneDrive authorize URL + callback (with trailing slash)
-    const onedriveUrlRes = await request(app)
+    // 1. Discontinued OneDrive authorize URL + callback must return 410
+    await request(app)
       .get('/api/oauth/onedrive/url')
       .query({ origin: 'https://ais-dev-test.asia-east1.run.app' })
-      .expect(200);
-    const onedriveAuthUrl = new URL(onedriveUrlRes.body.url);
-    expect(onedriveAuthUrl.origin).toBe('https://login.microsoftonline.com');
-    expect(onedriveAuthUrl.searchParams.get('scope')).toBe('Files.ReadWrite.AppFolder User.Read');
-    expect(onedriveAuthUrl.searchParams.get('code_challenge_method')).toBe('S256');
-    const oneDriveState = onedriveAuthUrl.searchParams.get('state') || '';
-    expect(oneDriveState.length).toBeGreaterThan(20);
+      .expect(410);
 
-    const callbackOk = await request(app)
-      .get('/api/oauth/onedrive/callback/')
-      .query({ code: 'auth-code-od', state: oneDriveState })
+    const onedriveCallbackGone = await request(app)
+      .get('/api/oauth/onedrive/callback')
+      .query({ code: 'auth-code-od', state: 'any-state' })
+      .expect(410);
+    expect(onedriveCallbackGone.text).toContain('VEYLO_OAUTH_ERROR');
+
+    // 2. Outlook authorize URL + PKCE callback verification (Microsoft email preserved)
+    const outlookUrlRes = await request(app)
+      .get('/api/oauth/outlook/url')
+      .query({ origin: 'https://ais-dev-test.asia-east1.run.app' })
       .expect(200);
-    expect(callbackOk.text).toContain('VEYLO_OAUTH_SUCCESS');
-    expect(callbackOk.text).toContain('ms-access-token-123');
-    expect(callbackOk.text).toContain('sales@acme.test');
+    const outlookAuthUrl = new URL(outlookUrlRes.body.url);
+    expect(outlookAuthUrl.origin).toBe('https://login.microsoftonline.com');
+    expect(outlookAuthUrl.searchParams.get('scope')).toBe('Mail.Send Mail.Read User.Read');
+    expect(outlookAuthUrl.searchParams.get('code_challenge_method')).toBe('S256');
+    const outlookState = outlookAuthUrl.searchParams.get('state') || '';
+    expect(outlookState.length).toBeGreaterThan(20);
+
+    const outlookCallbackOk = await request(app)
+      .get('/api/oauth/outlook/callback/')
+      .query({ code: 'auth-code-ol', state: outlookState })
+      .expect(200);
+    expect(outlookCallbackOk.text).toContain('VEYLO_OAUTH_SUCCESS');
+    expect(outlookCallbackOk.text).toContain('ms-access-token-123');
+    expect(outlookCallbackOk.text).toContain('sales@acme.test');
 
     // Verify PKCE code_verifier was sent on exchange
     const msTokenCall = fetchCalls.find((c) => c.url.endsWith('/oauth2/v2.0/token'));
     expect(msTokenCall?.body).toContain('code_verifier=');
-    expect(msTokenCall?.body).toContain('code=auth-code-od');
+    expect(msTokenCall?.body).toContain('code=auth-code-ol');
 
     // Replay with the same single-use state must be rejected with 400
     const replayRes = await request(app)
-      .get('/api/oauth/onedrive/callback')
-      .query({ code: 'auth-code-od', state: oneDriveState })
+      .get('/api/oauth/outlook/callback')
+      .query({ code: 'auth-code-ol', state: outlookState })
       .expect(400);
     expect(replayRes.text).toContain('VEYLO_OAUTH_ERROR');
-
-    // 2. Outlook authorize URL scope verification
-    const outlookUrlRes = await request(app).get('/api/oauth/outlook/url').expect(200);
-    const outlookAuthUrl = new URL(outlookUrlRes.body.url);
-    expect(outlookAuthUrl.searchParams.get('scope')).toBe('Mail.Send Mail.Read User.Read');
 
     // 3. Dropbox authorize URL + callback verification
     const dropboxUrlRes = await request(app).get('/api/oauth/dropbox/url').expect(200);
@@ -730,7 +742,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
 
     // 4. XSS payload inside provider error_description must be escaped
     const xssErrRes = await request(app)
-      .get('/api/oauth/onedrive/callback')
+      .get('/api/oauth/outlook/callback')
       .query({
         error: 'access_denied',
         error_description: '</script><script>alert(1)</script>',
@@ -1019,6 +1031,68 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       .send({ name: "Owner's Workspace" })
       .expect(200);
     expect(second.body).toEqual({ ok: true, workspaceId: 'user_abc123', created: false });
+  });
+
+  it('POST /api/auth/revoke-all-sessions requires valid token, revokes refresh tokens, and records audit log', async () => {
+    const revokedUids: string[] = [];
+    const loggedEntries: Array<{
+      method: string;
+      path: string;
+      status: number;
+      userId: string | null;
+      workspaceId: string | null;
+    }> = [];
+
+    const app = await createApp({
+      enableVite: false,
+      verifyMasterToken: async (token) => {
+        if (token === 'valid-tok') {
+          return {
+            uid: 'user_revoke_me',
+            email: 'owner@example.com',
+            emailVerified: true,
+          };
+        }
+        return null;
+      },
+      revokeUserRefreshTokens: async (uid) => {
+        revokedUids.push(uid);
+      },
+      apiRequestLoggerSink: (entry) => {
+        loggedEntries.push({
+          method: entry.method,
+          path: entry.path,
+          status: entry.status,
+          userId: entry.userId,
+          workspaceId: entry.workspaceId,
+        });
+      },
+    });
+
+    await request(app).post('/api/auth/revoke-all-sessions').send({}).expect(401);
+
+    await request(app)
+      .post('/api/auth/revoke-all-sessions')
+      .set('Authorization', 'Bearer revoked-or-invalid')
+      .send({})
+      .expect(401);
+
+    const okRes = await request(app)
+      .post('/api/auth/revoke-all-sessions?token=should-be-redacted')
+      .set('Authorization', 'Bearer valid-tok')
+      .set('X-Workspace-Id', 'ws-revoke-test')
+      .send({})
+      .expect(200);
+
+    expect(okRes.body.ok).toBe(true);
+    expect(typeof okRes.body.revokedAtIso).toBe('string');
+    expect(revokedUids).toEqual(['user_revoke_me']);
+
+    const logged = loggedEntries.find((e) => e.status === 200 && e.method === 'POST');
+    expect(logged).toBeDefined();
+    expect(logged?.userId).toBe('user_revoke_me');
+    expect(logged?.workspaceId).toBe('ws-revoke-test');
+    expect(logged?.path).not.toContain('should-be-redacted');
   });
 });
 

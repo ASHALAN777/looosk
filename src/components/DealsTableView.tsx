@@ -34,6 +34,7 @@ interface DealsTableViewProps {
   currentUid?: string;
   isCompanyAdmin?: boolean;
   onRequestReopenDeal?: (deal: Deal) => void;
+  canManageDeals?: boolean;
 }
 
 export const DealsTableView: React.FC<DealsTableViewProps> = ({
@@ -49,6 +50,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
   currentUid = 'local',
   isCompanyAdmin = false,
   onRequestReopenDeal,
+  canManageDeals = true,
 }) => {
   usePerformanceMonitor('DealsTableView');
   const [editingValueId, setEditingValueId] = useState<string | null>(null);
@@ -152,8 +154,9 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
               </select>
               <button
                 type="button"
-                disabled={bulkBusy || !bulkStageDraft}
+                disabled={bulkBusy || !bulkStageDraft || !canManageDeals}
                 onClick={async () => {
+                  if (!canManageDeals) return;
                   setBulkBusy(true);
                   try {
                     await actions.bulkUpdateDeals(Array.from(selectedIds), {
@@ -208,8 +211,8 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
 
             <button
               type="button"
-              disabled={bulkBusy}
-              onClick={() => setConfirmBulkTrashOpen(true)}
+              disabled={bulkBusy || !canManageDeals}
+              onClick={() => canManageDeals && setConfirmBulkTrashOpen(true)}
               className="h-8 px-3 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -292,7 +295,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                   <div className="flex items-center gap-1.5">
                     <span className="truncate max-w-[240px]">{deal.title}</span>
                     {!isOpen &&
-                      (onRequestReopenDeal && canReopenDeal({ uid: currentUid, isCompanyAdmin }, deal) ? (
+                      (onRequestReopenDeal && canManageDeals && canReopenDeal({ uid: currentUid, isCompanyAdmin }, deal) ? (
                         <button
                           type="button"
                           data-testid={`table-reopen-deal-lock-${deal.id}`}
@@ -323,9 +326,10 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                   {isOpen ? (
                     <select
                       value={deal.stage}
-                      onChange={(e) => onInlineStageChange(deal, e.target.value)}
+                      disabled={!canManageDeals}
+                      onChange={(e) => canManageDeals && onInlineStageChange(deal, e.target.value)}
                       aria-label={`Stage for ${deal.title}`}
-                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
+                      className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
                       {stages.map((s) => (
                         <option key={s.id} value={s.stage}>
@@ -349,7 +353,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                   className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  {isOpen && editingValueId === deal.id ? (
+                  {isOpen && canManageDeals && editingValueId === deal.id ? (
                     <input
                       type="number"
                       autoFocus
@@ -364,7 +368,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                       }}
                       className="h-7 px-2 w-28 text-right text-xs font-mono bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-blue-500 rounded focus:outline-none"
                     />
-                  ) : isOpen ? (
+                  ) : isOpen && canManageDeals ? (
                     <div>
                       <button
                         type="button"
@@ -416,15 +420,16 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                   {isOpen ? (
                     <input
                       type="date"
+                      disabled={!canManageDeals}
                       value={deal.expectedCloseDate}
                       onChange={(e) => {
-                        if (!e.target.value) return;
+                        if (!e.target.value || !canManageDeals) return;
                         void actions.updateDeal(deal.id, {
                           expectedCloseDate: e.target.value,
                         });
                       }}
                       aria-label={`Expected close for ${deal.title}`}
-                      className="h-7 px-2 text-xs font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-blue-600"
+                      className="h-7 px-2 text-xs font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-blue-600 disabled:opacity-60 disabled:cursor-not-allowed"
                     />
                   ) : (
                     formatShortDate(deal.expectedCloseDate)
@@ -435,13 +440,15 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                     {isOpen ? (
                       <select
                         value={deal.priority}
+                        disabled={!canManageDeals}
                         onChange={(e) =>
+                          canManageDeals &&
                           actions.updateDeal(deal.id, {
                             priority: e.target.value as Deal['priority'],
                           })
                         }
                         aria-label={`Priority for ${deal.title}`}
-                        className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
+                        className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                       >
                         {PRIORITIES.map((p) => (
                           <option key={p} value={p}>

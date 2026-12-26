@@ -17,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
+import { SectionHeader } from './SectionHeader';
 import {
   FORM_FIELD_PALETTE,
   PUBLIC_APP_ORIGIN,
@@ -391,6 +392,12 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <SectionHeader
+        flushTop
+        icon={FileText}
+        title="Lead Forms"
+        subtitle="Design branded capture forms, copy share links, and embed directly on your website"
+      />
       {/* Top Form Selector Bar */}
       <div
         data-testid="lead-forms-topbar"

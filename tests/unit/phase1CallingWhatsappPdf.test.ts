@@ -9,11 +9,10 @@ import {
   normalizeWhatsAppPhone,
 } from '../../src/lib/whatsapp';
 import {
-  buildExecutiveReportPdf,
   buildQuoteOrInvoicePdf,
   buildQuotePdfFilename,
 } from '../../src/lib/pdfExport';
-import type { Activity, Company, Contact, Deal, Quote, TeamMember } from '../../src/types/crm';
+import type { Company, Contact, Quote } from '../../src/types/crm';
 
 const now = new Date('2026-12-20T00:00:00.000Z');
 
@@ -178,71 +177,5 @@ describe('Phase 1 — Calling Removal, WhatsApp Helpers & Real Unicode PDF Expor
     });
     expect(Buffer.from(emptyPdf.bytes.slice(0, 8)).toString('ascii').startsWith('%PDF-1.')).toBe(true);
   });
-
-  it('generates genuine multi-page Executive Report PDF with empty and populated datasets', async () => {
-    const emptyReport = await buildExecutiveReportPdf({
-      reportType: 'executive',
-      workspaceName: 'Empty Workspace',
-      currency: 'USD',
-      deals: [],
-      contacts: [],
-      activities: [],
-      teamMembers: [],
-    });
-    expect(Buffer.from(emptyReport.bytes.slice(0, 8)).toString('ascii').startsWith('%PDF-1.')).toBe(true);
-
-    const deals: Deal[] = Array.from({ length: 24 }, (_, i) => ({
-      id: `d_${i}`,
-      ownerId: 'uid_owner',
-      ownerName: 'Priya Nair',
-      pipelineId: 'pipe_sales',
-      title: `Enterprise Rollout #${i + 1} — Café ₹ Plan`,
-      value: 250000 + i * 10000,
-      currencyCode: 'INR',
-      stage: i % 3 === 0 ? 'Closed Won' : 'Proposal',
-      status: i % 3 === 0 ? 'Won' : i % 5 === 0 ? 'Lost' : 'Open',
-      priority: 'Medium',
-      lostReason: i % 5 === 0 ? 'Budget cycle delayed' : '',
-      probability: i % 3 === 0 ? 100 : 60,
-      expectedCloseDate: '2026-12-30',
-      companyId: 'cmp_1',
-      companyName: 'Bharat Freight Ltd',
-      contactId: 'cnt_1',
-      contactName: 'Rohan Iyer',
-      source: 'Inbound Form',
-      customValues: {},
-      notes: '',
-      createdAt: now,
-      updatedAt: now,
-    }));
-
-    const team: TeamMember[] = [
-      {
-        id: 'tm_1',
-        ownerId: 'uid_owner',
-        name: 'Priya Nair',
-        email: 'priya@example.in',
-        role: 'Sales Rep',
-        monthlyQuota: 1000000,
-        active: true,
-        createdAt: now,
-        updatedAt: now,
-      },
-    ];
-    const activities: Activity[] = [];
-    const contacts: Contact[] = [];
-
-    const populated = await buildExecutiveReportPdf({
-      reportType: 'executive',
-      workspaceName: 'Veylo India HQ',
-      currency: 'INR',
-      deals,
-      contacts,
-      activities,
-      teamMembers: team,
-    });
-    expect(Buffer.from(populated.bytes.slice(0, 8)).toString('ascii').startsWith('%PDF-1.')).toBe(true);
-    expect(populated.doc.getNumberOfPages()).toBeGreaterThanOrEqual(2);
-    await fs.writeFile('/tmp/veylo-sample-report.pdf', populated.bytes);
-  });
 });
+

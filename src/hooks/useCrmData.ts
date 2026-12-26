@@ -142,6 +142,11 @@ import {
   extractAccessContextFromTokenResult,
   filterRecordsForStaffVisibility,
 } from '../lib/rbac';
+import {
+  CustomRolePermissionError,
+  type EffectiveCustomRolePermissions,
+  canPerformCustomRoleAction,
+} from '../lib/customRoleEnforcement';
 import { sanitizeAuditMetadata, sanitizeExternalText } from '../lib/sanitization';
 import {
   isDemoVaultFileLink,
@@ -174,6 +179,11 @@ import {
   runResumableByosMigration,
 } from '../lib/storageProviders';
 import {
+  SqliteWorkspaceStore,
+  getSharedSqliteWorkspaceStore,
+} from '../lib/sqliteWorkspaceStore';
+import { WorkspaceSyncController } from '../lib/syncClient';
+import {
   buildPublicFormDocPayload,
   detectBookingProvider,
   sanitizeLeadFormConfig,
@@ -183,6 +193,7 @@ import { applyDeterministicLeadScores, calculateLeadScore } from '../lib/leadSco
 import {
   ACCOUNT_TYPES,
   ACTIVITY_TYPES,
+  ALLOWED_CUSTOM_ROLE_PERMISSIONS,
   AccountType,
   Activity,
   AttachmentOrphanRecoveryRecord,
@@ -253,6 +264,7 @@ import {
   Workspace,
   WorkspaceBackupSnapshot,
   WorkspaceMember,
+  WorkspaceSyncUiState,
   normalizeCustomRolePermissions,
 } from '../types/crm';
 import {
@@ -1190,6 +1202,14 @@ export interface CrmActions {
     operationId?: string;
     handoverStage?: HandoverSagaStage | null;
   }>;
+  resolveSyncConflict: (params: {
+    conflictId: string;
+    strategy: 'keep_local' | 'keep_remote' | 'custom_merge' | 'restore_deleted';
+    mergedData?: Record<string, unknown>;
+  }) => Promise<boolean>;
+  triggerArchiveNow: () => Promise<{ ok: boolean; message?: string }>;
+  refreshSyncState: () => Promise<void>;
+  authorizeReportExport: () => Promise<boolean>;
 }
 
 const LOCAL_STORAGE_KEY = VEYLO_STORAGE_KEYS.crmLocalState;
@@ -1635,6 +1655,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         ]
       : []
   );
+  const [serverEffectivePermissions, setServerEffectivePermissions] =
+    useState<EffectiveCustomRolePermissions | null>(null);
   const [teamShares, setTeamShares] = useState<ScopedShareCoordination[]>(() =>
     isDemoMode
       ? [
@@ -1783,6 +1805,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   } | null>(null);
   const storageProviderRef = useRef<PartitionedStorageProvider | null>(null);
   const autoSyncRef = useRef<AutoSyncController | null>(null);
+  const sqliteStoreRef = useRef<SqliteWorkspaceStore | null>(null);
+  const syncControllerRef = useRef<WorkspaceSyncController | null>(null);
+  const remoteAppliedFingerprintsRef = useRef<Set<string>>(new Set());
   const hadConnectedByosRef = useRef(false);
   const byosSyncPausedRef = useRef(false);
   const baselineSnapshotRef = useRef<{ workspaceKey: string; fingerprint: string } | null>(null);
@@ -1792,8 +1817,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const processingQueueIdsRef = useRef<Set<string>>(new Set());
   const bootstrapInFlightRef = useRef<{ uid: string; promise: Promise<string | null> } | null>(null);
   const bootstrappedUidRef = useRef<string | null>(null);
+  const [syncUiState, setSyncUiState] = useState<WorkspaceSyncUiState>(() => ({
+    detailedState:
+      !isDemoMode && (initialLocal.workspace.storageProvider || 'none') === 'none'
+        ? 'saved-device'
+        : 'saved-device',
+    storageEngine: 'sqlite-memory-idb',
+    pendingOutboxCount: 0,
+    lastAcceptedSeqNo: 0,
+    lastVerifiedSeqWatermark: 0,
+    lastVerifiedBackupAt: null,
+    lastVerifiedProvider: null,
+    archiveDueAt: null,
+    msUntilArchival: null,
+    archivalStatus: 'idle',
+    archivalError: null,
+    postgresAvailable: true,
+    sseConnected: false,
+    openConflicts: [],
+  }));
 
-  const hasUnsyncedChanges = hasByosUnsyncedChanges || pendingSyncCount > 0;
+  const hasUnsyncedChanges =
+    hasByosUnsyncedChanges || pendingSyncCount > 0 || syncUiState.pendingOutboxCount > 0;
 
   const effectiveClaims = useMemo<Record<string, unknown> | null>(() => {
     if (!tokenClaims && !membershipRole && !activeWorkspaceId) return null;
@@ -1812,6 +1857,47 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         workspace
       ),
     [authUser, effectiveClaims, workspace]
+  );
+
+  const effectivePermissions = useMemo<EffectiveCustomRolePermissions>(() => {
+    if (isDemoMode || canManageTeam(accessContext)) {
+      return {
+        isCompanyAdmin: true,
+        hasCustomRole: false,
+        customRoleId: null,
+        customRoleName: null,
+        permissions: [...ALLOWED_CUSTOM_ROLE_PERMISSIONS],
+      };
+    }
+    if (serverEffectivePermissions) {
+      return serverEffectivePermissions;
+    }
+    const callerUid = authUser?.uid || '';
+    const selfMember = teamDirectoryMembers.find((m) => m.uid === callerUid);
+    const customRoleId = selfMember?.customRoleId ?? null;
+    const roleObj = customRoleId
+      ? teamCustomRoles.find((r) => r.id === customRoleId)
+      : undefined;
+    return {
+      isCompanyAdmin: false,
+      hasCustomRole: Boolean(roleObj),
+      customRoleId: roleObj?.id ?? null,
+      customRoleName: roleObj?.name ?? selfMember?.customRoleName ?? null,
+      permissions: roleObj ? [...roleObj.permissions] : [],
+    };
+  }, [
+    isDemoMode,
+    accessContext,
+    serverEffectivePermissions,
+    authUser?.uid,
+    teamDirectoryMembers,
+    teamCustomRoles,
+  ]);
+
+  const canPerformPermission = useCallback(
+    (permission: CustomRolePermissionKey) =>
+      canPerformCustomRoleAction(effectivePermissions, permission),
+    [effectivePermissions]
   );
 
   const setPendingInviteCode = useCallback<CrmActions['setPendingInviteCode']>((rawCode) => {
@@ -1939,6 +2025,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setTeamMembers(local.teamMembers);
       setWorkspaceMembers([]);
       setInviteCodes([]);
+      setServerEffectivePermissions(null);
       setActiveStaffCount(0);
       setAuditLogs([]);
       setPayments([]);
@@ -2020,6 +2107,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         setTeamMembers(local.teamMembers);
         setWorkspaceMembers([]);
         setInviteCodes([]);
+        setServerEffectivePermissions(null);
         setActiveStaffCount(0);
         setAuditLogs([]);
         setPayments([]);
@@ -3644,7 +3732,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       loadedWorkspaceId !== activeWorkspaceId ||
       !canManageTeamBool
     ) {
-      if (userUid && isCompanyStaffBool) {
+      if (userUid && isCompanyStaffBool && !canPerformPermission('invite_team_members')) {
         setInviteCodes([]);
       }
       return;
@@ -3657,6 +3745,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     loadedWorkspaceId,
     canManageTeamBool,
     isCompanyStaffBool,
+    canPerformPermission,
     fetchInviteCodesOnce,
   ]);
 
@@ -3915,9 +4004,27 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             payload: params.payload || {},
           },
         });
-        const remainingOps = await getPendingSyncOperations(workspaceKey).catch(() => []);
+
+        const sqliteStore = sqliteStoreRef.current ?? getSharedSqliteWorkspaceStore();
+        sqliteStoreRef.current = sqliteStore;
+        if (activeStorageProvider !== 'local-folder') {
+          const { enqueuedOps } = await sqliteStore.commitLocalSnapshotDiff({
+            workspaceKey,
+            snapshot: snap,
+            activeProviderId: activeStorageProvider,
+            queueOutboxOps: true,
+          });
+          if (enqueuedOps.length > 0) {
+            syncControllerRef.current?.scheduleFlush(150);
+          }
+        }
+
+        const remainingOps =
+          activeStorageProvider !== 'local-folder'
+            ? await sqliteStore.getPendingOutboxOperations(workspaceKey).catch(() => [])
+            : await getPendingSyncOperations(workspaceKey).catch(() => []);
         setPendingSyncCount(remainingOps.length);
-        setHasByosUnsyncedChanges(true);
+        setHasByosUnsyncedChanges(remainingOps.length > 0);
         if (activeStorageProvider === 'none') {
           setSyncStatus('local-only');
         } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -4312,18 +4419,31 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (!workspace) return;
       const wsId = activeWorkspaceId || user?.uid;
       if (accessContext.isCompanyStaff) {
-        const hasRestrictedPatch = Object.keys(patch).some(
-          (k) =>
-            k !== 'interfaceMode' &&
-            k !== 'onboardingCompleted' &&
-            k !== 'savedViews' &&
-            k !== 'fileLinks'
-        );
+        const canManagePipeline =
+          effectivePermissions.hasCustomRole &&
+          effectivePermissions.permissions.includes('manage_sales_pipeline');
+        const hasRestrictedPatch = Object.keys(patch).some((k) => {
+          if (
+            k === 'interfaceMode' ||
+            k === 'onboardingCompleted' ||
+            k === 'savedViews' ||
+            k === 'fileLinks'
+          ) {
+            return false;
+          }
+          if ((k === 'pipelines' || k === 'customStages') && canManagePipeline) {
+            return false;
+          }
+          return true;
+        });
         if (hasRestrictedPatch) {
           throw new Error('Only Company Admins can modify workspace, storage, or visibility settings.');
         }
         const staffPatch: Partial<
-          Pick<Workspace, 'interfaceMode' | 'onboardingCompleted' | 'savedViews' | 'fileLinks'>
+          Pick<
+            Workspace,
+            'interfaceMode' | 'onboardingCompleted' | 'savedViews' | 'fileLinks' | 'pipelines' | 'customStages'
+          >
         > = {};
         if (patch.interfaceMode !== undefined) staffPatch.interfaceMode = patch.interfaceMode;
         if (patch.onboardingCompleted !== undefined) {
@@ -4335,6 +4455,23 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         if (patch.fileLinks !== undefined) {
           assertActivePaidPlan('update files');
           staffPatch.fileLinks = sanitizeFileLinks(patch.fileLinks);
+        }
+        if (canManagePipeline) {
+          if (patch.pipelines !== undefined) {
+            assertActivePaidPlan('update sales pipeline');
+            const nextPipelines = sanitizePipelines(
+              patch.pipelines,
+              patch.customStages ?? workspace.customStages
+            );
+            staffPatch.pipelines = nextPipelines;
+            staffPatch.customStages =
+              patch.customStages !== undefined
+                ? sanitizeStages(patch.customStages)
+                : nextPipelines[0]?.stages || workspace.customStages;
+          } else if (patch.customStages !== undefined) {
+            assertActivePaidPlan('update sales pipeline');
+            staffPatch.customStages = sanitizeStages(patch.customStages);
+          }
         }
         if (staffPatch.onboardingCompleted !== undefined) {
           writeCachedOnboardingState(user?.uid, wsId, {
@@ -4607,7 +4744,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         });
       }
     },
-    [user, isDemoMode, activeWorkspaceId, workspace, activeStorageProvider, accessContext, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite, enqueueByosOperation, buildSnapshotFromState]
+    [user, isDemoMode, activeWorkspaceId, workspace, activeStorageProvider, accessContext, effectivePermissions, assertActivePaidPlan, recordAuditLog, runOfflineSafeFirestoreWrite, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const setInterfaceMode = useCallback<CrmActions['setInterfaceMode']>(
@@ -4680,6 +4817,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const createCompany = useCallback<CrmActions['createCompany']>(
     async (input) => {
       assertActivePaidPlan('create companies');
+      if (!canPerformPermission('create_companies')) {
+        throw new CustomRolePermissionError('create_companies');
+      }
       const id = generateRecordId('cmp');
       const payload = {
         ownerId: user?.uid || 'local',
@@ -4718,7 +4858,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       return id;
     },
-    [user, isDemoMode, ownerName, accessContext, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
+    [user, isDemoMode, ownerName, canPerformPermission, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const updateCompany = useCallback<CrmActions['updateCompany']>(
@@ -5106,6 +5246,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const createContact = useCallback<CrmActions['createContact']>(
     async (input) => {
       assertActivePaidPlan('create contacts');
+      const stageLower = (input.lifecycleStage || '').trim().toLowerCase();
+      const requiredPerm: CustomRolePermissionKey =
+        stageLower === '' || stageLower === 'lead' ? 'create_leads' : 'create_contacts';
+      if (!canPerformPermission(requiredPerm)) {
+        throw new CustomRolePermissionError(requiredPerm);
+      }
       const id = generateRecordId('cnt');
       const tags = (input.tags || [])
         .map((t) => clampString(t, FIELD_LIMITS.tag))
@@ -5166,7 +5312,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       return id;
     },
-    [user, isDemoMode, ownerName, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
+    [user, isDemoMode, ownerName, canPerformPermission, assertActivePaidPlan, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const recalculateContactLeadScore = useCallback<CrmActions['recalculateContactLeadScore']>(
@@ -5258,6 +5404,20 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     async (rows) => {
       assertActivePaidPlan('import contacts');
       if (rows.length === 0) return 0;
+      const hasLeadRows = rows.some((r) => {
+        const s = (r.lifecycleStage || '').trim().toLowerCase();
+        return s === '' || s === 'lead';
+      });
+      const hasContactRows = rows.some((r) => {
+        const s = (r.lifecycleStage || '').trim().toLowerCase();
+        return s !== '' && s !== 'lead';
+      });
+      if (hasLeadRows && !canPerformPermission('create_leads')) {
+        throw new CustomRolePermissionError('create_leads');
+      }
+      if (hasContactRows && !canPerformPermission('create_contacts')) {
+        throw new CustomRolePermissionError('create_contacts');
+      }
       const sliced = rows.slice(0, 1000);
       const now = new Date();
       const prepared = sliced.map((row) => {
@@ -5336,12 +5496,15 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       return importedCount;
     },
-    [user, isDemoMode, ownerName, assertActivePaidPlan, recordAuditLog, enqueueByosOperation, buildSnapshotFromState]
+    [user, isDemoMode, ownerName, canPerformPermission, assertActivePaidPlan, recordAuditLog, enqueueByosOperation, buildSnapshotFromState]
   );
 
   const importCompaniesBulk = useCallback<CrmActions['importCompaniesBulk']>(
     async (rows) => {
       assertActivePaidPlan('import companies');
+      if (!canPerformPermission('create_companies')) {
+        throw new CustomRolePermissionError('create_companies');
+      }
       if (rows.length === 0) return 0;
       const sliced = rows.slice(0, 1000);
       const now = new Date();
@@ -5419,6 +5582,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const createDeal = useCallback<CrmActions['createDeal']>(
     async (input) => {
       assertActivePaidPlan('create deals');
+      if (!canPerformPermission('manage_deals')) {
+        throw new CustomRolePermissionError('manage_deals');
+      }
       const id = generateRecordId('deal');
       const targetPipelineId = clampString(input.pipelineId || pipelines[0]?.id || 'pipe_sales', 128);
       const targetStages = getPipelineStages(targetPipelineId);
@@ -5517,6 +5683,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       getPipelineStages,
       workspace?.baseCurrency,
       workspace?.currency,
+      canPerformPermission,
       assertActivePaidPlan,
       enqueueByosOperation,
       buildSnapshotFromState,
@@ -5526,6 +5693,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const updateDeal = useCallback<CrmActions['updateDeal']>(
     async (id, patch) => {
       assertActivePaidPlan('update deals');
+      if (!canPerformPermission('manage_deals')) {
+        throw new CustomRolePermissionError('manage_deals');
+      }
       const prevDeals = latestCrmStateRef.current.deals;
       const existing = prevDeals.find((d) => d.id === id);
       if (
@@ -5709,6 +5879,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const moveDealStage = useCallback<CrmActions['moveDealStage']>(
     async (id, stage, lostReason = '') => {
       assertActivePaidPlan('move pipeline deals');
+      if (!canPerformPermission('manage_deals')) {
+        throw new CustomRolePermissionError('manage_deals');
+      }
       const prevDeals = latestCrmStateRef.current.deals;
       const existing = prevDeals.find((d) => d.id === id);
       if (
@@ -5814,6 +5987,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       ownerName,
       getPipelineStages,
       accessContext,
+      canPerformPermission,
       workspace?.staffVisibilityMode,
       assertActivePaidPlan,
       enqueueByosOperation,
@@ -5824,6 +5998,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const reopenDeal = useCallback<CrmActions['reopenDeal']>(
     async (id) => {
       assertActivePaidPlan('reopen deals');
+      if (!canPerformPermission('manage_deals')) {
+        throw new CustomRolePermissionError('manage_deals');
+      }
       const prevDeals = latestCrmStateRef.current.deals;
       const existing = prevDeals.find((d) => d.id === id);
       if (!existing) {
@@ -5960,6 +6137,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const deleteDeal = useCallback<CrmActions['deleteDeal']>(
     async (id) => {
       assertActivePaidPlan('delete deals');
+      if (!canPerformPermission('manage_deals')) {
+        throw new CustomRolePermissionError('manage_deals');
+      }
       const prevDeals = latestCrmStateRef.current.deals;
       const target = prevDeals.find((d) => d.id === id);
       if (!target || target.deletedAt) return;
@@ -7645,6 +7825,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const bulkUpdateDeals = useCallback<CrmActions['bulkUpdateDeals']>(
     async (ids, patch) => {
       assertActivePaidPlan('bulk-update deals');
+      if (!canPerformPermission('manage_deals')) {
+        throw new CustomRolePermissionError('manage_deals');
+      }
       if (ids.length === 0) return;
       const idSet = new Set(ids);
       const cleanOwner = patch.ownerName ? clampString(patch.ownerName, FIELD_LIMITS.ownerName) : undefined;
@@ -8308,10 +8491,29 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [user, isDemoMode, activeWorkspaceId, accessContext, teamMembers, enqueueByosOperation, recordAuditLog]
   );
 
+  const recordTeamActivity = useCallback<CrmActions['recordTeamActivity']>(
+    (entry) => {
+      const item: TeamActivityItem = {
+        id: generateRecordId('tact'),
+        actorUid: user?.uid || 'local',
+        actorName: ownerName,
+        actorEmail: (user?.email || workspace?.ownerEmail || 'owner@veylo-crm.local').toLowerCase(),
+        action: entry.action,
+        summary: entry.summary,
+        entityType: entry.entityType,
+        entityId: entry.entityId,
+        createdAt: new Date().toISOString(),
+      };
+      setTeamActivity((prev) => [item, ...prev].slice(0, 200));
+    },
+    [user?.uid, user?.email, ownerName, workspace?.ownerEmail]
+  );
+
   const createStaffInvite = useCallback<CrmActions['createStaffInvite']>(
     async (rawEmail) => {
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins can generate staff invites.');
+      const isAdminCaller = canManageTeam(accessContext);
+      if (!isAdminCaller && !canPerformPermission('invite_team_members')) {
+        throw new CustomRolePermissionError('invite_team_members');
       }
       if (!user) {
         throw new Error('Sign in and activate a paid plan to invite staff members.');
@@ -8324,6 +8526,68 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         throw new Error('Enter a valid staff email address.');
       }
       const targetWsId = activeWorkspaceId || workspace?.id || user.uid;
+
+      if (!isAdminCaller) {
+        const idToken = await user.getIdToken();
+        const teamResp = await fetch(
+          `/api/workspaces/${encodeURIComponent(targetWsId)}/team/invites`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({ email: cleanEmail }),
+          }
+        );
+        const teamData = (await teamResp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          invite?: {
+            id: string;
+            code: string;
+            email: string;
+            companyId: string;
+            systemRole: 'company_staff';
+            status: 'pending' | 'accepted' | 'revoked' | 'expired';
+            invitedByUid: string;
+            invitedByEmail: string;
+            expiresAt: string;
+            createdAt: string;
+            updatedAt: string;
+          };
+        };
+        if (!teamResp.ok || !teamData.invite) {
+          throw new Error(teamData.error || 'Unable to generate staff invite.');
+        }
+        const createdInvite: StaffInvite = {
+          id: teamData.invite.id,
+          code: teamData.invite.code,
+          email: teamData.invite.email,
+          companyId: teamData.invite.companyId,
+          systemRole: 'company_staff',
+          status:
+            teamData.invite.status === 'accepted' || teamData.invite.status === 'revoked'
+              ? teamData.invite.status
+              : 'pending',
+          invitedByUid: teamData.invite.invitedByUid,
+          invitedByEmail: teamData.invite.invitedByEmail,
+          expiresAt: new Date(teamData.invite.expiresAt),
+          createdAt: new Date(teamData.invite.createdAt),
+          updatedAt: new Date(teamData.invite.updatedAt),
+        };
+        setInviteCodes((prev) => [
+          createdInvite,
+          ...prev.filter((inv) => inv.id !== createdInvite.id),
+        ]);
+        void recordTeamActivity({
+          action: 'TEAM_MEMBER_INVITED',
+          summary: `Invited ${cleanEmail} via delegated role`,
+          entityType: 'team',
+          entityId: createdInvite.id,
+        });
+        return createdInvite;
+      }
 
       // Primary atomic path: backend Firestore transaction enforcing (activeStaff + pendingInvites) < totalAllowedStaff
       try {
@@ -8502,13 +8766,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         return inviteRecord;
       }
     },
-    [user, activeWorkspaceId, accessContext, workspace, inviteCodes, activeStaffCount, entitlements]
+    [user, activeWorkspaceId, accessContext, canPerformPermission, workspace, inviteCodes, activeStaffCount, entitlements, recordAuditLog, recordTeamActivity]
   );
 
   const sendStaffInviteEmail = useCallback<CrmActions['sendStaffInviteEmail']>(
     async ({ inviteId, senderId, recipientEmail, resend }) => {
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins can send staff invitation emails.');
+      if (!canManageTeam(accessContext) && !canPerformPermission('invite_team_members')) {
+        throw new CustomRolePermissionError('invite_team_members');
       }
       if (!user) {
         throw new Error('Sign in and activate a paid plan to send staff invitation emails.');
@@ -8569,13 +8833,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       return { ok: res.ok, invite: res.invite, error: res.error };
     },
-    [accessContext, user, activeWorkspaceId, workspace?.id, inviteCodes]
+    [accessContext, canPerformPermission, user, activeWorkspaceId, workspace?.id, inviteCodes]
   );
 
   const revokeStaffInvite = useCallback<CrmActions['revokeStaffInvite']>(
     async (id) => {
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins can revoke staff invites.');
+      const isAdminCaller = canManageTeam(accessContext);
+      if (!isAdminCaller && !canPerformPermission('invite_team_members')) {
+        throw new CustomRolePermissionError('invite_team_members');
       }
       if (!user) {
         setInviteCodes((prev) =>
@@ -8585,6 +8850,35 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       }
       const targetWsId = activeWorkspaceId || workspace?.id || user.uid;
       const targetInvite = inviteCodes.find((inv) => inv.id === id);
+      if (!isAdminCaller) {
+        const idToken = await user.getIdToken();
+        const teamResp = await fetch(
+          `/api/workspaces/${encodeURIComponent(targetWsId)}/team/invites/${encodeURIComponent(id)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${idToken}` },
+          }
+        );
+        const teamData = (await teamResp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+        };
+        if (!teamResp.ok || !teamData.ok) {
+          throw new Error(teamData.error || 'Unable to revoke invite.');
+        }
+        setInviteCodes((prev) =>
+          prev.map((inv) =>
+            inv.id === id ? { ...inv, status: 'revoked', updatedAt: new Date() } : inv
+          )
+        );
+        void recordTeamActivity({
+          action: 'TEAM_MEMBER_REVOKED',
+          summary: `Revoked invite ${targetInvite?.email || id}`,
+          entityType: 'team',
+          entityId: id,
+        });
+        return;
+      }
       const path = `workspaces/${targetWsId}/inviteCodes/${id}`;
       try {
         const batch = writeBatch(db);
@@ -8615,7 +8909,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         handleFirestoreError(err, OperationType.UPDATE, path);
       }
     },
-    [user, activeWorkspaceId, workspace, inviteCodes, accessContext, recordAuditLog]
+    [user, activeWorkspaceId, workspace, inviteCodes, accessContext, canPerformPermission, recordAuditLog, recordTeamActivity]
   );
 
   const mergeDuplicateContacts = useCallback<CrmActions['mergeDuplicateContacts']>(
@@ -9274,15 +9568,242 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     };
   }, [isDemoMode, authReady, user, workspace?.id, workspace?.storageConnected, activeStorageProvider]);
 
-  // Initialize active Partitioned BYOS StorageProvider + 5s debounced IndexedDB AutoSyncController (disabled in Demo Mode)
+  const applyRemoteSnapshotToState = useCallback(
+    (snap: WorkspaceBackupSnapshot) => {
+      const now = new Date();
+      const hydrateExistingDate = (val: unknown) => (val ? toDate(val) : now);
+      const defaultOwnerName = workspaceRef.current?.ownerName || 'Workspace Owner';
+      const fallbackUid = user?.uid || 'local';
+
+      const nextCompanies = Array.isArray(snap.companies)
+        ? snap.companies.map((c) => ({
+            ...c,
+            ownerId: c.ownerId || fallbackUid,
+            ownerName: c.ownerName || defaultOwnerName,
+            createdAt: hydrateExistingDate(c.createdAt),
+            updatedAt: hydrateExistingDate(c.updatedAt),
+          }))
+        : latestCrmStateRef.current.companies;
+
+      const nextContacts = Array.isArray(snap.contacts)
+        ? snap.contacts.map((c) => ({
+            ...c,
+            ownerId: c.ownerId || fallbackUid,
+            ownerName: c.ownerName || defaultOwnerName,
+            createdAt: hydrateExistingDate(c.createdAt),
+            updatedAt: hydrateExistingDate(c.updatedAt),
+          }))
+        : latestCrmStateRef.current.contacts;
+
+      const nextDeals = Array.isArray(snap.deals)
+        ? snap.deals.map((d) => ({
+            ...d,
+            ownerId: d.ownerId || fallbackUid,
+            ownerName: d.ownerName || defaultOwnerName,
+            createdAt: hydrateExistingDate(d.createdAt),
+            updatedAt: hydrateExistingDate(d.updatedAt),
+          }))
+        : latestCrmStateRef.current.deals;
+
+      const nextActivities = Array.isArray(snap.activities)
+        ? snap.activities.map((a) => ({
+            ...a,
+            ownerId: a.ownerId || fallbackUid,
+            ownerName: a.ownerName || defaultOwnerName,
+            createdAt: hydrateExistingDate(a.createdAt),
+            updatedAt: hydrateExistingDate(a.updatedAt),
+          }))
+        : latestCrmStateRef.current.activities;
+
+      const nextCampaigns = Array.isArray(snap.campaigns)
+        ? snap.campaigns.map((c) => ({
+            ...c,
+            ownerId: c.ownerId || fallbackUid,
+            ownerName: c.ownerName || defaultOwnerName,
+            createdAt: hydrateExistingDate(c.createdAt),
+            updatedAt: hydrateExistingDate(c.updatedAt),
+          }))
+        : latestCrmStateRef.current.campaigns;
+
+      const nextQuotes = Array.isArray(snap.quotes)
+        ? snap.quotes.map((q) => ({
+            ...q,
+            ownerId: q.ownerId || fallbackUid,
+            ownerName: q.ownerName || defaultOwnerName,
+            createdAt: hydrateExistingDate(q.createdAt),
+            updatedAt: hydrateExistingDate(q.updatedAt),
+          }))
+        : latestCrmStateRef.current.quotes;
+
+      const nextBookingLinks = Array.isArray(snap.bookingLinks)
+        ? snap.bookingLinks.map((b) => ({
+            ...b,
+            ownerId: b.ownerId || fallbackUid,
+            createdAt: hydrateExistingDate(b.createdAt),
+            updatedAt: hydrateExistingDate(b.updatedAt),
+          }))
+        : latestCrmStateRef.current.bookingLinks;
+
+      const nextTeamMembers = Array.isArray(snap.teamMembers)
+        ? snap.teamMembers.map((m) => ({
+            ...m,
+            ownerId: m.ownerId || fallbackUid,
+            createdAt: hydrateExistingDate(m.createdAt),
+            updatedAt: hydrateExistingDate(m.updatedAt),
+          }))
+        : latestCrmStateRef.current.teamMembers;
+
+      const nextAuditLogs = Array.isArray(snap.auditLogs)
+        ? snap.auditLogs.map((l) => ({
+            ...l,
+            createdAt: hydrateExistingDate(l.createdAt),
+          }))
+        : latestCrmStateRef.current.auditLogs;
+
+      const nextTeamSettings = snap.teamSettings
+        ? { ...getDefaultTeamSettings(), ...snap.teamSettings }
+        : latestCrmStateRef.current.teamSettings;
+      const nextTeamNotifications = Array.isArray(snap.teamNotifications)
+        ? snap.teamNotifications
+        : latestCrmStateRef.current.teamNotifications;
+      const nextTeamActivity = Array.isArray(snap.teamActivity)
+        ? snap.teamActivity
+        : latestCrmStateRef.current.teamActivity;
+      const nextCrmHistory = Array.isArray(snap.crmHistory)
+        ? snap.crmHistory
+        : latestCrmStateRef.current.crmHistoryEvents;
+
+      const nextWorkspace =
+        snap.workspace && workspaceRef.current
+          ? {
+              ...workspaceRef.current,
+              ...(snap.workspace.name ? { name: snap.workspace.name } : {}),
+              ...(snap.workspace.industry ? { industry: snap.workspace.industry } : {}),
+              ...(snap.workspace.currency ? { currency: snap.workspace.currency } : {}),
+              ...(snap.workspace.baseCurrency ? { baseCurrency: snap.workspace.baseCurrency } : {}),
+              ...(typeof snap.workspace.monthlyGoal === 'number'
+                ? { monthlyGoal: snap.workspace.monthlyGoal }
+                : {}),
+              ...(snap.workspace.interfaceMode
+                ? { interfaceMode: snap.workspace.interfaceMode }
+                : {}),
+              ...(Array.isArray(snap.workspace.customStages)
+                ? { customStages: sanitizeStages(snap.workspace.customStages) }
+                : {}),
+              ...(Array.isArray(snap.workspace.pipelines)
+                ? {
+                    pipelines: sanitizePipelines(
+                      snap.workspace.pipelines,
+                      snap.workspace.customStages
+                    ),
+                  }
+                : {}),
+              ...(Array.isArray(snap.workspace.customFields)
+                ? { customFields: sanitizeCustomFields(snap.workspace.customFields) }
+                : {}),
+              ...(Array.isArray(snap.workspace.serviceCatalog)
+                ? { serviceCatalog: sanitizeServiceCatalog(snap.workspace.serviceCatalog) }
+                : {}),
+              ...(Array.isArray(snap.workspace.savedViews)
+                ? { savedViews: sanitizeSavedViews(snap.workspace.savedViews) }
+                : {}),
+              ...(Array.isArray(snap.workspace.fileLinks)
+                ? { fileLinks: sanitizeFileLinks(snap.workspace.fileLinks) }
+                : {}),
+              ...(Array.isArray(snap.workspace.dashboardLayout)
+                ? { dashboardLayout: sanitizeDashboardLayout(snap.workspace.dashboardLayout) }
+                : {}),
+              ...(typeof snap.workspace.defaultCountryCode === 'string'
+                ? { defaultCountryCode: snap.workspace.defaultCountryCode }
+                : {}),
+              ...(snap.workspace.staffVisibilityMode
+                ? { staffVisibilityMode: snap.workspace.staffVisibilityMode }
+                : {}),
+              ...(typeof snap.workspace.aiEnabled === 'boolean'
+                ? { aiEnabled: snap.workspace.aiEnabled }
+                : {}),
+            }
+          : workspaceRef.current;
+
+      latestCrmStateRef.current = {
+        ...latestCrmStateRef.current,
+        ...(nextWorkspace ? { workspace: nextWorkspace } : {}),
+        companies: nextCompanies,
+        contacts: nextContacts,
+        deals: nextDeals,
+        activities: nextActivities,
+        campaigns: nextCampaigns,
+        quotes: nextQuotes,
+        bookingLinks: nextBookingLinks,
+        teamMembers: nextTeamMembers,
+        auditLogs: nextAuditLogs,
+        teamSettings: nextTeamSettings,
+        teamNotifications: nextTeamNotifications,
+        teamActivity: nextTeamActivity,
+        crmHistoryEvents: nextCrmHistory,
+      };
+
+      const normalizedSnap = buildSnapshotFromState({
+        ...(nextWorkspace ? { workspace: nextWorkspace } : {}),
+        companies: nextCompanies,
+        contacts: nextContacts,
+        deals: nextDeals,
+        activities: nextActivities,
+        campaigns: nextCampaigns,
+        quotes: nextQuotes,
+        bookingLinks: nextBookingLinks,
+        teamMembers: nextTeamMembers,
+        auditLogs: nextAuditLogs,
+        teamSettings: nextTeamSettings,
+        teamNotifications: nextTeamNotifications,
+        teamActivity: nextTeamActivity,
+        crmHistoryEvents: nextCrmHistory,
+      });
+      const fp = getSnapshotFingerprint(normalizedSnap);
+      remoteAppliedFingerprintsRef.current.add(fp);
+      if (remoteAppliedFingerprintsRef.current.size > 20) {
+        const first = remoteAppliedFingerprintsRef.current.values().next().value;
+        if (first) remoteAppliedFingerprintsRef.current.delete(first);
+      }
+      baselineSnapshotRef.current = { workspaceKey, fingerprint: fp };
+
+      setCompanies(nextCompanies);
+      setContacts(nextContacts);
+      setDeals(nextDeals);
+      setActivities(nextActivities);
+      setCampaigns(nextCampaigns);
+      setQuotes(nextQuotes);
+      setBookingLinks(nextBookingLinks);
+      setTeamMembers(nextTeamMembers);
+      setAuditLogs(nextAuditLogs);
+      setTeamSettings(nextTeamSettings);
+      setTeamNotifications(nextTeamNotifications);
+      setTeamActivity(nextTeamActivity);
+      setCrmHistoryEvents(nextCrmHistory);
+      if (nextWorkspace) {
+        setWorkspace(nextWorkspace);
+      }
+    },
+    [buildSnapshotFromState, user?.uid, workspaceKey]
+  );
+
+  // Initialize active StorageProvider + local SQLite/PG/SSE Sync Controller
+  // IMPORTANT: Never auto-upload Google Drive or Dropbox every 5s/60s; those use 4-hour server archival.
   useEffect(() => {
     autoSyncRef.current?.destroy();
+    syncControllerRef.current?.destroy();
     if (isDemoMode) {
       autoSyncRef.current = null;
+      syncControllerRef.current = null;
       setHasByosUnsyncedChanges(false);
       setSyncStatus('idle');
       return;
     }
+
+    const sqliteStore = sqliteStoreRef.current ?? getSharedSqliteWorkspaceStore();
+    sqliteStoreRef.current = sqliteStore;
+    void sqliteStore.init().catch(() => undefined);
+
     const existingSameProvider =
       storageProviderRef.current?.id === activeStorageProvider
         ? storageProviderRef.current
@@ -9299,32 +9820,95 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setSyncStatus('local-only');
     }
 
-    const controller = createAutoSyncController({
-      workspaceKey,
-      provider,
-      debounceMs: 5000,
-      initialPaused: byosSyncPausedRef.current,
-      onStatusChange: (nextStatus) => {
-        if (activeStorageProvider === 'none' && nextStatus === 'saved') {
-          setSyncStatus('local-only');
-          return;
-        }
-        setSyncStatus(nextStatus);
-      },
-      onUnsyncedChange: (dirty) => {
-        setHasByosUnsyncedChanges(dirty);
-      },
-      onConflictSaved: (conflict) => {
-        setConflictCopies((prev) => [conflict, ...prev.filter((c) => c.id !== conflict.id)]);
-      },
-    });
-    autoSyncRef.current = controller;
-    setHasByosUnsyncedChanges(controller.hasUnsyncedChanges());
+    if (activeStorageProvider === 'local-folder') {
+      const controller = createAutoSyncController({
+        workspaceKey,
+        provider,
+        debounceMs: 5000,
+        initialPaused: byosSyncPausedRef.current,
+        onStatusChange: (nextStatus) => {
+          setSyncStatus(nextStatus);
+        },
+        onUnsyncedChange: (dirty) => {
+          setHasByosUnsyncedChanges(dirty);
+        },
+        onConflictSaved: (conflict) => {
+          setConflictCopies((prev) => [conflict, ...prev.filter((c) => c.id !== conflict.id)]);
+        },
+      });
+      autoSyncRef.current = controller;
+      setHasByosUnsyncedChanges(controller.hasUnsyncedChanges());
+    } else {
+      autoSyncRef.current = null;
+    }
+
+    let syncController: WorkspaceSyncController | null = null;
+    if (authReady && user && activeWorkspaceId) {
+      syncController = new WorkspaceSyncController({
+        workspaceId: activeWorkspaceId,
+        workspaceKey,
+        storageProvider: activeStorageProvider,
+        sqliteStore,
+        getAuthHeaders: () => getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId }),
+        onRemoteStateApplied: (remoteSnap) => {
+          applyRemoteSnapshotToState(remoteSnap);
+        },
+        onSyncUiStateChange: (nextUi) => {
+          setSyncUiState(nextUi);
+          setPendingSyncCount(nextUi.pendingOutboxCount);
+          setHasByosUnsyncedChanges(nextUi.pendingOutboxCount > 0);
+          if (nextUi.detailedState === 'conflict') {
+            setSyncStatus('conflict');
+          } else if (nextUi.detailedState === 'drive-needs-reconnect') {
+            setSyncStatus('needs-reconnect');
+          } else if (
+            nextUi.detailedState === 'archiving' ||
+            nextUi.detailedState === 'verifying-backup' ||
+            nextUi.detailedState === 'restoring'
+          ) {
+            setSyncStatus('syncing');
+          } else if (
+            nextUi.detailedState === 'backed-up' ||
+            nextUi.detailedState === 'shared-team' ||
+            nextUi.detailedState === 'waiting-archive'
+          ) {
+            setSyncStatus('saved');
+          } else if (nextUi.detailedState === 'pg-unavailable') {
+            setSyncStatus(
+              typeof navigator !== 'undefined' && !navigator.onLine ? 'offline-queued' : 'error'
+            );
+          } else if (activeStorageProvider === 'none') {
+            setSyncStatus('local-only');
+          } else if (nextUi.pendingOutboxCount > 0) {
+            setSyncStatus('offline-queued');
+          }
+        },
+      });
+      syncControllerRef.current = syncController;
+      void syncController.initializeAndRestore();
+    } else {
+      syncControllerRef.current = null;
+    }
 
     return () => {
-      controller.destroy();
+      autoSyncRef.current?.destroy();
+      autoSyncRef.current = null;
+      syncController?.destroy();
+      if (syncControllerRef.current === syncController) {
+        syncControllerRef.current = null;
+      }
     };
-  }, [workspaceKey, activeStorageProvider, isDemoMode, makePartitionedProvider, workspace?.storageConnected]);
+  }, [
+    workspaceKey,
+    activeWorkspaceId,
+    activeStorageProvider,
+    isDemoMode,
+    authReady,
+    user,
+    makePartitionedProvider,
+    workspace?.storageConnected,
+    applyRemoteSnapshotToState,
+  ]);
 
   // Hydrate server Cloud BYOS status + attachments and durable IndexedDB orphan queue across refresh/login
   useEffect(() => {
@@ -9426,7 +10010,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     };
   }, [activeStorageProvider, workspaceKey, isDemoMode, serverBrokerStatus, syncStatus]);
 
-  // Queue local IndexedDB edits + debounced 5s BYOS sync only after baseline load
+  // Commit local CRM edits immediately into SQLite WASM + durable outbox (no 5s/60s Google Drive/Dropbox uploads)
   useEffect(() => {
     if (isDemoMode || !workspace || loadingData || seeding || hydrating) {
       baselineSnapshotRef.current = null;
@@ -9437,6 +10021,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }
     const snapshot = buildSnapshotPure();
     const fingerprint = getSnapshotFingerprint(snapshot);
+    if (remoteAppliedFingerprintsRef.current.has(fingerprint)) {
+      remoteAppliedFingerprintsRef.current.delete(fingerprint);
+      baselineSnapshotRef.current = { workspaceKey, fingerprint };
+      return;
+    }
     const prev = baselineSnapshotRef.current;
     if (!prev || prev.workspaceKey !== workspaceKey) {
       baselineSnapshotRef.current = { workspaceKey, fingerprint };
@@ -9446,15 +10035,41 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       return;
     }
     baselineSnapshotRef.current = { workspaceKey, fingerprint };
-    void autoSyncRef.current?.scheduleSave(snapshot).catch((err) => {
-      if (err instanceof LocalStorageQuotaError || err instanceof LocalStorageUnavailableError) {
-        setLocalCacheError(err.message);
-      }
-    });
+
+    if (activeStorageProvider === 'local-folder' && autoSyncRef.current) {
+      void autoSyncRef.current.scheduleSave(snapshot).catch((err) => {
+        if (err instanceof LocalStorageQuotaError || err instanceof LocalStorageUnavailableError) {
+          setLocalCacheError(err.message);
+        }
+      });
+      return;
+    }
+
+    const sqliteStore = sqliteStoreRef.current ?? getSharedSqliteWorkspaceStore();
+    sqliteStoreRef.current = sqliteStore;
+    void sqliteStore
+      .commitLocalSnapshotDiff({
+        workspaceKey,
+        snapshot,
+        activeProviderId: activeStorageProvider,
+        queueOutboxOps: true,
+      })
+      .then(({ enqueuedOps }) => {
+        if (enqueuedOps.length > 0) {
+          setHasByosUnsyncedChanges(true);
+          syncControllerRef.current?.scheduleFlush(150);
+        }
+      })
+      .catch((err) => {
+        if (err instanceof LocalStorageQuotaError || err instanceof LocalStorageUnavailableError) {
+          setLocalCacheError(err.message);
+        }
+      });
   }, [
     isDemoMode,
     workspace,
     workspaceKey,
+    activeStorageProvider,
     buildSnapshotPure,
     loadingData,
     seeding,
@@ -9470,22 +10085,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     });
   }, [isDemoMode, hasUnsyncedChanges]);
 
-  // Flush queued BYOS writes on reconnect or tab focus when connected to BYOS
+  // Flush queued SQLite/PG outbox or local-folder BYOS writes on reconnect or tab focus
   useEffect(() => {
     if (!user || isDemoMode) return;
     const handleOnlineOrVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      if (
-        activeStorageProvider !== 'none' &&
-        (hasByosUnsyncedChanges || pendingSyncCount > 0) &&
-        storageProviderRef.current?.isConnected()
-      ) {
-        void autoSyncRef.current?.flushNow().then(async () => {
-          const remaining = await getPendingSyncOperations(workspaceKey).catch(() => []);
-          setPendingSyncCount(remaining.length);
-        });
+      if (activeStorageProvider === 'local-folder') {
+        if (
+          (hasByosUnsyncedChanges || pendingSyncCount > 0) &&
+          storageProviderRef.current?.isConnected()
+        ) {
+          void autoSyncRef.current?.flushNow().then(async () => {
+            const remaining = await getPendingSyncOperations(workspaceKey).catch(() => []);
+            setPendingSyncCount(remaining.length);
+          });
+        }
+        return;
+      }
+      if (syncControllerRef.current) {
+        void syncControllerRef.current.flushOutbox();
+        void syncControllerRef.current.refreshStatus();
       }
     };
     window.addEventListener('online', handleOnlineOrVisible);
@@ -9683,17 +10304,52 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const flushByosSync = useCallback<CrmActions['flushByosSync']>(async () => {
     if (isDemoMode) return true;
     try {
-      await autoSyncRef.current?.flushNow();
-      const remaining = await getPendingSyncOperations(workspaceKey).catch(() => []);
-      setPendingSyncCount(remaining.length);
-      if (remaining.length === 0) {
-        setHasByosUnsyncedChanges(false);
+      if (activeStorageProvider === 'local-folder') {
+        await autoSyncRef.current?.flushNow();
+        const remaining = await getPendingSyncOperations(workspaceKey).catch(() => []);
+        setPendingSyncCount(remaining.length);
+        if (remaining.length === 0) {
+          setHasByosUnsyncedChanges(false);
+        }
+        return remaining.length === 0;
       }
-      return remaining.length === 0;
+      if (syncControllerRef.current) {
+        await syncControllerRef.current.flushOutbox();
+        const sqliteStore = sqliteStoreRef.current ?? getSharedSqliteWorkspaceStore();
+        const remaining = await sqliteStore.getPendingOutboxOperations(workspaceKey).catch(() => []);
+        setPendingSyncCount(remaining.length);
+        setHasByosUnsyncedChanges(remaining.length > 0);
+        return remaining.length === 0;
+      }
+      return true;
     } catch {
       return false;
     }
-  }, [isDemoMode, workspaceKey]);
+  }, [isDemoMode, activeStorageProvider, workspaceKey]);
+
+  const resolveSyncConflict = useCallback<CrmActions['resolveSyncConflict']>(
+    async (params) => {
+      if (!syncControllerRef.current) return false;
+      return syncControllerRef.current.resolveConflict(params);
+    },
+    []
+  );
+
+  const triggerArchiveNow = useCallback<CrmActions['triggerArchiveNow']>(async () => {
+    if (!canManageStorageConnections(accessContext)) {
+      return { ok: false, message: 'Only Company Admins can trigger manual cloud archival.' };
+    }
+    if (!syncControllerRef.current) {
+      return { ok: false, message: 'Synchronization controller is not active.' };
+    }
+    return syncControllerRef.current.triggerArchiveNow();
+  }, [accessContext]);
+
+  const refreshSyncState = useCallback<CrmActions['refreshSyncState']>(async () => {
+    if (!syncControllerRef.current) return;
+    await syncControllerRef.current.flushOutbox();
+    await syncControllerRef.current.refreshStatus();
+  }, []);
 
   const retryByosSync = useCallback<CrmActions['retryByosSync']>(async () => {
     assertActivePaidPlan('retry BYOS cloud sync');
@@ -9974,6 +10630,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             }
           : prev
       );
+      if (refreshTeamHubRef.current) {
+        void refreshTeamHubRef.current().catch(() => undefined);
+      }
     } catch {
       // Non-fatal on transient billing read failures
     }
@@ -10205,24 +10864,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   // Team Hub Actions (Strict 4-Role Hierarchy, Custom Role Ceiling & BYOS Team Data)
   // =========================================================================
 
-  const recordTeamActivity = useCallback<CrmActions['recordTeamActivity']>(
-    (entry) => {
-      const item: TeamActivityItem = {
-        id: generateRecordId('tact'),
-        actorUid: user?.uid || 'local',
-        actorName: ownerName,
-        actorEmail: (user?.email || workspace?.ownerEmail || 'owner@veylo-crm.local').toLowerCase(),
-        action: entry.action,
-        summary: entry.summary,
-        entityType: entry.entityType,
-        entityId: entry.entityId,
-        createdAt: new Date().toISOString(),
-      };
-      setTeamActivity((prev) => [item, ...prev].slice(0, 200));
-    },
-    [user?.uid, user?.email, ownerName, workspace?.ownerEmail]
-  );
-
   const pushTeamNotification = useCallback(
     (item: Omit<TeamNotificationItem, 'id' | 'read' | 'createdAt'>) => {
       setTeamNotifications((prev) =>
@@ -10324,6 +10965,73 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         return Array.from(byUid.values());
       });
     }
+    let resolvedEffective: EffectiveCustomRolePermissions | null = null;
+    if (membersRes?.ok && membersRes.effectivePermissions) {
+      resolvedEffective = membersRes.effectivePermissions as EffectiveCustomRolePermissions;
+      setServerEffectivePermissions(resolvedEffective);
+    } else {
+      const myPermsRes = await fetch(
+        `/api/workspaces/${encodeURIComponent(wsId)}/team/my-permissions`,
+        { headers }
+      )
+        .then((r) => r.json().catch(() => null))
+        .catch(() => null);
+      if (myPermsRes?.ok && Array.isArray(myPermsRes.permissions)) {
+        resolvedEffective = {
+          isCompanyAdmin: Boolean(myPermsRes.isCompanyAdmin),
+          hasCustomRole: Boolean(myPermsRes.hasCustomRole),
+          customRoleId: typeof myPermsRes.customRoleId === 'string' ? myPermsRes.customRoleId : null,
+          customRoleName: typeof myPermsRes.customRoleName === 'string' ? myPermsRes.customRoleName : null,
+          permissions: myPermsRes.permissions as CustomRolePermissionKey[],
+        };
+        setServerEffectivePermissions(resolvedEffective);
+      }
+    }
+
+    if (
+      !canManageTeam(accessContext) &&
+      membersRes?.ok &&
+      Array.isArray(membersRes.invites) &&
+      canPerformCustomRoleAction(resolvedEffective, 'invite_team_members')
+    ) {
+      const mappedInvites: StaffInvite[] = (
+        membersRes.invites as Array<{
+          id: string;
+          code: string;
+          email: string;
+          companyId: string;
+          systemRole: 'company_staff';
+          status: 'pending' | 'accepted' | 'revoked' | 'expired';
+          invitedByUid: string;
+          invitedByEmail: string;
+          expiresAt: string;
+          createdAt: string;
+          updatedAt: string;
+        }>
+      )
+        .map((inv) => ({
+          id: inv.id,
+          code: inv.code,
+          email: inv.email,
+          companyId: inv.companyId,
+          systemRole: 'company_staff' as const,
+          status: (
+            inv.status === 'accepted' || inv.status === 'revoked'
+              ? inv.status
+              : inv.status === 'expired'
+                ? 'revoked'
+                : 'pending'
+          ) as StaffInvite['status'],
+          invitedByUid: inv.invitedByUid,
+          invitedByEmail: inv.invitedByEmail,
+          expiresAt: toDate(inv.expiresAt),
+          createdAt: toDate(inv.createdAt),
+          updatedAt: toDate(inv.updatedAt),
+        }))
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      setInviteCodes(mappedInvites);
+    }
+
     if (rolesRes?.ok && Array.isArray(rolesRes.roles)) {
       setTeamCustomRoles(rolesRes.roles as CompanyCustomRole[]);
     } else if (membersRes?.ok && Array.isArray(membersRes.customRoles)) {
@@ -10349,7 +11057,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     if (perfRes?.ok && Array.isArray(perfRes.members)) {
       setTeamPerformanceAttestations(perfRes.members as MemberRevenueAttestation[]);
     }
-  }, [isDemoMode, user, activeWorkspaceId, workspace?.id]);
+  }, [isDemoMode, user, activeWorkspaceId, workspace?.id, accessContext]);
+
+  const refreshTeamHubRef = useRef<(() => Promise<void>) | null>(null);
+  useEffect(() => {
+    refreshTeamHubRef.current = refreshTeamHub;
+  }, [refreshTeamHub]);
 
   const lastTeamHubHydrateKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -10360,10 +11073,31 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     void refreshTeamHub().catch(() => undefined);
   }, [crmHydrationReady, workspace?.id, userUid, refreshTeamHub]);
 
+  useEffect(() => {
+    if (isDemoMode || !user || !workspace?.id) return;
+    let lastFocusRefresh = 0;
+    const onFocus = () => {
+      const now = Date.now();
+      if (now - lastFocusRefresh < 15_000) return;
+      lastFocusRefresh = now;
+      void refreshTeamHub().catch(() => undefined);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [isDemoMode, user, workspace?.id, refreshTeamHub]);
+
   const updateTeamMemberAccess = useCallback<CrmActions['updateTeamMemberAccess']>(
     async (memberUid, patch) => {
       if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins may update member access or custom roles.');
+        if (patch.status !== undefined && !canPerformPermission('suspend_team_members')) {
+          throw new CustomRolePermissionError('suspend_team_members');
+        }
+        if (patch.customRoleId !== undefined && !canPerformPermission('manage_custom_roles')) {
+          throw new CustomRolePermissionError('manage_custom_roles');
+        }
+        if (patch.status === undefined && patch.customRoleId === undefined) {
+          throw new Error('Only Company Admins or authorized roles may update member access.');
+        }
       }
       if (isDemoMode || !user) {
         const customRoleName = patch.customRoleId
@@ -10445,13 +11179,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         entityId: data.member.uid,
       });
     },
-    [accessContext, isDemoMode, user, teamCustomRoles, workspaceMembers, activeWorkspaceId, workspace?.id, recordTeamActivity]
+    [accessContext, canPerformPermission, isDemoMode, user, teamCustomRoles, workspaceMembers, activeWorkspaceId, workspace?.id, recordTeamActivity]
   );
 
   const createCustomRole = useCallback<CrmActions['createCustomRole']>(
     async (input) => {
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins may create or edit company custom roles.');
+      if (!canManageTeam(accessContext) && !canPerformPermission('manage_custom_roles')) {
+        throw new CustomRolePermissionError('manage_custom_roles');
       }
       const nowIso = new Date().toISOString();
       if (isDemoMode || !user) {
@@ -10509,13 +11243,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       });
       return data.role;
     },
-    [accessContext, isDemoMode, user, teamCustomRoles, workspace?.companyId, workspace?.id, activeWorkspaceId, recordTeamActivity]
+    [accessContext, canPerformPermission, isDemoMode, user, teamCustomRoles, workspace?.companyId, workspace?.id, activeWorkspaceId, recordTeamActivity]
   );
 
   const deleteCustomRole = useCallback<CrmActions['deleteCustomRole']>(
     async (roleId) => {
-      if (!canManageTeam(accessContext)) {
-        throw new Error('Only Company Admins may delete company custom roles.');
+      if (!canManageTeam(accessContext) && !canPerformPermission('manage_custom_roles')) {
+        throw new CustomRolePermissionError('manage_custom_roles');
       }
       if (isDemoMode || !user) {
         setTeamCustomRoles((prev) => prev.filter((r) => r.id !== roleId));
@@ -10551,11 +11285,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         entityId: roleId,
       });
     },
-    [accessContext, isDemoMode, user, activeWorkspaceId, workspace?.id, recordTeamActivity]
+    [accessContext, canPerformPermission, isDemoMode, user, activeWorkspaceId, workspace?.id, recordTeamActivity]
   );
 
   const createTeamShare = useCallback<CrmActions['createTeamShare']>(
     async (input) => {
+      if (!canPerformPermission('share_records')) {
+        throw new CustomRolePermissionError('share_records');
+      }
       if (isDemoMode || !user) {
         const nowIso = new Date().toISOString();
         const recipientIds =
@@ -10641,7 +11378,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       });
       return data.shares;
     },
-    [isDemoMode, user, teamDirectoryMembers, workspace?.id, workspace?.companyId, workspace?.ownerEmail, teamSettings.notifyOnShare, pushTeamNotification, recordTeamActivity, activeWorkspaceId]
+    [canPerformPermission, isDemoMode, user, teamDirectoryMembers, workspace?.id, workspace?.companyId, workspace?.ownerEmail, teamSettings.notifyOnShare, pushTeamNotification, recordTeamActivity, activeWorkspaceId]
   );
 
   const applyShareCoAccessToRecord = useCallback(
@@ -10957,6 +11694,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   const actOnTeamShare = useCallback<CrmActions['actOnTeamShare']>(
     async (shareId, action, permissionOverride) => {
+      if (action === 'accept' && !canPerformPermission('accept_assignments')) {
+        throw new CustomRolePermissionError('accept_assignments');
+      }
       if (isDemoMode || !user) {
         const target = teamShares.find((s) => s.id === shareId);
         if (!target) throw new Error('Shared record not found.');
@@ -11050,6 +11790,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       return { share: data.coordination, payload: data.record };
     },
     [
+      canPerformPermission,
       isDemoMode,
       user,
       teamShares,
@@ -11063,6 +11804,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   const assignTeamLead = useCallback<CrmActions['assignTeamLead']>(
     async (input) => {
+      if (!canPerformPermission('assign_leads')) {
+        throw new CustomRolePermissionError('assign_leads');
+      }
       if (isDemoMode || !user) {
         if (input.mode === 'round_robin' && !teamSettings.roundRobinEnabled) {
           throw new Error('Round-Robin assignment is disabled. Company Owner must enable it in Team Settings.');
@@ -11138,7 +11882,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       });
       return data.assignment;
     },
-    [isDemoMode, user, teamSettings.roundRobinEnabled, teamDirectoryMembers, workspace?.ownerEmail, workspace?.id, workspace?.companyId, leadAssignments.length, pushTeamNotification, recordTeamActivity, activeWorkspaceId]
+    [canPerformPermission, isDemoMode, user, teamSettings.roundRobinEnabled, teamDirectoryMembers, workspace?.ownerEmail, workspace?.id, workspace?.companyId, leadAssignments.length, pushTeamNotification, recordTeamActivity, activeWorkspaceId]
   );
 
   const toggleTeamRoundRobin = useCallback<CrmActions['toggleTeamRoundRobin']>(
@@ -11182,6 +11926,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   const initiateOwnershipTransfer = useCallback<CrmActions['initiateOwnershipTransfer']>(
     async (input) => {
+      if (!canPerformPermission('transfer_records')) {
+        throw new CustomRolePermissionError('transfer_records');
+      }
       if (isDemoMode || !user) {
         const nowIso = new Date().toISOString();
         const sha = await sha256Hex(JSON.stringify({ id: input.entityId, ...input.recordPayload }));
@@ -11248,7 +11995,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       });
       return data.transfer;
     },
-    [isDemoMode, user, teamDirectoryMembers, workspace?.id, workspace?.companyId, teamSettings.notifyOnTransfer, pushTeamNotification, recordTeamActivity, activeWorkspaceId]
+    [canPerformPermission, isDemoMode, user, teamDirectoryMembers, workspace?.id, workspace?.companyId, teamSettings.notifyOnTransfer, pushTeamNotification, recordTeamActivity, activeWorkspaceId]
   );
 
   const pullAndVerifyTransfer = useCallback<CrmActions['pullAndVerifyTransfer']>(
@@ -12859,6 +13606,33 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     ]
   );
 
+  const authorizeReportExport = useCallback<CrmActions['authorizeReportExport']>(async () => {
+    if (!canPerformPermission('export_reports')) {
+      throw new CustomRolePermissionError('export_reports');
+    }
+    if (isDemoMode || !user) {
+      return true;
+    }
+    const wsId = activeWorkspaceId || workspace?.id || user.uid;
+    const idToken = await user.getIdToken();
+    const resp = await fetch(
+      `/api/workspaces/${encodeURIComponent(wsId)}/reports/authorize-export`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({}),
+      }
+    );
+    if (!resp.ok) {
+      const data = (await resp.json().catch(() => ({}))) as { error?: string };
+      throw new Error(data.error || 'Report export is restricted by your custom role.');
+    }
+    return true;
+  }, [canPerformPermission, isDemoMode, user, activeWorkspaceId, workspace?.id]);
+
   const actions: CrmActions = useMemo(
     () => ({
       signInWithGoogle,
@@ -12983,6 +13757,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       recordDepartureCrmVerified,
       emergencySuspendMember,
       completeDepartureHandover,
+      resolveSyncConflict,
+      triggerArchiveNow,
+      refreshSyncState,
+      authorizeReportExport,
     }),
     [
       signInWithGoogle,
@@ -13107,6 +13885,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       recordDepartureCrmVerified,
       emergencySuspendMember,
       completeDepartureHandover,
+      resolveSyncConflict,
+      triggerArchiveNow,
+      refreshSyncState,
+      authorizeReportExport,
     ]
   );
 
@@ -13197,6 +13979,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     payments,
     pageLimits,
     accessContext,
+    effectivePermissions,
+    canPerformPermission,
     activeStorageProvider,
     activeEmailProvider,
     syncStatus,
@@ -13224,6 +14008,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     pendingLegacyMigration,
     attachmentOrphans,
     byosConnectionState,
+    syncUiState,
     actions,
   };
 }

@@ -1,12 +1,12 @@
 // server.ts
-import express3 from "express";
+import express4 from "express";
 import compression from "compression";
 import helmet from "helmet";
 import { rateLimit, ipKeyGenerator } from "express-rate-limit";
-import { z as z3 } from "zod";
+import { z as z4 } from "zod";
 import { FieldValue as FieldValue6 } from "firebase-admin/firestore";
 import nodemailer from "nodemailer";
-import crypto21 from "node:crypto";
+import crypto24 from "node:crypto";
 import fs11 from "node:fs/promises";
 import net4 from "node:net";
 import dns3 from "node:dns/promises";
@@ -2416,6 +2416,23 @@ var ALLOWED_CUSTOM_ROLE_PERMISSIONS = [
   "manage_custom_roles"
 ];
 var ALLOWED_CUSTOM_ROLE_PERMISSION_SET = new Set(ALLOWED_CUSTOM_ROLE_PERMISSIONS);
+var CUSTOM_ROLE_PERMISSION_LABELS = {
+  create_leads: "Create Leads",
+  create_contacts: "Create Contacts",
+  create_companies: "Create Companies",
+  manage_deals: "Create and Manage Deals",
+  share_records: "Share Records",
+  accept_assignments: "Accept Assignments",
+  transfer_records: "Transfer Record Ownership",
+  assign_leads: "Assign and Route Inbound Leads",
+  manage_sales_pipeline: "Manage Sales Pipeline",
+  view_team_performance: "View Team Performance",
+  view_company_revenue: "View Company Revenue",
+  export_reports: "Export CRM Reports",
+  invite_team_members: "Invite Team Members",
+  suspend_team_members: "Suspend and Reactivate Team Members",
+  manage_custom_roles: "Create and Manage Custom Roles"
+};
 function normalizeCustomRolePermissions(raw) {
   const kept = /* @__PURE__ */ new Set();
   const removed = /* @__PURE__ */ new Set();
@@ -10075,6 +10092,139 @@ if (isDirectEntry) {
   void startWorker();
 }
 
+// src/lib/httpSecurityMiddleware.ts
+var SENSITIVE_QUERY_KEYS = /* @__PURE__ */ new Set([
+  "token",
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "code",
+  "state",
+  "secret",
+  "key",
+  "apikey",
+  "api_key",
+  "password",
+  "sig",
+  "signature"
+]);
+function sanitizePathForAuditLog(rawUrl) {
+  const input = typeof rawUrl === "string" && rawUrl.trim() ? rawUrl.trim() : "/";
+  const qIdx = input.indexOf("?");
+  if (qIdx < 0) return input.slice(0, 300);
+  const pathPart = input.slice(0, qIdx).slice(0, 240);
+  const queryPart = input.slice(qIdx + 1);
+  if (!queryPart) return pathPart;
+  try {
+    const params = new URLSearchParams(queryPart);
+    const out = new URLSearchParams();
+    for (const [k, v] of params.entries()) {
+      if (SENSITIVE_QUERY_KEYS.has(k.toLowerCase())) {
+        out.append(k, "[REDACTED]");
+      } else {
+        out.append(k, v.slice(0, 80));
+      }
+    }
+    const qs = out.toString();
+    return qs ? `${pathPart}?${qs}`.slice(0, 360) : pathPart;
+  } catch {
+    return pathPart;
+  }
+}
+function isEnvFlagEnabled(name) {
+  const raw = (process.env[name] || "").trim().toLowerCase();
+  return raw === "true" || raw === "1" || raw === "yes";
+}
+function safeTruncateRedacted(payload, maxLen = 1e3) {
+  const redacted = redactSecretsForLog(payload);
+  return redacted.length > maxLen ? `${redacted.slice(0, maxLen)}\u2026` : redacted;
+}
+function createApiRequestLogger(options = {}) {
+  const sink = options.sink ?? ((entry) => {
+    if (process.env.NODE_ENV === "test" || process.env.VITEST === "true") return;
+    console.info(JSON.stringify(entry));
+  });
+  return (req, res, next) => {
+    const startNs = process.hrtime.bigint();
+    const shouldLogReqBody = options.logRequestBody ?? isEnvFlagEnabled("LOG_REQUEST_BODY");
+    const shouldLogResBody = options.logResponseBody ?? isEnvFlagEnabled("LOG_RESPONSE_BODY");
+    let capturedResponseBody;
+    if (shouldLogResBody && typeof res.json === "function") {
+      const originalJson = res.json.bind(res);
+      res.json = ((body) => {
+        capturedResponseBody = body;
+        return originalJson(body);
+      });
+    }
+    res.on("finish", () => {
+      const pathOnly = (req.path || "/").toLowerCase();
+      if ((pathOnly === "/health" || pathOnly === "/ready") && res.statusCode < 400) {
+        return;
+      }
+      const elapsedMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const wsHeader = req.headers["x-workspace-id"];
+      const workspaceId = typeof res.locals?.workspaceId === "string" && res.locals.workspaceId || (typeof wsHeader === "string" && wsHeader.trim() ? wsHeader.trim().slice(0, 128) : null);
+      const userId = typeof res.locals?.authUserId === "string" && res.locals.authUserId ? res.locals.authUserId : null;
+      const uaRaw = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "";
+      const entry = {
+        event: "http_request",
+        method: req.method,
+        path: sanitizePathForAuditLog(req.originalUrl || req.url || req.path || "/"),
+        status: res.statusCode,
+        durationMs: Math.round(elapsedMs * 100) / 100,
+        ip: String(req.ip || req.socket?.remoteAddress || "unknown").slice(0, 64),
+        userId,
+        workspaceId,
+        userAgent: uaRaw.replace(/[\r\n]+/g, " ").slice(0, 160) || "unknown"
+      };
+      if (shouldLogReqBody && req.body !== void 0 && req.body !== null) {
+        entry.requestBody = safeTruncateRedacted(req.body);
+      }
+      if (shouldLogResBody && capturedResponseBody !== void 0) {
+        entry.responseBody = safeTruncateRedacted(capturedResponseBody);
+      }
+      try {
+        sink(entry);
+      } catch {
+      }
+    });
+    next();
+  };
+}
+function createApiErrorHandler(options) {
+  const logger = options.logger ?? ((msg) => {
+    console.error(msg);
+  });
+  return (err, req, res, _next) => {
+    if (res.headersSent) {
+      return;
+    }
+    const safePath = sanitizePathForAuditLog(req.originalUrl || req.url || req.path || "/");
+    const redactedErr = redactSecretsForLog(err);
+    logger(`[unhandled_error] ${req.method} ${safePath} :: ${redactedErr}`);
+    const rawStatus = err && typeof err === "object" && "status" in err ? Number(err.status) : 500;
+    const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+    if (req.path.startsWith("/api") || (req.originalUrl || "").startsWith("/api")) {
+      if (options.isProduction || status >= 500) {
+        const body = {
+          error: status >= 500 ? "Internal server error." : "Request could not be processed."
+        };
+        if (!options.isProduction) {
+          body.detail = redactedErr.slice(0, 400);
+        }
+        res.status(status).json(body);
+        return;
+      }
+      res.status(status).json({
+        error: "Request could not be processed.",
+        detail: redactedErr.slice(0, 400)
+      });
+      return;
+    }
+    res.status(status).type("text/plain").send(status >= 500 ? "Internal server error." : "Request could not be processed.");
+  };
+}
+
 // src/lib/outboundWebhooks.ts
 import crypto9 from "node:crypto";
 import dns from "node:dns/promises";
@@ -15337,6 +15487,48 @@ var TeamHubService = class {
     this.workspaces.set(workspaceId, newState);
     return newState;
   }
+  syncWorkspaceBilling(workspaceId, billing) {
+    const state = this.getOrSeedWorkspace(workspaceId, {
+      ...billing.ownerId ? { ownerId: billing.ownerId } : {},
+      ...billing.ownerEmail ? { ownerEmail: billing.ownerEmail.toLowerCase() } : {},
+      ...billing.ownerName ? { ownerName: billing.ownerName } : {},
+      ...billing.plan !== void 0 ? { plan: billing.plan } : {},
+      ...billing.licenseStatus !== void 0 ? { licenseStatus: billing.licenseStatus } : {},
+      ...billing.baseSeats !== void 0 ? { baseSeats: Math.max(0, Math.floor(billing.baseSeats)) } : {},
+      ...billing.extraSeats !== void 0 ? { extraSeats: Math.max(0, Math.floor(billing.extraSeats)) } : {},
+      ...billing.licenseExpiresAt !== void 0 ? { licenseExpiresAt: billing.licenseExpiresAt } : {},
+      ...billing.licenseGraceEndsAt !== void 0 ? { licenseGraceEndsAt: billing.licenseGraceEndsAt } : {},
+      ...billing.suspended !== void 0 ? { suspended: billing.suspended } : {}
+    });
+    if (billing.ownerId) {
+      const existingOwner = state.members.get(billing.ownerId);
+      if (!existingOwner) {
+        state.members.set(billing.ownerId, {
+          uid: billing.ownerId,
+          email: (billing.ownerEmail || state.workspace.ownerEmail || "owner@veylo-crm.local").toLowerCase(),
+          displayName: billing.ownerName || state.workspace.ownerName || "Workspace Owner",
+          workspaceId,
+          companyId: workspaceId,
+          systemRole: "company_admin",
+          status: "active",
+          joinedAt: nowIso(),
+          updatedAt: nowIso()
+        });
+      } else {
+        existingOwner.systemRole = "company_admin";
+        existingOwner.status = "active";
+      }
+    }
+    state.authoritativeBilling = {
+      synced: true,
+      activeStaffCount: billing.activeStaffCount !== void 0 ? Math.max(0, Math.floor(billing.activeStaffCount)) : state.authoritativeBilling?.activeStaffCount,
+      pendingInvitesCount: billing.pendingInvitesCount !== void 0 ? Math.max(0, Math.floor(billing.pendingInvitesCount)) : state.authoritativeBilling?.pendingInvitesCount,
+      suspendedMembersCount: billing.suspendedMembersCount !== void 0 ? Math.max(0, Math.floor(billing.suspendedMembersCount)) : state.authoritativeBilling?.suspendedMembersCount,
+      entitlements: billing.entitlements !== void 0 ? billing.entitlements : state.authoritativeBilling?.entitlements,
+      syncedAt: billing.syncedAt || nowIso()
+    };
+    return state;
+  }
   async hydrateWorkspace(workspaceId, opts = {}) {
     const state = this.getOrSeedWorkspace(workspaceId);
     if (!this.byosPersistence) {
@@ -15569,27 +15761,36 @@ var TeamHubService = class {
   getSeatBreakdown(workspaceId, caller, now = /* @__PURE__ */ new Date()) {
     const state = this.getOrSeedWorkspace(workspaceId);
     this.assertCanReadWorkspace(state, caller);
-    let activeStaffCount = 0;
-    let suspendedMembersCount = 0;
+    let inMemoryActiveStaff = 0;
+    let inMemorySuspended = 0;
     for (const m of state.members.values()) {
       if (m.uid === state.workspace.ownerId) continue;
-      if (m.status === "active") activeStaffCount += 1;
-      else if (m.status === "suspended") suspendedMembersCount += 1;
+      if (m.status === "active") inMemoryActiveStaff += 1;
+      else if (m.status === "suspended") inMemorySuspended += 1;
     }
-    let reservedPendingInvitesCount = 0;
+    let inMemoryPendingInvites = 0;
     for (const inv of state.invites.values()) {
       const exp = new Date(inv.expiresAt).getTime();
       if (inv.status === "pending" && (!Number.isFinite(exp) || exp > now.getTime())) {
-        reservedPendingInvitesCount += 1;
+        inMemoryPendingInvites += 1;
       }
     }
-    return computeAuthoritativeSeatBreakdown({
+    const auth2 = state.authoritativeBilling;
+    const activeStaffCount = auth2?.synced && auth2.activeStaffCount !== void 0 ? auth2.activeStaffCount : inMemoryActiveStaff;
+    const reservedPendingInvitesCount = auth2?.synced && auth2.pendingInvitesCount !== void 0 ? auth2.pendingInvitesCount : inMemoryPendingInvites;
+    const suspendedMembersCount = auth2?.synced && auth2.suspendedMembersCount !== void 0 ? auth2.suspendedMembersCount : inMemorySuspended;
+    const breakdown = computeAuthoritativeSeatBreakdown({
       workspace: state.workspace,
       activeStaffCount,
       reservedPendingInvitesCount,
       suspendedMembersCount,
+      entitlements: auth2?.entitlements,
       now
     });
+    return {
+      ...breakdown,
+      ...auth2?.synced ? { entitlementSynced: true } : { entitlementSynced: false }
+    };
   }
   listMembersAndInvites(workspaceId, caller, now = /* @__PURE__ */ new Date()) {
     const state = this.getOrSeedWorkspace(workspaceId);
@@ -15779,14 +15980,14 @@ var TeamHubService = class {
     if (!member) {
       throw new BillingHttpError(404, "Team member not found in this workspace.");
     }
-    if (memberUid === state.workspace.ownerId && patch.status && patch.status !== "active") {
-      throw new BillingHttpError(400, "Cannot suspend or remove the Company Owner.");
-    }
     if (!isAdmin && member.systemRole === "company_admin") {
       throw new BillingHttpError(
         403,
         "Forbidden: delegated permissions cannot modify Company Admin accounts."
       );
+    }
+    if (memberUid === state.workspace.ownerId && patch.status && patch.status !== "active") {
+      throw new BillingHttpError(400, "Cannot suspend or remove the Company Owner.");
     }
     if (patch.customRoleId !== void 0) {
       if (patch.customRoleId !== null) {
@@ -25531,7 +25732,10 @@ ${content}\r
         let targetId = externalId;
         if ((!targetId || targetId.startsWith("attachments/")) && relativePath) {
           const found = await lookup(relativePath);
-          if (found.file?.id) targetId = found.file.id;
+          if (!found.file?.id) {
+            throw new ByosTransportError("not_found", "Binary file not found on Google Drive.");
+          }
+          targetId = found.file.id;
         }
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?alt=media`,
@@ -25542,6 +25746,13 @@ ${content}\r
         }
         if (resp.status === 404) {
           throw new ByosTransportError("not_found", "Attachment binary not found on Google Drive.");
+        }
+        if (resp.status === 429) {
+          const ra = Number(resp.headers.get("Retry-After")) || 30;
+          throw new ByosTransportError("rate_limited", "Google Drive rate limit exceeded.", { retryAfterMs: ra * 1e3 });
+        }
+        if (resp.status === 507) {
+          throw new ByosTransportError("quota_exceeded", "Google Drive storage quota exceeded.");
         }
         if (!resp.ok) {
           throw new Error(`Google Drive attachment download failed (${resp.status}).`);
@@ -25852,6 +26063,13 @@ ${content}\r
       );
       if (resp.status === 401) {
         throw new ByosTransportError("auth_expired", "Owner Dropbox session expired.");
+      }
+      if (resp.status === 429) {
+        const ra = Number(resp.headers.get("Retry-After")) || 30;
+        throw new ByosTransportError("rate_limited", "Dropbox rate limit exceeded.", { retryAfterMs: ra * 1e3 });
+      }
+      if (resp.status === 507) {
+        throw new ByosTransportError("quota_exceeded", "Dropbox storage quota exceeded.");
       }
       if (!resp.ok) {
         throw new Error(`Dropbox binary upload failed (${resp.status}).`);
@@ -26313,13 +26531,46 @@ function createServerByosBroker(options) {
   return {
     teamHubAdapter,
     resolveActiveCloudConnection,
+    async uploadBinaryBuffer(transport, relativePath, bytes, mimeType = "application/gzip") {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        }
+      });
+      return binaryUploadForTransport(transport, {
+        relativePath,
+        mimeType,
+        sizeBytes: bytes.byteLength,
+        bodyStream: stream
+      });
+    },
+    async downloadBinaryBuffer(transport, relativePath) {
+      try {
+        const dl = await binaryDownloadForTransport(transport, {
+          externalId: "",
+          relativePath
+        });
+        if (dl.arrayBufferFallback) {
+          const buf2 = await dl.arrayBufferFallback();
+          return new Uint8Array(buf2);
+        }
+        const buf = await new Response(dl.stream).arrayBuffer();
+        return new Uint8Array(buf);
+      } catch (err) {
+        if (err instanceof ByosTransportError && err.code === "not_found") {
+          return null;
+        }
+        throw err;
+      }
+    },
     async readBrokeredSnapshot(params) {
       const conn = await resolveActiveCloudConnection(params.workspaceId);
       if (!conn) {
         throw new ByosBrokerError(
           404,
           "BYOS_CLOUD_DISCONNECTED",
-          "Workspace owner Cloud BYOS storage is not connected. Ask the workspace owner to connect Google Drive, OneDrive, or Dropbox."
+          "Workspace owner Cloud BYOS storage is not connected. Ask the workspace owner to connect Google Drive or Dropbox."
         );
       }
       const loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);
@@ -26785,12 +27036,16 @@ import fs10 from "node:fs/promises";
 import path10 from "node:path";
 var CLOUD_BYOS_PROVIDERS = [
   "google-drive",
-  "onedrive",
   "dropbox"
 ];
+var LEGACY_DECOMMISSIONED_BYOS_PROVIDERS = /* @__PURE__ */ new Set(["onedrive"]);
+function isLegacyDecommissionedByosProvider(raw) {
+  const val = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return LEGACY_DECOMMISSIONED_BYOS_PROVIDERS.has(val);
+}
 var BYOS_PROVIDER_LABELS = {
   "google-drive": "Google Drive",
-  onedrive: "Microsoft OneDrive",
+  onedrive: "Microsoft OneDrive (Legacy \xB7 Discontinued)",
   dropbox: "Dropbox",
   "local-folder": "Local Folder"
 };
@@ -26801,6 +27056,18 @@ function normalizeByosProviderId(raw) {
   }
   return "none";
 }
+var ByosProviderDiscontinuedError = class extends Error {
+  constructor(provider, message) {
+    super(
+      message || "Microsoft OneDrive is no longer supported as a BYOS storage provider. Please connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook Email, and Microsoft Calendar remain supported."
+    );
+    this.name = "ByosProviderDiscontinuedError";
+    this.status = 410;
+    this.code = "BYOS_PROVIDER_DISCONTINUED";
+    this.provider = provider;
+    this.supportedProviders = ["google-drive", "dropbox", "local-folder"];
+  }
+};
 var ByosExclusiveConflictError = class extends Error {
   constructor(params) {
     super(params.message);
@@ -26875,7 +27142,11 @@ function createByosWorkspaceCoordinator(options) {
   };
   const inspectCloudTokens = async (workspaceId) => {
     const found = [];
-    for (const provider of CLOUD_BYOS_PROVIDERS) {
+    const inspectableProviders = [
+      ...CLOUD_BYOS_PROVIDERS,
+      "onedrive"
+    ];
+    for (const provider of inspectableProviders) {
       const token = await options.tokenStore.getWorkspaceSharedToken({ workspaceId, provider }).catch(() => null);
       if (token) {
         found.push({
@@ -26905,6 +27176,8 @@ function createByosWorkspaceCoordinator(options) {
       accountEmail = cloudInfo.primaryEmail;
       updatedAtIso = cloudInfo.latestUpdatedAtIso;
     }
+    const decommissioningRequired = isLegacyDecommissionedByosProvider(activeProvider);
+    const decommissioningReason = decommissioningRequired ? "Microsoft OneDrive BYOS storage support is being discontinued. Your existing data and credentials are preserved until you export/verify pending changes and explicitly disconnect OneDrive before switching to Google Drive, Dropbox, or Local Folder." : null;
     const persistenceMode = activeProvider === "local-folder" ? "single_device_local_only" : activeProvider !== "none" ? "cloud_byos_server_brokered" : "byos_disconnected";
     return {
       workspaceId,
@@ -26913,6 +27186,8 @@ function createByosWorkspaceCoordinator(options) {
       deviceLabel,
       updatedAtIso,
       connectedCloudProviders: cloudInfo.connectedProviders,
+      decommissioningRequired,
+      decommissioningReason,
       persistenceMode
     };
   };
@@ -26949,6 +27224,9 @@ function createByosWorkspaceCoordinator(options) {
       return withWorkspaceMutex(workspaceId, () => getStatusUnlocked(workspaceId));
     },
     async assertCanConnect(workspaceId, targetProvider) {
+      if (isLegacyDecommissionedByosProvider(targetProvider)) {
+        throw new ByosProviderDiscontinuedError(targetProvider);
+      }
       return withWorkspaceMutex(workspaceId, async () => {
         const current = await getStatusUnlocked(workspaceId);
         if (current.activeProvider !== "none" && current.activeProvider !== targetProvider) {
@@ -26962,6 +27240,9 @@ function createByosWorkspaceCoordinator(options) {
       });
     },
     async commitConnection(workspaceId, provider, meta = {}) {
+      if (isLegacyDecommissionedByosProvider(provider)) {
+        throw new ByosProviderDiscontinuedError(provider);
+      }
       return withWorkspaceMutex(workspaceId, async () => {
         const cloudInfo = await inspectCloudTokens(workspaceId);
         const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
@@ -27546,6 +27827,3290 @@ function validateAndReconcileSnapshotDealSecurity(params) {
   };
 }
 
+// src/lib/customRoleEnforcement.ts
+var CustomRolePermissionError = class extends Error {
+  constructor(permission, message) {
+    const label = CUSTOM_ROLE_PERMISSION_LABELS[permission] || permission;
+    super(
+      message || `Forbidden: your assigned custom role does not include "${label}".`
+    );
+    this.name = "CustomRolePermissionError";
+    this.status = 403;
+    this.code = "CUSTOM_ROLE_FORBIDDEN";
+    this.permission = permission;
+  }
+};
+function stableNormalize(value) {
+  if (Array.isArray(value)) {
+    return value.map(stableNormalize);
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value).filter(([, v]) => v !== void 0).sort(([a], [b]) => a.localeCompare(b));
+    const normalized = {};
+    for (const [k, v] of entries) {
+      normalized[k] = stableNormalize(v);
+    }
+    return normalized;
+  }
+  return value;
+}
+function stableJson2(value) {
+  return JSON.stringify(stableNormalize(value));
+}
+function isLeadContact(contact) {
+  const stage = typeof contact.lifecycleStage === "string" ? contact.lifecycleStage.trim().toLowerCase() : "";
+  return stage === "" || stage === "lead";
+}
+function indexById(items) {
+  const map = /* @__PURE__ */ new Map();
+  if (!Array.isArray(items)) return map;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (id) map.set(id, rec);
+  }
+  return map;
+}
+function hasEffectiveCustomRolePermission(effective, permission, options) {
+  if (effective.isCompanyAdmin) return true;
+  if (!effective.hasCustomRole) {
+    return !options?.denyIfNoCustomRole;
+  }
+  return effective.permissions.includes(permission);
+}
+function assertCustomRolePermission(effective, permission, options) {
+  if (!hasEffectiveCustomRolePermission(effective, permission, options)) {
+    throw new CustomRolePermissionError(permission, options?.message);
+  }
+}
+function assertSyncOwnershipChangePermission(params) {
+  const { module, opType, existingRecord, incomingPayload, effectivePermissions } = params;
+  if (effectivePermissions.isCompanyAdmin || !effectivePermissions.hasCustomRole) {
+    return;
+  }
+  if (opType !== "update" && opType !== "restore") return;
+  if (module !== "contacts" && module !== "companies" && module !== "deals") return;
+  if (!existingRecord) return;
+  const prevOwner = typeof existingRecord.ownerId === "string" ? existingRecord.ownerId.trim() : "";
+  const nextOwner = typeof incomingPayload.ownerId === "string" ? incomingPayload.ownerId.trim() : "";
+  if (!nextOwner || nextOwner === prevOwner) return;
+  const allowed = new Set(effectivePermissions.permissions);
+  if (module === "contacts") {
+    const mergedStage = typeof incomingPayload.lifecycleStage === "string" ? incomingPayload.lifecycleStage : typeof existingRecord.lifecycleStage === "string" ? existingRecord.lifecycleStage : "";
+    if (isLeadContact({ lifecycleStage: mergedStage })) {
+      if (!allowed.has("assign_leads") && !allowed.has("transfer_records")) {
+        throw new CustomRolePermissionError(
+          "assign_leads",
+          'Forbidden: your assigned custom role requires "Assign and Route Inbound Leads" or "Transfer Record Ownership" to reassign leads.'
+        );
+      }
+      return;
+    }
+  }
+  if (!allowed.has("transfer_records")) {
+    throw new CustomRolePermissionError("transfer_records");
+  }
+}
+function canonicalDealPayload(deal) {
+  const clone = { ...deal };
+  delete clone.syncStatus;
+  delete clone.lastSyncedAt;
+  delete clone.localRevision;
+  return stableJson2(clone);
+}
+function assertCustomRoleSnapshotPermissions(params) {
+  const { existingSnapshot, incomingSnapshot, effectivePermissions } = params;
+  if (effectivePermissions.isCompanyAdmin || !effectivePermissions.hasCustomRole) {
+    return;
+  }
+  const allowed = new Set(effectivePermissions.permissions);
+  const existingContacts = indexById(existingSnapshot?.contacts);
+  const incomingContacts = indexById(incomingSnapshot?.contacts);
+  for (const [id, contact] of incomingContacts) {
+    if (existingContacts.has(id)) continue;
+    if (isLeadContact(contact)) {
+      if (!allowed.has("create_leads")) {
+        throw new CustomRolePermissionError("create_leads");
+      }
+    } else if (!allowed.has("create_contacts")) {
+      throw new CustomRolePermissionError("create_contacts");
+    }
+  }
+  const existingCompanies = indexById(existingSnapshot?.companies);
+  const incomingCompanies = indexById(incomingSnapshot?.companies);
+  for (const id of incomingCompanies.keys()) {
+    if (existingCompanies.has(id)) continue;
+    if (!allowed.has("create_companies")) {
+      throw new CustomRolePermissionError("create_companies");
+    }
+  }
+  const existingDeals = indexById(existingSnapshot?.deals);
+  const incomingDeals = indexById(incomingSnapshot?.deals);
+  let dealsChanged = existingDeals.size !== incomingDeals.size;
+  if (!dealsChanged) {
+    for (const [id, incomingDeal] of incomingDeals) {
+      const existingDeal = existingDeals.get(id);
+      if (!existingDeal) {
+        dealsChanged = true;
+        break;
+      }
+      if (canonicalDealPayload(existingDeal) !== canonicalDealPayload(incomingDeal)) {
+        dealsChanged = true;
+        break;
+      }
+    }
+  }
+  if (dealsChanged && !allowed.has("manage_deals")) {
+    throw new CustomRolePermissionError("manage_deals");
+  }
+  const existingPipelines = Array.isArray(existingSnapshot?.workspace?.pipelines) && existingSnapshot.workspace.pipelines.length > 0 ? existingSnapshot.workspace.pipelines : DEFAULT_PIPELINES;
+  const incomingPipelines = Array.isArray(incomingSnapshot?.workspace?.pipelines) && incomingSnapshot.workspace.pipelines.length > 0 ? incomingSnapshot.workspace.pipelines : DEFAULT_PIPELINES;
+  const existingStages = Array.isArray(existingSnapshot?.workspace?.customStages) && existingSnapshot.workspace.customStages.length > 0 ? existingSnapshot.workspace.customStages : DEFAULT_PIPELINE_STAGES;
+  const incomingStages = Array.isArray(incomingSnapshot?.workspace?.customStages) && incomingSnapshot.workspace.customStages.length > 0 ? incomingSnapshot.workspace.customStages : DEFAULT_PIPELINE_STAGES;
+  const pipelinesChanged = stableJson2(existingPipelines) !== stableJson2(incomingPipelines);
+  const stagesChanged = stableJson2(existingStages) !== stableJson2(incomingStages);
+  if ((pipelinesChanged || stagesChanged) && !allowed.has("manage_sales_pipeline")) {
+    throw new CustomRolePermissionError("manage_sales_pipeline");
+  }
+}
+
+// src/lib/postgresConfig.ts
+var PostgresConfigurationError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.code = "POSTGRES_CONFIG_ERROR";
+    this.name = "PostgresConfigurationError";
+  }
+};
+var DEFAULT_PG_POOL_SETTINGS = {
+  minConnections: 2,
+  maxConnections: 20,
+  idleTimeoutMs: 3e4,
+  connectionTimeoutMs: 5e3,
+  statementTimeoutMs: 15e3,
+  queryTimeoutMs: 15e3,
+  sslMode: "disable"
+};
+function parseBoundedInt2(raw, fallback, min, max) {
+  if (!raw || !raw.trim()) return fallback;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(parsed)));
+}
+function parseSslMode(raw, parsedUrl) {
+  const fromQuery = parsedUrl?.searchParams.get("sslmode")?.trim().toLowerCase();
+  const candidate = (raw?.trim().toLowerCase() || fromQuery || "").trim();
+  if (candidate === "require" || candidate === "prefer") return "require";
+  if (candidate === "verify-full" || candidate === "verify-ca") return "verify-full";
+  if (candidate === "no-verify" || candidate === "allow") return "no-verify";
+  return "disable";
+}
+function redactPostgresUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const protocol = parsed.protocol || "postgresql:";
+    const host = parsed.hostname || "unknown";
+    const port = parsed.port ? `:${parsed.port}` : "";
+    const dbName = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
+    const authMarker = parsed.password || parsed.username ? "***@" : "";
+    const sslMode = parsed.searchParams.get("sslmode");
+    const qs = sslMode ? `?sslmode=${encodeURIComponent(sslMode)}` : "";
+    return `${protocol}//${authMarker}${host}${port}${dbName}${qs}`;
+  } catch {
+    return "[REDACTED_INVALID_DATABASE_URL]";
+  }
+}
+function parseDatabaseUrl(rawUrl, poolOverrides = {}, envSslMode) {
+  const minConnections = Math.max(
+    0,
+    Math.min(32, poolOverrides.minConnections ?? DEFAULT_PG_POOL_SETTINGS.minConnections)
+  );
+  const maxConnections = Math.max(
+    Math.max(1, minConnections),
+    Math.min(100, poolOverrides.maxConnections ?? DEFAULT_PG_POOL_SETTINGS.maxConnections)
+  );
+  let trimmed = rawUrl?.trim() || "";
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (/^DATABASE_URL\s*=/i.test(trimmed)) {
+    trimmed = trimmed.replace(/^DATABASE_URL\s*=\s*/i, "").trim();
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'")) {
+      trimmed = trimmed.slice(1, -1).trim();
+    }
+  }
+  const basePool = {
+    minConnections,
+    maxConnections,
+    idleTimeoutMs: Math.max(
+      1e3,
+      Math.min(3e5, poolOverrides.idleTimeoutMs ?? DEFAULT_PG_POOL_SETTINGS.idleTimeoutMs)
+    ),
+    connectionTimeoutMs: Math.max(
+      500,
+      Math.min(6e4, poolOverrides.connectionTimeoutMs ?? DEFAULT_PG_POOL_SETTINGS.connectionTimeoutMs)
+    ),
+    statementTimeoutMs: Math.max(
+      500,
+      Math.min(12e4, poolOverrides.statementTimeoutMs ?? DEFAULT_PG_POOL_SETTINGS.statementTimeoutMs)
+    ),
+    queryTimeoutMs: Math.max(
+      500,
+      Math.min(12e4, poolOverrides.queryTimeoutMs ?? DEFAULT_PG_POOL_SETTINGS.queryTimeoutMs)
+    ),
+    sslMode: poolOverrides.sslMode ?? DEFAULT_PG_POOL_SETTINGS.sslMode
+  };
+  if (!trimmed) {
+    return {
+      configured: false,
+      connectionString: "",
+      host: "",
+      port: 5432,
+      database: "",
+      user: "",
+      sanitizedUrl: "",
+      pool: basePool
+    };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new PostgresConfigurationError(
+      "Invalid DATABASE_URL format. Expected postgresql://user:pass@host:port/database."
+    );
+  }
+  if (parsed.protocol !== "postgresql:" && parsed.protocol !== "postgres:") {
+    throw new PostgresConfigurationError(
+      `Unsupported DATABASE_URL protocol "${parsed.protocol}". Expected postgresql:// or postgres://.`
+    );
+  }
+  if (!parsed.hostname) {
+    throw new PostgresConfigurationError("Invalid DATABASE_URL: hostname is required.");
+  }
+  const port = parsed.port ? Number(parsed.port) : 5432;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new PostgresConfigurationError("Invalid DATABASE_URL: port must be between 1 and 65535.");
+  }
+  const database = parsed.pathname.replace(/^\/+/, "").trim();
+  if (!database) {
+    throw new PostgresConfigurationError("Invalid DATABASE_URL: database name is required.");
+  }
+  let user = "";
+  try {
+    user = parsed.username ? decodeURIComponent(parsed.username) : "";
+  } catch {
+    throw new PostgresConfigurationError("Invalid DATABASE_URL: malformed percent-encoded username.");
+  }
+  const sslMode = poolOverrides.sslMode ?? parseSslMode(envSslMode, parsed);
+  return {
+    configured: true,
+    connectionString: trimmed,
+    host: parsed.hostname,
+    port,
+    database,
+    user,
+    sanitizedUrl: redactPostgresUrl(trimmed),
+    pool: {
+      ...basePool,
+      sslMode
+    }
+  };
+}
+function loadPostgresConfigFromEnv(env = process.env) {
+  const minConnections = parseBoundedInt2(env.PG_POOL_MIN, DEFAULT_PG_POOL_SETTINGS.minConnections, 0, 32);
+  const maxConnections = parseBoundedInt2(
+    env.PG_POOL_MAX,
+    DEFAULT_PG_POOL_SETTINGS.maxConnections,
+    Math.max(1, minConnections),
+    100
+  );
+  const idleTimeoutMs = parseBoundedInt2(
+    env.PG_IDLE_TIMEOUT_MS,
+    DEFAULT_PG_POOL_SETTINGS.idleTimeoutMs,
+    1e3,
+    3e5
+  );
+  const connectionTimeoutMs = parseBoundedInt2(
+    env.PG_CONNECT_TIMEOUT_MS,
+    DEFAULT_PG_POOL_SETTINGS.connectionTimeoutMs,
+    500,
+    6e4
+  );
+  const statementTimeoutMs = parseBoundedInt2(
+    env.PG_STATEMENT_TIMEOUT_MS,
+    DEFAULT_PG_POOL_SETTINGS.statementTimeoutMs,
+    500,
+    12e4
+  );
+  const queryTimeoutMs = parseBoundedInt2(
+    env.PG_QUERY_TIMEOUT_MS,
+    DEFAULT_PG_POOL_SETTINGS.queryTimeoutMs,
+    500,
+    12e4
+  );
+  return parseDatabaseUrl(
+    env.DATABASE_URL,
+    {
+      minConnections,
+      maxConnections,
+      idleTimeoutMs,
+      connectionTimeoutMs,
+      statementTimeoutMs,
+      queryTimeoutMs
+    },
+    env.PG_SSL_MODE
+  );
+}
+function getSanitizedPostgresSummary(config) {
+  return {
+    configured: config.configured,
+    host: config.configured ? config.host : null,
+    port: config.configured ? config.port : null,
+    database: config.configured ? config.database : null,
+    sanitizedUrl: config.configured ? config.sanitizedUrl : null,
+    pool: { ...config.pool }
+  };
+}
+
+// src/lib/postgresPool.ts
+import crypto21 from "node:crypto";
+import pg from "pg";
+var { Pool } = pg;
+var PostgresUnavailableError = class extends Error {
+  constructor(message = "Temporary PostgreSQL sync database is currently unavailable.") {
+    super(message);
+    this.status = 503;
+    this.code = "POSTGRES_UNAVAILABLE";
+    this.name = "PostgresUnavailableError";
+  }
+};
+function hashAdvisoryLockKey(lockKey) {
+  const digest = crypto21.createHash("sha256").update(lockKey).digest();
+  return {
+    keyHigh: digest.readInt32BE(0),
+    keyLow: digest.readInt32BE(4)
+  };
+}
+function buildSslOption(config) {
+  if (config.pool.sslMode === "disable") return false;
+  if (config.pool.sslMode === "no-verify") return { rejectUnauthorized: false };
+  return { rejectUnauthorized: true };
+}
+function isTransientPostgresError(err) {
+  if (!err || typeof err !== "object") return false;
+  const code = err.code;
+  if (typeof code === "string" && [
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "ETIMEDOUT",
+    "EPIPE",
+    "ENOTFOUND",
+    "57P01",
+    // admin_shutdown
+    "57P02",
+    // crash_shutdown
+    "57P03",
+    // cannot_connect_now
+    "08000",
+    // connection_exception
+    "08003",
+    // connection_does_not_exist
+    "08006",
+    // connection_failure
+    "40001"
+    // serialization_failure
+  ].includes(code)) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message.toLowerCase() : "";
+  return msg.includes("connection terminated") || msg.includes("timeout exceeded when trying to connect") || msg.includes("connect econnrefused") || msg.includes("terminating connection");
+}
+function createPgPoolExecutor(config) {
+  if (!config.configured) {
+    throw new Error("Cannot create PostgreSQL pool without a configured DATABASE_URL.");
+  }
+  let closed = false;
+  let lastError = null;
+  let lastHealthCheckAt = null;
+  let lastConnected = false;
+  const pool = new Pool({
+    connectionString: config.connectionString,
+    min: config.pool.minConnections,
+    max: config.pool.maxConnections,
+    idleTimeoutMillis: config.pool.idleTimeoutMs,
+    connectionTimeoutMillis: config.pool.connectionTimeoutMs,
+    statement_timeout: config.pool.statementTimeoutMs,
+    query_timeout: config.pool.queryTimeoutMs,
+    ssl: buildSslOption(config),
+    allowExitOnIdle: true
+  });
+  pool.on("error", (err) => {
+    lastConnected = false;
+    lastError = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+    if (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true") {
+      console.warn("[postgres-pool] Idle client error:", lastError);
+    }
+  });
+  const wrapQueryError = (err) => {
+    const safeMsg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+    if (isTransientPostgresError(err)) {
+      lastConnected = false;
+      lastError = safeMsg;
+      throw new PostgresUnavailableError(
+        `PostgreSQL connection unavailable (${safeMsg}). Your changes remain safely queued on this device.`
+      );
+    }
+    throw err;
+  };
+  return {
+    backendKind: "pg",
+    isConfigured() {
+      return !closed;
+    },
+    async query(sql, params = []) {
+      if (closed) {
+        throw new PostgresUnavailableError("PostgreSQL pool is shutting down.");
+      }
+      try {
+        const res = await pool.query(sql, [...params]);
+        lastConnected = true;
+        lastError = null;
+        return {
+          rows: res.rows,
+          rowCount: typeof res.rowCount === "number" ? res.rowCount : res.rows.length
+        };
+      } catch (err) {
+        return wrapQueryError(err);
+      }
+    },
+    async transaction(fn) {
+      if (closed) {
+        throw new PostgresUnavailableError("PostgreSQL pool is shutting down.");
+      }
+      let client;
+      try {
+        client = await pool.connect();
+      } catch (err) {
+        return wrapQueryError(err);
+      }
+      try {
+        await client.query("BEGIN");
+        const txQuery = {
+          async query(sql, params = []) {
+            const res = await client.query(sql, [...params]);
+            return {
+              rows: res.rows,
+              rowCount: typeof res.rowCount === "number" ? res.rowCount : res.rows.length
+            };
+          }
+        };
+        const out = await fn(txQuery);
+        await client.query("COMMIT");
+        lastConnected = true;
+        lastError = null;
+        return out;
+      } catch (err) {
+        await client.query("ROLLBACK").catch(() => void 0);
+        if (isTransientPostgresError(err)) {
+          return wrapQueryError(err);
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async withAdvisoryLock(lockKey, fn) {
+      if (closed) {
+        throw new PostgresUnavailableError("PostgreSQL pool is shutting down.");
+      }
+      const { keyHigh, keyLow } = hashAdvisoryLockKey(lockKey);
+      let client;
+      try {
+        client = await pool.connect();
+      } catch (err) {
+        return wrapQueryError(err);
+      }
+      let acquired = false;
+      try {
+        const res = await client.query(
+          "SELECT pg_try_advisory_lock($1::int4, $2::int4) AS locked",
+          [keyHigh, keyLow]
+        );
+        acquired = Boolean(res.rows[0]?.locked);
+        if (!acquired) {
+          return { acquired: false };
+        }
+        const result = await fn();
+        return { acquired: true, result };
+      } finally {
+        if (acquired) {
+          await client.query("SELECT pg_advisory_unlock($1::int4, $2::int4)", [keyHigh, keyLow]).catch(() => void 0);
+        }
+        client.release();
+      }
+    },
+    async healthCheck(timeoutMs = 3e3) {
+      const start = Date.now();
+      lastHealthCheckAt = (/* @__PURE__ */ new Date()).toISOString();
+      if (closed) {
+        return { ok: false, latencyMs: 0, error: "Pool is closed." };
+      }
+      try {
+        await Promise.race([
+          pool.query("SELECT 1 AS ok"),
+          new Promise((_, reject) => {
+            const t = setTimeout(() => reject(new Error("Health check timed out.")), timeoutMs);
+            t.unref?.();
+          })
+        ]);
+        lastConnected = true;
+        lastError = null;
+        return { ok: true, latencyMs: Date.now() - start };
+      } catch (err) {
+        const safe = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+        lastConnected = false;
+        lastError = safe;
+        return { ok: false, latencyMs: Date.now() - start, error: safe };
+      }
+    },
+    getStats() {
+      return {
+        configured: !closed,
+        connected: lastConnected,
+        backendKind: "pg",
+        totalCount: pool.totalCount,
+        idleCount: pool.idleCount,
+        waitingCount: pool.waitingCount,
+        lastError,
+        lastHealthCheckAt,
+        configSummary: getSanitizedPostgresSummary(config)
+      };
+    },
+    async drain() {
+      if (closed) return;
+      closed = true;
+      lastConnected = false;
+      await pool.end().catch(() => void 0);
+    }
+  };
+}
+
+// src/lib/postgresMigrations.ts
+var POSTGRES_SYNC_MIGRATIONS = [
+  {
+    version: 1,
+    name: "001_initial_sync_hub",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS sync_workspace_state (
+        workspace_id TEXT PRIMARY KEY,
+        next_seq_no BIGINT NOT NULL DEFAULT 1,
+        last_accepted_seq_no BIGINT NOT NULL DEFAULT 0,
+        last_accepted_change_at TIMESTAMPTZ,
+        archive_due_at TIMESTAMPTZ,
+        archival_status TEXT NOT NULL DEFAULT 'idle',
+        active_archive_id TEXT,
+        active_archive_watermark BIGINT,
+        last_verified_archive_id TEXT,
+        last_verified_manifest_version INTEGER NOT NULL DEFAULT 0,
+        last_verified_seq_watermark BIGINT NOT NULL DEFAULT 0,
+        last_verified_drive_provider TEXT,
+        last_verified_drive_path TEXT,
+        last_verified_manifest_sha256 TEXT,
+        last_verified_at TIMESTAMPTZ,
+        schema_version INTEGER NOT NULL DEFAULT 2,
+        last_error TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ws_archive_due
+        ON sync_workspace_state (archive_due_at, archival_status)`,
+      `CREATE TABLE IF NOT EXISTS sync_operations (
+        id BIGSERIAL PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        seq_no BIGINT NOT NULL,
+        actor_uid TEXT NOT NULL,
+        actor_name TEXT NOT NULL DEFAULT '',
+        module TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        op_type TEXT NOT NULL,
+        base_revision INTEGER NOT NULL DEFAULT 0,
+        resulting_revision INTEGER NOT NULL DEFAULT 1,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        changed_fields_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        schema_version INTEGER NOT NULL DEFAULT 2,
+        client_created_at TIMESTAMPTZ NOT NULL,
+        server_received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        idempotency_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'accepted',
+        archive_id TEXT,
+        drive_verified_at TIMESTAMPTZ,
+        CONSTRAINT uq_sync_ops_workspace_op UNIQUE (workspace_id, operation_id),
+        CONSTRAINT uq_sync_ops_workspace_seq UNIQUE (workspace_id, seq_no),
+        CONSTRAINT uq_sync_ops_workspace_idem UNIQUE (workspace_id, idempotency_key)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ops_ws_seq
+        ON sync_operations (workspace_id, seq_no ASC)`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ops_ws_status
+        ON sync_operations (workspace_id, status, seq_no ASC)`,
+      `CREATE TABLE IF NOT EXISTS sync_records (
+        workspace_id TEXT NOT NULL,
+        module TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        current_revision INTEGER NOT NULL DEFAULT 1,
+        owner_uid TEXT,
+        data_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        field_revisions_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+        deleted_at TIMESTAMPTZ,
+        last_seq_no BIGINT NOT NULL,
+        last_operation_id TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, module, record_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_records_ws_seq
+        ON sync_records (workspace_id, last_seq_no ASC)`,
+      `CREATE TABLE IF NOT EXISTS sync_conflicts (
+        conflict_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        module TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        conflict_type TEXT NOT NULL,
+        base_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        local_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        remote_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        conflicting_fields_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        local_op_id TEXT NOT NULL,
+        remote_op_id TEXT NOT NULL,
+        local_actor_uid TEXT NOT NULL,
+        remote_actor_uid TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        resolution_json JSONB,
+        resolved_by_uid TEXT,
+        resolved_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_conflicts_ws_status
+        ON sync_conflicts (workspace_id, status, created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS sync_archives (
+        archive_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        manifest_version INTEGER NOT NULL,
+        watermark_seq BIGINT NOT NULL,
+        op_count INTEGER NOT NULL DEFAULT 0,
+        record_count INTEGER NOT NULL DEFAULT 0,
+        tombstone_count INTEGER NOT NULL DEFAULT 0,
+        schema_version INTEGER NOT NULL DEFAULT 2,
+        manifest_sha256 TEXT,
+        checksums_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        drive_files_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        status TEXT NOT NULL DEFAULT 'building',
+        attempt_count INTEGER NOT NULL DEFAULT 1,
+        last_error TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        verified_at TIMESTAMPTZ,
+        cleaned_at TIMESTAMPTZ
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_archives_ws_ver
+        ON sync_archives (workspace_id, manifest_version DESC)`,
+      `CREATE TABLE IF NOT EXISTS sync_consumer_cursors (
+        workspace_id TEXT NOT NULL,
+        consumer_id TEXT NOT NULL,
+        user_uid TEXT NOT NULL,
+        last_acked_seq BIGINT NOT NULL DEFAULT 0,
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, consumer_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS sync_sse_tickets (
+        ticket_hash TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        user_uid TEXT NOT NULL,
+        role TEXT NOT NULL,
+        is_master BOOLEAN NOT NULL DEFAULT FALSE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        consumed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_sse_tickets_exp
+        ON sync_sse_tickets (expires_at)`
+    ]
+  }
+];
+async function runPostgresSyncMigrations(executor) {
+  await executor.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  const appliedRes = await executor.query(
+    "SELECT version FROM schema_migrations ORDER BY version ASC"
+  );
+  const alreadyApplied = new Set(appliedRes.rows.map((r) => Number(r.version)));
+  const newlyApplied = [];
+  for (const migration of POSTGRES_SYNC_MIGRATIONS) {
+    if (alreadyApplied.has(migration.version)) {
+      continue;
+    }
+    await executor.transaction(async (tx) => {
+      const checkAgain = await tx.query(
+        "SELECT version FROM schema_migrations WHERE version = $1",
+        [migration.version]
+      );
+      if (checkAgain.rows.length > 0) {
+        return;
+      }
+      for (const stmt of migration.statements) {
+        await tx.query(stmt);
+      }
+      await tx.query(
+        "INSERT INTO schema_migrations (version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
+        [migration.version, migration.name]
+      );
+      newlyApplied.push(migration.version);
+    });
+  }
+  const latestVersion = POSTGRES_SYNC_MIGRATIONS.reduce(
+    (max, item) => Math.max(max, item.version),
+    0
+  );
+  return {
+    appliedVersions: newlyApplied,
+    currentVersion: latestVersion
+  };
+}
+
+// src/lib/postgresSyncHub.ts
+import crypto22 from "node:crypto";
+
+// src/lib/syncConflictEngine.ts
+var RELATIONSHIP_FIELDS = /* @__PURE__ */ new Set([
+  "companyId",
+  "companyName",
+  "contactId",
+  "contactName",
+  "dealId",
+  "dealTitle",
+  "pipelineId",
+  "stage",
+  "linkedContactId",
+  "linkedDealId",
+  "linkedActivityId"
+]);
+var OWNERSHIP_FIELDS = /* @__PURE__ */ new Set([
+  "ownerId",
+  "ownerName",
+  "originalOwnerId",
+  "ownershipHistory",
+  "sharedWithUids",
+  "collaborators",
+  "assignedToUid"
+]);
+var SYSTEM_IGNORED_DIFF_FIELDS = /* @__PURE__ */ new Set([
+  "updatedAt",
+  "createdAt",
+  "lastSyncedAt"
+]);
+function stableValueEquals(a, b) {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== typeof b) return false;
+  if (typeof a !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, idx) => stableValueEquals(item, b[idx]));
+  }
+  const objA = a;
+  const objB = b;
+  const keysA = Object.keys(objA).sort();
+  const keysB = Object.keys(objB).sort();
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k, i) => k === keysB[i] && stableValueEquals(objA[k], objB[k]));
+}
+function computeChangedFields(base, incoming, explicitChangedFields) {
+  if (explicitChangedFields && explicitChangedFields.length > 0) {
+    return Array.from(
+      new Set(
+        explicitChangedFields.filter(
+          (f) => typeof f === "string" && f.trim().length > 0 && !SYSTEM_IGNORED_DIFF_FIELDS.has(f)
+        )
+      )
+    );
+  }
+  if (!base) {
+    return Object.keys(incoming).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k));
+  }
+  const keys = /* @__PURE__ */ new Set([...Object.keys(base), ...Object.keys(incoming)]);
+  const diff = [];
+  for (const key of keys) {
+    if (SYSTEM_IGNORED_DIFF_FIELDS.has(key)) continue;
+    if (!stableValueEquals(base[key], incoming[key])) {
+      diff.push(key);
+    }
+  }
+  return diff;
+}
+function detectAndMergeSyncConflict(input) {
+  const nextRevision = input.currentRevision + 1;
+  const changed = computeChangedFields(
+    input.baseSnapshot,
+    input.incomingData,
+    input.changedFields
+  );
+  if (input.opType === "delete") {
+    if (!input.currentIsDeleted && input.baseRevision > 0 && input.currentRevision > input.baseRevision) {
+      return {
+        hasConflict: true,
+        conflictType: "delete_vs_edit",
+        conflictingFields: ["deletedAt"],
+        autoMergedData: { ...input.currentData },
+        autoMergedFields: [],
+        updatedFieldRevisions: { ...input.fieldRevisions },
+        baseData: input.baseSnapshot || input.currentData,
+        localData: { ...input.incomingData, deletedAt: input.incomingData.deletedAt || (/* @__PURE__ */ new Date()).toISOString() },
+        remoteData: input.currentData
+      };
+    }
+    return {
+      hasConflict: false,
+      conflictingFields: [],
+      autoMergedData: {
+        ...input.currentData,
+        ...input.incomingData,
+        deletedAt: typeof input.incomingData.deletedAt === "string" && input.incomingData.deletedAt || (/* @__PURE__ */ new Date()).toISOString()
+      },
+      autoMergedFields: ["deletedAt"],
+      updatedFieldRevisions: {
+        ...input.fieldRevisions,
+        deletedAt: nextRevision
+      },
+      baseData: input.baseSnapshot || input.currentData,
+      localData: input.incomingData,
+      remoteData: input.currentData
+    };
+  }
+  if (input.opType === "update" && input.currentIsDeleted && input.baseRevision < input.currentRevision) {
+    return {
+      hasConflict: true,
+      conflictType: "delete_vs_edit",
+      conflictingFields: changed.length > 0 ? changed : ["deletedAt"],
+      autoMergedData: { ...input.currentData },
+      autoMergedFields: [],
+      updatedFieldRevisions: { ...input.fieldRevisions },
+      baseData: input.baseSnapshot || {},
+      localData: input.incomingData,
+      remoteData: input.currentData
+    };
+  }
+  if (input.currentRevision === 0 || input.baseRevision >= input.currentRevision) {
+    const merged2 = {
+      ...input.currentData,
+      ...input.incomingData
+    };
+    const nextFieldRevs2 = { ...input.fieldRevisions };
+    const fieldsToBump = changed.length > 0 ? changed : Object.keys(input.incomingData).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k));
+    for (const field of fieldsToBump) {
+      nextFieldRevs2[field] = nextRevision;
+    }
+    return {
+      hasConflict: false,
+      conflictingFields: [],
+      autoMergedData: merged2,
+      autoMergedFields: fieldsToBump,
+      updatedFieldRevisions: nextFieldRevs2,
+      baseData: input.baseSnapshot || input.currentData,
+      localData: input.incomingData,
+      remoteData: input.currentData
+    };
+  }
+  const conflictingFields = [];
+  const autoMergedFields = [];
+  const merged = { ...input.currentData };
+  const nextFieldRevs = { ...input.fieldRevisions };
+  for (const field of changed) {
+    const fieldRev = Number(input.fieldRevisions[field] || 0);
+    const incomingVal = input.incomingData[field];
+    const remoteVal = input.currentData[field];
+    if (stableValueEquals(incomingVal, remoteVal)) {
+      continue;
+    }
+    if (fieldRev > input.baseRevision) {
+      conflictingFields.push(field);
+    } else {
+      merged[field] = incomingVal;
+      nextFieldRevs[field] = nextRevision;
+      autoMergedFields.push(field);
+    }
+  }
+  if (conflictingFields.length > 0) {
+    let conflictType = "same_field";
+    if (conflictingFields.some((f) => OWNERSHIP_FIELDS.has(f))) {
+      conflictType = "ownership";
+    } else if (conflictingFields.some((f) => RELATIONSHIP_FIELDS.has(f))) {
+      conflictType = "relationship";
+    }
+    return {
+      hasConflict: true,
+      conflictType,
+      conflictingFields,
+      autoMergedData: merged,
+      autoMergedFields,
+      updatedFieldRevisions: nextFieldRevs,
+      baseData: input.baseSnapshot || {},
+      localData: input.incomingData,
+      remoteData: input.currentData
+    };
+  }
+  if (typeof input.incomingData.updatedAt === "string") {
+    merged.updatedAt = input.incomingData.updatedAt;
+  }
+  return {
+    hasConflict: false,
+    conflictingFields: [],
+    autoMergedData: merged,
+    autoMergedFields,
+    updatedFieldRevisions: nextFieldRevs,
+    baseData: input.baseSnapshot || input.currentData,
+    localData: input.incomingData,
+    remoteData: input.currentData
+  };
+}
+
+// src/lib/postgresSyncHub.ts
+var DEFAULT_ARCHIVE_INACTIVITY_MS = 4 * 60 * 60 * 1e3;
+var SYNC_SCHEMA_VERSION = 2;
+function toIsoStringOrNull2(val) {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString();
+  const str = String(val).trim();
+  if (!str) return null;
+  const ms = Date.parse(str);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : str;
+}
+function toJsonObject(val) {
+  if (!val) return {};
+  if (typeof val === "string") {
+    try {
+      const parsed = JSON.parse(val);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  if (typeof val === "object" && !Array.isArray(val)) {
+    return val;
+  }
+  return {};
+}
+function toFieldRevisions(val) {
+  const obj = toJsonObject(val);
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) out[k] = n;
+  }
+  return out;
+}
+function toStringArray(val) {
+  if (!val) return [];
+  if (typeof val === "string") {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  if (Array.isArray(val)) return val.map(String);
+  return [];
+}
+function mapWorkspaceStateRow(row) {
+  return {
+    workspaceId: String(row.workspace_id),
+    nextSeqNo: Number(row.next_seq_no ?? 1),
+    lastAcceptedSeqNo: Number(row.last_accepted_seq_no ?? 0),
+    lastAcceptedChangeAt: toIsoStringOrNull2(row.last_accepted_change_at),
+    archiveDueAt: toIsoStringOrNull2(row.archive_due_at),
+    archivalStatus: String(row.archival_status || "idle") || "idle",
+    activeArchiveId: row.active_archive_id ? String(row.active_archive_id) : null,
+    activeArchiveWatermark: row.active_archive_watermark !== null && row.active_archive_watermark !== void 0 ? Number(row.active_archive_watermark) : null,
+    lastVerifiedArchiveId: row.last_verified_archive_id ? String(row.last_verified_archive_id) : null,
+    lastVerifiedManifestVersion: Number(row.last_verified_manifest_version ?? 0),
+    lastVerifiedSeqWatermark: Number(row.last_verified_seq_watermark ?? 0),
+    lastVerifiedDriveProvider: row.last_verified_drive_provider ? String(row.last_verified_drive_provider) : null,
+    lastVerifiedDrivePath: row.last_verified_drive_path ? String(row.last_verified_drive_path) : null,
+    lastVerifiedManifestSha256: row.last_verified_manifest_sha256 ? String(row.last_verified_manifest_sha256) : null,
+    lastVerifiedAt: toIsoStringOrNull2(row.last_verified_at),
+    schemaVersion: Number(row.schema_version ?? SYNC_SCHEMA_VERSION),
+    lastError: row.last_error ? String(row.last_error) : null,
+    updatedAt: toIsoStringOrNull2(row.updated_at) || (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function mapOperationRow(row) {
+  return {
+    workspaceId: String(row.workspace_id),
+    operationId: String(row.operation_id),
+    seqNo: Number(row.seq_no),
+    actorUid: String(row.actor_uid),
+    actorName: String(row.actor_name || ""),
+    module: String(row.module),
+    recordId: String(row.record_id),
+    opType: String(row.op_type),
+    baseRevision: Number(row.base_revision ?? 0),
+    resultingRevision: Number(row.resulting_revision ?? 1),
+    payload: toJsonObject(row.payload_json),
+    changedFields: toStringArray(row.changed_fields_json),
+    schemaVersion: Number(row.schema_version ?? SYNC_SCHEMA_VERSION),
+    clientCreatedAt: toIsoStringOrNull2(row.client_created_at) || (/* @__PURE__ */ new Date()).toISOString(),
+    serverReceivedAt: toIsoStringOrNull2(row.server_received_at) || (/* @__PURE__ */ new Date()).toISOString(),
+    idempotencyKey: String(row.idempotency_key),
+    status: String(row.status || "accepted")
+  };
+}
+function mapRecordRow(row) {
+  return {
+    workspaceId: String(row.workspace_id),
+    module: String(row.module),
+    recordId: String(row.record_id),
+    currentRevision: Number(row.current_revision ?? 1),
+    ownerUid: row.owner_uid ? String(row.owner_uid) : null,
+    data: toJsonObject(row.data_json),
+    fieldRevisions: toFieldRevisions(row.field_revisions_json),
+    isDeleted: Boolean(row.is_deleted),
+    deletedAt: toIsoStringOrNull2(row.deleted_at),
+    lastSeqNo: Number(row.last_seq_no ?? 0),
+    lastOperationId: String(row.last_operation_id || ""),
+    updatedAt: toIsoStringOrNull2(row.updated_at) || (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function mapConflictRow(row) {
+  return {
+    conflictId: String(row.conflict_id),
+    workspaceId: String(row.workspace_id),
+    module: String(row.module),
+    recordId: String(row.record_id),
+    conflictType: String(row.conflict_type),
+    baseData: toJsonObject(row.base_json),
+    localData: toJsonObject(row.local_json),
+    remoteData: toJsonObject(row.remote_json),
+    conflictingFields: toStringArray(row.conflicting_fields_json),
+    localOpId: String(row.local_op_id),
+    remoteOpId: String(row.remote_op_id),
+    localActorUid: String(row.local_actor_uid),
+    remoteActorUid: String(row.remote_actor_uid),
+    status: String(row.status || "open") || "open",
+    resolutionData: row.resolution_json ? toJsonObject(row.resolution_json) : null,
+    resolvedByUid: row.resolved_by_uid ? String(row.resolved_by_uid) : null,
+    resolvedAt: toIsoStringOrNull2(row.resolved_at),
+    createdAt: toIsoStringOrNull2(row.created_at) || (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function extractOwnerUid(payload, fallbackOwnerUid, actorUid) {
+  if (typeof payload.ownerId === "string" && payload.ownerId.trim()) {
+    return payload.ownerId.trim();
+  }
+  if (typeof payload.ownerUid === "string" && payload.ownerUid.trim()) {
+    return payload.ownerUid.trim();
+  }
+  return fallbackOwnerUid || actorUid || null;
+}
+function createPostgresSyncHub(executor, options = {}) {
+  const nowMs = options.nowMs ?? (() => Date.now());
+  const archiveInactivityMs = typeof options.archiveInactivityMs === "number" && options.archiveInactivityMs > 0 ? options.archiveInactivityMs : DEFAULT_ARCHIVE_INACTIVITY_MS;
+  const ensureWorkspaceStateTx = async (tx, workspaceId, lockForUpdate) => {
+    const nowIso2 = new Date(nowMs()).toISOString();
+    await tx.query(
+      `INSERT INTO sync_workspace_state (workspace_id, schema_version, updated_at)
+       VALUES ($1, $2, $3::timestamptz)
+       ON CONFLICT (workspace_id) DO NOTHING`,
+      [workspaceId, SYNC_SCHEMA_VERSION, nowIso2]
+    );
+    const res = await tx.query(
+      `SELECT * FROM sync_workspace_state WHERE workspace_id = $1${lockForUpdate ? " FOR UPDATE" : ""}`,
+      [workspaceId]
+    );
+    return mapWorkspaceStateRow(res.rows[0]);
+  };
+  return {
+    getInactivityThresholdMs() {
+      return archiveInactivityMs;
+    },
+    async getWorkspaceState(workspaceId) {
+      return executor.transaction(async (tx) => ensureWorkspaceStateTx(tx, workspaceId, false));
+    },
+    async commitOperation(input) {
+      const idempotencyKey = (input.idempotencyKey || input.operationId).trim();
+      const nowEpoch = nowMs();
+      const nowIso2 = new Date(nowEpoch).toISOString();
+      const archiveDueIso = new Date(nowEpoch + archiveInactivityMs).toISOString();
+      const clientCreatedIso = input.clientCreatedAt || nowIso2;
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, input.workspaceId, true);
+        const dupRes = await tx.query(
+          `SELECT * FROM sync_operations
+           WHERE workspace_id = $1 AND (operation_id = $2 OR idempotency_key = $3)
+           LIMIT 1`,
+          [input.workspaceId, input.operationId, idempotencyKey]
+        );
+        if (dupRes.rows.length > 0) {
+          const existingOp = mapOperationRow(dupRes.rows[0]);
+          const recRes = await tx.query(
+            `SELECT * FROM sync_records
+             WHERE workspace_id = $1 AND module = $2 AND record_id = $3`,
+            [input.workspaceId, existingOp.module, existingOp.recordId]
+          );
+          return {
+            status: "duplicate",
+            operation: existingOp,
+            record: recRes.rows[0] ? mapRecordRow(recRes.rows[0]) : null,
+            workspaceState: wsState
+          };
+        }
+        const existingRecRes = await tx.query(
+          `SELECT * FROM sync_records
+           WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+           FOR UPDATE`,
+          [input.workspaceId, input.module, input.recordId]
+        );
+        const existingRec = existingRecRes.rows[0] ? mapRecordRow(existingRecRes.rows[0]) : null;
+        const detection = detectAndMergeSyncConflict({
+          module: input.module,
+          recordId: input.recordId,
+          opType: input.opType,
+          baseRevision: input.baseRevision,
+          currentRevision: existingRec?.currentRevision ?? 0,
+          currentIsDeleted: existingRec?.isDeleted ?? false,
+          currentData: existingRec?.data ?? {},
+          fieldRevisions: existingRec?.fieldRevisions ?? {},
+          incomingData: input.payload,
+          changedFields: input.changedFields,
+          baseSnapshot: input.baseSnapshot,
+          lastOperationId: existingRec?.lastOperationId ?? "",
+          lastActorUid: existingRec?.ownerUid ?? void 0
+        });
+        if (detection.hasConflict && existingRec) {
+          const conflictId = `conf_${crypto22.randomBytes(10).toString("hex")}`;
+          const existingOpenRes = await tx.query(
+            `SELECT * FROM sync_conflicts
+             WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+               AND status = 'open' AND local_op_id = $4
+             LIMIT 1`,
+            [input.workspaceId, input.module, input.recordId, input.operationId]
+          );
+          if (existingOpenRes.rows.length > 0) {
+            return {
+              status: "conflict",
+              conflict: mapConflictRow(existingOpenRes.rows[0]),
+              currentRecord: existingRec,
+              workspaceState: wsState
+            };
+          }
+          const insertedConflict = await tx.query(
+            `INSERT INTO sync_conflicts (
+               conflict_id, workspace_id, module, record_id, conflict_type,
+               base_json, local_json, remote_json, conflicting_fields_json,
+               local_op_id, remote_op_id, local_actor_uid, remote_actor_uid,
+               status, created_at
+             ) VALUES (
+               $1, $2, $3, $4, $5,
+               $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb,
+               $10, $11, $12, $13,
+               'open', $14::timestamptz
+             ) RETURNING *`,
+            [
+              conflictId,
+              input.workspaceId,
+              input.module,
+              input.recordId,
+              detection.conflictType || "same_field",
+              JSON.stringify(detection.baseData),
+              JSON.stringify(detection.localData),
+              JSON.stringify(detection.remoteData),
+              JSON.stringify(detection.conflictingFields),
+              input.operationId,
+              existingRec.lastOperationId || "remote",
+              input.actorUid,
+              existingRec.ownerUid || "",
+              nowIso2
+            ]
+          );
+          return {
+            status: "conflict",
+            conflict: mapConflictRow(insertedConflict.rows[0]),
+            currentRecord: existingRec,
+            workspaceState: wsState
+          };
+        }
+        const seqNo = wsState.nextSeqNo;
+        const resultingRevision = (existingRec?.currentRevision ?? 0) + 1;
+        const isDeleted = input.opType === "delete" ? true : input.opType === "restore" ? false : existingRec?.isDeleted ?? false;
+        const deletedAt = input.opType === "delete" ? typeof detection.autoMergedData.deletedAt === "string" ? detection.autoMergedData.deletedAt : nowIso2 : input.opType === "restore" ? null : existingRec?.deletedAt ?? null;
+        const cleanData = {
+          ...detection.autoMergedData,
+          id: detection.autoMergedData.id ?? input.recordId
+        };
+        if (isDeleted && deletedAt) {
+          cleanData.deletedAt = deletedAt;
+        } else if (input.opType === "restore") {
+          delete cleanData.deletedAt;
+        }
+        const ownerUid = extractOwnerUid(cleanData, existingRec?.ownerUid ?? null, input.actorUid);
+        const opInsert = await tx.query(
+          `INSERT INTO sync_operations (
+             workspace_id, operation_id, seq_no, actor_uid, actor_name,
+             module, record_id, op_type, base_revision, resulting_revision,
+             payload_json, changed_fields_json, schema_version,
+             client_created_at, server_received_at, idempotency_key, status
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6, $7, $8, $9, $10,
+             $11::jsonb, $12::jsonb, $13,
+             $14::timestamptz, $15::timestamptz, $16, 'accepted'
+           ) RETURNING *`,
+          [
+            input.workspaceId,
+            input.operationId,
+            seqNo,
+            input.actorUid,
+            input.actorName || "",
+            input.module,
+            input.recordId,
+            input.opType,
+            input.baseRevision,
+            resultingRevision,
+            JSON.stringify(cleanData),
+            JSON.stringify(detection.autoMergedFields),
+            input.schemaVersion ?? SYNC_SCHEMA_VERSION,
+            clientCreatedIso,
+            nowIso2,
+            idempotencyKey
+          ]
+        );
+        const recUpsert = await tx.query(
+          `INSERT INTO sync_records (
+             workspace_id, module, record_id, current_revision, owner_uid,
+             data_json, field_revisions_json, is_deleted, deleted_at,
+             last_seq_no, last_operation_id, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6::jsonb, $7::jsonb, $8, $9::timestamptz,
+             $10, $11, $12::timestamptz
+           )
+           ON CONFLICT (workspace_id, module, record_id)
+           DO UPDATE SET
+             current_revision = EXCLUDED.current_revision,
+             owner_uid = EXCLUDED.owner_uid,
+             data_json = EXCLUDED.data_json,
+             field_revisions_json = EXCLUDED.field_revisions_json,
+             is_deleted = EXCLUDED.is_deleted,
+             deleted_at = EXCLUDED.deleted_at,
+             last_seq_no = EXCLUDED.last_seq_no,
+             last_operation_id = EXCLUDED.last_operation_id,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            input.workspaceId,
+            input.module,
+            input.recordId,
+            resultingRevision,
+            ownerUid,
+            JSON.stringify(cleanData),
+            JSON.stringify(detection.updatedFieldRevisions),
+            isDeleted,
+            deletedAt,
+            seqNo,
+            input.operationId,
+            nowIso2
+          ]
+        );
+        const wsUpdate = await tx.query(
+          `UPDATE sync_workspace_state
+           SET next_seq_no = $2,
+               last_accepted_seq_no = $3,
+               last_accepted_change_at = $4::timestamptz,
+               archive_due_at = $5::timestamptz,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [input.workspaceId, seqNo + 1, seqNo, nowIso2, archiveDueIso]
+        );
+        return {
+          status: "accepted",
+          operation: mapOperationRow(opInsert.rows[0]),
+          record: mapRecordRow(recUpsert.rows[0]),
+          workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0]),
+          autoMergedFields: detection.autoMergedFields
+        };
+      });
+    },
+    async resolveConflict(params) {
+      const nowEpoch = nowMs();
+      const nowIso2 = new Date(nowEpoch).toISOString();
+      const archiveDueIso = new Date(nowEpoch + archiveInactivityMs).toISOString();
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+        const confRes = await tx.query(
+          `SELECT * FROM sync_conflicts
+           WHERE workspace_id = $1 AND conflict_id = $2
+           FOR UPDATE`,
+          [params.workspaceId, params.conflictId]
+        );
+        if (confRes.rows.length === 0) return null;
+        const conflict = mapConflictRow(confRes.rows[0]);
+        if (conflict.status === "resolved") {
+          const curRecRes = await tx.query(
+            `SELECT * FROM sync_records WHERE workspace_id = $1 AND module = $2 AND record_id = $3`,
+            [params.workspaceId, conflict.module, conflict.recordId]
+          );
+          const curOpRes = await tx.query(
+            `SELECT * FROM sync_operations WHERE workspace_id = $1 AND operation_id = $2`,
+            [params.workspaceId, curRecRes.rows[0]?.last_operation_id || ""]
+          );
+          if (curRecRes.rows[0] && curOpRes.rows[0]) {
+            return {
+              conflict,
+              operation: mapOperationRow(curOpRes.rows[0]),
+              record: mapRecordRow(curRecRes.rows[0]),
+              workspaceState: wsState
+            };
+          }
+        }
+        const recRes = await tx.query(
+          `SELECT * FROM sync_records
+           WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+           FOR UPDATE`,
+          [params.workspaceId, conflict.module, conflict.recordId]
+        );
+        const existingRec = recRes.rows[0] ? mapRecordRow(recRes.rows[0]) : null;
+        let finalData;
+        let isDeleted = existingRec?.isDeleted ?? false;
+        let deletedAt = existingRec?.deletedAt ?? null;
+        if (params.strategy === "keep_local") {
+          finalData = { ...conflict.remoteData, ...conflict.localData };
+          if (conflict.conflictType === "delete_vs_edit" && conflict.localData.deletedAt) {
+            isDeleted = true;
+            deletedAt = String(conflict.localData.deletedAt);
+          } else {
+            isDeleted = false;
+            deletedAt = null;
+            delete finalData.deletedAt;
+          }
+        } else if (params.strategy === "keep_remote") {
+          finalData = { ...existingRec?.data ?? conflict.remoteData };
+        } else if (params.strategy === "restore_deleted") {
+          finalData = {
+            ...existingRec?.data ?? conflict.remoteData,
+            ...conflict.localData,
+            ...params.mergedData || {}
+          };
+          delete finalData.deletedAt;
+          isDeleted = false;
+          deletedAt = null;
+        } else {
+          finalData = {
+            ...existingRec?.data ?? conflict.remoteData,
+            ...params.mergedData || {}
+          };
+          if (!finalData.deletedAt && isDeleted && params.mergedData) {
+            isDeleted = false;
+            deletedAt = null;
+          }
+        }
+        finalData.id = finalData.id ?? conflict.recordId;
+        finalData.updatedAt = nowIso2;
+        const seqNo = wsState.nextSeqNo;
+        const resultingRevision = (existingRec?.currentRevision ?? 1) + 1;
+        const resolveOpId = `resolve_${conflict.conflictId}_${seqNo}`;
+        const nextFieldRevs = { ...existingRec?.fieldRevisions ?? {} };
+        for (const field of conflict.conflictingFields) {
+          nextFieldRevs[field] = resultingRevision;
+        }
+        const ownerUid = extractOwnerUid(
+          finalData,
+          existingRec?.ownerUid ?? null,
+          params.resolvedByUid
+        );
+        const opInsert = await tx.query(
+          `INSERT INTO sync_operations (
+             workspace_id, operation_id, seq_no, actor_uid, actor_name,
+             module, record_id, op_type, base_revision, resulting_revision,
+             payload_json, changed_fields_json, schema_version,
+             client_created_at, server_received_at, idempotency_key, status
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6, $7, 'conflict_resolve', $8, $9,
+             $10::jsonb, $11::jsonb, $12,
+             $13::timestamptz, $13::timestamptz, $2, 'accepted'
+           ) RETURNING *`,
+          [
+            params.workspaceId,
+            resolveOpId,
+            seqNo,
+            params.resolvedByUid,
+            params.resolvedByName || "",
+            conflict.module,
+            conflict.recordId,
+            existingRec?.currentRevision ?? 1,
+            resultingRevision,
+            JSON.stringify(finalData),
+            JSON.stringify(conflict.conflictingFields),
+            SYNC_SCHEMA_VERSION,
+            nowIso2
+          ]
+        );
+        const recUpsert = await tx.query(
+          `INSERT INTO sync_records (
+             workspace_id, module, record_id, current_revision, owner_uid,
+             data_json, field_revisions_json, is_deleted, deleted_at,
+             last_seq_no, last_operation_id, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6::jsonb, $7::jsonb, $8, $9::timestamptz,
+             $10, $11, $12::timestamptz
+           )
+           ON CONFLICT (workspace_id, module, record_id)
+           DO UPDATE SET
+             current_revision = EXCLUDED.current_revision,
+             owner_uid = EXCLUDED.owner_uid,
+             data_json = EXCLUDED.data_json,
+             field_revisions_json = EXCLUDED.field_revisions_json,
+             is_deleted = EXCLUDED.is_deleted,
+             deleted_at = EXCLUDED.deleted_at,
+             last_seq_no = EXCLUDED.last_seq_no,
+             last_operation_id = EXCLUDED.last_operation_id,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            params.workspaceId,
+            conflict.module,
+            conflict.recordId,
+            resultingRevision,
+            ownerUid,
+            JSON.stringify(finalData),
+            JSON.stringify(nextFieldRevs),
+            isDeleted,
+            deletedAt,
+            seqNo,
+            resolveOpId,
+            nowIso2
+          ]
+        );
+        const confUpdate = await tx.query(
+          `UPDATE sync_conflicts
+           SET status = 'resolved',
+               resolution_json = $3::jsonb,
+               resolved_by_uid = $4,
+               resolved_at = $5::timestamptz
+           WHERE workspace_id = $1 AND conflict_id = $2
+           RETURNING *`,
+          [
+            params.workspaceId,
+            params.conflictId,
+            JSON.stringify({ strategy: params.strategy, data: finalData }),
+            params.resolvedByUid,
+            nowIso2
+          ]
+        );
+        const wsUpdate = await tx.query(
+          `UPDATE sync_workspace_state
+           SET next_seq_no = $2,
+               last_accepted_seq_no = $3,
+               last_accepted_change_at = $4::timestamptz,
+               archive_due_at = $5::timestamptz,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [params.workspaceId, seqNo + 1, seqNo, nowIso2, archiveDueIso]
+        );
+        return {
+          conflict: mapConflictRow(confUpdate.rows[0]),
+          operation: mapOperationRow(opInsert.rows[0]),
+          record: mapRecordRow(recUpsert.rows[0]),
+          workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0])
+        };
+      });
+    },
+    async listOperationsSince(workspaceId, afterSeq, limit = 500) {
+      const bounded = Math.max(1, Math.min(2e3, Math.round(limit)));
+      const res = await executor.query(
+        `SELECT * FROM sync_operations
+         WHERE workspace_id = $1 AND seq_no > $2
+         ORDER BY seq_no ASC
+         LIMIT $3`,
+        [workspaceId, Math.max(0, Math.floor(afterSeq)), bounded]
+      );
+      return res.rows.map(mapOperationRow);
+    },
+    async listRecordsSince(workspaceId, afterSeq) {
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND last_seq_no > $2
+         ORDER BY last_seq_no ASC`,
+        [workspaceId, Math.max(0, Math.floor(afterSeq))]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+    async listAllTemporaryRecordsUpToWatermark(workspaceId, watermarkSeq) {
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND last_seq_no <= $2
+         ORDER BY last_seq_no ASC`,
+        [workspaceId, watermarkSeq]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+    async listOpenConflicts(workspaceId) {
+      const res = await executor.query(
+        `SELECT * FROM sync_conflicts
+         WHERE workspace_id = $1 AND status = 'open'
+         ORDER BY created_at DESC`,
+        [workspaceId]
+      );
+      return res.rows.map(mapConflictRow);
+    },
+    async getWorkspaceStatusSummary(workspaceId) {
+      const state = await this.getWorkspaceState(workspaceId);
+      const [opsCountRes, recsCountRes, confCountRes] = await Promise.all([
+        executor.query(
+          "SELECT COUNT(*) AS cnt FROM sync_operations WHERE workspace_id = $1",
+          [workspaceId]
+        ),
+        executor.query(
+          "SELECT COUNT(*) AS cnt FROM sync_records WHERE workspace_id = $1",
+          [workspaceId]
+        ),
+        executor.query(
+          "SELECT COUNT(*) AS cnt FROM sync_conflicts WHERE workspace_id = $1 AND status = 'open'",
+          [workspaceId]
+        )
+      ]);
+      const now = nowMs();
+      const dueMs = state.archiveDueAt ? Date.parse(state.archiveDueAt) : NaN;
+      const msUntilArchival = Number.isFinite(dueMs) ? Math.max(0, dueMs - now) : null;
+      return {
+        workspaceId,
+        state,
+        pendingTemporaryOpsCount: Number(opsCountRes.rows[0]?.cnt ?? 0),
+        pendingTemporaryRecordsCount: Number(recsCountRes.rows[0]?.cnt ?? 0),
+        openConflictCount: Number(confCountRes.rows[0]?.cnt ?? 0),
+        inactivityThresholdMs: archiveInactivityMs,
+        msUntilArchival
+      };
+    },
+    async listWorkspacesDueForArchival(limit = 25) {
+      const nowIso2 = new Date(nowMs()).toISOString();
+      const res = await executor.query(
+        `SELECT workspace_id FROM sync_workspace_state
+         WHERE archive_due_at IS NOT NULL
+           AND archive_due_at <= $1::timestamptz
+           AND archival_status NOT IN ('archiving', 'verifying')
+         ORDER BY archive_due_at ASC
+         LIMIT $2`,
+        [nowIso2, Math.max(1, Math.min(100, limit))]
+      );
+      return res.rows.map((r) => String(r.workspace_id));
+    },
+    async beginArchivalAttempt(params) {
+      const nowEpoch = nowMs();
+      const nowIso2 = new Date(nowEpoch).toISOString();
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+        if (wsState.archivalStatus === "archiving" || wsState.archivalStatus === "verifying") {
+          return { proceed: false, reason: "already_archiving", state: wsState };
+        }
+        if (!params.forceManual) {
+          if (!wsState.archiveDueAt) {
+            return { proceed: false, reason: "nothing_to_archive", state: wsState };
+          }
+          const dueMs = Date.parse(wsState.archiveDueAt);
+          if (Number.isFinite(dueMs) && nowEpoch < dueMs) {
+            return { proceed: false, reason: "activity_resumed", state: wsState };
+          }
+        }
+        const watermarkSeq = wsState.lastAcceptedSeqNo;
+        const opsCheck = await tx.query(
+          "SELECT COUNT(*) AS cnt FROM sync_operations WHERE workspace_id = $1 AND seq_no <= $2",
+          [params.workspaceId, watermarkSeq]
+        );
+        const recsCheck = await tx.query(
+          "SELECT COUNT(*) AS cnt FROM sync_records WHERE workspace_id = $1 AND last_seq_no <= $2",
+          [params.workspaceId, watermarkSeq]
+        );
+        const hasPendingTemp = Number(opsCheck.rows[0]?.cnt ?? 0) > 0 || Number(recsCheck.rows[0]?.cnt ?? 0) > 0;
+        const hasUnarchivedSeq = watermarkSeq > wsState.lastVerifiedSeqWatermark;
+        if (!hasPendingTemp && !hasUnarchivedSeq && !params.forceManual) {
+          return { proceed: false, reason: "nothing_to_archive", state: wsState };
+        }
+        const manifestVersion = wsState.lastVerifiedManifestVersion + 1;
+        const reusableRes = await tx.query(
+          `SELECT archive_id, attempt_count FROM sync_archives
+           WHERE workspace_id = $1
+             AND manifest_version = $2
+             AND watermark_seq = $3
+             AND status IN ('building', 'uploaded', 'failed')
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [params.workspaceId, manifestVersion, watermarkSeq]
+        );
+        let archiveId;
+        if (reusableRes.rows.length > 0) {
+          archiveId = String(reusableRes.rows[0].archive_id);
+          await tx.query(
+            `UPDATE sync_archives
+             SET provider = $2,
+                 status = 'building',
+                 attempt_count = attempt_count + 1,
+                 last_error = NULL,
+                 updated_at = $3::timestamptz
+             WHERE archive_id = $1`,
+            [archiveId, params.provider, nowIso2]
+          );
+        } else {
+          archiveId = `arch_v${manifestVersion}_${watermarkSeq}_${crypto22.randomBytes(6).toString("hex")}`;
+          await tx.query(
+            `INSERT INTO sync_archives (
+               archive_id, workspace_id, provider, manifest_version, watermark_seq,
+               schema_version, status, attempt_count, created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, $4, $5,
+               $6, 'building', 1, $7::timestamptz, $7::timestamptz
+             )`,
+            [
+              archiveId,
+              params.workspaceId,
+              params.provider,
+              manifestVersion,
+              watermarkSeq,
+              SYNC_SCHEMA_VERSION,
+              nowIso2
+            ]
+          );
+        }
+        const updatedStateRes = await tx.query(
+          `UPDATE sync_workspace_state
+           SET archival_status = 'archiving',
+               active_archive_id = $2,
+               active_archive_watermark = $3,
+               last_error = NULL,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [params.workspaceId, archiveId, watermarkSeq, nowIso2]
+        );
+        return {
+          proceed: true,
+          archiveId,
+          manifestVersion,
+          watermarkSeq,
+          state: mapWorkspaceStateRow(updatedStateRes.rows[0])
+        };
+      });
+    },
+    async setArchivalStage(params) {
+      const nowEpoch = nowMs();
+      const nowIso2 = new Date(nowEpoch).toISOString();
+      const retryDueIso = typeof params.retryDelayMs === "number" && params.retryDelayMs > 0 ? new Date(nowEpoch + params.retryDelayMs).toISOString() : null;
+      return executor.transaction(async (tx) => {
+        if (params.archiveStatus) {
+          await tx.query(
+            `UPDATE sync_archives
+             SET status = $2,
+                 last_error = $3,
+                 updated_at = $4::timestamptz
+             WHERE archive_id = $1`,
+            [params.archiveId, params.archiveStatus, params.errorMessage ?? null, nowIso2]
+          );
+        }
+        const wsRes = await tx.query(
+          `UPDATE sync_workspace_state
+           SET archival_status = $2,
+               last_error = $3,
+               active_archive_id = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_id END,
+               active_archive_watermark = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_watermark END,
+               archive_due_at = CASE
+                 WHEN $5::timestamptz IS NOT NULL AND (archive_due_at IS NULL OR archive_due_at < $5::timestamptz)
+                   THEN $5::timestamptz
+                 ELSE archive_due_at
+               END,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [params.workspaceId, params.archivalStatus, params.errorMessage ?? null, nowIso2, retryDueIso]
+        );
+        return mapWorkspaceStateRow(wsRes.rows[0]);
+      });
+    },
+    async markArchiveVerifiedAndCleanup(params) {
+      const nowIso2 = new Date(nowMs()).toISOString();
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+        await tx.query(
+          `UPDATE sync_archives
+           SET status = 'verified',
+               manifest_sha256 = $2,
+               checksums_json = $3::jsonb,
+               drive_files_json = $4::jsonb,
+               op_count = $5,
+               record_count = $6,
+               tombstone_count = $7,
+               last_error = NULL,
+               verified_at = $8::timestamptz,
+               cleaned_at = $8::timestamptz,
+               updated_at = $8::timestamptz
+           WHERE archive_id = $1`,
+          [
+            params.archiveId,
+            params.manifestSha256,
+            JSON.stringify(params.checksums),
+            JSON.stringify(params.driveFiles),
+            params.opCount,
+            params.recordCount,
+            params.tombstoneCount,
+            nowIso2
+          ]
+        );
+        const delOps = await tx.query(
+          `DELETE FROM sync_operations
+           WHERE workspace_id = $1 AND seq_no <= $2`,
+          [params.workspaceId, params.watermarkSeq]
+        );
+        const delRecs = await tx.query(
+          `DELETE FROM sync_records r
+           WHERE r.workspace_id = $1
+             AND r.last_seq_no <= $2
+             AND NOT EXISTS (
+               SELECT 1 FROM sync_conflicts c
+               WHERE c.workspace_id = r.workspace_id
+                 AND c.module = r.module
+                 AND c.record_id = r.record_id
+                 AND c.status = 'open'
+             )`,
+          [params.workspaceId, params.watermarkSeq]
+        );
+        const hasNewerWrites = wsState.lastAcceptedSeqNo > params.watermarkSeq;
+        const wsUpdate = await tx.query(
+          `UPDATE sync_workspace_state
+           SET archival_status = 'idle',
+               active_archive_id = NULL,
+               active_archive_watermark = NULL,
+               last_verified_archive_id = $2,
+               last_verified_manifest_version = $3,
+               last_verified_seq_watermark = $4,
+               last_verified_drive_provider = $5,
+               last_verified_drive_path = $6,
+               last_verified_manifest_sha256 = $7,
+               last_verified_at = $8::timestamptz,
+               last_error = NULL,
+               archive_due_at = CASE WHEN $9 THEN archive_due_at ELSE NULL END,
+               updated_at = $8::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [
+            params.workspaceId,
+            params.archiveId,
+            params.manifestVersion,
+            params.watermarkSeq,
+            params.provider,
+            params.manifestPath,
+            params.manifestSha256,
+            nowIso2,
+            hasNewerWrites
+          ]
+        );
+        return {
+          deletedOpsCount: delOps.rowCount,
+          deletedRecordsCount: delRecs.rowCount,
+          workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0])
+        };
+      });
+    },
+    async updateConsumerCursor(params) {
+      const nowIso2 = new Date(nowMs()).toISOString();
+      await executor.query(
+        `INSERT INTO sync_consumer_cursors (workspace_id, consumer_id, user_uid, last_acked_seq, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5::timestamptz)
+         ON CONFLICT (workspace_id, consumer_id)
+         DO UPDATE SET
+           last_acked_seq = GREATEST(sync_consumer_cursors.last_acked_seq, EXCLUDED.last_acked_seq),
+           last_seen_at = EXCLUDED.last_seen_at`,
+        [params.workspaceId, params.consumerId, params.userUid, Math.max(0, params.lastAckedSeq), nowIso2]
+      );
+    },
+    async issueSseTicket(params) {
+      const ticket = `vsse_${crypto22.randomBytes(24).toString("base64url")}`;
+      const ticketHash = crypto22.createHash("sha256").update(ticket).digest("hex");
+      const nowEpoch = nowMs();
+      const nowIso2 = new Date(nowEpoch).toISOString();
+      const ttl = Math.max(1e4, Math.min(3e5, params.ttlMs ?? 6e4));
+      const expiresIso = new Date(nowEpoch + ttl).toISOString();
+      await executor.query(
+        `DELETE FROM sync_sse_tickets WHERE expires_at < $1::timestamptz`,
+        [nowIso2]
+      );
+      await executor.query(
+        `INSERT INTO sync_sse_tickets (ticket_hash, workspace_id, user_uid, role, is_master, expires_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz)`,
+        [ticketHash, params.workspaceId, params.userUid, params.role, params.isMaster, expiresIso, nowIso2]
+      );
+      return {
+        ticket,
+        expiresAt: expiresIso,
+        workspaceId: params.workspaceId
+      };
+    },
+    async consumeSseTicket(params) {
+      const raw = params.ticket.trim();
+      if (!raw) return null;
+      const ticketHash = crypto22.createHash("sha256").update(raw).digest("hex");
+      const nowIso2 = new Date(nowMs()).toISOString();
+      return executor.transaction(async (tx) => {
+        const res = await tx.query(
+          `UPDATE sync_sse_tickets
+           SET consumed_at = $3::timestamptz
+           WHERE ticket_hash = $1
+             AND workspace_id = $2
+             AND consumed_at IS NULL
+             AND expires_at > $3::timestamptz
+           RETURNING workspace_id, user_uid, role, is_master`,
+          [ticketHash, params.workspaceId, nowIso2]
+        );
+        if (res.rows.length === 0) return null;
+        const row = res.rows[0];
+        return {
+          workspaceId: String(row.workspace_id),
+          userUid: String(row.user_uid),
+          role: String(row.role),
+          isMaster: Boolean(row.is_master)
+        };
+      });
+    }
+  };
+}
+
+// src/lib/syncSseBroker.ts
+var PRIVATE_NOTE_FIELDS = ["privateWorkspaceNotes", "internalOwnerOnlyNotes"];
+function sanitizeOperationPayloadForCaller(op, caller) {
+  if (caller.isMaster || caller.role === "master_admin" || caller.role === "company_admin") {
+    return op;
+  }
+  const payload = { ...op.payload };
+  for (const field of PRIVATE_NOTE_FIELDS) {
+    if (field in payload) {
+      delete payload[field];
+    }
+  }
+  if (caller.staffVisibilityMode === "assigned" && ["companies", "contacts", "deals", "activities", "quotes"].includes(op.module)) {
+    const ownerId = typeof payload.ownerId === "string" ? payload.ownerId : "";
+    const assignedToUid = typeof payload.assignedToUid === "string" ? payload.assignedToUid : "";
+    const sharedWithUids = Array.isArray(payload.sharedWithUids) ? payload.sharedWithUids.map(String) : [];
+    const canSee = ownerId === caller.uid || assignedToUid === caller.uid || sharedWithUids.includes(caller.uid);
+    if (!canSee) {
+      return null;
+    }
+  }
+  return {
+    ...op,
+    payload
+  };
+}
+function formatSseFrame(params) {
+  const lines = [];
+  if (params.id !== void 0 && params.id !== null) {
+    lines.push(`id: ${params.id}`);
+  }
+  lines.push(`event: ${params.event}`);
+  lines.push(`data: ${JSON.stringify(params.data)}`);
+  return `${lines.join("\n")}
+
+`;
+}
+function createSyncSseBroker(options = {}) {
+  const heartbeatIntervalMs = Math.max(5e3, options.heartbeatIntervalMs ?? 25e3);
+  const clientsByWorkspace = /* @__PURE__ */ new Map();
+  let closed = false;
+  let seqIdCounter = 0;
+  const removeClient = (client) => {
+    clearInterval(client.heartbeatTimer);
+    const set = clientsByWorkspace.get(client.workspaceId);
+    if (set) {
+      set.delete(client);
+      if (set.size === 0) {
+        clientsByWorkspace.delete(client.workspaceId);
+      }
+    }
+  };
+  const safeWrite = (client, chunk) => {
+    if (closed || client.res.writableEnded || client.res.destroyed) {
+      removeClient(client);
+      return false;
+    }
+    try {
+      client.res.write(chunk);
+      return true;
+    } catch {
+      removeClient(client);
+      return false;
+    }
+  };
+  return {
+    attachStream(params) {
+      if (closed) {
+        params.res.status(503).json({ error: "SSE broker is shutting down." });
+        return () => void 0;
+      }
+      params.res.status(200);
+      params.res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      params.res.setHeader("Cache-Control", "no-cache, no-transform");
+      params.res.setHeader("Connection", "keep-alive");
+      params.res.setHeader("X-Accel-Buffering", "no");
+      params.res.flushHeaders?.();
+      seqIdCounter += 1;
+      const client = {
+        id: `sse_${Date.now()}_${seqIdCounter}`,
+        workspaceId: params.caller.workspaceId,
+        caller: params.caller,
+        res: params.res,
+        lastDeliveredSeq: 0,
+        heartbeatTimer: setInterval(() => {
+          safeWrite(
+            client,
+            formatSseFrame({
+              event: "sync.ping",
+              data: { ts: (/* @__PURE__ */ new Date()).toISOString() }
+            })
+          );
+        }, heartbeatIntervalMs)
+      };
+      client.heartbeatTimer.unref?.();
+      let set = clientsByWorkspace.get(params.caller.workspaceId);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        clientsByWorkspace.set(params.caller.workspaceId, set);
+      }
+      set.add(client);
+      safeWrite(
+        client,
+        formatSseFrame({
+          event: "sync.ready",
+          data: {
+            workspaceId: params.caller.workspaceId,
+            lastAcceptedSeqNo: params.state.lastAcceptedSeqNo,
+            lastVerifiedSeqWatermark: params.state.lastVerifiedSeqWatermark,
+            archivalStatus: params.state.archivalStatus,
+            openConflictCount: params.openConflictCount
+          }
+        })
+      );
+      for (const op of params.replayOperations) {
+        if (op.seqNo <= client.lastDeliveredSeq) continue;
+        const visible = sanitizeOperationPayloadForCaller(op, client.caller);
+        client.lastDeliveredSeq = op.seqNo;
+        if (!visible) continue;
+        safeWrite(
+          client,
+          formatSseFrame({
+            id: op.seqNo,
+            event: "sync.operation",
+            data: visible
+          })
+        );
+      }
+      const onClose = () => removeClient(client);
+      params.req.on("close", onClose);
+      params.req.on("aborted", onClose);
+      return onClose;
+    },
+    publishOperation(op, staffVisibilityMode) {
+      const set = clientsByWorkspace.get(op.workspaceId);
+      if (!set || set.size === 0) return 0;
+      let delivered = 0;
+      for (const client of Array.from(set)) {
+        if (op.seqNo <= client.lastDeliveredSeq) {
+          continue;
+        }
+        client.lastDeliveredSeq = op.seqNo;
+        const callerCtx = staffVisibilityMode ? { ...client.caller, staffVisibilityMode } : client.caller;
+        const visible = sanitizeOperationPayloadForCaller(op, callerCtx);
+        if (!visible) continue;
+        if (safeWrite(
+          client,
+          formatSseFrame({
+            id: op.seqNo,
+            event: "sync.operation",
+            data: visible
+          })
+        )) {
+          delivered += 1;
+        }
+      }
+      return delivered;
+    },
+    publishConflict(conflict) {
+      const set = clientsByWorkspace.get(conflict.workspaceId);
+      if (!set) return;
+      for (const client of Array.from(set)) {
+        const isAdmin = client.caller.isMaster || client.caller.role === "master_admin" || client.caller.role === "company_admin";
+        if (!isAdmin && client.caller.uid !== conflict.localActorUid && client.caller.uid !== conflict.remoteActorUid) {
+          continue;
+        }
+        safeWrite(
+          client,
+          formatSseFrame({
+            event: "sync.conflict",
+            data: conflict
+          })
+        );
+      }
+    },
+    publishConflictResolved(conflict, op) {
+      const set = clientsByWorkspace.get(conflict.workspaceId);
+      if (!set) return;
+      for (const client of Array.from(set)) {
+        safeWrite(
+          client,
+          formatSseFrame({
+            event: "sync.conflict_resolved",
+            data: { conflict, seqNo: op.seqNo }
+          })
+        );
+      }
+    },
+    publishArchivalStatus(state) {
+      const set = clientsByWorkspace.get(state.workspaceId);
+      if (!set) return;
+      for (const client of Array.from(set)) {
+        safeWrite(
+          client,
+          formatSseFrame({
+            event: "sync.archival_status",
+            data: state
+          })
+        );
+      }
+    },
+    getConnectedCount(workspaceId) {
+      if (workspaceId) {
+        return clientsByWorkspace.get(workspaceId)?.size ?? 0;
+      }
+      let total = 0;
+      for (const set of clientsByWorkspace.values()) {
+        total += set.size;
+      }
+      return total;
+    },
+    async close() {
+      closed = true;
+      for (const set of clientsByWorkspace.values()) {
+        for (const client of Array.from(set)) {
+          clearInterval(client.heartbeatTimer);
+          try {
+            client.res.end();
+          } catch {
+          }
+        }
+        set.clear();
+      }
+      clientsByWorkspace.clear();
+    }
+  };
+}
+
+// src/lib/cloudArchiveEngine.ts
+import crypto23 from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
+var ARCHIVE_MODULES = [
+  ...PARTITIONED_COLLECTIONS,
+  "customRoles"
+];
+var ARCHIVE_MANIFEST_PATH = "archive/manifest.json";
+var ARCHIVE_SCHEMA_PATH = "archive/metadata/schema-version.json";
+var ARCHIVE_CHECKSUMS_PATH = "archive/metadata/checksums.json";
+function sha256Buffer(buf) {
+  return crypto23.createHash("sha256").update(buf).digest("hex");
+}
+function createEmptyWorkspaceSnapshot(workspaceId, nowIso2) {
+  return {
+    schemaVersion: 2,
+    exportedAt: nowIso2,
+    workspace: {
+      id: workspaceId,
+      name: "Veylo Workspace",
+      industry: "Technology",
+      currency: "USD",
+      monthlyGoal: 0,
+      interfaceMode: "complete",
+      customStages: [],
+      pipelines: [],
+      customFields: [],
+      serviceCatalog: [],
+      savedViews: [],
+      fileLinks: [],
+      dashboardLayout: []
+    },
+    companies: [],
+    contacts: [],
+    deals: [],
+    activities: [],
+    campaigns: [],
+    quotes: [],
+    automations: [],
+    bookingLinks: [],
+    teamMembers: [],
+    outboundWebhooks: [],
+    auditLogs: [],
+    teamActivity: [],
+    crmHistory: []
+  };
+}
+function upsertRecordInArray(arr, recordId, nextData, isDeleted) {
+  const idx = arr.findIndex((item) => String(item?.id || "") === recordId);
+  if (isDeleted) {
+    if (idx === -1) return arr;
+    return arr.filter((_, i) => i !== idx);
+  }
+  const merged = { ...nextData, id: nextData.id ?? recordId };
+  if (idx === -1) {
+    return [...arr, merged];
+  }
+  const copy = [...arr];
+  copy[idx] = { ...copy[idx], ...merged };
+  return copy;
+}
+function applySyncRecordsOntoSnapshot(params) {
+  const snap = params.baselineSnapshot ? structuredClone(params.baselineSnapshot) : createEmptyWorkspaceSnapshot(params.workspaceId, params.nowIso);
+  snap.schemaVersion = 2;
+  snap.exportedAt = params.nowIso;
+  if (!snap.workspace) {
+    snap.workspace = createEmptyWorkspaceSnapshot(params.workspaceId, params.nowIso).workspace;
+  }
+  snap.workspace.id = params.workspaceId;
+  let customRoles = structuredClone(params.baselineCustomRoles || []);
+  const tombstoneMap = /* @__PURE__ */ new Map();
+  for (const t of params.baselineTombstones || []) {
+    tombstoneMap.set(`${t.module}:${t.recordId}`, { ...t });
+  }
+  for (const rec of params.records) {
+    const key = `${rec.module}:${rec.recordId}`;
+    if (rec.isDeleted) {
+      tombstoneMap.set(key, {
+        module: rec.module,
+        recordId: rec.recordId,
+        deletedAt: rec.deletedAt || rec.updatedAt || params.nowIso,
+        revision: rec.currentRevision,
+        seqNo: rec.lastSeqNo
+      });
+    } else {
+      tombstoneMap.delete(key);
+    }
+    if (rec.module === "workspace") {
+      snap.workspace = {
+        ...snap.workspace,
+        ...rec.data,
+        id: params.workspaceId
+      };
+      continue;
+    }
+    if (rec.module === "teamSettings") {
+      snap.teamSettings = {
+        ...snap.teamSettings || {},
+        ...rec.data
+      };
+      continue;
+    }
+    if (rec.module === "teamNotifications") {
+      const current = snap.teamNotifications || [];
+      snap.teamNotifications = upsertRecordInArray(
+        current,
+        rec.recordId,
+        rec.data,
+        rec.isDeleted
+      );
+      continue;
+    }
+    if (rec.module === "customRoles") {
+      customRoles = upsertRecordInArray(
+        customRoles,
+        rec.recordId,
+        rec.data,
+        rec.isDeleted
+      );
+      continue;
+    }
+    if (PARTITIONED_COLLECTIONS.includes(rec.module)) {
+      const col = rec.module;
+      const existingArr = (snap[col] || []).slice();
+      snap[col] = upsertRecordInArray(
+        existingArr,
+        rec.recordId,
+        rec.data,
+        rec.isDeleted
+      );
+    }
+  }
+  return {
+    snapshot: snap,
+    customRoles,
+    tombstones: Array.from(tombstoneMap.values())
+  };
+}
+function classifyCloudArchiveError(err) {
+  if (err instanceof ByosTransportError) {
+    if (err.code === "auth_expired") {
+      return {
+        code: "auth_expired",
+        message: err.message || "Cloud storage authorization expired. Reconnect storage in Workspace Settings.",
+        isAuthExpired: true,
+        retryDelayMs: 0
+      };
+    }
+    if (err.code === "rate_limited") {
+      return {
+        code: "rate_limited",
+        message: err.message || "Cloud storage API rate-limited. Automatic retry scheduled.",
+        isAuthExpired: false,
+        retryDelayMs: err.retryAfterMs ?? 6e4
+      };
+    }
+    if (err.code === "quota_exceeded") {
+      return {
+        code: "quota_exceeded",
+        message: err.message || "Cloud storage quota exceeded. Free space and retry.",
+        isAuthExpired: false,
+        retryDelayMs: 15 * 6e4
+      };
+    }
+    return {
+      code: err.code,
+      message: err.message,
+      isAuthExpired: false,
+      retryDelayMs: 12e4
+    };
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/401|unauthorized|expired|invalid_grant/i.test(msg)) {
+    return {
+      code: "auth_expired",
+      message: msg,
+      isAuthExpired: true,
+      retryDelayMs: 0
+    };
+  }
+  if (/429|rate.?limit/i.test(msg)) {
+    return {
+      code: "rate_limited",
+      message: msg,
+      isAuthExpired: false,
+      retryDelayMs: 6e4
+    };
+  }
+  if (/507|quota|insufficient.?storage/i.test(msg)) {
+    return {
+      code: "quota_exceeded",
+      message: msg,
+      isAuthExpired: false,
+      retryDelayMs: 15 * 6e4
+    };
+  }
+  return {
+    code: "cloud_archive_failed",
+    message: msg,
+    isAuthExpired: false,
+    retryDelayMs: 6e4
+  };
+}
+function createCloudArchiveEngine(options) {
+  const nowMs = options.nowMs ?? (() => Date.now());
+  const pollIntervalMs = Math.max(1e3, options.pollIntervalMs ?? 6e4);
+  let pollerTimer = null;
+  let runningCycle = false;
+  const readVerifiedCloudManifest = async (transport, workspaceId) => {
+    const manifestRead = await transport.readFile(ARCHIVE_MANIFEST_PATH);
+    if (!manifestRead) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(manifestRead.content);
+    } catch {
+      throw new ByosTransportError("corrupted", "Cloud archive manifest.json is corrupted JSON.");
+    }
+    if (!parsed || parsed.workspaceId !== workspaceId || parsed.schemaVersion !== 2) {
+      throw new ByosTransportError(
+        "workspace_mismatch",
+        "Cloud archive manifest workspace or schema mismatch."
+      );
+    }
+    const { manifestChecksum, ...withoutChecksum } = parsed;
+    if (!manifestChecksum || sha256Buffer(JSON.stringify(withoutChecksum)) !== manifestChecksum) {
+      throw new ByosTransportError("corrupted", "Cloud archive manifest checksum verification failed.");
+    }
+    return parsed;
+  };
+  const downloadAndVerifySnapshotGz = async (transport, workspaceId, manifest) => {
+    const rawBytes = await options.cloudBroker.downloadBinaryBuffer(transport, manifest.snapshotPath);
+    if (!rawBytes) {
+      throw new ByosTransportError(
+        "corrupted",
+        `Missing cloud archive snapshot at ${manifest.snapshotPath}.`
+      );
+    }
+    const gzHash = sha256Buffer(rawBytes);
+    if (gzHash !== manifest.snapshotSha256) {
+      throw new ByosTransportError(
+        "corrupted",
+        `Cloud snapshot gzip checksum mismatch at ${manifest.snapshotPath}.`
+      );
+    }
+    let jsonText;
+    try {
+      jsonText = gunzipSync(rawBytes).toString("utf8");
+    } catch {
+      throw new ByosTransportError("corrupted", "Unable to decompress gzipped cloud snapshot.");
+    }
+    let doc;
+    try {
+      doc = JSON.parse(jsonText);
+    } catch {
+      throw new ByosTransportError("corrupted", "Decompressed cloud snapshot is not valid JSON.");
+    }
+    if (doc.workspaceId !== workspaceId || doc.schemaVersion !== 2 || doc.archiveId !== manifest.archiveId) {
+      throw new ByosTransportError("corrupted", "Cloud snapshot metadata does not match manifest.");
+    }
+    return doc;
+  };
+  const runWithArchiveLock = async (workspaceId, fn) => {
+    if (options.redisLock) {
+      const redisRes = await options.redisLock.withLock(
+        `veylo:sync:archive:${workspaceId}`,
+        () => options.executor.withAdvisoryLock(`sync_archive:${workspaceId}`, fn),
+        12e4
+      );
+      if (!redisRes.acquired) return { acquired: false };
+      return redisRes.result ?? { acquired: false };
+    }
+    return options.executor.withAdvisoryLock(`sync_archive:${workspaceId}`, fn);
+  };
+  const executeWorkspaceArchival = async (workspaceId, forceManual) => {
+    const lockRes = await runWithArchiveLock(workspaceId, async () => {
+      const conn = await options.cloudBroker.resolveActiveCloudConnection(workspaceId);
+      if (!conn || conn.provider !== "google-drive" && conn.provider !== "dropbox") {
+        return {
+          archived: false,
+          reason: "cloud_storage_not_connected",
+          errorCode: "cloud_disconnected",
+          errorMessage: "Company Admin Google Drive or Dropbox storage must be connected to archive CRM data."
+        };
+      }
+      const attempt = await options.syncHub.beginArchivalAttempt({
+        workspaceId,
+        provider: conn.provider,
+        forceManual
+      });
+      if (!attempt.proceed) {
+        return {
+          archived: false,
+          reason: attempt.reason
+        };
+      }
+      options.sseBroker?.publishArchivalStatus(attempt.state);
+      const { archiveId, manifestVersion, watermarkSeq } = attempt;
+      const nowIso2 = new Date(nowMs()).toISOString();
+      try {
+        let baselineSnapshot = null;
+        let baselineCustomRoles = [];
+        let baselineTombstones = [];
+        const existingArchiveManifest = await readVerifiedCloudManifest(conn.transport, workspaceId);
+        if (existingArchiveManifest) {
+          const prevDoc = await downloadAndVerifySnapshotGz(
+            conn.transport,
+            workspaceId,
+            existingArchiveManifest
+          );
+          baselineSnapshot = prevDoc.snapshot;
+          baselineCustomRoles = prevDoc.customRoles || [];
+          baselineTombstones = prevDoc.tombstones || [];
+        } else {
+          const legacyPartitioned = await loadPartitionedWorkspace(
+            conn.transport,
+            workspaceId
+          ).catch(() => null);
+          if (legacyPartitioned) {
+            baselineSnapshot = legacyPartitioned.snapshot;
+          }
+        }
+        const pgRecords = await options.syncHub.listAllTemporaryRecordsUpToWatermark(
+          workspaceId,
+          watermarkSeq
+        );
+        const opsUpToWatermark = await options.syncHub.listOperationsSince(workspaceId, 0, 2e3);
+        const opCount = opsUpToWatermark.filter((o) => o.seqNo <= watermarkSeq).length;
+        const merged = applySyncRecordsOntoSnapshot({
+          workspaceId,
+          baselineSnapshot,
+          baselineCustomRoles,
+          baselineTombstones,
+          records: pgRecords,
+          nowIso: nowIso2
+        });
+        const versionTag = String(manifestVersion).padStart(3, "0");
+        const snapshotPath = `archive/snapshots/snapshot-v${versionTag}.json.gz`;
+        const fullArchiveDoc = {
+          schemaVersion: 2,
+          archiveId,
+          workspaceId,
+          manifestVersion,
+          watermarkSeq,
+          createdAt: nowIso2,
+          snapshot: merged.snapshot,
+          customRoles: merged.customRoles,
+          tombstones: merged.tombstones
+        };
+        const fullJson = JSON.stringify(fullArchiveDoc);
+        const fullGz = new Uint8Array(gzipSync(Buffer.from(fullJson, "utf8")));
+        const artifactsToUploadAndVerify = [];
+        const checksumEntries = {};
+        artifactsToUploadAndVerify.push({
+          path: snapshotPath,
+          rawString: fullJson,
+          gzBytes: fullGz,
+          contentType: "application/gzip",
+          recordCount: 1,
+          isBinary: true
+        });
+        checksumEntries[snapshotPath] = {
+          path: snapshotPath,
+          gzipSha256: sha256Buffer(fullGz),
+          uncompressedSha256: sha256Buffer(Buffer.from(fullJson, "utf8")),
+          compressedBytes: fullGz.byteLength,
+          uncompressedBytes: Buffer.byteLength(fullJson, "utf8"),
+          recordCount: 1
+        };
+        const modulePaths = {};
+        const moduleCounts = {};
+        let totalActiveRecords = 0;
+        for (const col of PARTITIONED_COLLECTIONS) {
+          const items = merged.snapshot[col] || [];
+          moduleCounts[col] = items.length;
+          totalActiveRecords += items.length;
+          const modPath = `archive/modules/${col}.jsonl.gz`;
+          modulePaths[col] = modPath;
+          const jsonl = items.map((item) => JSON.stringify(item)).join("\n");
+          const gz = new Uint8Array(gzipSync(Buffer.from(jsonl, "utf8")));
+          artifactsToUploadAndVerify.push({
+            path: modPath,
+            rawString: jsonl,
+            gzBytes: gz,
+            contentType: "application/gzip",
+            recordCount: items.length,
+            isBinary: true
+          });
+          checksumEntries[modPath] = {
+            path: modPath,
+            gzipSha256: sha256Buffer(gz),
+            uncompressedSha256: sha256Buffer(Buffer.from(jsonl, "utf8")),
+            compressedBytes: gz.byteLength,
+            uncompressedBytes: Buffer.byteLength(jsonl, "utf8"),
+            recordCount: items.length
+          };
+        }
+        moduleCounts.customRoles = merged.customRoles.length;
+        totalActiveRecords += merged.customRoles.length;
+        const rolesPath = "archive/modules/customRoles.jsonl.gz";
+        modulePaths.customRoles = rolesPath;
+        const rolesJsonl = merged.customRoles.map((r) => JSON.stringify(r)).join("\n");
+        const rolesGz = new Uint8Array(gzipSync(Buffer.from(rolesJsonl, "utf8")));
+        artifactsToUploadAndVerify.push({
+          path: rolesPath,
+          rawString: rolesJsonl,
+          gzBytes: rolesGz,
+          contentType: "application/gzip",
+          recordCount: merged.customRoles.length,
+          isBinary: true
+        });
+        checksumEntries[rolesPath] = {
+          path: rolesPath,
+          gzipSha256: sha256Buffer(rolesGz),
+          uncompressedSha256: sha256Buffer(Buffer.from(rolesJsonl, "utf8")),
+          compressedBytes: rolesGz.byteLength,
+          uncompressedBytes: Buffer.byteLength(rolesJsonl, "utf8"),
+          recordCount: merged.customRoles.length
+        };
+        const schemaDoc = JSON.stringify({
+          schemaVersion: SYNC_SCHEMA_VERSION,
+          app: "Veylo CRM",
+          archiveId,
+          workspaceId,
+          modules: ARCHIVE_MODULES,
+          createdAt: nowIso2
+        });
+        artifactsToUploadAndVerify.push({
+          path: ARCHIVE_SCHEMA_PATH,
+          rawString: schemaDoc,
+          contentType: "application/json",
+          recordCount: 1,
+          isBinary: false
+        });
+        const checksumsDocObj = {
+          schemaVersion: 2,
+          archiveId,
+          workspaceId,
+          watermarkSeq,
+          createdAt: nowIso2,
+          files: checksumEntries
+        };
+        const checksumsDoc = JSON.stringify(checksumsDocObj);
+        artifactsToUploadAndVerify.push({
+          path: ARCHIVE_CHECKSUMS_PATH,
+          rawString: checksumsDoc,
+          contentType: "application/json",
+          recordCount: Object.keys(checksumEntries).length,
+          isBinary: false
+        });
+        for (const art of artifactsToUploadAndVerify) {
+          if (art.isBinary && art.gzBytes) {
+            await options.cloudBroker.uploadBinaryBuffer(
+              conn.transport,
+              art.path,
+              art.gzBytes,
+              art.contentType
+            );
+          } else {
+            await conn.transport.writeFileConditional(art.path, art.rawString);
+          }
+        }
+        const verifyingState = await options.syncHub.setArchivalStage({
+          workspaceId,
+          archiveId,
+          archivalStatus: "verifying",
+          archiveStatus: "verifying"
+        });
+        options.sseBroker?.publishArchivalStatus(verifyingState);
+        for (const art of artifactsToUploadAndVerify) {
+          if (art.isBinary && art.gzBytes) {
+            const readBackGz = await options.cloudBroker.downloadBinaryBuffer(
+              conn.transport,
+              art.path
+            );
+            if (!readBackGz) {
+              throw new ByosTransportError(
+                "corrupted",
+                `Read-back verification failed: missing ${art.path} on ${conn.provider}.`
+              );
+            }
+            const expectedEntry = checksumEntries[art.path];
+            const actualGzHash = sha256Buffer(readBackGz);
+            if (actualGzHash !== expectedEntry.gzipSha256) {
+              throw new ByosTransportError(
+                "corrupted",
+                `Read-back gzip checksum mismatch for ${art.path}.`
+              );
+            }
+            let gunzipped;
+            try {
+              gunzipped = gunzipSync(readBackGz);
+            } catch {
+              throw new ByosTransportError(
+                "corrupted",
+                `Read-back decompression failed for ${art.path}.`
+              );
+            }
+            if (sha256Buffer(gunzipped) !== expectedEntry.uncompressedSha256) {
+              throw new ByosTransportError(
+                "corrupted",
+                `Read-back uncompressed SHA-256 mismatch for ${art.path}.`
+              );
+            }
+            const text = gunzipped.toString("utf8");
+            if (art.path === snapshotPath) {
+              const parsedSnap = JSON.parse(text);
+              if (parsedSnap.workspaceId !== workspaceId || parsedSnap.archiveId !== archiveId || parsedSnap.schemaVersion !== 2) {
+                throw new ByosTransportError(
+                  "corrupted",
+                  "Read-back snapshot failed schema/workspace validation."
+                );
+              }
+            } else if (art.path.endsWith(".jsonl.gz")) {
+              const lines = text ? text.split("\n").filter(Boolean) : [];
+              if (lines.length !== art.recordCount) {
+                throw new ByosTransportError(
+                  "corrupted",
+                  `Read-back line count mismatch for ${art.path} (expected ${art.recordCount}, got ${lines.length}).`
+                );
+              }
+            }
+          } else {
+            const readBackJson = await conn.transport.readFile(art.path);
+            if (!readBackJson) {
+              throw new ByosTransportError(
+                "corrupted",
+                `Read-back verification failed: missing ${art.path}.`
+              );
+            }
+            if (sha256Buffer(Buffer.from(readBackJson.content, "utf8")) !== sha256Buffer(Buffer.from(art.rawString, "utf8"))) {
+              throw new ByosTransportError(
+                "corrupted",
+                `Read-back metadata checksum mismatch for ${art.path}.`
+              );
+            }
+          }
+        }
+        const verifiedIso = new Date(nowMs()).toISOString();
+        const manifestWithoutChecksum = {
+          schemaVersion: 2,
+          app: "Veylo CRM",
+          archiveId,
+          workspaceId,
+          provider: conn.provider,
+          manifestVersion,
+          watermarkSeq,
+          snapshotPath,
+          checksumsPath: ARCHIVE_CHECKSUMS_PATH,
+          schemaPath: ARCHIVE_SCHEMA_PATH,
+          modulePaths,
+          counts: {
+            totalActiveRecords,
+            tombstones: merged.tombstones.length,
+            modules: moduleCounts,
+            attachmentRefs: Array.isArray(merged.snapshot.workspace?.fileLinks) ? merged.snapshot.workspace.fileLinks.length : 0
+          },
+          snapshotSha256: checksumEntries[snapshotPath].gzipSha256,
+          checksumsSha256: sha256Buffer(Buffer.from(checksumsDoc, "utf8")),
+          createdAt: nowIso2,
+          verifiedAt: verifiedIso
+        };
+        const manifestChecksum = sha256Buffer(JSON.stringify(manifestWithoutChecksum));
+        const finalManifest = {
+          ...manifestWithoutChecksum,
+          manifestChecksum
+        };
+        const finalManifestJson = JSON.stringify(finalManifest);
+        await conn.transport.writeFileConditional(ARCHIVE_MANIFEST_PATH, finalManifestJson);
+        const manifestReadBack = await readVerifiedCloudManifest(conn.transport, workspaceId);
+        if (!manifestReadBack || manifestReadBack.archiveId !== archiveId || manifestReadBack.manifestChecksum !== manifestChecksum || manifestReadBack.watermarkSeq !== watermarkSeq) {
+          throw new ByosTransportError(
+            "corrupted",
+            "Manifest read-back confirmation failed after publish."
+          );
+        }
+        const driveFiles = artifactsToUploadAndVerify.map((a) => a.path).concat(ARCHIVE_MANIFEST_PATH);
+        const checksumMapForPg = {};
+        for (const [p, entry] of Object.entries(checksumEntries)) {
+          checksumMapForPg[p] = entry.gzipSha256;
+        }
+        const cleaned = await options.syncHub.markArchiveVerifiedAndCleanup({
+          workspaceId,
+          archiveId,
+          provider: conn.provider,
+          manifestVersion,
+          watermarkSeq,
+          manifestPath: ARCHIVE_MANIFEST_PATH,
+          manifestSha256: manifestChecksum,
+          checksums: checksumMapForPg,
+          driveFiles,
+          opCount,
+          recordCount: totalActiveRecords,
+          tombstoneCount: merged.tombstones.length
+        });
+        options.sseBroker?.publishArchivalStatus(cleaned.workspaceState);
+        return {
+          archived: true,
+          archiveId,
+          provider: conn.provider,
+          manifestVersion,
+          watermarkSeq,
+          deletedOpsCount: cleaned.deletedOpsCount,
+          deletedRecordsCount: cleaned.deletedRecordsCount,
+          verifiedAt: verifiedIso
+        };
+      } catch (err) {
+        const classified = classifyCloudArchiveError(err);
+        const errState = await options.syncHub.setArchivalStage({
+          workspaceId,
+          archiveId,
+          archivalStatus: classified.isAuthExpired ? "auth_expired" : "error",
+          archiveStatus: "failed",
+          errorMessage: classified.message,
+          retryDelayMs: classified.isAuthExpired ? 0 : classified.retryDelayMs
+        });
+        options.sseBroker?.publishArchivalStatus(errState);
+        return {
+          archived: false,
+          reason: classified.code,
+          archiveId,
+          errorCode: classified.code,
+          errorMessage: classified.message
+        };
+      }
+    });
+    if (!lockRes.acquired) {
+      return {
+        archived: false,
+        reason: "archive_lock_busy"
+      };
+    }
+    return lockRes.result;
+  };
+  return {
+    async archiveWorkspaceNow(workspaceId) {
+      return executeWorkspaceArchival(workspaceId, true);
+    },
+    async runDueArchivalCycle() {
+      if (runningCycle) return [];
+      runningCycle = true;
+      try {
+        const dueIds = await options.syncHub.listWorkspacesDueForArchival(25);
+        const results = [];
+        for (const wsId of dueIds) {
+          const result = await executeWorkspaceArchival(wsId, false);
+          results.push({ workspaceId: wsId, result });
+        }
+        return results;
+      } finally {
+        runningCycle = false;
+      }
+    },
+    startBackgroundScheduler() {
+      if (pollerTimer) return;
+      pollerTimer = setInterval(() => {
+        void this.runDueArchivalCycle().catch(() => void 0);
+      }, pollIntervalMs);
+      pollerTimer.unref?.();
+    },
+    stopBackgroundScheduler() {
+      if (pollerTimer) {
+        clearInterval(pollerTimer);
+        pollerTimer = null;
+      }
+    },
+    async restoreWorkspaceForCaller(params) {
+      const summary = await options.syncHub.getWorkspaceStatusSummary(params.workspaceId);
+      const openConflicts = await options.syncHub.listOpenConflicts(params.workspaceId);
+      const state = summary.state;
+      let manifest = null;
+      let verifiedDoc = null;
+      let cloudError = null;
+      const conn = await options.cloudBroker.resolveActiveCloudConnection(params.workspaceId).catch(() => null);
+      const canAttemptIncrementalOnly = !params.forceFullSnapshot && typeof params.localVerifiedWatermark === "number" && params.localVerifiedWatermark >= state.lastVerifiedSeqWatermark && (!state.lastVerifiedManifestSha256 || params.localManifestSha256 === state.lastVerifiedManifestSha256);
+      if (canAttemptIncrementalOnly) {
+        const afterSeq = Math.max(
+          params.localLastSeqNo ?? 0,
+          params.localVerifiedWatermark ?? 0
+        );
+        const ops = await options.syncHub.listOperationsSince(params.workspaceId, afterSeq, 2e3);
+        const recs = await options.syncHub.listRecordsSince(params.workspaceId, afterSeq);
+        const callerRoleCtx = {
+          workspaceId: params.workspaceId,
+          uid: params.caller.uid,
+          role: params.caller.role,
+          isMaster: Boolean(params.caller.isMaster)
+        };
+        const visibleOps2 = ops.map((op) => sanitizeOperationPayloadForCaller(op, callerRoleCtx)).filter((op) => op !== null);
+        return {
+          mode: "incremental_delta",
+          workspaceId: params.workspaceId,
+          state,
+          manifest: null,
+          snapshot: null,
+          customRoles: [],
+          tombstones: [],
+          pendingOperations: visibleOps2,
+          pendingRecords: recs,
+          openConflicts,
+          cloudError: null
+        };
+      }
+      let legacySnapshot = null;
+      if (conn) {
+        try {
+          manifest = await readVerifiedCloudManifest(conn.transport, params.workspaceId);
+          if (manifest) {
+            verifiedDoc = await downloadAndVerifySnapshotGz(
+              conn.transport,
+              params.workspaceId,
+              manifest
+            );
+          } else {
+            const legacy = await loadPartitionedWorkspace(
+              conn.transport,
+              params.workspaceId
+            ).catch(() => null);
+            legacySnapshot = legacy?.snapshot ?? null;
+          }
+        } catch (err) {
+          const classified = classifyCloudArchiveError(err);
+          cloudError = { code: classified.code, message: classified.message };
+        }
+      }
+      const watermarkFloor = Math.max(
+        manifest?.watermarkSeq ?? 0,
+        state.lastVerifiedSeqWatermark
+      );
+      const pendingOperations = await options.syncHub.listOperationsSince(
+        params.workspaceId,
+        0,
+        2e3
+      );
+      const pendingRecords = await options.syncHub.listRecordsSince(
+        params.workspaceId,
+        0
+      );
+      const nowIso2 = new Date(nowMs()).toISOString();
+      const baseSnap = verifiedDoc?.snapshot ?? legacySnapshot;
+      const merged = applySyncRecordsOntoSnapshot({
+        workspaceId: params.workspaceId,
+        baselineSnapshot: baseSnap,
+        baselineCustomRoles: verifiedDoc?.customRoles ?? [],
+        baselineTombstones: verifiedDoc?.tombstones ?? [],
+        records: pendingRecords.filter((r) => r.lastSeqNo >= watermarkFloor || !baseSnap),
+        nowIso: nowIso2
+      });
+      const filteredSnapshot = filterSnapshotForCallerVisibility(
+        merged.snapshot,
+        params.caller
+      );
+      const staffVisibilityMode = merged.snapshot.workspace?.staffVisibilityMode || "all";
+      const visibleOps = pendingOperations.map(
+        (op) => sanitizeOperationPayloadForCaller(op, {
+          workspaceId: params.workspaceId,
+          uid: params.caller.uid,
+          role: params.caller.role,
+          isMaster: Boolean(params.caller.isMaster),
+          staffVisibilityMode
+        })
+      ).filter((op) => op !== null);
+      return {
+        mode: "full_reconcile",
+        workspaceId: params.workspaceId,
+        state,
+        manifest,
+        snapshot: filteredSnapshot,
+        customRoles: merged.customRoles,
+        tombstones: merged.tombstones,
+        pendingOperations: visibleOps,
+        pendingRecords: pendingRecords.filter((r) => r.lastSeqNo >= watermarkFloor || !baseSnap),
+        openConflicts,
+        cloudError
+      };
+    }
+  };
+}
+
+// src/lib/syncApiRouter.ts
+import express3 from "express";
+import { z as z3 } from "zod";
+var ALLOWED_SYNC_MODULES = /* @__PURE__ */ new Set([
+  "companies",
+  "contacts",
+  "deals",
+  "activities",
+  "campaigns",
+  "quotes",
+  "automations",
+  "bookingLinks",
+  "teamMembers",
+  "outboundWebhooks",
+  "auditLogs",
+  "teamActivity",
+  "crmHistory",
+  "workspace",
+  "teamSettings",
+  "teamNotifications",
+  "customRoles"
+]);
+var commitOperationBodySchema = z3.object({
+  operationId: z3.string().trim().min(3).max(160),
+  idempotencyKey: z3.string().trim().min(3).max(160).optional(),
+  module: z3.string().trim().min(1).max(64).refine((m) => ALLOWED_SYNC_MODULES.has(m), "Unsupported CRM sync module."),
+  recordId: z3.string().trim().min(1).max(160),
+  opType: z3.enum(["create", "update", "delete", "restore", "settings_update"]),
+  baseRevision: z3.number().int().min(0).max(1e9).default(0),
+  payload: z3.record(z3.string(), z3.unknown()),
+  changedFields: z3.array(z3.string().trim().min(1).max(80)).max(120).optional(),
+  baseSnapshot: z3.record(z3.string(), z3.unknown()).optional(),
+  clientCreatedAt: z3.string().trim().max(64).optional(),
+  schemaVersion: z3.number().int().min(1).max(10).optional()
+}).strict();
+var resolveConflictBodySchema = z3.object({
+  strategy: z3.enum(["keep_local", "keep_remote", "custom_merge", "restore_deleted"]),
+  mergedData: z3.record(z3.string(), z3.unknown()).optional()
+}).strict();
+function handleSyncRouteError(res, err, fallbackMsg) {
+  if (err instanceof CustomRolePermissionError) {
+    res.status(err.status).json({
+      code: err.code,
+      permission: err.permission,
+      error: err.message
+    });
+    return;
+  }
+  if (err instanceof PostgresUnavailableError) {
+    res.status(503).json({
+      code: err.code,
+      error: err.message
+    });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  res.status(500).json({ error: msg || fallbackMsg });
+}
+function createSyncApiRouter(deps) {
+  const router = express3.Router({ mergeParams: true });
+  const getReadySyncDeps = (res) => {
+    if (!deps.syncHub || !deps.sseBroker || !deps.archiveEngine) {
+      res.status(503).json({
+        code: deps.postgresConfigError ? "POSTGRES_CONFIG_ERROR" : "POSTGRES_UNCONFIGURED",
+        error: deps.postgresConfigError || "Temporary PostgreSQL synchronization is unavailable (DATABASE_URL is not configured). Local device edits remain safely saved."
+      });
+      return null;
+    }
+    return {
+      syncHub: deps.syncHub,
+      sseBroker: deps.sseBroker,
+      archiveEngine: deps.archiveEngine
+    };
+  };
+  router.get("/api/workspaces/:workspaceId/sync/status", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    try {
+      const [summary, conflicts] = await Promise.all([
+        ready.syncHub.getWorkspaceStatusSummary(workspaceId),
+        ready.syncHub.listOpenConflicts(workspaceId)
+      ]);
+      res.json({
+        ok: true,
+        postgresAvailable: true,
+        ...summary,
+        openConflicts: conflicts
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Unable to read workspace sync status.");
+    }
+  });
+  router.post("/api/workspaces/:workspaceId/sync/operations", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: deps.enforcePaidPass
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    const parsed = commitOperationBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || "Invalid sync operation payload."
+      });
+      return;
+    }
+    const op = parsed.data;
+    const isAdmin = auth2.teamCaller.isMaster || auth2.teamCaller.role === "company_admin";
+    try {
+      const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
+      if (op.module === "customRoles" && !isAdmin) {
+        res.status(403).json({ error: "Forbidden: only Company Admins may modify custom roles." });
+        return;
+      }
+      if (op.module === "teamSettings" && !isAdmin) {
+        res.status(403).json({ error: "Forbidden: only Company Admins may modify team settings." });
+        return;
+      }
+      if (op.module === "contacts" && op.opType === "create") {
+        const stage = typeof op.payload.lifecycleStage === "string" ? op.payload.lifecycleStage.trim().toLowerCase() : "";
+        if (stage === "" || stage === "lead") {
+          assertCustomRolePermission(perms, "create_leads");
+        } else {
+          assertCustomRolePermission(perms, "create_contacts");
+        }
+      } else if (op.module === "companies" && op.opType === "create") {
+        assertCustomRolePermission(perms, "create_companies");
+      } else if (op.module === "deals") {
+        assertCustomRolePermission(perms, "manage_deals");
+      } else if (op.module === "workspace" && (Array.isArray(op.payload.pipelines) || Array.isArray(op.payload.customStages))) {
+        assertCustomRolePermission(perms, "manage_sales_pipeline");
+      }
+      const needsExistingLookup = op.module === "deals" && op.opType === "update" || (op.module === "contacts" || op.module === "companies" || op.module === "deals") && (op.opType === "update" || op.opType === "restore") && (op.changedFields?.includes("ownerId") || typeof op.payload.ownerId === "string");
+      if (needsExistingLookup) {
+        const existingRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+        const existingRec = existingRecs.find(
+          (r) => r.module === op.module && r.recordId === op.recordId && !r.isDeleted
+        );
+        assertSyncOwnershipChangePermission({
+          module: op.module,
+          opType: op.opType,
+          existingRecord: existingRec ? existingRec.data : null,
+          incomingPayload: op.payload,
+          effectivePermissions: perms
+        });
+        if (op.module === "deals" && op.opType === "update" && existingRec) {
+          const prevStatus = String(existingRec.data.status || "");
+          const nextStatus = String(op.payload.status || prevStatus);
+          if (isClosedDealStatus(prevStatus) && isClosedDealStatus(nextStatus) && !canReopenDeal({ uid: auth2.caller.uid, isCompanyAdmin: isAdmin }, {
+            ownerId: String(existingRec.data.ownerId || ""),
+            status: prevStatus
+          })) {
+            res.status(403).json({
+              code: "DEAL_LOCKED",
+              error: "Closed deal is locked. Only the deal owner or Company Admin may reopen it."
+            });
+            return;
+          }
+        }
+      }
+      const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
+      const result = await ready.syncHub.commitOperation({
+        workspaceId,
+        operationId: op.operationId,
+        idempotencyKey: op.idempotencyKey,
+        actorUid: auth2.caller.uid,
+        actorName,
+        module: op.module,
+        recordId: op.recordId,
+        opType: op.opType,
+        baseRevision: op.baseRevision,
+        payload: op.payload,
+        changedFields: op.changedFields,
+        baseSnapshot: op.baseSnapshot,
+        clientCreatedAt: op.clientCreatedAt,
+        schemaVersion: op.schemaVersion
+      });
+      if (result.status === "conflict") {
+        ready.sseBroker.publishConflict(result.conflict);
+        res.status(409).json({
+          ok: false,
+          status: "conflict",
+          conflict: result.conflict,
+          currentRecord: result.currentRecord,
+          state: result.workspaceState
+        });
+        return;
+      }
+      if (result.status === "accepted") {
+        const visMode = deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : void 0;
+        ready.sseBroker.publishOperation(result.operation, visMode);
+      }
+      res.status(200).json({
+        ok: true,
+        status: result.status,
+        operation: result.operation,
+        record: result.record,
+        state: result.workspaceState,
+        autoMergedFields: result.status === "accepted" ? result.autoMergedFields : []
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Failed to synchronize CRM operation.");
+    }
+  });
+  router.get("/api/workspaces/:workspaceId/sync/restore", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    const rawWatermark = req.query.localVerifiedWatermark;
+    const localVerifiedWatermark = typeof rawWatermark === "string" && rawWatermark.trim() !== "" && Number.isFinite(Number(rawWatermark)) ? Number(rawWatermark) : void 0;
+    const rawLastSeq = req.query.localLastSeqNo;
+    const localLastSeqNo = typeof rawLastSeq === "string" && rawLastSeq.trim() !== "" && Number.isFinite(Number(rawLastSeq)) ? Number(rawLastSeq) : void 0;
+    const localManifestSha256 = typeof req.query.localManifestSha256 === "string" && req.query.localManifestSha256.trim() ? req.query.localManifestSha256.trim() : void 0;
+    const forceFullSnapshot = req.query.forceFullSnapshot === "true";
+    try {
+      const restored = await ready.archiveEngine.restoreWorkspaceForCaller({
+        workspaceId,
+        caller: {
+          uid: auth2.caller.uid,
+          role: auth2.teamCaller.role,
+          isMaster: auth2.teamCaller.isMaster
+        },
+        localVerifiedWatermark,
+        localManifestSha256,
+        localLastSeqNo,
+        forceFullSnapshot
+      });
+      res.json({
+        ok: true,
+        ...restored
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Unable to restore workspace data.");
+    }
+  });
+  router.post(
+    "/api/workspaces/:workspaceId/sync/conflicts/:conflictId/resolve",
+    async (req, res) => {
+      const workspaceId = String(req.params.workspaceId || "").trim();
+      const conflictId = String(req.params.conflictId || "").trim();
+      if (!deps.isValidWorkspaceId(workspaceId) || !conflictId || conflictId.length > 128) {
+        res.status(400).json({ error: "Invalid workspace or conflict identifier." });
+        return;
+      }
+      const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+        requireActivePass: deps.enforcePaidPass
+      });
+      if (!auth2) return;
+      const ready = getReadySyncDeps(res);
+      if (!ready) return;
+      const parsed = resolveConflictBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(400).json({
+          error: parsed.error.issues[0]?.message || "Invalid conflict resolution payload."
+        });
+        return;
+      }
+      try {
+        const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
+        const resolved = await ready.syncHub.resolveConflict({
+          workspaceId,
+          conflictId,
+          resolvedByUid: auth2.caller.uid,
+          resolvedByName: actorName,
+          strategy: parsed.data.strategy,
+          mergedData: parsed.data.mergedData
+        });
+        if (!resolved) {
+          res.status(404).json({ error: "Conflict record not found." });
+          return;
+        }
+        const visMode = deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : void 0;
+        ready.sseBroker.publishOperation(resolved.operation, visMode);
+        ready.sseBroker.publishConflictResolved(resolved.conflict, resolved.operation);
+        res.json({
+          ok: true,
+          ...resolved
+        });
+      } catch (err) {
+        handleSyncRouteError(res, err, "Failed to resolve synchronization conflict.");
+      }
+    }
+  );
+  router.post("/api/workspaces/:workspaceId/sync/sse-ticket", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    try {
+      const issued = await ready.syncHub.issueSseTicket({
+        workspaceId,
+        userUid: auth2.caller.uid,
+        role: auth2.teamCaller.role,
+        isMaster: Boolean(auth2.teamCaller.isMaster),
+        ttlMs: 6e4
+      });
+      res.json({
+        ok: true,
+        ...issued
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Unable to issue real-time stream ticket.");
+    }
+  });
+  router.get("/api/workspaces/:workspaceId/sync/events", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    const ticket = typeof req.query.ticket === "string" ? req.query.ticket.trim() : "";
+    if (!ticket) {
+      res.status(401).json({ error: "Missing SSE stream ticket." });
+      return;
+    }
+    try {
+      const verified = await ready.syncHub.consumeSseTicket({ workspaceId, ticket });
+      if (!verified) {
+        res.status(401).json({ error: "Invalid, expired, or already used SSE ticket." });
+        return;
+      }
+      const rawCursor = (typeof req.headers["last-event-id"] === "string" ? req.headers["last-event-id"] : "") || (typeof req.query.cursor === "string" ? req.query.cursor : "");
+      const cursorSeq = rawCursor.trim() !== "" && Number.isFinite(Number(rawCursor)) ? Math.max(0, Math.floor(Number(rawCursor))) : 0;
+      const [summary, replayOps] = await Promise.all([
+        ready.syncHub.getWorkspaceStatusSummary(workspaceId),
+        ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500)
+      ]);
+      const visMode = deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : void 0;
+      ready.sseBroker.attachStream({
+        req,
+        res,
+        caller: {
+          workspaceId,
+          uid: verified.userUid,
+          role: verified.role,
+          isMaster: verified.isMaster,
+          staffVisibilityMode: visMode
+        },
+        replayOperations: replayOps,
+        state: summary.state,
+        openConflictCount: summary.openConflictCount
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Failed to establish real-time sync stream.");
+    }
+  });
+  router.post("/api/workspaces/:workspaceId/sync/archive-now", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    try {
+      const result = await ready.archiveEngine.archiveWorkspaceNow(workspaceId);
+      if (!result.archived && result.errorCode === "auth_expired") {
+        res.status(401).json({ ok: false, ...result });
+        return;
+      }
+      if (!result.archived && result.errorCode === "cloud_disconnected") {
+        res.status(409).json({ ok: false, ...result });
+        return;
+      }
+      if (!result.archived && result.errorCode) {
+        res.status(502).json({ ok: false, ...result });
+        return;
+      }
+      res.json({
+        ok: true,
+        ...result
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Failed to archive workspace data to cloud storage.");
+    }
+  });
+  return router;
+}
+
 // server.ts
 dotenv.config();
 var __filename = fileURLToPath(import.meta.url);
@@ -27570,213 +31135,213 @@ var AI_RATE_WINDOW_MS = 6e4;
 var AI_RATE_MAX_REQUESTS = 35;
 var ALLOWED_SMTP_PORTS2 = /* @__PURE__ */ new Set([465, 587, 2525]);
 var MASTER_COOKIE_NAME = "kestrel_master_session";
-var workspaceBootstrapSchema = z3.object({
-  name: z3.string().trim().min(1).max(120).optional()
+var workspaceBootstrapSchema = z4.object({
+  name: z4.string().trim().min(1).max(120).optional()
 }).strict();
-var extractCrmSchema = z3.object({
-  text: z3.string().max(12e3).optional(),
-  mediaBase64: z3.string().max(MAX_MEDIA_BASE64_CHARS).optional(),
-  mediaMimeType: z3.string().max(100).optional(),
-  stages: z3.array(z3.string().max(80)).max(15).optional()
+var extractCrmSchema = z4.object({
+  text: z4.string().max(12e3).optional(),
+  mediaBase64: z4.string().max(MAX_MEDIA_BASE64_CHARS).optional(),
+  mediaMimeType: z4.string().max(100).optional(),
+  stages: z4.array(z4.string().max(80)).max(15).optional()
 }).strict();
-var draftOutreachSchema = z3.object({
-  channel: z3.enum(["Email", "WhatsApp", "SMS"]).optional(),
-  tone: z3.string().max(80).optional(),
-  goal: z3.string().max(1e3).optional(),
-  customInstruction: z3.string().max(800).optional(),
-  context: z3.string().max(4e3).optional(),
-  contact: z3.record(z3.string(), z3.unknown()).nullable().optional(),
-  deal: z3.record(z3.string(), z3.unknown()).nullable().optional(),
-  recentActivities: z3.array(z3.unknown()).max(12).optional()
+var draftOutreachSchema = z4.object({
+  channel: z4.enum(["Email", "WhatsApp", "SMS"]).optional(),
+  tone: z4.string().max(80).optional(),
+  goal: z4.string().max(1e3).optional(),
+  customInstruction: z4.string().max(800).optional(),
+  context: z4.string().max(4e3).optional(),
+  contact: z4.record(z4.string(), z4.unknown()).nullable().optional(),
+  deal: z4.record(z4.string(), z4.unknown()).nullable().optional(),
+  recentActivities: z4.array(z4.unknown()).max(12).optional()
 }).strict();
-var dealCoachSchema = z3.object({
-  deal: z3.record(z3.string(), z3.unknown()).nullable().optional(),
-  contact: z3.record(z3.string(), z3.unknown()).nullable().optional(),
-  company: z3.record(z3.string(), z3.unknown()).nullable().optional(),
-  activities: z3.array(z3.unknown()).max(20).optional()
+var dealCoachSchema = z4.object({
+  deal: z4.record(z4.string(), z4.unknown()).nullable().optional(),
+  contact: z4.record(z4.string(), z4.unknown()).nullable().optional(),
+  company: z4.record(z4.string(), z4.unknown()).nullable().optional(),
+  activities: z4.array(z4.unknown()).max(20).optional()
 }).strict();
-var generateQuoteSchema = z3.object({
-  prompt: z3.string().trim().min(1, "Please describe the services or deliverables to quote.").max(2e3).optional(),
-  brief: z3.string().trim().min(1).max(4e3).optional(),
-  currency: z3.string().max(12).optional(),
-  dealTitle: z3.string().max(200).optional(),
-  clientName: z3.string().max(200).optional()
+var generateQuoteSchema = z4.object({
+  prompt: z4.string().trim().min(1, "Please describe the services or deliverables to quote.").max(2e3).optional(),
+  brief: z4.string().trim().min(1).max(4e3).optional(),
+  currency: z4.string().max(12).optional(),
+  dealTitle: z4.string().max(200).optional(),
+  clientName: z4.string().max(200).optional()
 }).strict();
-var generateInvoiceSchema = z3.object({
-  brief: z3.string().trim().min(1, "Please describe the invoice items or services.").max(4e3),
-  currency: z3.string().max(12).optional(),
-  clientName: z3.string().max(200).optional()
+var generateInvoiceSchema = z4.object({
+  brief: z4.string().trim().min(1, "Please describe the invoice items or services.").max(4e3),
+  currency: z4.string().max(12).optional(),
+  clientName: z4.string().max(200).optional()
 }).strict();
-var batchWrapupSchema = z3.object({
-  note: z3.string().trim().min(1, "Please write or paste a quick summary of your day.").max(8e3).optional(),
-  notes: z3.string().trim().min(1).max(8e3).optional(),
-  openTasks: z3.array(z3.unknown()).max(40).optional(),
-  openDeals: z3.array(z3.unknown()).max(40).optional(),
-  availableStages: z3.array(z3.string().max(80)).max(20).optional()
+var batchWrapupSchema = z4.object({
+  note: z4.string().trim().min(1, "Please write or paste a quick summary of your day.").max(8e3).optional(),
+  notes: z4.string().trim().min(1).max(8e3).optional(),
+  openTasks: z4.array(z4.unknown()).max(40).optional(),
+  openDeals: z4.array(z4.unknown()).max(40).optional(),
+  availableStages: z4.array(z4.string().max(80)).max(20).optional()
 }).strict();
-var morningBriefingSchema = z3.object({
-  snapshot: z3.record(z3.string(), z3.unknown())
+var morningBriefingSchema = z4.object({
+  snapshot: z4.record(z4.string(), z4.unknown())
 }).strict();
-var leadQualificationSchema = z3.object({
-  lead: z3.record(z3.string(), z3.unknown())
+var leadQualificationSchema = z4.object({
+  lead: z4.record(z4.string(), z4.unknown())
 }).strict();
-var csvMappingSchema = z3.object({
-  entity: z3.enum(["contacts", "companies"]).default("contacts"),
-  headers: z3.array(z3.string().max(200)).min(1).max(60),
-  sampleRows: z3.array(z3.array(z3.string().max(400))).max(8).optional(),
-  allowedFields: z3.array(z3.string().max(120)).min(1).max(60)
+var csvMappingSchema = z4.object({
+  entity: z4.enum(["contacts", "companies"]).default("contacts"),
+  headers: z4.array(z4.string().max(200)).min(1).max(60),
+  sampleRows: z4.array(z4.array(z4.string().max(400))).max(8).optional(),
+  allowedFields: z4.array(z4.string().max(120)).min(1).max(60)
 }).strict();
-var aiChatSchema = z3.object({
-  systemPrompt: z3.string().max(2e3).optional(),
-  crmContext: z3.string().max(5e3).optional(),
-  messages: z3.array(
-    z3.object({
-      role: z3.enum(["user", "assistant"]),
-      content: z3.string().max(12e3)
+var aiChatSchema = z4.object({
+  systemPrompt: z4.string().max(2e3).optional(),
+  crmContext: z4.string().max(5e3).optional(),
+  messages: z4.array(
+    z4.object({
+      role: z4.enum(["user", "assistant"]),
+      content: z4.string().max(12e3)
     }).strict()
   ).min(1, "Please provide at least one chat message.").max(32)
 }).strict();
-var aiWalletAccessSchema = z3.object({
-  aiAccessEnabled: z3.boolean()
+var aiWalletAccessSchema = z4.object({
+  aiAccessEnabled: z4.boolean()
 }).strict();
-var aiWalletAllocateSchema = z3.object({
-  staffUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  amount: z3.number().int().min(1).max(1e5),
-  reason: z3.string().trim().min(3).max(200).optional(),
-  idempotencyKey: z3.string().trim().min(4).max(128).optional()
+var aiWalletAllocateSchema = z4.object({
+  staffUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  amount: z4.number().int().min(1).max(1e5),
+  reason: z4.string().trim().min(3).max(200).optional(),
+  idempotencyKey: z4.string().trim().min(4).max(128).optional()
 }).strict();
-var aiWalletReassignSchema = z3.object({
-  sourceUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  recipientUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  amount: z3.number().int().min(1).max(1e5).optional(),
-  operationId: z3.string().trim().min(4).max(128).optional(),
-  reason: z3.string().trim().min(3).max(200)
+var aiWalletReassignSchema = z4.object({
+  sourceUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  recipientUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  amount: z4.number().int().min(1).max(1e5).optional(),
+  operationId: z4.string().trim().min(4).max(128).optional(),
+  reason: z4.string().trim().min(3).max(200)
 }).strict();
-var departureAiPreviewSchema = z3.object({
-  sourceUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  recipientUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional()
+var departureAiPreviewSchema = z4.object({
+  sourceUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  recipientUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional()
 }).strict();
-var departureAiTransferSchema = z3.object({
-  sourceUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  recipientUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  operationId: z3.string().trim().min(4).max(128),
-  crmIntegrityPassed: z3.boolean(),
-  emergencyOverride: z3.boolean().optional(),
-  reason: z3.string().trim().max(240).optional()
+var departureAiTransferSchema = z4.object({
+  sourceUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  recipientUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  operationId: z4.string().trim().min(4).max(128),
+  crmIntegrityPassed: z4.boolean(),
+  emergencyOverride: z4.boolean().optional(),
+  reason: z4.string().trim().max(240).optional()
 }).strict();
-var departureCrmVerifiedSchema = z3.object({
-  operationId: z3.string().trim().min(4).max(128),
-  departingUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  replacementUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
-  manifestHash: z3.string().trim().min(8).max(128),
-  crmIntegrityPassed: z3.literal(true)
+var departureCrmVerifiedSchema = z4.object({
+  operationId: z4.string().trim().min(4).max(128),
+  departingUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  replacementUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/),
+  manifestHash: z4.string().trim().min(8).max(128),
+  crmIntegrityPassed: z4.literal(true)
 }).strict();
-var masterAiKillSwitchSchema = z3.object({
-  disabled: z3.boolean()
+var masterAiKillSwitchSchema = z4.object({
+  disabled: z4.boolean()
 }).strict();
-var masterGiftAiCreditsSchema = z3.object({
-  targetUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
-  amount: z3.number().int().min(1).max(1e4).default(100),
-  reason: z3.string().trim().max(200).optional()
+var masterGiftAiCreditsSchema = z4.object({
+  targetUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
+  amount: z4.number().int().min(1).max(1e4).default(100),
+  reason: z4.string().trim().max(200).optional()
 }).strict();
-var smtpSendSchema = z3.object({
-  host: z3.string().trim().min(1, "SMTP host is required.").max(253),
-  port: z3.number().int(),
-  username: z3.string().trim().min(3).max(200),
-  fromEmail: z3.string().trim().max(200).optional(),
-  fromName: z3.string().max(120).optional(),
-  appPassword: z3.string().min(1, "SMTP password or app-specific password is required.").max(300),
-  to: z3.string().trim().min(3).max(200),
-  subject: z3.string().min(1, "Email subject cannot be empty.").max(300),
-  body: z3.string().min(1, "Email message body cannot be empty.").max(2e4)
+var smtpSendSchema = z4.object({
+  host: z4.string().trim().min(1, "SMTP host is required.").max(253),
+  port: z4.number().int(),
+  username: z4.string().trim().min(3).max(200),
+  fromEmail: z4.string().trim().max(200).optional(),
+  fromName: z4.string().max(120).optional(),
+  appPassword: z4.string().min(1, "SMTP password or app-specific password is required.").max(300),
+  to: z4.string().trim().min(3).max(200),
+  subject: z4.string().min(1, "Email subject cannot be empty.").max(300),
+  body: z4.string().min(1, "Email message body cannot be empty.").max(2e4)
 }).strict();
-var smtpSenderSaveSchema = z3.object({
-  workspaceId: z3.string().trim().max(128).optional(),
-  senderId: z3.string().trim().max(128).optional(),
-  preset: z3.enum(["zoho-in", "zoho-global", "custom"]).default("custom"),
-  host: z3.string().trim().min(1, "SMTP host is required.").max(253),
-  port: z3.union([z3.literal(465), z3.literal(587), z3.literal(2525)]),
-  username: z3.string().trim().min(3).max(200),
-  fromEmail: z3.string().trim().max(200).optional(),
-  fromName: z3.string().trim().max(120).optional(),
-  label: z3.string().trim().max(120).optional(),
-  appPassword: z3.string().max(300).optional(),
-  scope: z3.enum(["workspace", "user"]).optional(),
-  isDefault: z3.boolean().optional(),
-  verifyConnection: z3.boolean().optional()
+var smtpSenderSaveSchema = z4.object({
+  workspaceId: z4.string().trim().max(128).optional(),
+  senderId: z4.string().trim().max(128).optional(),
+  preset: z4.enum(["zoho-in", "zoho-global", "custom"]).default("custom"),
+  host: z4.string().trim().min(1, "SMTP host is required.").max(253),
+  port: z4.union([z4.literal(465), z4.literal(587), z4.literal(2525)]),
+  username: z4.string().trim().min(3).max(200),
+  fromEmail: z4.string().trim().max(200).optional(),
+  fromName: z4.string().trim().max(120).optional(),
+  label: z4.string().trim().max(120).optional(),
+  appPassword: z4.string().max(300).optional(),
+  scope: z4.enum(["workspace", "user"]).optional(),
+  isDefault: z4.boolean().optional(),
+  verifyConnection: z4.boolean().optional()
 }).strict();
-var emailSendSchema = z3.object({
-  workspaceId: z3.string().trim().max(128).optional(),
-  senderId: z3.string().trim().max(128).optional(),
-  to: z3.string().trim().min(3).max(200),
-  subject: z3.string().trim().min(1, "Email subject cannot be empty.").max(300),
-  body: z3.string().trim().min(1, "Email message body cannot be empty.").max(3e4),
-  fromName: z3.string().trim().max(120).optional(),
-  attachments: z3.array(
-    z3.object({
-      filename: z3.string().trim().min(1).max(140),
-      mimeType: z3.string().trim().min(1).max(100),
-      contentBase64: z3.string().min(1).max(7e6)
+var emailSendSchema = z4.object({
+  workspaceId: z4.string().trim().max(128).optional(),
+  senderId: z4.string().trim().max(128).optional(),
+  to: z4.string().trim().min(3).max(200),
+  subject: z4.string().trim().min(1, "Email subject cannot be empty.").max(300),
+  body: z4.string().trim().min(1, "Email message body cannot be empty.").max(3e4),
+  fromName: z4.string().trim().max(120).optional(),
+  attachments: z4.array(
+    z4.object({
+      filename: z4.string().trim().min(1).max(140),
+      mimeType: z4.string().trim().min(1).max(100),
+      contentBase64: z4.string().min(1).max(7e6)
     })
   ).max(5).optional()
 }).strict();
-var sendInviteEmailSchema = z3.object({
-  workspaceId: z3.string().trim().max(128).optional(),
-  senderId: z3.string().trim().max(128).optional(),
-  recipientEmail: z3.string().trim().email("Enter a valid recipient email address.").max(200).optional(),
-  resend: z3.boolean().optional()
+var sendInviteEmailSchema = z4.object({
+  workspaceId: z4.string().trim().max(128).optional(),
+  senderId: z4.string().trim().max(128).optional(),
+  recipientEmail: z4.string().trim().email("Enter a valid recipient email address.").max(200).optional(),
+  resend: z4.boolean().optional()
 }).strict();
-var announcementPublishSchema = z3.object({
-  id: z3.string().trim().min(1).max(128).optional(),
-  title: z3.string().trim().min(1).max(160),
-  message: z3.string().trim().min(1).max(2e3),
-  severity: z3.enum(["info", "warning"]),
-  active: z3.boolean()
+var announcementPublishSchema = z4.object({
+  id: z4.string().trim().min(1).max(128).optional(),
+  title: z4.string().trim().min(1).max(160),
+  message: z4.string().trim().min(1).max(2e3),
+  severity: z4.enum(["info", "warning"]),
+  active: z4.boolean()
 }).strict();
-var inviteRedeemSchema = z3.object({
-  code: z3.string().trim().regex(/^[A-Za-z0-9_-]{6,32}$/, "Invalid invite code format."),
-  workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
-  displayName: z3.string().trim().max(120).optional()
+var inviteRedeemSchema = z4.object({
+  code: z4.string().trim().regex(/^[A-Za-z0-9_-]{6,32}$/, "Invalid invite code format."),
+  workspaceId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
+  displayName: z4.string().trim().max(120).optional()
 }).strict();
-var inviteCreateSchema = z3.object({
-  workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
-  email: z3.string().trim().email("Enter a valid staff email address.").max(200)
+var inviteCreateSchema = z4.object({
+  workspaceId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
+  email: z4.string().trim().email("Enter a valid staff email address.").max(200)
 }).strict();
-var dodoCheckoutSchema = z3.object({
-  workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
-  tier: z3.enum(["starter", "team", "growth", "enterprise", "custom"]).optional(),
-  planTier: z3.enum(["starter", "team", "growth", "enterprise", "custom"]).optional(),
-  addonType: z3.enum(["plan", "extra_seats", "ai_credits"]).optional(),
-  aiPackId: z3.enum(["ai_5", "ai_10", "ai_15"]).optional(),
-  targetUserId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid targetUserId format.").optional(),
-  extraSeats: z3.number().int().min(0).max(MAX_EXTRA_SEATS).optional(),
-  extraSeatPackCount: z3.union([z3.literal(0), z3.literal(1), z3.literal(5), z3.literal(10)]).optional(),
-  billingCycle: z3.enum(["30d", "multi-year", "multi_year", "monthly", "lifetime"]).optional(),
-  billingCategory: z3.enum(["monthly", "multi_year", "30d", "multi-year", "lifetime"]).optional(),
-  overrideCurrentPass: z3.boolean().optional(),
-  targetEntitlementId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid targetEntitlementId format.").optional()
+var dodoCheckoutSchema = z4.object({
+  workspaceId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
+  tier: z4.enum(["starter", "team", "growth", "enterprise", "custom"]).optional(),
+  planTier: z4.enum(["starter", "team", "growth", "enterprise", "custom"]).optional(),
+  addonType: z4.enum(["plan", "extra_seats", "ai_credits"]).optional(),
+  aiPackId: z4.enum(["ai_5", "ai_10", "ai_15"]).optional(),
+  targetUserId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid targetUserId format.").optional(),
+  extraSeats: z4.number().int().min(0).max(MAX_EXTRA_SEATS).optional(),
+  extraSeatPackCount: z4.union([z4.literal(0), z4.literal(1), z4.literal(5), z4.literal(10)]).optional(),
+  billingCycle: z4.enum(["30d", "multi-year", "multi_year", "monthly", "lifetime"]).optional(),
+  billingCategory: z4.enum(["monthly", "multi_year", "30d", "multi-year", "lifetime"]).optional(),
+  overrideCurrentPass: z4.boolean().optional(),
+  targetEntitlementId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid targetEntitlementId format.").optional()
 }).strict();
-var overridePassSchema = z3.object({
-  workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
-  entitlementId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid entitlementId format.")
+var overridePassSchema = z4.object({
+  workspaceId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
+  entitlementId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid entitlementId format.")
 }).strict();
-var syncEntitlementsSchema = z3.object({
-  workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format.")
+var syncEntitlementsSchema = z4.object({
+  workspaceId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format.")
 }).strict();
-var contactRequestSchema = z3.object({
-  name: z3.string().trim().min(2, "Please enter your name.").max(120),
-  email: z3.string().trim().email("Please enter a valid email address.").max(200),
-  company: z3.string().trim().max(160).optional(),
-  topic: z3.string().trim().max(120).optional(),
-  message: z3.string().trim().min(5, "Please include a short message.").max(2500)
+var contactRequestSchema = z4.object({
+  name: z4.string().trim().min(2, "Please enter your name.").max(120),
+  email: z4.string().trim().email("Please enter a valid email address.").max(200),
+  company: z4.string().trim().max(160).optional(),
+  topic: z4.string().trim().max(120).optional(),
+  message: z4.string().trim().min(5, "Please include a short message.").max(2500)
 }).strict();
-var verify2faSchema = z3.object({
-  totpCode: z3.string().trim().max(32).optional(),
-  fallbackSecret: z3.string().trim().max(300).optional(),
-  useSessionFallback: z3.boolean().optional()
+var verify2faSchema = z4.object({
+  totpCode: z4.string().trim().max(32).optional(),
+  fallbackSecret: z4.string().trim().max(300).optional(),
+  useSessionFallback: z4.boolean().optional()
 }).strict();
-var masterPlanActionSchema = z3.object({
-  action: z3.enum([
+var masterPlanActionSchema = z4.object({
+  action: z4.enum([
     "add_days",
     "grant_plan",
     "revoke_plan",
@@ -27784,34 +31349,34 @@ var masterPlanActionSchema = z3.object({
     "suspend_auth",
     "reactivate_auth"
   ]),
-  tier: z3.enum(["starter", "team", "growth", "enterprise", "custom"]).optional(),
-  baseSeats: z3.number().int().min(1).max(1e4).optional(),
-  extraSeats: z3.number().int().min(0).max(1e4).optional(),
-  durationDays: z3.number().int().min(0).max(3650).optional(),
-  reason: z3.string().trim().max(300).optional(),
-  totpCode: z3.string().trim().max(32).optional(),
-  fallbackSecret: z3.string().trim().max(300).optional(),
-  useSessionFallback: z3.boolean().optional()
+  tier: z4.enum(["starter", "team", "growth", "enterprise", "custom"]).optional(),
+  baseSeats: z4.number().int().min(1).max(1e4).optional(),
+  extraSeats: z4.number().int().min(0).max(1e4).optional(),
+  durationDays: z4.number().int().min(0).max(3650).optional(),
+  reason: z4.string().trim().max(300).optional(),
+  totpCode: z4.string().trim().max(32).optional(),
+  fallbackSecret: z4.string().trim().max(300).optional(),
+  useSessionFallback: z4.boolean().optional()
 }).strict();
-var masterCancelEntitlementSchema = z3.object({
-  reason: z3.string().trim().max(300).optional(),
-  totpCode: z3.string().trim().max(32).optional(),
-  fallbackSecret: z3.string().trim().max(300).optional(),
-  useSessionFallback: z3.boolean().optional()
+var masterCancelEntitlementSchema = z4.object({
+  reason: z4.string().trim().max(300).optional(),
+  totpCode: z4.string().trim().max(32).optional(),
+  fallbackSecret: z4.string().trim().max(300).optional(),
+  useSessionFallback: z4.boolean().optional()
 }).strict();
-var transferOwnershipSchema = z3.object({
-  newOwnerUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid target member ID.")
+var transferOwnershipSchema = z4.object({
+  newOwnerUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid target member ID.")
 }).strict();
 var MAX_FEEDBACK_SCREENSHOT_DATA_URL_CHARS = Math.ceil(MAX_FEEDBACK_SCREENSHOT_BYTES * 4 / 3) + 128;
-var feedbackCreateSchema = z3.object({
-  workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format.").optional(),
-  module: z3.string().trim().min(2, "Please select where the issue happened.").max(120),
-  description: z3.string().trim().min(10, "Please describe the issue in at least 10 characters.").max(4e3),
-  screenshotDataUrl: z3.string().max(MAX_FEEDBACK_SCREENSHOT_DATA_URL_CHARS).nullable().optional()
+var feedbackCreateSchema = z4.object({
+  workspaceId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format.").optional(),
+  module: z4.string().trim().min(2, "Please select where the issue happened.").max(120),
+  description: z4.string().trim().min(10, "Please describe the issue in at least 10 characters.").max(4e3),
+  screenshotDataUrl: z4.string().max(MAX_FEEDBACK_SCREENSHOT_DATA_URL_CHARS).nullable().optional()
 }).strict();
-var masterFeedbackActionSchema = z3.object({
-  action: z3.enum(["reply", "close", "verify_and_gift_30d"]),
-  adminReply: z3.string().trim().max(2e3).optional()
+var masterFeedbackActionSchema = z4.object({
+  action: z4.enum(["reply", "close", "verify_and_gift_30d"]),
+  adminReply: z4.string().trim().max(2e3).optional()
 }).strict();
 function normalizeStoredAnnouncements(raw) {
   if (!Array.isArray(raw)) return [];
@@ -27948,7 +31513,7 @@ function signMasterSessionToken(uid, role, secret, twoFactorVerified = true) {
       exp
     })
   ).toString("base64url");
-  const sig = crypto21.createHmac("sha256", secret).update(payload).digest("base64url");
+  const sig = crypto24.createHmac("sha256", secret).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 function verifyMasterSessionToken(token, secret) {
@@ -27957,10 +31522,10 @@ function verifyMasterSessionToken(token, secret) {
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
-  const expectedSig = crypto21.createHmac("sha256", secret).update(payload).digest("base64url");
+  const expectedSig = crypto24.createHmac("sha256", secret).update(payload).digest("base64url");
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto21.timingSafeEqual(sigBuf, expectedBuf)) {
+  if (sigBuf.length !== expectedBuf.length || !crypto24.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -27981,12 +31546,12 @@ function verifyMasterSessionToken(token, secret) {
   }
 }
 function constantTimeSecretEquals(a, b) {
-  const hashA = crypto21.createHash("sha256").update(a).digest();
-  const hashB = crypto21.createHash("sha256").update(b).digest();
-  return crypto21.timingSafeEqual(hashA, hashB);
+  const hashA = crypto24.createHash("sha256").update(a).digest();
+  const hashB = crypto24.createHash("sha256").update(b).digest();
+  return crypto24.timingSafeEqual(hashA, hashB);
 }
 async function createApp(options = {}) {
-  const app2 = express3();
+  const app2 = express4();
   app2.disable("x-powered-by");
   app2.set("trust proxy", 1);
   app2.use(compression({ threshold: 1024 }));
@@ -28122,6 +31687,7 @@ async function createApp(options = {}) {
   const configuredCorsOrigins = new Set(
     (options.corsAllowedOrigins ? [...options.corsAllowedOrigins, ...defaultTrustedOrigins] : [...envOrigins, ...defaultTrustedOrigins]).map((origin) => origin.replace(/\/+$/, ""))
   );
+  app2.use("/api", createApiRequestLogger({ sink: options.apiRequestLoggerSink }));
   app2.use("/api", async (req, res, next) => {
     const requestOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim().replace(/\/+$/, "") : "";
     if (requestOrigin) {
@@ -28160,7 +31726,8 @@ async function createApp(options = {}) {
       return;
     }
     const isBinaryAttachmentUpload = req.method === "POST" && /^\/workspaces\/[^/]+\/byos\/files\/upload$/.test(req.path);
-    if (!isBinaryAttachmentUpload && (req.method === "POST" || req.method === "PUT" || req.method === "PATCH")) {
+    const isEmptyBodySyncAction = req.method === "POST" && /^\/workspaces\/[^/]+\/sync\/(?:archive-now|sse-ticket)$/.test(req.path) && !req.headers["content-type"] && (!req.headers["content-length"] || req.headers["content-length"] === "0") && !req.headers["transfer-encoding"];
+    if (!isBinaryAttachmentUpload && !isEmptyBodySyncAction && (req.method === "POST" || req.method === "PUT" || req.method === "PATCH")) {
       const contentType = req.headers["content-type"] || "";
       if (!contentType.toLowerCase().includes("application/json")) {
         res.status(415).json({ error: "Unsupported Media Type. Expected application/json." });
@@ -28182,7 +31749,7 @@ async function createApp(options = {}) {
     const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (bearer && bearer.length >= 24) {
-      return `tok:${crypto21.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
+      return `tok:${crypto24.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
     }
     const rawIp = req.ip || req.socket.remoteAddress || "unknown";
     return `ip:${ipKeyGenerator(rawIp)}`;
@@ -28285,7 +31852,7 @@ async function createApp(options = {}) {
   app2.post(
     "/api/webhooks/dodo",
     webhookRouteLimiter,
-    express3.raw({ type: "application/json", limit: "2mb" }),
+    express4.raw({ type: "application/json", limit: "2mb" }),
     async (req, res) => {
       const webhookId = String(req.headers["webhook-id"] || "").trim();
       const webhookTimestamp = String(req.headers["webhook-timestamp"] || "").trim();
@@ -28445,7 +32012,7 @@ async function createApp(options = {}) {
   app2.post(
     "/api/integrations/tally/support-webhook",
     webhookRouteLimiter,
-    express3.raw({ type: "application/json", limit: "1mb" }),
+    express4.raw({ type: "application/json", limit: "1mb" }),
     async (req, res) => {
       const webhookSecret = (options.tallyConfig?.webhookSecret ?? process.env.TALLY_SUPPORT_WEBHOOK_SECRET ?? "").trim();
       if (!webhookSecret) {
@@ -28488,7 +32055,7 @@ async function createApp(options = {}) {
       }
     }
   );
-  app2.use(express3.json({ limit: "10mb" }));
+  app2.use(express4.json({ limit: "10mb" }));
   app2.use((err, req, res, next) => {
     if (req.path.startsWith("/api") && err && typeof err === "object") {
       const status = "status" in err ? Number(err.status) : 400;
@@ -28508,13 +32075,30 @@ async function createApp(options = {}) {
     const aiConfigured = Boolean(
       options.aiChat?.apiKey?.trim() || (process.env.GEMINI_API_KEY || "").trim()
     );
+    const pgStats = app2.locals.postgresExecutor?.getStats();
     res.json({
       ok: true,
       status: "healthy",
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       aiConfigured,
-      rateLimiterBackend: apiLimiter.hasRedisConfigured() ? "redis" : "memory-lru"
+      rateLimiterBackend: apiLimiter.hasRedisConfigured() ? "redis" : "memory-lru",
+      postgres: pgStats ? {
+        configured: pgStats.configured,
+        connected: pgStats.connected,
+        backendKind: pgStats.backendKind,
+        totalCount: pgStats.totalCount,
+        idleCount: pgStats.idleCount,
+        waitingCount: pgStats.waitingCount,
+        database: pgStats.configSummary.database,
+        host: pgStats.configSummary.host,
+        port: pgStats.configSummary.port
+      } : {
+        configured: false,
+        connected: false,
+        backendKind: "unconfigured",
+        configError: app2.locals.postgresConfigError ?? null
+      }
     });
   });
   app2.get("/api/runtime-config", async (_req, res) => {
@@ -28751,6 +32335,87 @@ async function createApp(options = {}) {
     byosPersistence: serverByosBroker.teamHubAdapter
   });
   const handoverPersistenceStore = options.handoverPersistenceStore ?? createFirestoreHandoverStore();
+  let postgresExecutor = null;
+  let postgresConfigError = null;
+  if (options.postgresExecutor !== void 0) {
+    postgresExecutor = options.postgresExecutor;
+  } else {
+    try {
+      const pgConfig = loadPostgresConfigFromEnv(process.env);
+      if (pgConfig.configured) {
+        postgresExecutor = createPgPoolExecutor(pgConfig);
+        console.log(
+          `[postgres] Initialized bounded pool for ${pgConfig.sanitizedUrl} (min=${pgConfig.pool.minConnections}, max=${pgConfig.pool.maxConnections})`
+        );
+      }
+    } catch (err) {
+      postgresConfigError = err instanceof PostgresConfigurationError ? err.message : redactSecretsForLog(err instanceof Error ? err.message : String(err));
+      console.error("[postgres] Configuration error:", postgresConfigError);
+    }
+  }
+  let pgMigrationsApplied = false;
+  if (postgresExecutor) {
+    try {
+      const mig = await runPostgresSyncMigrations(postgresExecutor);
+      pgMigrationsApplied = true;
+      if (mig.appliedVersions.length > 0) {
+        console.log(
+          `[postgres] Applied sync migrations [${mig.appliedVersions.join(", ")}] (schema v${mig.currentVersion})`
+        );
+      }
+    } catch (err) {
+      console.warn(
+        "[postgres] Initial migration check failed (will retry when PostgreSQL is reachable):",
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+    }
+  }
+  const parsedEnvInactivityMs = Number(process.env.SYNC_ARCHIVE_INACTIVITY_MS);
+  const resolvedArchiveInactivityMs = typeof options.archiveInactivityMs === "number" && options.archiveInactivityMs > 0 ? options.archiveInactivityMs : Number.isFinite(parsedEnvInactivityMs) && parsedEnvInactivityMs >= 1e3 ? parsedEnvInactivityMs : DEFAULT_ARCHIVE_INACTIVITY_MS;
+  const syncHub = postgresExecutor ? createPostgresSyncHub(postgresExecutor, {
+    nowMs: options.syncClock,
+    archiveInactivityMs: resolvedArchiveInactivityMs
+  }) : null;
+  const syncSseBroker = postgresExecutor ? options.syncSseBroker ?? createSyncSseBroker() : null;
+  const archiveRedisLock = redisPool.isConfigured() ? {
+    async withLock(key, fn, ttlMs = 12e4) {
+      const token = crypto24.randomBytes(16).toString("hex");
+      const [setRes] = await redisPool.executePipeline([["SET", key, token, "PX", String(ttlMs), "NX"]]).catch(() => [null]);
+      if (setRes !== "OK") {
+        return { acquired: false };
+      }
+      try {
+        const result = await fn();
+        return { acquired: true, result };
+      } finally {
+        await redisPool.executePipeline([
+          [
+            "EVAL",
+            'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
+            "1",
+            key,
+            token
+          ]
+        ]).catch(() => void 0);
+      }
+    }
+  } : void 0;
+  const cloudArchiveEngine = postgresExecutor && syncHub ? createCloudArchiveEngine({
+    executor: postgresExecutor,
+    syncHub,
+    cloudBroker: serverByosBroker,
+    sseBroker: syncSseBroker ?? void 0,
+    nowMs: options.syncClock,
+    redisLock: archiveRedisLock
+  }) : null;
+  app2.locals.postgresExecutor = postgresExecutor;
+  app2.locals.postgresConfigError = postgresConfigError;
+  app2.locals.syncSseBroker = syncSseBroker;
+  app2.locals.cloudArchiveEngine = cloudArchiveEngine;
+  const shouldStartArchiveScheduler = options.startArchiveScheduler ?? (process.env.NODE_ENV !== "test" && process.env.VITEST !== "true");
+  if (cloudArchiveEngine && shouldStartArchiveScheduler) {
+    cloudArchiveEngine.startBackgroundScheduler();
+  }
   const masterTokenVerifier = options.verifyMasterToken || options.firestoreApi?.verifyToken || verifyFirebaseIdTokenSmart;
   const criticalTokenVerifier = options.verifyMasterToken || options.firestoreApi?.verifyTokenCritical || options.firestoreApi?.verifyToken || verifyFirebaseIdTokenRevoked;
   const resolveWorkspaceAccessState = async (workspaceId, idToken) => {
@@ -29358,10 +33023,10 @@ async function createApp(options = {}) {
       return;
     }
     const rawIdemHeader = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"].trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) : "";
-    const randSuffix = `${Date.now().toString(36)}_${crypto21.randomBytes(5).toString("hex")}`;
+    const randSuffix = `${Date.now().toString(36)}_${crypto24.randomBytes(5).toString("hex")}`;
     const jobId = rawIdemHeader ? `aijob_${rawIdemHeader}` : `aijob_${randSuffix}`;
     const reservationId = rawIdemHeader ? `airesv_${rawIdemHeader}` : `airesv_${randSuffix}`;
-    const payloadSha256 = crypto21.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
+    const payloadSha256 = crypto24.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
     if (rawIdemHeader) {
       try {
         const existingRes = await aiCreditStore.getReservation(ctx.workspaceId, reservationId);
@@ -30350,7 +34015,7 @@ async function createApp(options = {}) {
   });
   const rawSessionSecretEnv = (options.masterSessionSecret ?? process.env.MASTER_SESSION_SECRET ?? "").trim();
   const hasConfiguredSessionSecret = Boolean(rawSessionSecretEnv);
-  const masterSessionSecret = rawSessionSecretEnv || crypto21.randomBytes(32).toString("hex");
+  const masterSessionSecret = rawSessionSecretEnv || crypto24.randomBytes(32).toString("hex");
   const configuredTotpSecret = (options.masterTotpSecret ?? process.env.MASTER_TOTP_SECRET ?? "").trim();
   const bootstrapTotpSecret = configuredTotpSecret ? "" : generateBase32Secret(20);
   const totpReplayGuard = new TotpReplayGuard({ ttlMs: 9e4, redisPool });
@@ -30978,7 +34643,7 @@ async function createApp(options = {}) {
       res.status(400).json({ error: "Name, email, and message are required." });
       return;
     }
-    const ticketId = `INQ-${crypto21.randomBytes(4).toString("hex").toUpperCase()}`;
+    const ticketId = `INQ-${crypto24.randomBytes(4).toString("hex").toUpperCase()}`;
     const formattedDescription = [
       `[${ticketId}] Public Inquiry (${cleanTopic})`,
       `From: ${cleanName} <${cleanEmail}>${cleanCompany ? ` \xB7 Company: ${cleanCompany}` : ""}`,
@@ -30986,7 +34651,7 @@ async function createApp(options = {}) {
     ].join("\n");
     try {
       const saved = await feedbackService.submitReport({
-        userId: `public:${crypto21.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
+        userId: `public:${crypto24.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
         userEmail: cleanEmail,
         userDisplayName: cleanName,
         workspaceId: "public-contact-enquiries",
@@ -31657,7 +35322,7 @@ async function createApp(options = {}) {
     }
     const session = res.locals.masterSession;
     const targetUid = parsed.data.targetUid || workspaceId;
-    const refId = `gift_${workspaceId}_${Date.now()}_${crypto21.randomBytes(3).toString("hex")}`;
+    const refId = `gift_${workspaceId}_${Date.now()}_${crypto24.randomBytes(3).toString("hex")}`;
     try {
       const result = await aiCreditStore.grantPurchasedCredits({
         workspaceId,
@@ -32149,7 +35814,6 @@ async function createApp(options = {}) {
       microsoftConfigured: Boolean(creds.microsoftClientId && creds.microsoftClientSecret),
       dropboxConfigured: Boolean(creds.dropboxClientId && creds.dropboxClientSecret),
       redirectUris: {
-        onedrive: `${baseUrl}/api/oauth/onedrive/callback`,
         outlook: `${baseUrl}/api/oauth/outlook/callback`,
         dropbox: `${baseUrl}/api/oauth/dropbox/callback`
       }
@@ -32157,6 +35821,14 @@ async function createApp(options = {}) {
   });
   app2.get("/api/oauth/:provider/url", requirePaidWorkspaceAccess, async (req, res) => {
     const providerRaw = String(req.params.provider || "").toLowerCase();
+    if (providerRaw === "onedrive") {
+      res.status(410).json({
+        code: "BYOS_PROVIDER_DISCONTINUED",
+        supportedProviders: ["google-drive", "dropbox", "local-folder"],
+        error: "Microsoft OneDrive is discontinued as a BYOS storage provider. Connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook email, and Microsoft Calendar remain supported."
+      });
+      return;
+    }
     if (!isSupportedOAuthProvider(providerRaw)) {
       res.status(404).json({ error: "Unsupported OAuth provider." });
       return;
@@ -32256,9 +35928,9 @@ async function createApp(options = {}) {
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto21.randomBytes(24).toString("hex");
-    const codeVerifier = crypto21.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto21.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto24.randomBytes(24).toString("hex");
+    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingOAuthStates.set(state, {
       provider: providerRaw,
       codeVerifier,
@@ -32301,6 +35973,20 @@ async function createApp(options = {}) {
   });
   const handleOAuthCallback = async (req, res) => {
     const providerRaw = String(req.params.provider || "").toLowerCase();
+    if (providerRaw === "onedrive") {
+      const targetOrigin2 = new URL(resolveAppBaseUrl(req)).origin;
+      res.status(410).type("text/html").send(
+        renderOAuthCallbackHtml(
+          {
+            type: "VEYLO_OAUTH_ERROR",
+            provider: "onedrive",
+            error: "Microsoft OneDrive BYOS storage is discontinued. Connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook Email, and Microsoft Calendar remain supported."
+          },
+          targetOrigin2
+        )
+      );
+      return;
+    }
     if (!isSupportedOAuthProvider(providerRaw)) {
       res.status(404).type("text/plain").send("Unsupported OAuth provider.");
       return;
@@ -32598,9 +36284,9 @@ async function createApp(options = {}) {
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto21.randomBytes(24).toString("hex");
-    const codeVerifier = crypto21.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto21.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto24.randomBytes(24).toString("hex");
+    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleByosStates.set(state, {
       uid,
       workspaceId,
@@ -33083,9 +36769,9 @@ async function createApp(options = {}) {
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
     const requestedSenderId = typeof req.query.senderId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim()) ? req.query.senderId.trim() : void 0;
     const requestedLabel = typeof req.query.label === "string" ? sanitizeExternalText(req.query.label, 120) : void 0;
-    const state = crypto21.randomBytes(24).toString("hex");
-    const codeVerifier = crypto21.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto21.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto24.randomBytes(24).toString("hex");
+    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGmailSenderStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -33508,7 +37194,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto21.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto24.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 0,
         lastError: reason,
@@ -33531,7 +37217,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto21.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto24.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 1,
         lastError: errMsg,
@@ -33633,11 +37319,11 @@ ${bodyLines.join("\n")}`,
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto21.randomBytes(24).toString("hex");
-    const rawNonce = crypto21.randomBytes(24).toString("hex");
-    const nonceHash = crypto21.createHash("sha256").update(rawNonce).digest("hex");
-    const codeVerifier = crypto21.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto21.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto24.randomBytes(24).toString("hex");
+    const rawNonce = crypto24.randomBytes(24).toString("hex");
+    const nonceHash = crypto24.createHash("sha256").update(rawNonce).digest("hex");
+    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleCalendarStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -33707,7 +37393,7 @@ ${bodyLines.join("\n")}`,
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[GCAL_NONCE_COOKIE];
     if (cookieNonce) {
-      const actualHash = crypto21.createHash("sha256").update(cookieNonce).digest("hex");
+      const actualHash = crypto24.createHash("sha256").update(cookieNonce).digest("hex");
       if (actualHash !== pending.nonceHash) {
         res.status(403).type("text/html").send(
           renderOAuthCallbackHtml(
@@ -33950,11 +37636,11 @@ ${bodyLines.join("\n")}`,
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto21.randomBytes(24).toString("hex");
-    const rawNonce = crypto21.randomBytes(24).toString("hex");
-    const nonceHash = crypto21.createHash("sha256").update(rawNonce).digest("hex");
-    const codeVerifier = crypto21.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto21.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto24.randomBytes(24).toString("hex");
+    const rawNonce = crypto24.randomBytes(24).toString("hex");
+    const nonceHash = crypto24.createHash("sha256").update(rawNonce).digest("hex");
+    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingMicrosoftCalendarStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -34024,7 +37710,7 @@ ${bodyLines.join("\n")}`,
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[MSCAL_NONCE_COOKIE];
     if (cookieNonce) {
-      const actualHash = crypto21.createHash("sha256").update(cookieNonce).digest("hex");
+      const actualHash = crypto24.createHash("sha256").update(cookieNonce).digest("hex");
       if (actualHash !== pending.nonceHash) {
         res.status(403).type("text/html").send(
           renderOAuthCallbackHtml(
@@ -34258,7 +37944,7 @@ ${bodyLines.join("\n")}`,
     }
     const tokenData = await googleCalendarTokenStore.getToken({ workspaceId: ctx.workspaceId, uid: ctx.caller.uid }).catch(() => null);
     const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
-    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto21.randomBytes(4).toString("hex")}`;
+    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto24.randomBytes(4).toString("hex")}`;
     const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, id);
     const rawTz = typeof body.timezone === "string" ? body.timezone.trim() : "UTC";
     const timezone = isValidIanaTimezone(rawTz) ? rawTz : "UTC";
@@ -34270,7 +37956,7 @@ ${bodyLines.join("\n")}`,
       id,
       workspaceId: ctx.workspaceId,
       workspaceName: sanitizeExternalText(String(body.workspaceName || ""), 120) || void 0,
-      publicToken: existing?.publicToken || `bk_${crypto21.randomBytes(12).toString("base64url")}`,
+      publicToken: existing?.publicToken || `bk_${crypto24.randomBytes(12).toString("base64url")}`,
       slug: sanitizeExternalText(String(body.slug || ""), 80).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `meet-${Date.now().toString(36)}`,
       title,
       description: sanitizeExternalText(String(body.description || ""), 500),
@@ -34365,7 +38051,7 @@ ${bodyLines.join("\n")}`,
     }
     const saved = await googleCalendarBookingStore.upsertBookingLink({
       ...existing,
-      publicToken: `bk_${crypto21.randomBytes(12).toString("base64url")}`,
+      publicToken: `bk_${crypto24.randomBytes(12).toString("base64url")}`,
       updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
     });
     const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, "");
@@ -34790,7 +38476,7 @@ ${bodyLines.join("\n")}`,
             "Sorry \u2014 that time slot was just booked or became unavailable. Please select another time."
           );
         }
-        const rawManageToken = `mgt_${crypto21.randomBytes(20).toString("base64url")}`;
+        const rawManageToken = `mgt_${crypto24.randomBytes(20).toString("base64url")}`;
         const manageUrl = `${baseUrl}/booking/manage/${encodeURIComponent(rawManageToken)}`;
         const eventSummary = `${link.title} \xB7 ${guestName}`;
         const eventDescription = [
@@ -34813,7 +38499,7 @@ ${bodyLines.join("\n")}`,
             effectiveEnableMeet = false;
           }
         }
-        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto21.randomBytes(12).toString("hex")}` : void 0;
+        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto24.randomBytes(12).toString("hex")}` : void 0;
         const eventResult = await createGoogleCalendarEventWithMeet({
           accessToken,
           calendarId: targetCalendarId,
@@ -34840,7 +38526,7 @@ ${bodyLines.join("\n")}`,
           }
         }
         const bookingRecord = {
-          id: `gbook_${Date.now().toString(36)}_${crypto21.randomBytes(4).toString("hex")}`,
+          id: `gbook_${Date.now().toString(36)}_${crypto24.randomBytes(4).toString("hex")}`,
           workspaceId: link.workspaceId,
           bookingLinkId: link.id,
           bookingLinkTitle: link.title,
@@ -35182,8 +38868,34 @@ ${bodyLines.join("\n")}`,
       res.status(400).json({ error: "Invalid inviteId format." });
       return;
     }
-    const ctx = await resolveEmailWorkspaceCaller(req, res, { requireAdmin: true });
+    const ctx = await resolveEmailWorkspaceCaller(req, res, { requireAdmin: false });
     if (!ctx) return;
+    if (!ctx.isAdmin) {
+      try {
+        await teamHubService.hydrateWorkspace(ctx.workspaceId);
+        const effective = teamHubService.getEffectivePermissions(ctx.workspaceId, {
+          uid: ctx.caller.uid,
+          email: ctx.caller.email,
+          displayName: ctx.caller.displayName,
+          role: "company_staff",
+          companyId: ctx.workspaceId
+        });
+        assertCustomRolePermission(effective, "invite_team_members", {
+          denyIfNoCustomRole: true
+        });
+      } catch (err) {
+        if (err instanceof CustomRolePermissionError) {
+          res.status(err.status).json({
+            code: err.code,
+            permission: err.permission,
+            error: err.message
+          });
+          return;
+        }
+        res.status(403).json({ error: "Forbidden: invite permission required." });
+        return;
+      }
+    }
     const parsed = sendInviteEmailSchema.safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid invite email payload." });
@@ -35335,7 +39047,7 @@ ${bodyLines.join("\n")}`,
           subject,
           body,
           fromName: workspaceName,
-          actor: { uid: ctx.caller.uid, isAdmin: ctx.isAdmin }
+          actor: { uid: ctx.caller.uid, isAdmin: true }
         },
         emailDeliveryDeps
       );
@@ -35549,6 +39261,9 @@ ${bodyLines.join("\n")}`,
         accountEmail: statusSnapshot.accountEmail,
         deviceLabel: statusSnapshot.deviceLabel,
         persistenceMode: statusSnapshot.persistenceMode,
+        decommissioningRequired: Boolean(statusSnapshot.decommissioningRequired),
+        decommissioningReason: statusSnapshot.decommissioningReason ?? null,
+        supportedProviders: ["google-drive", "dropbox", "local-folder"],
         connections
       });
     } catch (err) {
@@ -35598,9 +39313,9 @@ ${bodyLines.join("\n")}`,
       res.status(500).json({ error: "Unable to load workspace data from owner Cloud BYOS." });
     }
   });
-  const brokeredSnapshotWriteSchema = z3.object({
-    snapshot: z3.record(z3.string(), z3.unknown()),
-    expectedManifestVersionToken: z3.string().max(256).nullable().optional()
+  const brokeredSnapshotWriteSchema = z4.object({
+    snapshot: z4.record(z4.string(), z4.unknown()),
+    expectedManifestVersionToken: z4.string().max(256).nullable().optional()
   }).strict();
   app2.put("/api/workspaces/:workspaceId/byos/snapshot", authInviteRouteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
@@ -35624,21 +39339,33 @@ ${bodyLines.join("\n")}`,
         return;
       }
       const verifiedActorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth2.teamCaller
+      );
       const result = await serverByosBroker.writeBrokeredSnapshot({
         workspaceId,
         snapshot: incoming,
         expectedManifestVersionToken: parsed.data.expectedManifestVersionToken,
-        transformBeforeSave: (existingSnapshot) => validateAndReconcileSnapshotDealSecurity({
-          workspaceId,
-          existingSnapshot,
-          incomingSnapshot: incoming,
-          actor: {
-            uid: auth2.caller.uid,
-            name: verifiedActorName,
-            role: auth2.teamCaller.role,
-            isMaster: Boolean(auth2.teamCaller.isMaster)
-          }
-        })
+        transformBeforeSave: (existingSnapshot) => {
+          assertCustomRoleSnapshotPermissions({
+            existingSnapshot,
+            incomingSnapshot: incoming,
+            effectivePermissions
+          });
+          return validateAndReconcileSnapshotDealSecurity({
+            workspaceId,
+            existingSnapshot,
+            incomingSnapshot: incoming,
+            actor: {
+              uid: auth2.caller.uid,
+              name: verifiedActorName,
+              role: auth2.teamCaller.role,
+              isMaster: Boolean(auth2.teamCaller.isMaster)
+            }
+          });
+        }
       });
       res.json({
         ok: true,
@@ -35647,6 +39374,14 @@ ${bodyLines.join("\n")}`,
         ...result
       });
     } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message
+        });
+        return;
+      }
       if (err instanceof DealLockError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
@@ -35681,32 +39416,32 @@ ${bodyLines.join("\n")}`,
     );
     return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
   };
-  const orphanCommitBodySchema = z3.object({
-    recoveryRecord: z3.object({
-      attachmentId: z3.string().trim().min(4).max(80),
-      workspaceKey: z3.string().trim().min(1).max(128),
-      provider: z3.enum(["google-drive", "onedrive", "dropbox", "local-folder", "demo-vault"]),
-      externalId: z3.string().trim().min(1).max(512),
-      relativePath: z3.string().trim().min(1).max(512),
-      name: z3.string().trim().min(1).max(240),
-      mimeType: z3.string().trim().min(1).max(160),
-      sizeBytes: z3.number().int().min(1).max(MAX_ATTACHMENT_SIZE_BYTES),
-      linkedEntityType: z3.enum(["contact", "company", "deal", "quote", "invoice", "workspace"]),
-      linkedEntityId: z3.string().trim().max(128).optional(),
-      linkedEntityName: z3.string().trim().max(240).optional(),
-      uploadedByUid: z3.string().trim().max(128).optional(),
-      uploadedByName: z3.string().trim().max(160).optional(),
-      uploadedAt: z3.string().trim().max(64),
-      reason: z3.string().trim().max(400).optional(),
-      createdAt: z3.string().trim().max(64).optional()
+  const orphanCommitBodySchema = z4.object({
+    recoveryRecord: z4.object({
+      attachmentId: z4.string().trim().min(4).max(80),
+      workspaceKey: z4.string().trim().min(1).max(128),
+      provider: z4.enum(["google-drive", "onedrive", "dropbox", "local-folder", "demo-vault"]),
+      externalId: z4.string().trim().min(1).max(512),
+      relativePath: z4.string().trim().min(1).max(512),
+      name: z4.string().trim().min(1).max(240),
+      mimeType: z4.string().trim().min(1).max(160),
+      sizeBytes: z4.number().int().min(1).max(MAX_ATTACHMENT_SIZE_BYTES),
+      linkedEntityType: z4.enum(["contact", "company", "deal", "quote", "invoice", "workspace"]),
+      linkedEntityId: z4.string().trim().max(128).optional(),
+      linkedEntityName: z4.string().trim().max(240).optional(),
+      uploadedByUid: z4.string().trim().max(128).optional(),
+      uploadedByName: z4.string().trim().max(160).optional(),
+      uploadedAt: z4.string().trim().max(64),
+      reason: z4.string().trim().max(400).optional(),
+      createdAt: z4.string().trim().max(64).optional()
     }).strict()
   }).strict();
-  const attachmentRelinkBodySchema = z3.object({
-    linkedEntityType: z3.enum(["contact", "company", "deal", "quote", "invoice", "workspace"]).optional(),
-    linkedEntityId: z3.string().trim().max(128).optional(),
-    linkedEntityName: z3.string().trim().max(240).optional(),
-    ownerId: z3.string().trim().min(1).max(128).optional(),
-    ownerName: z3.string().trim().min(1).max(160).optional()
+  const attachmentRelinkBodySchema = z4.object({
+    linkedEntityType: z4.enum(["contact", "company", "deal", "quote", "invoice", "workspace"]).optional(),
+    linkedEntityId: z4.string().trim().max(128).optional(),
+    linkedEntityName: z4.string().trim().max(240).optional(),
+    ownerId: z4.string().trim().min(1).max(128).optional(),
+    ownerName: z4.string().trim().min(1).max(160).optional()
   }).strict().refine(
     (data) => data.linkedEntityType !== void 0 || data.ownerId !== void 0 || data.ownerName !== void 0,
     { message: "Provide a linked entity or ownership reassignment target." }
@@ -36069,14 +39804,14 @@ ${bodyLines.join("\n")}`,
       };
     }
   });
-  const migrationStartSchema = z3.object({
-    targetProvider: z3.enum(["google-drive", "onedrive", "dropbox", "local-folder"])
+  const migrationStartSchema = z4.object({
+    targetProvider: z4.enum(["google-drive", "dropbox", "local-folder"])
   }).strict();
-  const migrationVerifySchema = z3.object({
-    clientChecksums: z3.object({
-      rootChecksum: z3.string().max(128).optional(),
-      recordCount: z3.number().int().min(0).max(5e6).optional(),
-      collectionSha256: z3.record(z3.string(), z3.string().max(128)).optional()
+  const migrationVerifySchema = z4.object({
+    clientChecksums: z4.object({
+      rootChecksum: z4.string().max(128).optional(),
+      recordCount: z4.number().int().min(0).max(5e6).optional(),
+      collectionSha256: z4.record(z4.string(), z4.string().max(128)).optional()
     }).optional()
   }).strict();
   const requireMigrationOwnerCaller = async (req, res, workspaceId) => {
@@ -36291,24 +40026,24 @@ ${bodyLines.join("\n")}`,
       }
     };
   };
-  const publicFormUpsertSchema = z3.object({
-    title: z3.string().trim().min(1).max(160),
-    subtitle: z3.string().trim().max(500).default(""),
-    brandColor: z3.string().trim().regex(/^#[0-9a-fA-F]{6}$/).default("#4f46e5"),
-    logoUrl: z3.string().trim().max(400).default(""),
-    buttonText: z3.string().trim().min(1).max(60).default("Submit"),
-    thankYouMessage: z3.string().trim().min(1).max(400).default("Thank you! We will be in touch shortly."),
-    fields: z3.array(
-      z3.object({
-        id: z3.string().trim().min(1).max(64),
-        type: z3.string().trim().min(1).max(32),
-        label: z3.string().trim().min(1).max(120),
-        placeholder: z3.string().trim().max(160).default(""),
-        required: z3.boolean().default(false),
-        options: z3.array(z3.string().trim().max(80)).max(20).optional()
+  const publicFormUpsertSchema = z4.object({
+    title: z4.string().trim().min(1).max(160),
+    subtitle: z4.string().trim().max(500).default(""),
+    brandColor: z4.string().trim().regex(/^#[0-9a-fA-F]{6}$/).default("#4f46e5"),
+    logoUrl: z4.string().trim().max(400).default(""),
+    buttonText: z4.string().trim().min(1).max(60).default("Submit"),
+    thankYouMessage: z4.string().trim().min(1).max(400).default("Thank you! We will be in touch shortly."),
+    fields: z4.array(
+      z4.object({
+        id: z4.string().trim().min(1).max(64),
+        type: z4.string().trim().min(1).max(32),
+        label: z4.string().trim().min(1).max(120),
+        placeholder: z4.string().trim().max(160).default(""),
+        required: z4.boolean().default(false),
+        options: z4.array(z4.string().trim().max(80)).max(20).optional()
       })
     ).min(1).max(20),
-    active: z3.boolean().default(true)
+    active: z4.boolean().default(true)
   }).strict();
   app2.get("/api/public/forms/:workspaceId/:formId", async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
@@ -36483,6 +40218,12 @@ ${bodyLines.join("\n")}`,
       return;
     }
     try {
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        caller.teamCaller
+      );
+      assertCustomRolePermission(effectivePermissions, "export_reports");
       const share = await defaultPublicQuoteStore.createOrRotateShare({
         workspaceId,
         quote: quoteSnapshot,
@@ -36492,6 +40233,14 @@ ${bodyLines.join("\n")}`,
       });
       res.json({ ok: true, share });
     } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message
+        });
+        return;
+      }
       if (err instanceof PublicQuoteHttpError) {
         res.status(err.status).json({ error: err.message, code: err.code });
         return;
@@ -36704,6 +40453,102 @@ View details in Veylo CRM.`,
     console.error("Team Hub API error:", redactSecretsForLog(err));
     res.status(500).json({ error: fallback });
   };
+  const syncTeamHubAuthoritativeBilling = async (workspaceId, idToken) => {
+    try {
+      const db2 = getFirebaseAdminFirestore();
+      const wsRef = db2.collection("workspaces").doc(workspaceId);
+      const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
+        wsRef.get(),
+        wsRef.collection("members").get(),
+        wsRef.collection("inviteCodes").get(),
+        wsRef.collection("entitlements").get()
+      ]);
+      if (!wsSnap.exists) return;
+      const wsData = wsSnap.data() || {};
+      const ownerId = String(wsData.ownerId || workspaceId);
+      const nowMs = Date.now();
+      let activeStaffCount = 0;
+      let suspendedMembersCount = 0;
+      for (const mDoc of membersSnap.docs) {
+        const m = mDoc.data() || {};
+        if (mDoc.id === ownerId || m.uid === ownerId) continue;
+        if (m.status === "active") activeStaffCount += 1;
+        else if (m.status === "suspended") suspendedMembersCount += 1;
+      }
+      let pendingInvitesCount = 0;
+      for (const iDoc of invitesSnap.docs) {
+        const inv = iDoc.data() || {};
+        const exp = coerceDateOrNull(inv.expiresAt);
+        if (inv.status === "pending" && (!exp || exp.getTime() > nowMs)) {
+          pendingInvitesCount += 1;
+        }
+      }
+      const entitlements = entSnap.docs.map((d) => {
+        const data = d.data() || {};
+        return {
+          ...data,
+          id: d.id,
+          startsAt: coerceDateOrNull(data.startsAt),
+          expiresAt: coerceDateOrNull(data.expiresAt),
+          graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+          activatedAt: coerceDateOrNull(data.activatedAt),
+          createdAt: coerceDateOrNull(data.createdAt)
+        };
+      });
+      teamHubService.syncWorkspaceBilling(workspaceId, {
+        ownerId,
+        ownerEmail: typeof wsData.ownerEmail === "string" ? wsData.ownerEmail : void 0,
+        ownerName: typeof wsData.ownerName === "string" ? wsData.ownerName : void 0,
+        plan: typeof wsData.plan === "string" ? wsData.plan : void 0,
+        licenseStatus: typeof wsData.licenseStatus === "string" ? wsData.licenseStatus : void 0,
+        baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
+        extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
+        licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+        licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+        suspended: Boolean(wsData.suspended),
+        activeStaffCount,
+        pendingInvitesCount,
+        suspendedMembersCount,
+        entitlements: entitlements.length > 0 ? entitlements : void 0
+      });
+      return;
+    } catch {
+    }
+    if (!idToken) return;
+    const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+    if (!projectId) return;
+    try {
+      const resp = await fetch(
+        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${idToken}` }
+        }
+      );
+      if (!resp.ok) return;
+      const docJson = await resp.json().catch(() => null);
+      const fields = docJson?.fields || {};
+      teamHubService.syncWorkspaceBilling(workspaceId, {
+        ownerId: fields.ownerId?.stringValue || workspaceId,
+        ownerEmail: fields.ownerEmail?.stringValue || void 0,
+        ownerName: fields.ownerName?.stringValue || void 0,
+        plan: fields.plan?.stringValue || void 0,
+        licenseStatus: fields.licenseStatus?.stringValue || void 0,
+        baseSeats: Math.max(
+          0,
+          Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
+        ),
+        extraSeats: Math.max(
+          0,
+          Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
+        ),
+        licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
+        licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
+        suspended: Boolean(fields.suspended?.booleanValue)
+      });
+    } catch {
+    }
+  };
   app2.get("/api/workspaces/:workspaceId/team/seats", authInviteRouteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
@@ -36714,6 +40559,7 @@ View details in Veylo CRM.`,
     if (!auth2) return;
     try {
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth2.idToken);
       const seats = teamHubService.getSeatBreakdown(workspaceId, auth2.teamCaller);
       res.json({ ok: true, seats, persistenceMode: persistence.mode, storageProvider: persistence.provider });
     } catch (err) {
@@ -36730,6 +40576,7 @@ View details in Veylo CRM.`,
     if (!auth2) return;
     try {
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth2.idToken);
       if (handoverPersistenceStore.isConfigured()) {
         const fsHandoverState = await handoverPersistenceStore.listWorkspaceHandoverState(workspaceId);
         teamHubService.applyAuthoritativeHandoverSnapshot(workspaceId, fsHandoverState);
@@ -36778,13 +40625,13 @@ View details in Veylo CRM.`,
       return;
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false
     });
     if (!auth2) return;
-    const schema = z3.object({
-      email: z3.string().trim().email().max(200),
-      customRoleId: z3.string().trim().max(128).nullable().optional()
+    const schema = z4.object({
+      email: z4.string().trim().email().max(200),
+      customRoleId: z4.string().trim().max(128).nullable().optional()
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -36793,6 +40640,7 @@ View details in Veylo CRM.`,
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth2.idToken);
       const invite = teamHubService.createInvite(workspaceId, auth2.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       res.status(201).json({ ok: true, invite, persistenceMode: persisted.mode });
@@ -36808,12 +40656,13 @@ View details in Veylo CRM.`,
       return;
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false
     });
     if (!auth2) return;
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, auth2.idToken);
       const invite = teamHubService.revokeInvite(workspaceId, auth2.teamCaller, inviteId);
       res.json({ ok: true, invite });
     } catch (err) {
@@ -36832,14 +40681,15 @@ View details in Veylo CRM.`,
       res.status(401).json({ error: "Authentication required." });
       return;
     }
-    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    const idToken = bearerMatch[1].trim();
+    const caller = await masterTokenVerifier(idToken);
     if (!caller || !caller.emailVerified) {
       res.status(401).json({ error: "Verified authentication token required." });
       return;
     }
-    const schema = z3.object({
-      code: z3.string().trim().min(4).max(32),
-      displayName: z3.string().trim().max(120).optional()
+    const schema = z4.object({
+      code: z4.string().trim().min(4).max(32),
+      displayName: z4.string().trim().max(120).optional()
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -36848,6 +40698,7 @@ View details in Veylo CRM.`,
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      await syncTeamHubAuthoritativeBilling(workspaceId, idToken);
       const member = teamHubService.acceptInvite(workspaceId, parsed.data.code, {
         uid: caller.uid,
         email: caller.email,
@@ -36867,13 +40718,13 @@ View details in Veylo CRM.`,
       return;
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false
     });
     if (!auth2) return;
-    const schema = z3.object({
-      status: z3.enum(["active", "suspended", "revoked"]).optional(),
-      customRoleId: z3.string().trim().max(128).nullable().optional()
+    const schema = z4.object({
+      status: z4.enum(["active", "suspended", "revoked"]).optional(),
+      customRoleId: z4.string().trim().max(128).nullable().optional()
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -36904,10 +40755,10 @@ View details in Veylo CRM.`,
         requireActivePass: false
       });
       if (!auth2) return;
-      const schema = z3.object({
-        operationId: z3.string().trim().min(4).max(128),
-        reason: z3.string().trim().min(3).max(500),
-        replacementUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).nullable().optional()
+      const schema = z4.object({
+        operationId: z4.string().trim().min(4).max(128),
+        reason: z4.string().trim().min(3).max(500),
+        replacementUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).nullable().optional()
       }).strict();
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -36995,11 +40846,11 @@ View details in Veylo CRM.`,
         requireActivePass: false
       });
       if (!auth2) return;
-      const schema = z3.object({
-        operationId: z3.string().trim().min(4).max(128),
-        crmIntegrityPassed: z3.literal(true),
-        aiHandoverStatus: z3.enum(["transferred", "not_applicable"]),
-        replacementUid: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).nullable().optional()
+      const schema = z4.object({
+        operationId: z4.string().trim().min(4).max(128),
+        crmIntegrityPassed: z4.literal(true),
+        aiHandoverStatus: z4.enum(["transferred", "not_applicable"]),
+        replacementUid: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/).nullable().optional()
       }).strict();
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) {
@@ -37143,15 +40994,15 @@ View details in Veylo CRM.`,
       return;
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false
     });
     if (!auth2) return;
-    const schema = z3.object({
-      id: z3.string().trim().max(128).optional(),
-      name: z3.string().trim().min(1).max(80),
-      description: z3.string().trim().max(240).optional(),
-      permissions: z3.array(z3.string().trim().max(64)).max(32)
+    const schema = z4.object({
+      id: z4.string().trim().max(128).optional(),
+      name: z4.string().trim().min(1).max(80),
+      description: z4.string().trim().max(240).optional(),
+      permissions: z4.array(z4.string().trim().max(64)).max(32)
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -37175,7 +41026,7 @@ View details in Veylo CRM.`,
       return;
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
-      requireCompanyAdmin: true,
+      requireCompanyAdmin: false,
       requireActivePass: false
     });
     if (!auth2) return;
@@ -37220,10 +41071,10 @@ View details in Veylo CRM.`,
       requireActivePass: false
     });
     if (!auth2) return;
-    const parsed = z3.object({
-      roundRobinEnabled: z3.boolean().optional(),
-      allowMemberShares: z3.boolean().optional(),
-      allowMemberTransfers: z3.boolean().optional()
+    const parsed = z4.object({
+      roundRobinEnabled: z4.boolean().optional(),
+      allowMemberShares: z4.boolean().optional(),
+      allowMemberTransfers: z4.boolean().optional()
     }).strict().safeParse(req.body ?? {});
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid Team Hub settings." });
@@ -37262,15 +41113,15 @@ View details in Veylo CRM.`,
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: enforcePaidPassOnRoutes });
     if (!auth2) return;
-    const schema = z3.object({
-      entityType: z3.enum(["contact", "deal", "company"]),
-      entityId: z3.string().trim().min(1).max(128),
-      entityLabel: z3.string().trim().min(1).max(160),
-      scope: z3.enum(["single", "selected", "all"]),
-      permission: z3.enum(["view", "edit"]).optional(),
-      recipientUids: z3.array(z3.string().trim().max(128)).max(100).optional(),
-      shareFields: z3.array(z3.string().trim().max(64)).max(40).optional(),
-      recordPayload: z3.record(z3.string(), z3.unknown())
+    const schema = z4.object({
+      entityType: z4.enum(["contact", "deal", "company"]),
+      entityId: z4.string().trim().min(1).max(128),
+      entityLabel: z4.string().trim().min(1).max(160),
+      scope: z4.enum(["single", "selected", "all"]),
+      permission: z4.enum(["view", "edit"]).optional(),
+      recipientUids: z4.array(z4.string().trim().max(128)).max(100).optional(),
+      shareFields: z4.array(z4.string().trim().max(64)).max(40).optional(),
+      recordPayload: z4.record(z4.string(), z4.unknown())
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -37295,9 +41146,9 @@ View details in Veylo CRM.`,
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth2) return;
-    const parsed = z3.object({
-      action: z3.enum(["accept", "reject", "revoke", "preview", "update_permission"]),
-      permission: z3.enum(["view", "edit"]).optional()
+    const parsed = z4.object({
+      action: z4.enum(["accept", "reject", "revoke", "preview", "update_permission"]),
+      permission: z4.enum(["view", "edit"]).optional()
     }).strict().safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Invalid share action." });
@@ -37345,13 +41196,13 @@ View details in Veylo CRM.`,
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: enforcePaidPassOnRoutes });
     if (!auth2) return;
-    const schema = z3.object({
-      leadId: z3.string().trim().min(1).max(128),
-      leadName: z3.string().trim().min(1).max(160),
-      leadEmail: z3.string().trim().email().max(200),
-      source: z3.string().trim().max(80).optional(),
-      mode: z3.enum(["manual", "manager_selected", "round_robin"]),
-      assigneeUid: z3.string().trim().max(128).optional()
+    const schema = z4.object({
+      leadId: z4.string().trim().min(1).max(128),
+      leadName: z4.string().trim().min(1).max(160),
+      leadEmail: z4.string().trim().email().max(200),
+      source: z4.string().trim().max(80).optional(),
+      mode: z4.enum(["manual", "manager_selected", "round_robin"]),
+      assigneeUid: z4.string().trim().max(128).optional()
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -37378,7 +41229,7 @@ View details in Veylo CRM.`,
       requireActivePass: false
     });
     if (!auth2) return;
-    const parsed = z3.object({ roundRobinEnabled: z3.boolean() }).strict().safeParse(req.body);
+    const parsed = z4.object({ roundRobinEnabled: z4.boolean() }).strict().safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "roundRobinEnabled boolean required." });
       return;
@@ -37416,14 +41267,14 @@ View details in Veylo CRM.`,
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: enforcePaidPassOnRoutes });
     if (!auth2) return;
-    const schema = z3.object({
-      entityType: z3.enum(["contact", "deal", "company"]),
-      entityId: z3.string().trim().min(1).max(128),
-      entityLabel: z3.string().trim().min(1).max(160),
-      originalOwnerUid: z3.string().trim().max(128).optional(),
-      newOwnerUid: z3.string().trim().min(1).max(128),
-      operationId: z3.string().trim().max(120).optional(),
-      recordPayload: z3.record(z3.string(), z3.unknown())
+    const schema = z4.object({
+      entityType: z4.enum(["contact", "deal", "company"]),
+      entityId: z4.string().trim().min(1).max(128),
+      entityLabel: z4.string().trim().min(1).max(160),
+      originalOwnerUid: z4.string().trim().max(128).optional(),
+      newOwnerUid: z4.string().trim().min(1).max(128),
+      operationId: z4.string().trim().max(120).optional(),
+      recordPayload: z4.record(z4.string(), z4.unknown())
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -37465,11 +41316,11 @@ View details in Veylo CRM.`,
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth2) return;
-    const schema = z3.object({
-      destinationChecksumSha256: z3.string().trim().min(16).max(128),
-      operationId: z3.string().trim().max(120).optional(),
-      readBackVerified: z3.boolean().optional(),
-      simulateFailureReason: z3.string().trim().max(240).optional()
+    const schema = z4.object({
+      destinationChecksumSha256: z4.string().trim().min(16).max(128),
+      operationId: z4.string().trim().max(120).optional(),
+      readBackVerified: z4.boolean().optional(),
+      simulateFailureReason: z4.string().trim().max(240).optional()
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -37512,10 +41363,54 @@ View details in Veylo CRM.`,
     if (!auth2) return;
     try {
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
+      const exportFlag = req.query.export === "1" || req.query.export === "true" || req.query.format === "csv" || req.query.format === "pdf";
+      if (exportFlag) {
+        const effectivePermissions = teamHubService.getEffectivePermissions(
+          workspaceId,
+          auth2.teamCaller
+        );
+        assertCustomRolePermission(effectivePermissions, "export_reports");
+      }
       const summary = teamHubService.getTeamPerformanceSummary(workspaceId, auth2.teamCaller);
       res.json({ ok: true, ...summary, persistenceMode: persistence.mode });
     } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message
+        });
+        return;
+      }
       handleTeamRouteError(res, err, "Unable to load team performance.");
+    }
+  });
+  app2.post("/api/workspaces/:workspaceId/reports/authorize-export", authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
+    if (!auth2) return;
+    try {
+      await teamHubService.hydrateWorkspace(workspaceId);
+      const effectivePermissions = teamHubService.getEffectivePermissions(
+        workspaceId,
+        auth2.teamCaller
+      );
+      assertCustomRolePermission(effectivePermissions, "export_reports");
+      res.json({ ok: true, allowed: true, permission: "export_reports" });
+    } catch (err) {
+      if (err instanceof CustomRolePermissionError) {
+        res.status(err.status).json({
+          code: err.code,
+          permission: err.permission,
+          error: err.message
+        });
+        return;
+      }
+      handleTeamRouteError(res, err, "Unable to authorize report export.");
     }
   });
   app2.post("/api/workspaces/:workspaceId/team/performance/attest", authInviteRouteLimiter, async (req, res) => {
@@ -37526,13 +41421,13 @@ View details in Veylo CRM.`,
     }
     const auth2 = await verifyWorkspaceCallerHelper(req, res, workspaceId, { requireActivePass: false });
     if (!auth2) return;
-    const schema = z3.object({
-      closedWonValue: z3.number().min(0).max(1e9),
-      closedWonCount: z3.number().int().min(0).max(1e6),
-      openPipelineValue: z3.number().min(0).max(1e9),
-      openDealsCount: z3.number().int().min(0).max(1e6),
-      contactsCount: z3.number().int().min(0).max(1e7),
-      activitiesCompletedCount: z3.number().int().min(0).max(1e7)
+    const schema = z4.object({
+      closedWonValue: z4.number().min(0).max(1e9),
+      closedWonCount: z4.number().int().min(0).max(1e6),
+      openPipelineValue: z4.number().min(0).max(1e9),
+      openDealsCount: z4.number().int().min(0).max(1e6),
+      contactsCount: z4.number().int().min(0).max(1e7),
+      activitiesCompletedCount: z4.number().int().min(0).max(1e7)
     }).strict();
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -37548,20 +41443,20 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to record performance attestation.");
     }
   });
-  const outboundWebhookRequestSchema = z3.object({
-    workspaceId: z3.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
-    webhookId: z3.string().trim().max(128).optional(),
-    webhookName: z3.string().trim().min(1).max(120).optional(),
-    url: z3.string().trim().min(8).max(500),
-    event: z3.enum([
+  const outboundWebhookRequestSchema = z4.object({
+    workspaceId: z4.string().trim().regex(/^[a-zA-Z0-9_-]{1,128}$/, "Invalid workspaceId format."),
+    webhookId: z4.string().trim().max(128).optional(),
+    webhookName: z4.string().trim().min(1).max(120).optional(),
+    url: z4.string().trim().min(8).max(500),
+    event: z4.enum([
       "contact.created",
       "deal.stage_changed",
       "deal.won",
       "quote.created",
       "webhook.test"
     ]),
-    signingSecret: z3.string().max(160).optional(),
-    payload: z3.record(z3.string(), z3.unknown()).optional()
+    signingSecret: z4.string().max(160).optional(),
+    payload: z4.record(z4.string(), z4.unknown()).optional()
   }).strict();
   const verifyAdminCallerForWebhook = async (req, res, workspaceId) => {
     const authHeader = req.headers.authorization || "";
@@ -37650,10 +41545,10 @@ View details in Veylo CRM.`,
   };
   app2.post("/api/webhooks/outbound/test", webhookDispatchLimiter, handleOutboundWebhookDelivery);
   app2.post("/api/webhooks/outbound/dispatch", webhookDispatchLimiter, handleOutboundWebhookDelivery);
-  const accountDeleteSchema = z3.object({
-    workspaceId: z3.string().trim().min(1).max(128).optional(),
-    deleteAuthAccount: z3.boolean().optional(),
-    scope: z3.enum(["self", "workspace"]).optional()
+  const accountDeleteSchema = z4.object({
+    workspaceId: z4.string().trim().min(1).max(128).optional(),
+    deleteAuthAccount: z4.boolean().optional(),
+    scope: z4.enum(["self", "workspace"]).optional()
   }).strict();
   app2.post("/api/account/delete", async (req, res) => {
     const authHeader = req.headers.authorization || "";
@@ -37883,6 +41778,82 @@ View details in Veylo CRM.`,
       res.status(500).json({ error: "Unable to delete account data right now." });
     }
   });
+  app2.post("/api/auth/revoke-all-sessions", authInviteRouteLimiter, async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || "";
+      const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+      const idToken = bearerMatch?.[1]?.trim() || "";
+      if (!idToken) {
+        res.status(401).json({ error: "Authentication required." });
+        return;
+      }
+      const caller = await criticalTokenVerifier(idToken);
+      if (!caller || !caller.uid) {
+        res.status(401).json({ error: "Your session is invalid or has already been revoked." });
+        return;
+      }
+      res.locals.authUserId = caller.uid;
+      if (typeof req.headers["x-workspace-id"] === "string" && req.headers["x-workspace-id"].trim()) {
+        res.locals.workspaceId = req.headers["x-workspace-id"].trim().slice(0, 128);
+      }
+      if (options.revokeUserRefreshTokens) {
+        await options.revokeUserRefreshTokens(caller.uid);
+      } else if (hasFirebaseAdminCredentials()) {
+        await getFirebaseAdminAuth().revokeRefreshTokens(caller.uid);
+      } else {
+        res.status(503).json({
+          error: "Session revocation requires Firebase Admin credentials on the server."
+        });
+        return;
+      }
+      const revokedAtIso = (/* @__PURE__ */ new Date()).toISOString();
+      res.status(200).json({
+        ok: true,
+        revokedAtIso,
+        message: "All active sessions have been revoked. Please sign in again on each device."
+      });
+    } catch (err) {
+      console.error("[auth/revoke-all-sessions] Failed:", redactSecretsForLog(err));
+      res.status(500).json({ error: "Unable to revoke active sessions right now." });
+    }
+  });
+  app2.use(async (req, _res, next) => {
+    if (postgresExecutor && !pgMigrationsApplied && req.path.startsWith("/api/workspaces/") && req.path.includes("/sync/")) {
+      try {
+        await runPostgresSyncMigrations(postgresExecutor);
+        pgMigrationsApplied = true;
+      } catch {
+      }
+    }
+    next();
+  });
+  app2.use(
+    createSyncApiRouter({
+      syncHub,
+      sseBroker: syncSseBroker,
+      archiveEngine: cloudArchiveEngine,
+      postgresConfigured: Boolean(postgresExecutor),
+      postgresConfigError,
+      enforcePaidPass: enforcePaidPassOnRoutes,
+      isValidWorkspaceId: isValidFirestoreId,
+      verifyWorkspaceCaller: verifyWorkspaceCallerHelper,
+      getEffectivePermissions: async (workspaceId, teamCaller) => {
+        await teamHubService.hydrateWorkspace(workspaceId);
+        return teamHubService.getEffectivePermissions(workspaceId, teamCaller);
+      },
+      getWorkspaceStaffVisibilityMode: async (workspaceId) => {
+        try {
+          const snapRes = await serverByosBroker.readBrokeredSnapshot({
+            workspaceId,
+            caller: { uid: "system", role: "company_admin", isMaster: true }
+          });
+          return snapRes.snapshot?.workspace?.staffVisibilityMode === "assigned" ? "assigned" : "all";
+        } catch {
+          return "all";
+        }
+      }
+    })
+  );
   app2.all("/api/*", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
   });
@@ -37973,7 +41944,7 @@ ${html}`;
   });
   if (process.env.NODE_ENV === "production") {
     const distDir = path11.resolve(__dirname, "dist");
-    app2.use(express3.static(distDir, { maxAge: "1y", immutable: true, index: false }));
+    app2.use(express4.static(distDir, { maxAge: "1y", immutable: true, index: false }));
     app2.get("*", async (_req, res, next) => {
       try {
         res.setHeader("Cache-Control", "no-store");
@@ -38001,6 +41972,7 @@ ${html}`;
       }
     });
   }
+  app2.use(createApiErrorHandler({ isProduction: IS_PROD }));
   return app2;
 }
 async function startServer() {
@@ -38052,6 +42024,18 @@ async function startServer() {
     const aiLock = app2.locals.aiLockManager;
     if (aiLock) {
       await aiLock.close().catch(() => void 0);
+    }
+    const archiveEngineRef = app2.locals.cloudArchiveEngine;
+    if (archiveEngineRef) {
+      archiveEngineRef.stopBackgroundScheduler();
+    }
+    const sseBrokerRef = app2.locals.syncSseBroker;
+    if (sseBrokerRef) {
+      await sseBrokerRef.close().catch(() => void 0);
+    }
+    const pgExecutorRef = app2.locals.postgresExecutor;
+    if (pgExecutorRef) {
+      await pgExecutorRef.drain().catch(() => void 0);
     }
     const pool = app2.locals.redisPool;
     if (pool) {

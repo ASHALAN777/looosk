@@ -20,9 +20,10 @@ import {
   utf8ByteLength,
 } from './byosPartitionEngine.ts';
 import {
-  CloudByosProviderId,
+  type CloudByosProviderId,
   GoogleByosTokenStore,
 } from './googleByosTokens.ts';
+export type { CloudByosProviderId };
 import type { ByosWorkspaceCoordinator } from './byosExclusivity.ts';
 import {
   DRIVE_FOLDER_NAME,
@@ -674,7 +675,10 @@ export function createFullServerCloudByosTransport(params: {
         let targetId = externalId;
         if ((!targetId || targetId.startsWith('attachments/')) && relativePath) {
           const found = await lookup(relativePath);
-          if (found.file?.id) targetId = found.file.id;
+          if (!found.file?.id) {
+            throw new ByosTransportError('not_found', 'Binary file not found on Google Drive.');
+          }
+          targetId = found.file.id;
         }
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?alt=media`,
@@ -685,6 +689,13 @@ export function createFullServerCloudByosTransport(params: {
         }
         if (resp.status === 404) {
           throw new ByosTransportError('not_found', 'Attachment binary not found on Google Drive.');
+        }
+        if (resp.status === 429) {
+          const ra = Number(resp.headers.get('Retry-After')) || 30;
+          throw new ByosTransportError('rate_limited', 'Google Drive rate limit exceeded.', { retryAfterMs: ra * 1000 });
+        }
+        if (resp.status === 507) {
+          throw new ByosTransportError('quota_exceeded', 'Google Drive storage quota exceeded.');
         }
         if (!resp.ok) {
           throw new Error(`Google Drive attachment download failed (${resp.status}).`);
@@ -1035,6 +1046,13 @@ export function createFullServerCloudByosTransport(params: {
       );
       if (resp.status === 401) {
         throw new ByosTransportError('auth_expired', 'Owner Dropbox session expired.');
+      }
+      if (resp.status === 429) {
+        const ra = Number(resp.headers.get('Retry-After')) || 30;
+        throw new ByosTransportError('rate_limited', 'Dropbox rate limit exceeded.', { retryAfterMs: ra * 1000 });
+      }
+      if (resp.status === 507) {
+        throw new ByosTransportError('quota_exceeded', 'Dropbox storage quota exceeded.');
       }
       if (!resp.ok) {
         throw new Error(`Dropbox binary upload failed (${resp.status}).`);
@@ -1596,6 +1614,47 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
   return {
     teamHubAdapter,
     resolveActiveCloudConnection,
+    async uploadBinaryBuffer(
+      transport: ByosFileTransport,
+      relativePath: string,
+      bytes: Uint8Array,
+      mimeType = 'application/gzip'
+    ): Promise<ServerBinaryUploadResult> {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+      return binaryUploadForTransport(transport, {
+        relativePath,
+        mimeType,
+        sizeBytes: bytes.byteLength,
+        bodyStream: stream,
+      });
+    },
+    async downloadBinaryBuffer(
+      transport: ByosFileTransport,
+      relativePath: string
+    ): Promise<Uint8Array | null> {
+      try {
+        const dl = await binaryDownloadForTransport(transport, {
+          externalId: '',
+          relativePath,
+        });
+        if (dl.arrayBufferFallback) {
+          const buf = await dl.arrayBufferFallback();
+          return new Uint8Array(buf);
+        }
+        const buf = await new Response(dl.stream).arrayBuffer();
+        return new Uint8Array(buf);
+      } catch (err) {
+        if (err instanceof ByosTransportError && err.code === 'not_found') {
+          return null;
+        }
+        throw err;
+      }
+    },
     async readBrokeredSnapshot(params: {
       workspaceId: string;
       caller: { uid: string; role: string; isMaster?: boolean };
@@ -1605,7 +1664,7 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         throw new ByosBrokerError(
           404,
           'BYOS_CLOUD_DISCONNECTED',
-          'Workspace owner Cloud BYOS storage is not connected. Ask the workspace owner to connect Google Drive, OneDrive, or Dropbox.'
+          'Workspace owner Cloud BYOS storage is not connected. Ask the workspace owner to connect Google Drive or Dropbox.'
         );
       }
       const loaded = await loadPartitionedWorkspace(conn.transport, params.workspaceId);

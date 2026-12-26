@@ -541,20 +541,18 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
       expect(await gdDown.text()).toContain('GD_BINARY_BYTES');
       await deleteCrmFileRemote(gdRes.link, 'ws_cloud_unit');
 
-      // OneDrive direct upload + download + delete
+      // Discontinued legacy OneDrive blocks new uploads cleanly
       externalTokenStore.setOneDriveToken('od_tok', 'owner@onedrive.test');
-      const odRes = await uploadCrmAttachment({
-        file: makeFile('spec.png', 'OD_PNG_BYTES', 'image/png'),
-        activeProviderId: 'onedrive',
-        workspaceId: 'ws_cloud_unit',
-        linkedEntityType: 'company',
-        linkedEntityId: 'co_1',
-        preferDirectProvider: true,
-      });
-      expect(odRes.link.provider).toBe('onedrive');
-      const odDown = await fetchCrmFileBlob(odRes.link, { workspaceId: 'ws_cloud_unit', skipCache: true });
-      expect(await odDown.text()).toBe('OD_PNG_BYTES');
-      await deleteCrmFileRemote(odRes.link, 'ws_cloud_unit');
+      await expect(
+        uploadCrmAttachment({
+          file: makeFile('spec.png', 'OD_PNG_BYTES', 'image/png'),
+          activeProviderId: 'onedrive',
+          workspaceId: 'ws_cloud_unit',
+          linkedEntityType: 'company',
+          linkedEntityId: 'co_1',
+          preferDirectProvider: true,
+        })
+      ).rejects.toThrow(/discontinu/i);
 
       // Dropbox direct upload + download + delete
       externalTokenStore.setDropboxToken('dbx_tok', 'owner@dropbox.test');

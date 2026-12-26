@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: veylo-crm-sync-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: veylo
+      POSTGRES_PASSWORD: veylo_local_dev_password
+      POSTGRES_DB: veylo_sync
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U veylo -d veylo_sync"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - veylo_sync_pgdata:/var/lib/postgresql/data
+
+volumes:
+  veylo_sync_pgdata:

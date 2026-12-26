@@ -9,6 +9,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
@@ -24,6 +25,7 @@ import {
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
 import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
+import { SectionHeader } from './SectionHeader';
 import { UserAccessContext, getRecordAccessLevel } from '../lib/rbac';
 import {
   Company,
@@ -72,6 +74,9 @@ interface ContactsViewProps {
   actions: CrmActions;
   onSelectRecord: (record: SelectedRecord) => void;
   onNewContact: () => void;
+  canCreateLeads?: boolean;
+  canCreateContacts?: boolean;
+  canExportReports?: boolean;
 }
 
 type LifecycleFilter = 'All' | 'Leads' | 'Qualified' | 'Opportunity' | 'Customer';
@@ -110,8 +115,13 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   actions,
   onSelectRecord,
   onNewContact,
+  canCreateLeads = true,
+  canCreateContacts = true,
+  canExportReports = true,
 }) => {
   usePerformanceMonitor('ContactsView');
+  const canCreateAnyContact = canCreateLeads || canCreateContacts;
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [segment, setSegment] = useState<LifecycleFilter>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [tagFilter, setTagFilter] = useState('');
@@ -410,7 +420,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     }
   };
 
-  const handleExportCSV = () => {
+  const handleExportCSV = async () => {
+    if (!canExportReports) {
+      setActionNotice('Your assigned role does not allow exporting reports or CSVs.');
+      return;
+    }
+    const authorized = await actions.authorizeReportExport().catch(() => false);
+    if (!authorized) {
+      setActionNotice('Your assigned role does not allow exporting reports or CSVs.');
+      return;
+    }
+    setActionNotice(null);
     const filename = `veylo-contacts-${todayISO()}.csv`;
     const headers = [
       'First Name',
@@ -465,6 +485,17 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
   return (
     <div className="space-y-4">
+      <SectionHeader
+        flushTop
+        icon={Users}
+        title="Contacts"
+        subtitle="Manage leads, prospects, and customer relationships in one searchable directory"
+        titleMeta={
+          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            · {filtered.length} {filtered.length === 1 ? 'contact' : 'contacts'}
+          </span>
+        }
+      />
       <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-3 sm:p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         {interfaceMode === 'complete' ? (
           <div className="flex flex-wrap items-center gap-1 p-0.5 sm:p-1 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md self-start">
@@ -514,9 +545,18 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setImportOpen(true)}
+            disabled={!canCreateAnyContact}
+            title={!canCreateAnyContact ? 'Permission required: Create Leads or Create Contacts' : undefined}
+            onClick={() => {
+              if (!canCreateAnyContact) {
+                setActionNotice('Your assigned role does not allow creating leads or contacts.');
+                return;
+              }
+              setActionNotice(null);
+              setImportOpen(true);
+            }}
             data-testid="contacts-open-csv-import"
-            className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>Smart Import CSV</span>
@@ -525,8 +565,10 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
           {interfaceMode === 'complete' && (
             <button
               type="button"
-              onClick={handleExportCSV}
-              className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={!canExportReports}
+              title={!canExportReports ? 'Permission required: Export Reports' : undefined}
+              onClick={() => void handleExportCSV()}
+              className="h-8 sm:h-9 px-3 text-xs font-medium text-light-on-surface dark:text-dark-on-surface bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Export CSV</span>
@@ -535,14 +577,39 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
           <button
             type="button"
-            onClick={onNewContact}
-            className="h-8 sm:h-9 px-3.5 bg-light-primary dark:bg-dark-primary hover:brightness-110 text-light-on-primary dark:text-dark-on-primary text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            disabled={!canCreateAnyContact}
+            title={!canCreateAnyContact ? 'Permission required: Create Leads or Create Contacts' : undefined}
+            onClick={() => {
+              if (!canCreateAnyContact) {
+                setActionNotice('Your assigned role does not allow creating leads or contacts.');
+                return;
+              }
+              setActionNotice(null);
+              onNewContact();
+            }}
+            className="h-8 sm:h-9 px-3.5 bg-light-primary dark:bg-dark-primary hover:brightness-110 text-light-on-primary dark:text-dark-on-primary text-xs font-medium rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Plus className="w-4 h-4" />
             <span>Add Contact</span>
           </button>
         </div>
       </div>
+
+      {actionNotice && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-800 dark:text-red-200 flex items-center justify-between gap-2"
+        >
+          <span>{actionNotice}</span>
+          <button
+            type="button"
+            onClick={() => setActionNotice(null)}
+            className="underline font-medium cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {duplicateGroups.length > 0 && (
         <div className="bg-amber-50/70 dark:bg-amber-950/45 border border-amber-200 dark:border-amber-800/70 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -773,8 +840,10 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
               </p>
               <button
                 type="button"
-                onClick={onNewContact}
-                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer studio-press"
+                disabled={!canCreateAnyContact}
+                title={!canCreateAnyContact ? 'Permission required: Create Leads or Create Contacts' : undefined}
+                onClick={() => canCreateAnyContact && onNewContact()}
+                className="mt-3 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer studio-press disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Add Contact
               </button>

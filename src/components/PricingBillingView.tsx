@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  CreditCard,
   Gift,
   HardDrive,
   History,
@@ -13,6 +14,7 @@ import {
   Users,
 } from 'lucide-react';
 import { AiTopUpModal } from './AiTopUpModal';
+import { SectionHeader } from './SectionHeader';
 import {
   BillingTierId,
   EntitlementBillingCategory,
@@ -322,7 +324,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
     !workspace?.storageConnected || !workspace?.storageProvider || workspace.storageProvider === 'none'
       ? 'Not Connected (Local Cache)'
       : workspace.storageProvider === 'onedrive'
-        ? 'Microsoft OneDrive'
+        ? 'Microsoft OneDrive (Legacy · Discontinued)'
         : workspace.storageProvider === 'dropbox'
           ? 'Dropbox'
           : workspace.storageProvider === 'local-folder'
@@ -491,25 +493,26 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
 
   return (
     <div className="w-full max-w-none space-y-4" data-testid="pricing-billing-view">
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div>
-          <h2 className="text-lg font-bold text-[#0F172A] dark:text-slate-100 font-display tracking-[-0.02em]">Pricing &amp; Billing</h2>
-          <p className="text-xs text-[#475569] dark:text-slate-400 mt-0.5">
-            No auto-renew subscriptions. Activate a 30-day or multi-year pass, manage staff invite slots, and review receipts.
-          </p>
-        </div>
-        {(isDemoMode || billingSummary.isPlanActive) && onOpenTeamHubMembers && (
-          <button
-            type="button"
-            onClick={() => onOpenTeamHubMembers()}
-            className="studio-press h-10 px-4 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-50 dark:hover:bg-[#161F30] text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Users className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
-            <span>Team Hub</span>
-          </button>
-        )}
-      </div>
+      {/* Canonical Section Header */}
+      <SectionHeader
+        icon={CreditCard}
+        title="Pricing & Billing"
+        subtitle="No auto-renew subscriptions. Activate a 30-day or multi-year pass, manage staff invite slots, and review receipts."
+        flush
+        flushTop
+        rightContent={
+          (isDemoMode || billingSummary.isPlanActive) && onOpenTeamHubMembers ? (
+            <button
+              type="button"
+              onClick={() => onOpenTeamHubMembers()}
+              className="studio-press h-8 px-3 bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] text-slate-900 dark:text-slate-100 text-xs font-semibold rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Users className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300 shrink-0" />
+              <span>Team Hub</span>
+            </button>
+          ) : undefined
+        }
+      />
 
       {billingNotice && (
         <div
@@ -559,7 +562,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
                 <div className="space-y-1">
                   <p>
                     <strong>Your files stay yours:</strong> If you connected{' '}
-                    <strong>Google Drive, OneDrive, Dropbox, or a Local Folder</strong> before expiry (currently configured: {storageLabel}), your files are already accessible directly inside your own Drive or Folder.
+                    <strong>Google Drive, Dropbox, or a Local Folder</strong> before expiry (currently configured: {storageLabel}), your files are already accessible directly inside your own Drive or Folder.
                   </p>
                   <p className="text-slate-600 dark:text-slate-400">
                     If you never connected BYOS storage before expiry, purchase a new pass below to unlock your workspace. Expired accounts are never deleted—returning later and purchasing a pass restores access, reconnects your BYOS storage, and restores previously invited active staff up to your new pass limit.
@@ -710,11 +713,14 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
               <div>
                 <p className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">Seat &amp; Invite Allocation</p>
                 <h3 className="text-base font-bold text-[#0F172A] dark:text-slate-100 font-display font-mono tabular-nums mt-0.5">
-                  {invitedTotalCount} / {billingSummary.totalAllowedStaff} Staff Seats Used
+                  {1 + invitedTotalCount} / {billingSummary.isPlanActive ? 1 + billingSummary.totalAllowedStaff : 1} Total Seats
                 </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+                  {invitedTotalCount} / {billingSummary.totalAllowedStaff} staff seats used or reserved (plus 1 owner seat)
+                </p>
               </div>
               <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
-                Owner excluded
+                Owner included
               </span>
             </div>
 

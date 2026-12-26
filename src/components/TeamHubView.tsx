@@ -29,13 +29,19 @@ import {
 import { TeamAiAllocationPanel } from './TeamAiAllocationPanel';
 import { TeamDepartureWizard } from './TeamDepartureWizard';
 import { ReopenDealModal } from './ReopenDealModal';
+import { SectionHeader } from './SectionHeader';
 import type { SelectedRecord } from './RecordDetailDrawer';
 import type { CrmActions } from '../hooks/useCrmData';
 import type { WorkspaceBillingSummary } from '../lib/billingPlans';
 import { getAuthRequestHeaders } from '../lib/authHeaders';
 import { canReopenDeal, isClosedDealStatus, resolveReopenStage } from '../lib/dealLockSecurity';
 import { listEmailSenders } from '../lib/emailSendersClient';
+import {
+  canPerformCustomRoleAction,
+  type EffectiveCustomRolePermissions,
+} from '../lib/customRoleEnforcement';
 import { canManageTeam, UserAccessContext } from '../lib/rbac';
+import { resolveTeamHubSeatMetrics } from '../lib/seatDisplay';
 import { offsetDaysISO } from '../utils/formatters';
 import {
   Activity,
@@ -85,6 +91,7 @@ interface TeamHubViewProps {
   onSelectSection: (section: NavSection) => void;
   workspace: Workspace | null;
   accessContext: UserAccessContext;
+  effectivePermissions?: EffectiveCustomRolePermissions;
   billingSummary: WorkspaceBillingSummary;
   workspaceMembers: WorkspaceMember[];
   inviteCodes: StaffInvite[];
@@ -161,6 +168,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   onSelectSection,
   workspace,
   accessContext,
+  effectivePermissions,
   billingSummary,
   workspaceMembers,
   inviteCodes,
@@ -196,6 +204,22 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 }) => {
   const isSimple = interfaceMode === 'simple';
   const isCompanyAdmin = isDemoMode || canManageTeam(accessContext);
+  const resolvedEffectivePermissions: EffectiveCustomRolePermissions = effectivePermissions || {
+    isCompanyAdmin,
+    hasCustomRole: false,
+    customRoleId: null,
+    customRoleName: null,
+    permissions: isCompanyAdmin ? [...ALLOWED_CUSTOM_ROLE_PERMISSIONS] : [],
+  };
+  const canInviteMembers = canPerformCustomRoleAction(resolvedEffectivePermissions, 'invite_team_members');
+  const canSuspendMembers = canPerformCustomRoleAction(resolvedEffectivePermissions, 'suspend_team_members');
+  const canManageRoles = canPerformCustomRoleAction(resolvedEffectivePermissions, 'manage_custom_roles');
+  const canShareRecords = canPerformCustomRoleAction(resolvedEffectivePermissions, 'share_records');
+  const canAcceptAssignments = canPerformCustomRoleAction(resolvedEffectivePermissions, 'accept_assignments');
+  const canTransferRecords = canPerformCustomRoleAction(resolvedEffectivePermissions, 'transfer_records');
+  const canAssignLeads = canPerformCustomRoleAction(resolvedEffectivePermissions, 'assign_leads');
+  const canViewTeamPerformance = canPerformCustomRoleAction(resolvedEffectivePermissions, 'view_team_performance');
+  const canViewCompanyRevenue = canPerformCustomRoleAction(resolvedEffectivePermissions, 'view_company_revenue');
   const [localSubTab, setLocalSubTab] = useState<'team-ai' | 'team-departure' | null>(null);
   const displayedSection: TeamHubSubTabId = localSubTab || activeSection;
   const [selectedOversightUid, setSelectedOversightUid] = useState<string | null>(null);
@@ -438,41 +462,19 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   }, [teamDirectoryMembers, workspaceMembers, workspace, teamMembers]);
 
   // Consistent seat & active member stats shared across Header, Overview KPI, and Members card
-  const seats = useMemo<AuthoritativeSeatBreakdown>(() => {
-    const activeDirectoryCount = directoryMembers.filter((m) => m.status === 'active').length;
-    const activeStaffDirectoryCount = directoryMembers.filter(
-      (m) => m.status === 'active' && m.uid !== (workspace?.ownerId || 'local') && m.systemRole !== 'company_admin'
-    ).length;
-
-    if (teamSeats) {
-      const normalizedActive = Math.max(teamSeats.activeMembersCount, activeDirectoryCount);
-      return {
-        ...teamSeats,
-        activeMembersCount: normalizedActive,
-      };
-    }
-
-    const activeStaffCount =
-      workspaceMembers.length > 0
-        ? workspaceMembers.filter((m) => m.status === 'active' && m.uid !== workspace?.ownerId).length
-        : activeStaffDirectoryCount;
-    const pendingCount = inviteCodes.filter((i) => i.status === 'pending').length;
-    const totalAllowed = isDemoMode
-      ? Math.max(billingSummary.totalAllowedStaff, activeStaffCount)
-      : billingSummary.totalAllowedStaff;
-    return {
-      purchasedSeats: Math.max(0, totalAllowed),
-      baseSeats: billingSummary.baseSeats,
-      extraSeats: billingSummary.extraSeats,
-      totalAllowedStaff: totalAllowed,
-      activeMembersCount: Math.max(1, activeDirectoryCount),
-      reservedPendingInvitesCount: pendingCount,
-      suspendedMembersCount: directoryMembers.filter((m) => m.status === 'suspended').length,
-      availableSeats: Math.max(0, totalAllowed - activeStaffCount - pendingCount),
-      excessSeatsCount: billingSummary.excessSeatsCount,
-      isPlanActive: billingSummary.isPlanActive,
-    };
-  }, [teamSeats, directoryMembers, workspaceMembers, workspace?.ownerId, inviteCodes, billingSummary, isDemoMode]);
+  const seats = useMemo(
+    () =>
+      resolveTeamHubSeatMetrics({
+        teamSeats,
+        billingSummary,
+        directoryMembers,
+        workspaceMembers,
+        inviteCodes,
+        ownerId: workspace?.ownerId,
+        isDemoMode,
+      }),
+    [teamSeats, directoryMembers, workspaceMembers, workspace?.ownerId, inviteCodes, billingSummary, isDemoMode]
+  );
 
   const currentUserUid = accessContext.uid || (isDemoMode ? 'local' : workspace?.ownerId || 'local');
 
@@ -858,6 +860,9 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   };
 
   const toggleRolePermission = (perm: CustomRolePermissionKey) => {
+    if (!isCompanyAdmin && !resolvedEffectivePermissions.permissions.includes(perm)) {
+      return;
+    }
     setRolePermissions((prev) =>
       prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
     );
@@ -867,10 +872,13 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     const group = CUSTOM_ROLE_PERMISSION_GROUPS.find((g) => g.id === groupId);
     if (!group) return;
     const groupKeys = group.permissions.map((p) => p.key);
+    const grantableGroupKeys = isCompanyAdmin
+      ? groupKeys
+      : groupKeys.filter((k) => resolvedEffectivePermissions.permissions.includes(k));
     const groupKeySet = new Set<CustomRolePermissionKey>(groupKeys);
     setRolePermissions((prev) => {
       const others = prev.filter((p) => !groupKeySet.has(p));
-      return selectAll ? [...others, ...groupKeys] : others;
+      return selectAll ? [...others, ...grantableGroupKeys] : others;
     });
   };
 
@@ -1068,43 +1076,37 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
   return (
     <div data-testid="team-hub-view" className="space-y-5">
-      {/* Header + Cross-Section Jump Bar */}
-      <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-lg font-semibold text-light-on-surface dark:text-dark-on-surface font-headline tracking-[-0.02em]">
-                {activeTabMeta.label}
-              </h2>
-              <span className="px-2 py-0.5 text-[11px] font-mono rounded-sm bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant border border-light-outline-variant dark:border-dark-outline-variant">
-                {isSimple ? 'Simple View' : 'Complete View'}
-              </span>
-              {unreadNotificationsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => onSelectSection('team-overview')}
-                  className="px-2 py-0.5 text-[11px] font-medium rounded-sm bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Bell className="w-3 h-3" />
-                  <span>{unreadNotificationsCount} unread</span>
-                </button>
-              )}
-            </div>
-            <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-              Manage team seats, flexible company roles, pending share &amp; transfer collaborations, and Closed-Won revenue across members.
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
+      {/* Canonical Flush Sticky Header + Equal-Width Team Hub Tabs */}
+      <SectionHeader
+        icon={activeTabMeta.icon}
+        title={activeTabMeta.label}
+        subtitle="Manage team seats, flexible company roles, pending share & transfer collaborations, and Closed-Won revenue across members."
+        flush
+        flushTop
+        sticky
+        titleMeta={
+          unreadNotificationsCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => onSelectSection('team-overview')}
+              className="px-1.5 py-0.5 text-[10px] font-medium rounded-sm bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Bell className="w-3 h-3" />
+              <span>{unreadNotificationsCount} unread</span>
+            </button>
+          ) : undefined
+        }
+        rightContent={
+          <>
             {isAuthenticated && !isDemoMode && (
               <button
                 type="button"
                 disabled={refreshing}
                 data-testid="team-hub-refresh-btn"
                 onClick={() => void handleRefreshAll()}
-                className="studio-press h-8 px-3 text-xs font-medium bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container text-light-on-surface dark:text-dark-on-surface rounded-md inline-flex items-center gap-1.5 cursor-pointer"
+                className="studio-press h-8 px-2.5 text-[11px] font-medium bg-slate-50 dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] hover:bg-slate-100 dark:hover:bg-[#1E293B] text-slate-800 dark:text-slate-100 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
               </button>
             )}
@@ -1112,51 +1114,52 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               <button
                 type="button"
                 onClick={onNavigateBilling}
-                className="studio-press h-8 px-3 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded-md cursor-pointer"
+                data-testid="team-hub-seat-capacity-btn"
+                title={`Purchased: ${seats.purchasedSeats} · Used: ${seats.usedSeats} · Pending invites: ${seats.pendingInvitesCount} · Available: ${seats.availableSeats}`}
+                className="studio-press h-8 px-3 text-[11px] font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary rounded-md whitespace-nowrap shrink-0 tabular-nums cursor-pointer"
               >
-                Seats: {seats.activeMembersCount}/{seats.totalAllowedStaff + 1}
+                Seats: {seats.usedSeats}/{seats.purchasedSeats} ({seats.availableSeats} free)
               </button>
             )}
-          </div>
-        </div>
-      </div>
-
-      {/* Flush Sticky Equal-Width Team Hub Tabs (Always available in Simple & Complete Mode) */}
-      <div
-        role="tablist"
-        aria-label="Team Hub Sections"
-        className="relative sm:sticky sm:top-16 z-20 -mx-4 sm:-mx-5 lg:-mx-6 flex items-stretch overflow-x-auto lg:overflow-visible md:flex-wrap xl:flex-nowrap no-scrollbar border-y border-light-outline-variant dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
+          </>
+        }
       >
-        {SECTION_TABS.map((tab) => {
-          const Icon = tab.icon;
-          const selected = displayedSection === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={selected}
-              data-testid={`team-hub-tab-${tab.id}`}
-              onClick={() => {
-                if (tab.id === 'team-ai' || tab.id === 'team-departure') {
-                  setLocalSubTab(tab.id);
-                } else {
-                  setLocalSubTab(null);
-                  onSelectSection(tab.id);
-                }
-              }}
-              className={`min-h-[44px] flex-none xl:flex-1 px-2.5 xl:px-2 py-2 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                selected
-                  ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30] font-semibold'
-                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5 shrink-0" />
-              <span>{isSimple ? tab.shortLabel : tab.completeLabel}</span>
-            </button>
-          );
-        })}
-      </div>
+        <div
+          role="tablist"
+          aria-label="Team Hub Sections"
+          className="flex items-stretch overflow-x-auto lg:overflow-visible md:flex-wrap xl:flex-nowrap no-scrollbar border-t border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]"
+        >
+          {SECTION_TABS.map((tab) => {
+            const Icon = tab.icon;
+            const selected = displayedSection === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                data-testid={`team-hub-tab-${tab.id}`}
+                onClick={() => {
+                  if (tab.id === 'team-ai' || tab.id === 'team-departure') {
+                    setLocalSubTab(tab.id);
+                  } else {
+                    setLocalSubTab(null);
+                    onSelectSection(tab.id);
+                  }
+                }}
+                className={`min-h-[44px] flex-none xl:flex-1 px-2.5 xl:px-2 py-2 text-xs font-medium inline-flex items-center justify-center text-center gap-1.5 border-b-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                  selected
+                    ? 'border-blue-600 dark:border-blue-400 text-blue-700 dark:text-blue-400 bg-blue-50/40 dark:bg-[#161F30] font-semibold'
+                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#161F30]/60'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                <span>{isSimple ? tab.shortLabel : tab.completeLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+      </SectionHeader>
 
       {isAuthenticated && !isDemoMode && workspace?.storageProvider === 'local-folder' && (
         <div
@@ -1165,7 +1168,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
           className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-lg text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2"
         >
           <span>
-            <strong>Single-Device Storage Active (Local Folder):</strong> Custom roles, Team Hub history, and shared CRM files stay strictly inside this browser&apos;s local folder handle. Connect Google Drive, OneDrive, or Dropbox to enable server-brokered team sync across devices.
+            <strong>Single-Device Storage Active (Local Folder):</strong> Custom roles, Team Hub history, and shared CRM files stay strictly inside this browser&apos;s local folder handle. Connect Google Drive or Dropbox to enable server-brokered team sync across devices.
           </span>
         </div>
       )}
@@ -1247,47 +1250,36 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
          ===================================================================== */}
       {displayedSection === 'team-overview' && (
         <div data-testid="team-section-overview" className="space-y-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
               <p className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Active Members
+                Workspace Seats
               </p>
-              <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {seats.activeMembersCount}
+              <p
+                data-testid="team-overview-seats-primary"
+                className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1"
+              >
+                {seats.usedSeats} / {seats.purchasedSeats}
               </p>
-              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {seats.availableSeats} staff invite seat{seats.availableSeats === 1 ? '' : 's'} free · {seats.activeMembersCount}/{seats.totalAllowedStaff + 1} seats used
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1 tabular-nums">
+                Purchased: {seats.purchasedSeats} · Used: {seats.usedSeats} · Available: {seats.availableSeats}
               </p>
             </div>
 
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
               <p className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Pending Invites &amp; Shares
+                Pending Invitations &amp; Shares
               </p>
-              <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {inviteCodes.filter((i) => i.status === 'pending').length +
+              <p
+                data-testid="team-overview-pending-primary"
+                className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1"
+              >
+                {seats.pendingInvitesCount +
                   teamShares.filter((s) => s.status === 'pending').length}
               </p>
-              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {inviteCodes.filter((i) => i.status === 'pending').length} invites ·{' '}
-                {teamShares.filter((s) => s.status === 'pending').length} shares awaiting preview
-              </p>
-            </div>
-
-            <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
-              <p className="text-[11px] font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Active Ownership Transfers
-              </p>
-              <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {
-                  ownershipTransfers.filter(
-                    (t) =>
-                      t.status === 'awaiting_destination_ack' || t.status === 'destination_verified'
-                  ).length
-                }
-              </p>
-              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                SHA-256 checksum gated
+              <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1 tabular-nums">
+                {seats.pendingInvitesCount} pending invite{seats.pendingInvitesCount === 1 ? '' : 's'} ·{' '}
+                {teamShares.filter((s) => s.status === 'pending').length} share{teamShares.filter((s) => s.status === 'pending').length === 1 ? '' : 's'}
               </p>
             </div>
 
@@ -1296,10 +1288,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 Closed-Won Company Revenue
               </p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
-                {formatCurrency(companyRevenueSummary.totalCompanyWonValue, currency)}
+                {canViewCompanyRevenue
+                  ? formatCurrency(companyRevenueSummary.totalCompanyWonValue, currency)
+                  : 'Restricted'}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {companyRevenueSummary.totalCompanyWonCount} closed-won deal{companyRevenueSummary.totalCompanyWonCount === 1 ? '' : 's'}
+                {canViewCompanyRevenue
+                  ? `${companyRevenueSummary.totalCompanyWonCount} closed-won deal${companyRevenueSummary.totalCompanyWonCount === 1 ? '' : 's'}`
+                  : 'Requires View Company Revenue permission'}
               </p>
             </div>
           </div>
@@ -1394,8 +1390,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                                 <div className="inline-flex items-center gap-1.5">
                                   <button
                                     type="button"
+                                    disabled={!canAcceptAssignments}
+                                    title={
+                                      !canAcceptAssignments
+                                        ? 'Your custom role does not include "Accept Shared Records & Leads".'
+                                        : undefined
+                                    }
                                     onClick={() => void handleShareAction(s.id, 'accept')}
-                                    className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
+                                    className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded cursor-pointer"
                                   >
                                     Accept
                                   </button>
@@ -1489,9 +1491,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                                 <div className="inline-flex items-center gap-1.5">
                                   <button
                                     type="button"
-                                    disabled={transferBusyId === tx.id}
+                                    disabled={transferBusyId === tx.id || !canAcceptAssignments}
+                                    title={
+                                      !canAcceptAssignments
+                                        ? 'Your custom role does not include "Accept Shared Records & Leads".'
+                                        : undefined
+                                    }
                                     onClick={() => void handleCommitTransfer(tx.id, tx.stagedSha256)}
-                                    className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
+                                    className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded cursor-pointer"
                                   >
                                     Accept Transfer
                                   </button>
@@ -1540,35 +1547,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-3">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
-                  Private BYOS Workspace Isolation
-                </h3>
-              </div>
-              <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
-                Each user owns their own Bring Your Own Storage folder (Google Drive, OneDrive, Dropbox, or Local Folder). Collaboration happens cleanly through accepted scoped shares (co-access) or verified ownership transfers.
-              </p>
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => onSelectSection('team-members')}
-                  className="h-8 px-3 text-xs font-medium bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md cursor-pointer"
-                >
-                  Manage Members
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onSelectSection('team-roles')}
-                  className="h-8 px-3 text-xs font-medium bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md cursor-pointer"
-                >
-                  Configure Roles
-                </button>
-              </div>
-            </div>
-
+          <div className="grid grid-cols-1 gap-4">
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface flex items-center gap-2">
@@ -1638,24 +1617,60 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 <h3 className="text-sm font-semibold text-light-on-surface dark:text-dark-on-surface">
                   Authoritative Workspace Seat Pool
                 </h3>
-                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                  Company Owner + {seats.activeMembersCount - 1} active staff +{' '}
-                  {seats.reservedPendingInvitesCount} reserved invite
-                  {seats.reservedPendingInvitesCount === 1 ? '' : 's'} of {seats.totalAllowedStaff} staff seats ({billingSummary.planName}).
+                <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5 tabular-nums">
+                  {billingSummary.planName} · 1 Company Owner + {seats.totalAllowedStaff} staff seats. Pending invitations reserve seats until accepted, expired, or revoked.
                 </p>
               </div>
               {onNavigateBilling && (
                 <button
                   type="button"
                   onClick={onNavigateBilling}
-                  className="h-8 px-3 text-xs font-semibold bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md cursor-pointer shrink-0"
+                  className="h-8 px-3 text-xs font-semibold bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md cursor-pointer shrink-0 whitespace-nowrap"
                 >
                   Manage Plan &amp; Extra Seats
                 </button>
               )}
             </div>
 
-            {isCompanyAdmin ? (
+            <div
+              data-testid="team-members-seat-summary"
+              className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-1"
+            >
+              <div className="rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/40 px-3 py-2.5">
+                <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Purchased seats
+                </p>
+                <p data-testid="team-seat-purchased" className="text-lg font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-0.5">
+                  {seats.purchasedSeats}
+                </p>
+              </div>
+              <div className="rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/40 px-3 py-2.5">
+                <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Used seats
+                </p>
+                <p data-testid="team-seat-used" className="text-lg font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-0.5">
+                  {seats.usedSeats}
+                </p>
+              </div>
+              <div className="rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/40 px-3 py-2.5">
+                <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Available seats
+                </p>
+                <p data-testid="team-seat-available" className="text-lg font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-0.5">
+                  {seats.availableSeats}
+                </p>
+              </div>
+              <div className="rounded-lg border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low/50 dark:bg-dark-surface-container-low/40 px-3 py-2.5">
+                <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Pending invitations
+                </p>
+                <p data-testid="team-seat-pending" className="text-lg font-semibold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-0.5">
+                  {seats.pendingInvitesCount}
+                </p>
+              </div>
+            </div>
+
+            {canInviteMembers ? (
               <div className="space-y-2.5">
                 <form onSubmit={(e) => void handleCreateInvite(e, false)} className="flex flex-col sm:flex-row gap-2.5">
                   <input
@@ -1727,7 +1742,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             ) : (
               <div className="p-3 bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-lg text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center gap-2">
                 <Lock className="w-3.5 h-3.5 shrink-0" />
-                <span>Only Company Admins may invite or suspend members.</span>
+                <span>Requires Company Admin or Invite Team Members permission to invite members.</span>
               </div>
             )}
           </div>
@@ -1812,7 +1827,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             {copiedCode === inv.code ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                             <span>{copiedCode === inv.code ? 'Copied' : 'Copy Code'}</span>
                           </button>
-                          {isCompanyAdmin && inv.status === 'pending' && usableEmailSenders.length > 0 && (
+                          {canInviteMembers && inv.status === 'pending' && usableEmailSenders.length > 0 && (
                             <button
                               type="button"
                               disabled={sendingInviteId === inv.id}
@@ -1832,7 +1847,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                               </span>
                             </button>
                           )}
-                          {isCompanyAdmin && inv.status === 'pending' && (
+                          {canInviteMembers && inv.status === 'pending' && (
                             <button
                               type="button"
                               onClick={() => void actions.revokeStaffInvite(inv.id).catch((e) => fail(e, 'Revoke failed'))}
@@ -1844,7 +1859,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         </div>
                       </div>
 
-                      {isCompanyAdmin && inv.status === 'pending' && usableEmailSenders.length > 0 && (
+                      {canInviteMembers && inv.status === 'pending' && usableEmailSenders.length > 0 && (
                         <div className="flex flex-wrap items-center gap-2 pl-0 sm:pl-1">
                           <input
                             type="email"
@@ -1956,90 +1971,102 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                       </p>
                     </div>
 
-                    {isCompanyAdmin && !isOwnerRow && (
+                    {(isCompanyAdmin || canManageRoles || canSuspendMembers) && !isOwnerRow && (
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {(() => {
-                          const aiOn = aiAccessByUid[member.uid] ?? true;
-                          const aiBusy = togglingAiUid === member.uid;
-                          return (
+                        {isCompanyAdmin &&
+                          (() => {
+                            const aiOn = aiAccessByUid[member.uid] ?? true;
+                            const aiBusy = togglingAiUid === member.uid;
+                            return (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={aiOn}
+                                aria-label={`AI access for ${member.displayName}`}
+                                data-testid={`team-member-ai-toggle-${member.uid}`}
+                                disabled={
+                                  aiBusy ||
+                                  (!isDemoMode && aiAccessLoading && aiAccessByUid[member.uid] === undefined)
+                                }
+                                onClick={() => void handleToggleMemberAiAccess(member, !aiOn)}
+                                title={
+                                  aiOn
+                                    ? 'AI Access enabled — click to disable AI features for this staff member'
+                                    : 'AI Access disabled — CRM, email, calendar, and storage access remain active'
+                                }
+                                className={`h-8 px-2.5 text-xs font-medium rounded border inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 ${
+                                  aiOn
+                                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                                    : 'border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                                }`}
+                              >
+                                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                                <span>{aiBusy ? 'Saving…' : aiOn ? 'AI: On' : 'AI: Off'}</span>
+                              </button>
+                            );
+                          })()}
+
+                        {canManageRoles && (
+                          <select
+                            aria-label={`Custom role for ${member.displayName}`}
+                            value={member.customRoleId || ''}
+                            onChange={(e) => {
+                              if (guardLockWrite()) return;
+                              const val = e.target.value || null;
+                              void actions
+                                .updateTeamMemberAccess(member.uid, { customRoleId: val })
+                                .then(() => notify(`Updated custom role for ${member.displayName}.`))
+                                .catch((err) => fail(err, 'Failed to update role.'));
+                            }}
+                            className="h-8 px-2 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded"
+                          >
+                            <option value="">Standard Staff · Base Access</option>
+                            {teamCustomRoles.map((r) => {
+                              const exceedsCaller =
+                                !isCompanyAdmin &&
+                                r.permissions.some(
+                                  (p) => !resolvedEffectivePermissions.permissions.includes(p)
+                                );
+                              return (
+                                <option key={r.id} value={r.id} disabled={exceedsCaller && member.customRoleId !== r.id}>
+                                  {r.name} · Custom Role ({r.permissions.length}/{ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} permissions)
+                                  {exceedsCaller ? ' (Exceeds your permissions)' : ''}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        )}
+
+                        {canSuspendMembers &&
+                          (member.status === 'active' ? (
                             <button
                               type="button"
-                              role="switch"
-                              aria-checked={aiOn}
-                              aria-label={`AI access for ${member.displayName}`}
-                              data-testid={`team-member-ai-toggle-${member.uid}`}
-                              disabled={
-                                aiBusy ||
-                                (!isDemoMode && aiAccessLoading && aiAccessByUid[member.uid] === undefined)
-                              }
-                              onClick={() => void handleToggleMemberAiAccess(member, !aiOn)}
-                              title={
-                                aiOn
-                                  ? 'AI Access enabled — click to disable AI features for this staff member'
-                                  : 'AI Access disabled — CRM, email, calendar, and storage access remain active'
-                              }
-                              className={`h-8 px-2.5 text-xs font-medium rounded border inline-flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 ${
-                                aiOn
-                                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
-                                  : 'border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
-                              }`}
+                              onClick={() => {
+                                if (guardLockWrite()) return;
+                                void actions
+                                  .updateTeamMemberAccess(member.uid, { status: 'suspended' })
+                                  .then(() => notify(`Suspended ${member.displayName}.`))
+                                  .catch((err) => fail(err, 'Suspend failed.'));
+                              }}
+                              className="h-8 px-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-800 rounded cursor-pointer"
                             >
-                              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                              <span>{aiBusy ? 'Saving…' : aiOn ? 'AI: On' : 'AI: Off'}</span>
+                              Suspend
                             </button>
-                          );
-                        })()}
-
-                        <select
-                          aria-label={`Custom role for ${member.displayName}`}
-                          value={member.customRoleId || ''}
-                          onChange={(e) => {
-                            if (guardLockWrite()) return;
-                            const val = e.target.value || null;
-                            void actions
-                              .updateTeamMemberAccess(member.uid, { customRoleId: val })
-                              .then(() => notify(`Updated custom role for ${member.displayName}.`))
-                              .catch((err) => fail(err, 'Failed to update role.'));
-                          }}
-                          className="h-8 px-2 text-xs bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded"
-                        >
-                          <option value="">Standard Staff · Base Access</option>
-                          {teamCustomRoles.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {r.name} · Custom Role ({r.permissions.length}/{ALLOWED_CUSTOM_ROLE_PERMISSIONS.length} permissions)
-                            </option>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (guardLockWrite()) return;
+                                void actions
+                                  .updateTeamMemberAccess(member.uid, { status: 'active' })
+                                  .then(() => notify(`Reactivated ${member.displayName}.`))
+                                  .catch((err) => fail(err, 'Reactivate failed.'));
+                              }}
+                              className="h-8 px-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-800 rounded cursor-pointer"
+                            >
+                              Reactivate
+                            </button>
                           ))}
-                        </select>
-
-                        {member.status === 'active' ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (guardLockWrite()) return;
-                              void actions
-                                .updateTeamMemberAccess(member.uid, { status: 'suspended' })
-                                .then(() => notify(`Suspended ${member.displayName}.`))
-                                .catch((err) => fail(err, 'Suspend failed.'));
-                            }}
-                            className="h-8 px-2.5 text-xs font-medium text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-800 rounded cursor-pointer"
-                          >
-                            Suspend
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (guardLockWrite()) return;
-                              void actions
-                                .updateTeamMemberAccess(member.uid, { status: 'active' })
-                                .then(() => notify(`Reactivated ${member.displayName}.`))
-                                .catch((err) => fail(err, 'Reactivate failed.'));
-                            }}
-                            className="h-8 px-2.5 text-xs font-medium text-emerald-800 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-800 rounded cursor-pointer"
-                          >
-                            Reactivate
-                          </button>
-                        )}
                       </div>
                     )}
                   </div>
@@ -2085,7 +2112,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 )}
               </div>
 
-              {isCompanyAdmin ? (
+              {canManageRoles ? (
                 <form onSubmit={handleSaveCustomRole} className="space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -2148,7 +2175,13 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                       <div className="flex items-center gap-3 text-[11px]">
                         <button
                           type="button"
-                          onClick={() => setRolePermissions([...ALLOWED_CUSTOM_ROLE_PERMISSIONS])}
+                          onClick={() =>
+                            setRolePermissions(
+                              isCompanyAdmin
+                                ? [...ALLOWED_CUSTOM_ROLE_PERMISSIONS]
+                                : [...resolvedEffectivePermissions.permissions]
+                            )
+                          }
                           data-testid="custom-role-select-all"
                           className="font-medium text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
                         >
@@ -2223,21 +2256,32 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                               {group.permissions.map((perm) => {
                                 const checked = rolePermissions.includes(perm.key);
+                                const grantable =
+                                  isCompanyAdmin ||
+                                  resolvedEffectivePermissions.permissions.includes(perm.key);
                                 return (
                                   <label
                                     key={perm.key}
                                     data-testid={`role-perm-${perm.key}`}
-                                    className={`flex items-start gap-2.5 px-3 py-2.5 rounded-md border cursor-pointer transition-colors motion-reduce:transition-none focus-within:ring-2 focus-within:ring-light-primary/35 dark:focus-within:ring-dark-primary/40 ${
-                                      checked
-                                        ? 'border-light-primary/50 dark:border-dark-primary/55 bg-light-primary-container/20 dark:bg-dark-primary-container/20'
-                                        : 'border-light-outline-variant/75 dark:border-dark-outline-variant/75 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest hover:border-light-outline dark:hover:border-dark-outline'
+                                    title={
+                                      !grantable
+                                        ? 'Only permissions included in your own custom role can be delegated.'
+                                        : undefined
+                                    }
+                                    className={`flex items-start gap-2.5 px-3 py-2.5 rounded-md border transition-colors motion-reduce:transition-none focus-within:ring-2 focus-within:ring-light-primary/35 dark:focus-within:ring-dark-primary/40 ${
+                                      !grantable
+                                        ? 'opacity-50 cursor-not-allowed border-light-outline-variant/60 dark:border-dark-outline-variant/60 bg-light-surface-container-low/40 dark:bg-dark-surface-container-low/40'
+                                        : checked
+                                          ? 'cursor-pointer border-light-primary/50 dark:border-dark-primary/55 bg-light-primary-container/20 dark:bg-dark-primary-container/20'
+                                          : 'cursor-pointer border-light-outline-variant/75 dark:border-dark-outline-variant/75 bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest hover:border-light-outline dark:hover:border-dark-outline'
                                     }`}
                                   >
                                     <input
                                       type="checkbox"
                                       checked={checked}
+                                      disabled={!grantable}
                                       onChange={() => toggleRolePermission(perm.key)}
-                                      className="mt-0.5 h-3.5 w-3.5 rounded accent-light-primary dark:accent-dark-primary shrink-0 focus:outline-none"
+                                      className="mt-0.5 h-3.5 w-3.5 rounded accent-light-primary dark:accent-dark-primary shrink-0 focus:outline-none disabled:cursor-not-allowed"
                                     />
                                     <span className="min-w-0 space-y-0.5">
                                       <span className="block text-xs font-medium leading-snug text-light-on-surface dark:text-dark-on-surface">
@@ -2277,7 +2321,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 </form>
               ) : (
                 <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                  Only the Company Owner / Company Admin can create, edit, or delete custom roles.
+                  Requires Company Admin or Manage Custom Roles permission to create, edit, or delete custom roles.
                 </p>
               )}
             </div>
@@ -2321,7 +2365,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                               </p>
                             )}
                           </div>
-                          {isCompanyAdmin && (
+                          {canManageRoles && (
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 type="button"
@@ -2407,6 +2451,12 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               </div>
             </div>
 
+            {!canShareRecords && (
+              <div className="p-3 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center gap-2">
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>Your custom role does not include "Share Records with Teammates".</span>
+              </div>
+            )}
             <form onSubmit={handleCreateShare} className="grid grid-cols-1 md:grid-cols-5 gap-3 items-end">
               <div>
                 <label className="block text-[11px] font-medium mb-1">Record Type</label>
@@ -2473,7 +2523,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
               <button
                 type="submit"
-                disabled={sharingBusy || entityOptions.share.length === 0}
+                disabled={sharingBusy || entityOptions.share.length === 0 || !canShareRecords}
                 data-testid="share-submit-btn"
                 className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded-md inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
@@ -2576,9 +2626,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={!canAcceptAssignments}
+                        title={
+                          !canAcceptAssignments
+                            ? 'Your custom role does not include "Accept Shared Records & Leads".'
+                            : undefined
+                        }
                         data-testid={`share-accept-btn-${previewedShare.share.id}`}
                         onClick={() => void handleShareAction(previewedShare.share.id, 'accept')}
-                        className="h-8 px-3 bg-emerald-600 text-white font-semibold rounded cursor-pointer"
+                        className="h-8 px-3 bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold rounded cursor-pointer"
                       >
                         Accept into Workspace
                       </button>
@@ -2653,8 +2709,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                               <>
                                 <button
                                   type="button"
+                                  disabled={!canAcceptAssignments}
+                                  title={
+                                    !canAcceptAssignments
+                                      ? 'Your custom role does not include "Accept Shared Records & Leads".'
+                                      : undefined
+                                  }
                                   onClick={() => void handleShareAction(s.id, 'accept')}
-                                  className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 text-white rounded cursor-pointer"
+                                  className="h-7 px-2.5 text-[11px] font-semibold bg-emerald-600 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded cursor-pointer"
                                 >
                                   Accept
                                 </button>
@@ -2732,6 +2794,13 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               </span>
             </div>
 
+            {!canAssignLeads && (
+              <div className="p-3 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center gap-2">
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>Your custom role does not include "Assign and Route Inbound Leads".</span>
+              </div>
+            )}
+
             <form onSubmit={handleAssignLead} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
               <div>
                 <label className="block text-[11px] font-medium mb-1">Lead / Contact</label>
@@ -2789,7 +2858,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
               <button
                 type="submit"
-                disabled={assignBusy || contacts.length === 0}
+                disabled={assignBusy || contacts.length === 0 || !canAssignLeads}
                 data-testid="assign-lead-submit-btn"
                 className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded-md cursor-pointer"
               >
@@ -2858,6 +2927,13 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               </div>
             )}
 
+            {!canTransferRecords && (
+              <div className="p-3 rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center gap-2">
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>Your custom role does not include "Transfer Record Ownership".</span>
+              </div>
+            )}
+
             <form onSubmit={handleInitiateTransfer} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
               <div>
                 <label className="block text-[11px] font-medium mb-1">Record Type</label>
@@ -2911,7 +2987,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
               <button
                 type="submit"
-                disabled={transferBusyId === 'create' || entityOptions.transfer.length === 0}
+                disabled={transferBusyId === 'create' || entityOptions.transfer.length === 0 || !canTransferRecords}
                 data-testid="transfer-initiate-btn"
                 className="studio-press h-9 px-4 text-xs font-semibold bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary disabled:opacity-50 rounded-md cursor-pointer"
               >
@@ -2947,11 +3023,13 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        disabled={!isDemoMode && !byosConnected}
+                        disabled={(!isDemoMode && !byosConnected) || !canAcceptAssignments}
                         title={
-                          !isDemoMode && !byosConnected
-                            ? 'Connect your CRM storage before accepting this Lead.'
-                            : undefined
+                          !canAcceptAssignments
+                            ? 'Your custom role does not include "Accept Shared Records & Leads".'
+                            : !isDemoMode && !byosConnected
+                              ? 'Connect your CRM storage before accepting this Lead.'
+                              : undefined
                         }
                         data-testid="transfer-commit-btn"
                         onClick={() =>
@@ -3035,11 +3113,13 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            disabled={transferBusyId === tx.id || (!isDemoMode && !byosConnected)}
+                            disabled={transferBusyId === tx.id || (!isDemoMode && !byosConnected) || !canAcceptAssignments}
                             title={
-                              !isDemoMode && !byosConnected
-                                ? 'Connect your CRM storage before accepting this Lead.'
-                                : undefined
+                              !canAcceptAssignments
+                                ? 'Your custom role does not include "Accept Shared Records & Leads".'
+                                : !isDemoMode && !byosConnected
+                                  ? 'Connect your CRM storage before accepting this Lead.'
+                                  : undefined
                             }
                             data-testid={`transfer-pull-btn-${tx.id}`}
                             onClick={() => void handlePullAndVerifyTransfer(tx.id)}
@@ -3094,7 +3174,11 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       {/* =====================================================================
           5. PERFORMANCE & REVENUE (Auto-Calculated Closed-Won Across Team)
          ===================================================================== */}
-      {displayedSection === 'team-performance' && (
+      {displayedSection === 'team-performance' && (() => {
+        const visiblePerformanceRows = canViewTeamPerformance
+          ? companyRevenueSummary.memberRows
+          : companyRevenueSummary.memberRows.filter((r) => r.uid === currentUserUid);
+        return (
         <div data-testid="team-section-performance" className="space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
@@ -3105,10 +3189,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 data-testid="performance-total-company-revenue"
                 className="text-2xl font-semibold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1"
               >
-                {formatCurrency(companyRevenueSummary.totalCompanyWonValue, currency)}
+                {canViewCompanyRevenue
+                  ? formatCurrency(companyRevenueSummary.totalCompanyWonValue, currency)
+                  : 'Restricted'}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                Auto-calculated across all team members
+                {canViewCompanyRevenue
+                  ? 'Auto-calculated across all team members'
+                  : 'Requires View Company Revenue Insights permission'}
               </p>
             </div>
 
@@ -3117,10 +3205,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 Closed-Won Deals
               </p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {companyRevenueSummary.totalCompanyWonCount}
+                {canViewCompanyRevenue ? companyRevenueSummary.totalCompanyWonCount : '—'}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                Across active sales team
+                {canViewCompanyRevenue ? 'Across active sales team' : 'Company totals hidden by role'}
               </p>
             </div>
 
@@ -3129,22 +3217,28 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 Open Team Pipeline
               </p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {formatCurrency(companyRevenueSummary.totalCompanyOpenValue, currency)}
+                {canViewCompanyRevenue
+                  ? formatCurrency(companyRevenueSummary.totalCompanyOpenValue, currency)
+                  : 'Restricted'}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                {companyRevenueSummary.totalCompanyOpenCount} active deal{companyRevenueSummary.totalCompanyOpenCount === 1 ? '' : 's'}
+                {canViewCompanyRevenue
+                  ? `${companyRevenueSummary.totalCompanyOpenCount} active deal${companyRevenueSummary.totalCompanyOpenCount === 1 ? '' : 's'}`
+                  : 'Requires View Company Revenue Insights permission'}
               </p>
             </div>
 
             <div className="studio-card bg-light-surface-container-lowest dark:bg-dark-surface-container-lowest border border-light-outline-variant dark:border-dark-outline-variant rounded-xl p-4">
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Contributing Team Members
+                {canViewTeamPerformance ? 'Contributing Team Members' : 'Visible Performance Scope'}
               </p>
               <p className="text-2xl font-semibold font-mono tabular-nums text-light-on-surface dark:text-dark-on-surface mt-1">
-                {companyRevenueSummary.memberRows.length}
+                {visiblePerformanceRows.length}
               </p>
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
-                Live attribution from Closed-Won deals
+                {canViewTeamPerformance
+                  ? 'Live attribution from Closed-Won deals'
+                  : 'Personal records only (View Team Performance disabled)'}
               </p>
             </div>
           </div>
@@ -3157,7 +3251,9 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   <span>Individual Revenue Breakdown</span>
                 </h3>
                 <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
-                  Automatically computed from Closed-Won deals owned by each Company Admin and Staff member.
+                  {canViewTeamPerformance
+                    ? 'Automatically computed from Closed-Won deals owned by each Company Admin and Staff member.'
+                    : 'Showing your own deals only. "View Team Performance Metrics" is required to see teammate totals.'}
                 </p>
               </div>
               <span className="px-2.5 py-1 text-[11px] font-mono rounded bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant">
@@ -3165,7 +3261,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               </span>
             </div>
 
-            {companyRevenueSummary.memberRows.length === 0 ? (
+            {visiblePerformanceRows.length === 0 ? (
               <p className="text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
                 No team members or Closed-Won deals recorded yet.
               </p>
@@ -3187,7 +3283,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
-                    {companyRevenueSummary.memberRows.map((row) => {
+                    {visiblePerformanceRows.map((row) => {
                       const isExpanded = selectedOversightUid === row.uid;
                       return (
                         <tr
@@ -3379,7 +3475,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               })()}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       <ReopenDealModal
         deal={pendingReopenDeal}

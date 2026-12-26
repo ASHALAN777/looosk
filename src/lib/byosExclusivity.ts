@@ -12,13 +12,19 @@ export type ConnectableByosProviderId = Exclude<ActiveByosProviderId, 'none'>;
 
 export const CLOUD_BYOS_PROVIDERS: readonly CloudByosProviderId[] = [
   'google-drive',
-  'onedrive',
   'dropbox',
 ];
 
+export const LEGACY_DECOMMISSIONED_BYOS_PROVIDERS = new Set<string>(['onedrive']);
+
+export function isLegacyDecommissionedByosProvider(raw: unknown): boolean {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return LEGACY_DECOMMISSIONED_BYOS_PROVIDERS.has(val);
+}
+
 export const BYOS_PROVIDER_LABELS: Record<ConnectableByosProviderId, string> = {
   'google-drive': 'Google Drive',
-  onedrive: 'Microsoft OneDrive',
+  onedrive: 'Microsoft OneDrive (Legacy · Discontinued)',
   dropbox: 'Dropbox',
   'local-folder': 'Local Folder',
 };
@@ -29,6 +35,25 @@ export function normalizeByosProviderId(raw: unknown): ActiveByosProviderId {
     return val;
   }
   return 'none';
+}
+
+export class ByosProviderDiscontinuedError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly provider: string;
+  readonly supportedProviders: readonly ConnectableByosProviderId[];
+
+  constructor(provider: string, message?: string) {
+    super(
+      message ||
+        'Microsoft OneDrive is no longer supported as a BYOS storage provider. Please connect Google Drive, Dropbox, or Local Folder instead. Microsoft Sign-in, Outlook Email, and Microsoft Calendar remain supported.'
+    );
+    this.name = 'ByosProviderDiscontinuedError';
+    this.status = 410;
+    this.code = 'BYOS_PROVIDER_DISCONTINUED';
+    this.provider = provider;
+    this.supportedProviders = ['google-drive', 'dropbox', 'local-folder'];
+  }
 }
 
 export class ByosExclusiveConflictError extends Error {
@@ -62,6 +87,8 @@ export interface WorkspaceByosStatusSnapshot {
   deviceLabel: string | null;
   updatedAtIso: string | null;
   connectedCloudProviders: CloudByosProviderId[];
+  decommissioningRequired?: boolean;
+  decommissioningReason?: string | null;
   persistenceMode:
     | 'cloud_byos_server_brokered'
     | 'single_device_local_only'
@@ -198,7 +225,11 @@ export function createByosWorkspaceCoordinator(
       email: string | null;
       updatedAtIso: string;
     }> = [];
-    for (const provider of CLOUD_BYOS_PROVIDERS) {
+    const inspectableProviders: readonly CloudByosProviderId[] = [
+      ...CLOUD_BYOS_PROVIDERS,
+      'onedrive',
+    ];
+    for (const provider of inspectableProviders) {
       const token = await options.tokenStore
         .getWorkspaceSharedToken({ workspaceId, provider })
         .catch(() => null);
@@ -247,6 +278,11 @@ export function createByosWorkspaceCoordinator(
       updatedAtIso = cloudInfo.latestUpdatedAtIso;
     }
 
+    const decommissioningRequired = isLegacyDecommissionedByosProvider(activeProvider);
+    const decommissioningReason = decommissioningRequired
+      ? 'Microsoft OneDrive BYOS storage support is being discontinued. Your existing data and credentials are preserved until you export/verify pending changes and explicitly disconnect OneDrive before switching to Google Drive, Dropbox, or Local Folder.'
+      : null;
+
     const persistenceMode: WorkspaceByosStatusSnapshot['persistenceMode'] =
       activeProvider === 'local-folder'
         ? 'single_device_local_only'
@@ -261,6 +297,8 @@ export function createByosWorkspaceCoordinator(
       deviceLabel,
       updatedAtIso,
       connectedCloudProviders: cloudInfo.connectedProviders,
+      decommissioningRequired,
+      decommissioningReason,
       persistenceMode,
     };
   };
@@ -313,6 +351,9 @@ export function createByosWorkspaceCoordinator(
     },
 
     async assertCanConnect(workspaceId, targetProvider) {
+      if (isLegacyDecommissionedByosProvider(targetProvider)) {
+        throw new ByosProviderDiscontinuedError(targetProvider);
+      }
       return withWorkspaceMutex(workspaceId, async () => {
         const current = await getStatusUnlocked(workspaceId);
         if (current.activeProvider !== 'none' && current.activeProvider !== targetProvider) {
@@ -327,6 +368,9 @@ export function createByosWorkspaceCoordinator(
     },
 
     async commitConnection(workspaceId, provider, meta = {}) {
+      if (isLegacyDecommissionedByosProvider(provider)) {
+        throw new ByosProviderDiscontinuedError(provider);
+      }
       return withWorkspaceMutex(workspaceId, async () => {
         const cloudInfo = await inspectCloudTokens(workspaceId);
         const nowIso = new Date().toISOString();

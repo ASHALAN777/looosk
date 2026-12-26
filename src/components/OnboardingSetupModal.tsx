@@ -40,12 +40,6 @@ const STORAGE_CHOICES: Array<{
     detail: 'Auto-sync workspace snapshots inside your own Google Drive.',
   },
   {
-    id: 'onedrive',
-    title: 'Microsoft OneDrive',
-    subtitle: 'Microsoft 365 AppFolder',
-    detail: 'Store CRM snapshots in your Microsoft OneDrive App Folder.',
-  },
-  {
     id: 'dropbox',
     title: 'Dropbox',
     subtitle: 'Isolated App Folder',

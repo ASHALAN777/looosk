@@ -1,0 +1,1263 @@
+import crypto from 'node:crypto';
+import type { PostgresExecutor, PostgresQueryable } from './postgresPool.ts';
+import {
+  detectAndMergeSyncConflict,
+  type SyncConflictType,
+} from './syncConflictEngine.ts';
+
+export const DEFAULT_ARCHIVE_INACTIVITY_MS = 4 * 60 * 60 * 1000; // 4 continuous hours
+export const SYNC_SCHEMA_VERSION = 2;
+
+export type ArchivalStatus =
+  | 'idle'
+  | 'archiving'
+  | 'verifying'
+  | 'error'
+  | 'auth_expired';
+
+export interface WorkspaceSyncStateRow {
+  workspaceId: string;
+  nextSeqNo: number;
+  lastAcceptedSeqNo: number;
+  lastAcceptedChangeAt: string | null;
+  archiveDueAt: string | null;
+  archivalStatus: ArchivalStatus;
+  activeArchiveId: string | null;
+  activeArchiveWatermark: number | null;
+  lastVerifiedArchiveId: string | null;
+  lastVerifiedManifestVersion: number;
+  lastVerifiedSeqWatermark: number;
+  lastVerifiedDriveProvider: string | null;
+  lastVerifiedDrivePath: string | null;
+  lastVerifiedManifestSha256: string | null;
+  lastVerifiedAt: string | null;
+  schemaVersion: number;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface SyncOperationRecord {
+  workspaceId: string;
+  operationId: string;
+  seqNo: number;
+  actorUid: string;
+  actorName: string;
+  module: string;
+  recordId: string;
+  opType: 'create' | 'update' | 'delete' | 'restore' | 'settings_update' | 'conflict_resolve';
+  baseRevision: number;
+  resultingRevision: number;
+  payload: Record<string, unknown>;
+  changedFields: string[];
+  schemaVersion: number;
+  clientCreatedAt: string;
+  serverReceivedAt: string;
+  idempotencyKey: string;
+  status: string;
+}
+
+export interface SyncRecordHead {
+  workspaceId: string;
+  module: string;
+  recordId: string;
+  currentRevision: number;
+  ownerUid: string | null;
+  data: Record<string, unknown>;
+  fieldRevisions: Record<string, number>;
+  isDeleted: boolean;
+  deletedAt: string | null;
+  lastSeqNo: number;
+  lastOperationId: string;
+  updatedAt: string;
+}
+
+export interface SyncConflictItem {
+  conflictId: string;
+  workspaceId: string;
+  module: string;
+  recordId: string;
+  conflictType: SyncConflictType;
+  baseData: Record<string, unknown>;
+  localData: Record<string, unknown>;
+  remoteData: Record<string, unknown>;
+  conflictingFields: string[];
+  localOpId: string;
+  remoteOpId: string;
+  localActorUid: string;
+  remoteActorUid: string;
+  status: 'open' | 'resolved';
+  resolutionData: Record<string, unknown> | null;
+  resolvedByUid: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+}
+
+export interface CommitSyncOperationInput {
+  workspaceId: string;
+  operationId: string;
+  idempotencyKey?: string;
+  actorUid: string;
+  actorName?: string;
+  module: string;
+  recordId: string;
+  opType: 'create' | 'update' | 'delete' | 'restore' | 'settings_update';
+  baseRevision: number;
+  payload: Record<string, unknown>;
+  changedFields?: string[];
+  baseSnapshot?: Record<string, unknown>;
+  clientCreatedAt?: string;
+  schemaVersion?: number;
+}
+
+export type CommitSyncOperationResult =
+  | {
+      status: 'accepted';
+      operation: SyncOperationRecord;
+      record: SyncRecordHead;
+      workspaceState: WorkspaceSyncStateRow;
+      autoMergedFields: string[];
+    }
+  | {
+      status: 'duplicate';
+      operation: SyncOperationRecord;
+      record: SyncRecordHead | null;
+      workspaceState: WorkspaceSyncStateRow;
+    }
+  | {
+      status: 'conflict';
+      conflict: SyncConflictItem;
+      currentRecord: SyncRecordHead;
+      workspaceState: WorkspaceSyncStateRow;
+    };
+
+export interface WorkspaceSyncStatusSummary {
+  workspaceId: string;
+  state: WorkspaceSyncStateRow;
+  pendingTemporaryOpsCount: number;
+  pendingTemporaryRecordsCount: number;
+  openConflictCount: number;
+  inactivityThresholdMs: number;
+  msUntilArchival: number | null;
+}
+
+export interface IssuedSseTicket {
+  ticket: string;
+  expiresAt: string;
+  workspaceId: string;
+}
+
+export interface VerifiedSseTicket {
+  workspaceId: string;
+  userUid: string;
+  role: string;
+  isMaster: boolean;
+}
+
+export interface PostgresSyncHubOptions {
+  nowMs?: () => number;
+  archiveInactivityMs?: number;
+}
+
+function toIsoStringOrNull(val: unknown): string | null {
+  if (!val) return null;
+  if (val instanceof Date) return val.toISOString();
+  const str = String(val).trim();
+  if (!str) return null;
+  const ms = Date.parse(str);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : str;
+}
+
+function toJsonObject(val: unknown): Record<string, unknown> {
+  if (!val) return {};
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  return {};
+}
+
+function toFieldRevisions(val: unknown): Record<string, number> {
+  const obj = toJsonObject(val);
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) out[k] = n;
+  }
+  return out;
+}
+
+function toStringArray(val: unknown): string[] {
+  if (!val) return [];
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  if (Array.isArray(val)) return val.map(String);
+  return [];
+}
+
+function mapWorkspaceStateRow(row: Record<string, unknown>): WorkspaceSyncStateRow {
+  return {
+    workspaceId: String(row.workspace_id),
+    nextSeqNo: Number(row.next_seq_no ?? 1),
+    lastAcceptedSeqNo: Number(row.last_accepted_seq_no ?? 0),
+    lastAcceptedChangeAt: toIsoStringOrNull(row.last_accepted_change_at),
+    archiveDueAt: toIsoStringOrNull(row.archive_due_at),
+    archivalStatus: (String(row.archival_status || 'idle') as ArchivalStatus) || 'idle',
+    activeArchiveId: row.active_archive_id ? String(row.active_archive_id) : null,
+    activeArchiveWatermark:
+      row.active_archive_watermark !== null && row.active_archive_watermark !== undefined
+        ? Number(row.active_archive_watermark)
+        : null,
+    lastVerifiedArchiveId: row.last_verified_archive_id ? String(row.last_verified_archive_id) : null,
+    lastVerifiedManifestVersion: Number(row.last_verified_manifest_version ?? 0),
+    lastVerifiedSeqWatermark: Number(row.last_verified_seq_watermark ?? 0),
+    lastVerifiedDriveProvider: row.last_verified_drive_provider
+      ? String(row.last_verified_drive_provider)
+      : null,
+    lastVerifiedDrivePath: row.last_verified_drive_path ? String(row.last_verified_drive_path) : null,
+    lastVerifiedManifestSha256: row.last_verified_manifest_sha256
+      ? String(row.last_verified_manifest_sha256)
+      : null,
+    lastVerifiedAt: toIsoStringOrNull(row.last_verified_at),
+    schemaVersion: Number(row.schema_version ?? SYNC_SCHEMA_VERSION),
+    lastError: row.last_error ? String(row.last_error) : null,
+    updatedAt: toIsoStringOrNull(row.updated_at) || new Date().toISOString(),
+  };
+}
+
+function mapOperationRow(row: Record<string, unknown>): SyncOperationRecord {
+  return {
+    workspaceId: String(row.workspace_id),
+    operationId: String(row.operation_id),
+    seqNo: Number(row.seq_no),
+    actorUid: String(row.actor_uid),
+    actorName: String(row.actor_name || ''),
+    module: String(row.module),
+    recordId: String(row.record_id),
+    opType: String(row.op_type) as SyncOperationRecord['opType'],
+    baseRevision: Number(row.base_revision ?? 0),
+    resultingRevision: Number(row.resulting_revision ?? 1),
+    payload: toJsonObject(row.payload_json),
+    changedFields: toStringArray(row.changed_fields_json),
+    schemaVersion: Number(row.schema_version ?? SYNC_SCHEMA_VERSION),
+    clientCreatedAt: toIsoStringOrNull(row.client_created_at) || new Date().toISOString(),
+    serverReceivedAt: toIsoStringOrNull(row.server_received_at) || new Date().toISOString(),
+    idempotencyKey: String(row.idempotency_key),
+    status: String(row.status || 'accepted'),
+  };
+}
+
+function mapRecordRow(row: Record<string, unknown>): SyncRecordHead {
+  return {
+    workspaceId: String(row.workspace_id),
+    module: String(row.module),
+    recordId: String(row.record_id),
+    currentRevision: Number(row.current_revision ?? 1),
+    ownerUid: row.owner_uid ? String(row.owner_uid) : null,
+    data: toJsonObject(row.data_json),
+    fieldRevisions: toFieldRevisions(row.field_revisions_json),
+    isDeleted: Boolean(row.is_deleted),
+    deletedAt: toIsoStringOrNull(row.deleted_at),
+    lastSeqNo: Number(row.last_seq_no ?? 0),
+    lastOperationId: String(row.last_operation_id || ''),
+    updatedAt: toIsoStringOrNull(row.updated_at) || new Date().toISOString(),
+  };
+}
+
+function mapConflictRow(row: Record<string, unknown>): SyncConflictItem {
+  return {
+    conflictId: String(row.conflict_id),
+    workspaceId: String(row.workspace_id),
+    module: String(row.module),
+    recordId: String(row.record_id),
+    conflictType: String(row.conflict_type) as SyncConflictType,
+    baseData: toJsonObject(row.base_json),
+    localData: toJsonObject(row.local_json),
+    remoteData: toJsonObject(row.remote_json),
+    conflictingFields: toStringArray(row.conflicting_fields_json),
+    localOpId: String(row.local_op_id),
+    remoteOpId: String(row.remote_op_id),
+    localActorUid: String(row.local_actor_uid),
+    remoteActorUid: String(row.remote_actor_uid),
+    status: (String(row.status || 'open') as 'open' | 'resolved') || 'open',
+    resolutionData: row.resolution_json ? toJsonObject(row.resolution_json) : null,
+    resolvedByUid: row.resolved_by_uid ? String(row.resolved_by_uid) : null,
+    resolvedAt: toIsoStringOrNull(row.resolved_at),
+    createdAt: toIsoStringOrNull(row.created_at) || new Date().toISOString(),
+  };
+}
+
+function extractOwnerUid(
+  payload: Record<string, unknown>,
+  fallbackOwnerUid: string | null,
+  actorUid: string
+): string | null {
+  if (typeof payload.ownerId === 'string' && payload.ownerId.trim()) {
+    return payload.ownerId.trim();
+  }
+  if (typeof payload.ownerUid === 'string' && payload.ownerUid.trim()) {
+    return payload.ownerUid.trim();
+  }
+  return fallbackOwnerUid || actorUid || null;
+}
+
+export function createPostgresSyncHub(
+  executor: PostgresExecutor,
+  options: PostgresSyncHubOptions = {}
+) {
+  const nowMs = options.nowMs ?? (() => Date.now());
+  const archiveInactivityMs =
+    typeof options.archiveInactivityMs === 'number' && options.archiveInactivityMs > 0
+      ? options.archiveInactivityMs
+      : DEFAULT_ARCHIVE_INACTIVITY_MS;
+
+  const ensureWorkspaceStateTx = async (
+    tx: PostgresQueryable,
+    workspaceId: string,
+    lockForUpdate: boolean
+  ): Promise<WorkspaceSyncStateRow> => {
+    const nowIso = new Date(nowMs()).toISOString();
+    await tx.query(
+      `INSERT INTO sync_workspace_state (workspace_id, schema_version, updated_at)
+       VALUES ($1, $2, $3::timestamptz)
+       ON CONFLICT (workspace_id) DO NOTHING`,
+      [workspaceId, SYNC_SCHEMA_VERSION, nowIso]
+    );
+    const res = await tx.query<Record<string, unknown>>(
+      `SELECT * FROM sync_workspace_state WHERE workspace_id = $1${lockForUpdate ? ' FOR UPDATE' : ''}`,
+      [workspaceId]
+    );
+    return mapWorkspaceStateRow(res.rows[0]!);
+  };
+
+  return {
+    getInactivityThresholdMs(): number {
+      return archiveInactivityMs;
+    },
+
+    async getWorkspaceState(workspaceId: string): Promise<WorkspaceSyncStateRow> {
+      return executor.transaction(async (tx) => ensureWorkspaceStateTx(tx, workspaceId, false));
+    },
+
+    async commitOperation(
+      input: CommitSyncOperationInput
+    ): Promise<CommitSyncOperationResult> {
+      const idempotencyKey = (input.idempotencyKey || input.operationId).trim();
+      const nowEpoch = nowMs();
+      const nowIso = new Date(nowEpoch).toISOString();
+      const archiveDueIso = new Date(nowEpoch + archiveInactivityMs).toISOString();
+      const clientCreatedIso = input.clientCreatedAt || nowIso;
+
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, input.workspaceId, true);
+
+        // Idempotency / duplicate operation protection
+        const dupRes = await tx.query<Record<string, unknown>>(
+          `SELECT * FROM sync_operations
+           WHERE workspace_id = $1 AND (operation_id = $2 OR idempotency_key = $3)
+           LIMIT 1`,
+          [input.workspaceId, input.operationId, idempotencyKey]
+        );
+        if (dupRes.rows.length > 0) {
+          const existingOp = mapOperationRow(dupRes.rows[0]!);
+          const recRes = await tx.query<Record<string, unknown>>(
+            `SELECT * FROM sync_records
+             WHERE workspace_id = $1 AND module = $2 AND record_id = $3`,
+            [input.workspaceId, existingOp.module, existingOp.recordId]
+          );
+          return {
+            status: 'duplicate',
+            operation: existingOp,
+            record: recRes.rows[0] ? mapRecordRow(recRes.rows[0]) : null,
+            workspaceState: wsState,
+          };
+        }
+
+        const existingRecRes = await tx.query<Record<string, unknown>>(
+          `SELECT * FROM sync_records
+           WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+           FOR UPDATE`,
+          [input.workspaceId, input.module, input.recordId]
+        );
+        const existingRec = existingRecRes.rows[0]
+          ? mapRecordRow(existingRecRes.rows[0])
+          : null;
+
+        const detection = detectAndMergeSyncConflict({
+          module: input.module,
+          recordId: input.recordId,
+          opType: input.opType,
+          baseRevision: input.baseRevision,
+          currentRevision: existingRec?.currentRevision ?? 0,
+          currentIsDeleted: existingRec?.isDeleted ?? false,
+          currentData: existingRec?.data ?? {},
+          fieldRevisions: existingRec?.fieldRevisions ?? {},
+          incomingData: input.payload,
+          changedFields: input.changedFields,
+          baseSnapshot: input.baseSnapshot,
+          lastOperationId: existingRec?.lastOperationId ?? '',
+          lastActorUid: existingRec?.ownerUid ?? undefined,
+        });
+
+        if (detection.hasConflict && existingRec) {
+          const conflictId = `conf_${crypto.randomBytes(10).toString('hex')}`;
+          const existingOpenRes = await tx.query<Record<string, unknown>>(
+            `SELECT * FROM sync_conflicts
+             WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+               AND status = 'open' AND local_op_id = $4
+             LIMIT 1`,
+            [input.workspaceId, input.module, input.recordId, input.operationId]
+          );
+          if (existingOpenRes.rows.length > 0) {
+            return {
+              status: 'conflict',
+              conflict: mapConflictRow(existingOpenRes.rows[0]!),
+              currentRecord: existingRec,
+              workspaceState: wsState,
+            };
+          }
+          const insertedConflict = await tx.query<Record<string, unknown>>(
+            `INSERT INTO sync_conflicts (
+               conflict_id, workspace_id, module, record_id, conflict_type,
+               base_json, local_json, remote_json, conflicting_fields_json,
+               local_op_id, remote_op_id, local_actor_uid, remote_actor_uid,
+               status, created_at
+             ) VALUES (
+               $1, $2, $3, $4, $5,
+               $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb,
+               $10, $11, $12, $13,
+               'open', $14::timestamptz
+             ) RETURNING *`,
+            [
+              conflictId,
+              input.workspaceId,
+              input.module,
+              input.recordId,
+              detection.conflictType || 'same_field',
+              JSON.stringify(detection.baseData),
+              JSON.stringify(detection.localData),
+              JSON.stringify(detection.remoteData),
+              JSON.stringify(detection.conflictingFields),
+              input.operationId,
+              existingRec.lastOperationId || 'remote',
+              input.actorUid,
+              existingRec.ownerUid || '',
+              nowIso,
+            ]
+          );
+          return {
+            status: 'conflict',
+            conflict: mapConflictRow(insertedConflict.rows[0]!),
+            currentRecord: existingRec,
+            workspaceState: wsState,
+          };
+        }
+
+        const seqNo = wsState.nextSeqNo;
+        const resultingRevision = (existingRec?.currentRevision ?? 0) + 1;
+        const isDeleted =
+          input.opType === 'delete'
+            ? true
+            : input.opType === 'restore'
+              ? false
+              : existingRec?.isDeleted ?? false;
+        const deletedAt =
+          input.opType === 'delete'
+            ? (typeof detection.autoMergedData.deletedAt === 'string'
+                ? detection.autoMergedData.deletedAt
+                : nowIso)
+            : input.opType === 'restore'
+              ? null
+              : existingRec?.deletedAt ?? null;
+
+        const cleanData: Record<string, unknown> = {
+          ...detection.autoMergedData,
+          id: detection.autoMergedData.id ?? input.recordId,
+        };
+        if (isDeleted && deletedAt) {
+          cleanData.deletedAt = deletedAt;
+        } else if (input.opType === 'restore') {
+          delete cleanData.deletedAt;
+        }
+
+        const ownerUid = extractOwnerUid(cleanData, existingRec?.ownerUid ?? null, input.actorUid);
+
+        const opInsert = await tx.query<Record<string, unknown>>(
+          `INSERT INTO sync_operations (
+             workspace_id, operation_id, seq_no, actor_uid, actor_name,
+             module, record_id, op_type, base_revision, resulting_revision,
+             payload_json, changed_fields_json, schema_version,
+             client_created_at, server_received_at, idempotency_key, status
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6, $7, $8, $9, $10,
+             $11::jsonb, $12::jsonb, $13,
+             $14::timestamptz, $15::timestamptz, $16, 'accepted'
+           ) RETURNING *`,
+          [
+            input.workspaceId,
+            input.operationId,
+            seqNo,
+            input.actorUid,
+            input.actorName || '',
+            input.module,
+            input.recordId,
+            input.opType,
+            input.baseRevision,
+            resultingRevision,
+            JSON.stringify(cleanData),
+            JSON.stringify(detection.autoMergedFields),
+            input.schemaVersion ?? SYNC_SCHEMA_VERSION,
+            clientCreatedIso,
+            nowIso,
+            idempotencyKey,
+          ]
+        );
+
+        const recUpsert = await tx.query<Record<string, unknown>>(
+          `INSERT INTO sync_records (
+             workspace_id, module, record_id, current_revision, owner_uid,
+             data_json, field_revisions_json, is_deleted, deleted_at,
+             last_seq_no, last_operation_id, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6::jsonb, $7::jsonb, $8, $9::timestamptz,
+             $10, $11, $12::timestamptz
+           )
+           ON CONFLICT (workspace_id, module, record_id)
+           DO UPDATE SET
+             current_revision = EXCLUDED.current_revision,
+             owner_uid = EXCLUDED.owner_uid,
+             data_json = EXCLUDED.data_json,
+             field_revisions_json = EXCLUDED.field_revisions_json,
+             is_deleted = EXCLUDED.is_deleted,
+             deleted_at = EXCLUDED.deleted_at,
+             last_seq_no = EXCLUDED.last_seq_no,
+             last_operation_id = EXCLUDED.last_operation_id,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            input.workspaceId,
+            input.module,
+            input.recordId,
+            resultingRevision,
+            ownerUid,
+            JSON.stringify(cleanData),
+            JSON.stringify(detection.updatedFieldRevisions),
+            isDeleted,
+            deletedAt,
+            seqNo,
+            input.operationId,
+            nowIso,
+          ]
+        );
+
+        const wsUpdate = await tx.query<Record<string, unknown>>(
+          `UPDATE sync_workspace_state
+           SET next_seq_no = $2,
+               last_accepted_seq_no = $3,
+               last_accepted_change_at = $4::timestamptz,
+               archive_due_at = $5::timestamptz,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [input.workspaceId, seqNo + 1, seqNo, nowIso, archiveDueIso]
+        );
+
+        return {
+          status: 'accepted',
+          operation: mapOperationRow(opInsert.rows[0]!),
+          record: mapRecordRow(recUpsert.rows[0]!),
+          workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0]!),
+          autoMergedFields: detection.autoMergedFields,
+        };
+      });
+    },
+
+    async resolveConflict(params: {
+      workspaceId: string;
+      conflictId: string;
+      resolvedByUid: string;
+      resolvedByName?: string;
+      strategy: 'keep_local' | 'keep_remote' | 'custom_merge' | 'restore_deleted';
+      mergedData?: Record<string, unknown>;
+    }): Promise<{
+      conflict: SyncConflictItem;
+      operation: SyncOperationRecord;
+      record: SyncRecordHead;
+      workspaceState: WorkspaceSyncStateRow;
+    } | null> {
+      const nowEpoch = nowMs();
+      const nowIso = new Date(nowEpoch).toISOString();
+      const archiveDueIso = new Date(nowEpoch + archiveInactivityMs).toISOString();
+
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+        const confRes = await tx.query<Record<string, unknown>>(
+          `SELECT * FROM sync_conflicts
+           WHERE workspace_id = $1 AND conflict_id = $2
+           FOR UPDATE`,
+          [params.workspaceId, params.conflictId]
+        );
+        if (confRes.rows.length === 0) return null;
+        const conflict = mapConflictRow(confRes.rows[0]!);
+        if (conflict.status === 'resolved') {
+          const curRecRes = await tx.query<Record<string, unknown>>(
+            `SELECT * FROM sync_records WHERE workspace_id = $1 AND module = $2 AND record_id = $3`,
+            [params.workspaceId, conflict.module, conflict.recordId]
+          );
+          const curOpRes = await tx.query<Record<string, unknown>>(
+            `SELECT * FROM sync_operations WHERE workspace_id = $1 AND operation_id = $2`,
+            [params.workspaceId, curRecRes.rows[0]?.last_operation_id || '']
+          );
+          if (curRecRes.rows[0] && curOpRes.rows[0]) {
+            return {
+              conflict,
+              operation: mapOperationRow(curOpRes.rows[0]),
+              record: mapRecordRow(curRecRes.rows[0]),
+              workspaceState: wsState,
+            };
+          }
+        }
+
+        const recRes = await tx.query<Record<string, unknown>>(
+          `SELECT * FROM sync_records
+           WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+           FOR UPDATE`,
+          [params.workspaceId, conflict.module, conflict.recordId]
+        );
+        const existingRec = recRes.rows[0] ? mapRecordRow(recRes.rows[0]) : null;
+
+        let finalData: Record<string, unknown>;
+        let isDeleted = existingRec?.isDeleted ?? false;
+        let deletedAt = existingRec?.deletedAt ?? null;
+
+        if (params.strategy === 'keep_local') {
+          finalData = { ...conflict.remoteData, ...conflict.localData };
+          if (conflict.conflictType === 'delete_vs_edit' && conflict.localData.deletedAt) {
+            isDeleted = true;
+            deletedAt = String(conflict.localData.deletedAt);
+          } else {
+            isDeleted = false;
+            deletedAt = null;
+            delete finalData.deletedAt;
+          }
+        } else if (params.strategy === 'keep_remote') {
+          finalData = { ...(existingRec?.data ?? conflict.remoteData) };
+        } else if (params.strategy === 'restore_deleted') {
+          finalData = {
+            ...(existingRec?.data ?? conflict.remoteData),
+            ...conflict.localData,
+            ...(params.mergedData || {}),
+          };
+          delete finalData.deletedAt;
+          isDeleted = false;
+          deletedAt = null;
+        } else {
+          finalData = {
+            ...(existingRec?.data ?? conflict.remoteData),
+            ...(params.mergedData || {}),
+          };
+          if (!finalData.deletedAt && isDeleted && params.mergedData) {
+            isDeleted = false;
+            deletedAt = null;
+          }
+        }
+
+        finalData.id = finalData.id ?? conflict.recordId;
+        finalData.updatedAt = nowIso;
+
+        const seqNo = wsState.nextSeqNo;
+        const resultingRevision = (existingRec?.currentRevision ?? 1) + 1;
+        const resolveOpId = `resolve_${conflict.conflictId}_${seqNo}`;
+        const nextFieldRevs: Record<string, number> = { ...(existingRec?.fieldRevisions ?? {}) };
+        for (const field of conflict.conflictingFields) {
+          nextFieldRevs[field] = resultingRevision;
+        }
+        const ownerUid = extractOwnerUid(
+          finalData,
+          existingRec?.ownerUid ?? null,
+          params.resolvedByUid
+        );
+
+        const opInsert = await tx.query<Record<string, unknown>>(
+          `INSERT INTO sync_operations (
+             workspace_id, operation_id, seq_no, actor_uid, actor_name,
+             module, record_id, op_type, base_revision, resulting_revision,
+             payload_json, changed_fields_json, schema_version,
+             client_created_at, server_received_at, idempotency_key, status
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6, $7, 'conflict_resolve', $8, $9,
+             $10::jsonb, $11::jsonb, $12,
+             $13::timestamptz, $13::timestamptz, $2, 'accepted'
+           ) RETURNING *`,
+          [
+            params.workspaceId,
+            resolveOpId,
+            seqNo,
+            params.resolvedByUid,
+            params.resolvedByName || '',
+            conflict.module,
+            conflict.recordId,
+            existingRec?.currentRevision ?? 1,
+            resultingRevision,
+            JSON.stringify(finalData),
+            JSON.stringify(conflict.conflictingFields),
+            SYNC_SCHEMA_VERSION,
+            nowIso,
+          ]
+        );
+
+        const recUpsert = await tx.query<Record<string, unknown>>(
+          `INSERT INTO sync_records (
+             workspace_id, module, record_id, current_revision, owner_uid,
+             data_json, field_revisions_json, is_deleted, deleted_at,
+             last_seq_no, last_operation_id, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6::jsonb, $7::jsonb, $8, $9::timestamptz,
+             $10, $11, $12::timestamptz
+           )
+           ON CONFLICT (workspace_id, module, record_id)
+           DO UPDATE SET
+             current_revision = EXCLUDED.current_revision,
+             owner_uid = EXCLUDED.owner_uid,
+             data_json = EXCLUDED.data_json,
+             field_revisions_json = EXCLUDED.field_revisions_json,
+             is_deleted = EXCLUDED.is_deleted,
+             deleted_at = EXCLUDED.deleted_at,
+             last_seq_no = EXCLUDED.last_seq_no,
+             last_operation_id = EXCLUDED.last_operation_id,
+             updated_at = EXCLUDED.updated_at
+           RETURNING *`,
+          [
+            params.workspaceId,
+            conflict.module,
+            conflict.recordId,
+            resultingRevision,
+            ownerUid,
+            JSON.stringify(finalData),
+            JSON.stringify(nextFieldRevs),
+            isDeleted,
+            deletedAt,
+            seqNo,
+            resolveOpId,
+            nowIso,
+          ]
+        );
+
+        const confUpdate = await tx.query<Record<string, unknown>>(
+          `UPDATE sync_conflicts
+           SET status = 'resolved',
+               resolution_json = $3::jsonb,
+               resolved_by_uid = $4,
+               resolved_at = $5::timestamptz
+           WHERE workspace_id = $1 AND conflict_id = $2
+           RETURNING *`,
+          [
+            params.workspaceId,
+            params.conflictId,
+            JSON.stringify({ strategy: params.strategy, data: finalData }),
+            params.resolvedByUid,
+            nowIso,
+          ]
+        );
+
+        const wsUpdate = await tx.query<Record<string, unknown>>(
+          `UPDATE sync_workspace_state
+           SET next_seq_no = $2,
+               last_accepted_seq_no = $3,
+               last_accepted_change_at = $4::timestamptz,
+               archive_due_at = $5::timestamptz,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [params.workspaceId, seqNo + 1, seqNo, nowIso, archiveDueIso]
+        );
+
+        return {
+          conflict: mapConflictRow(confUpdate.rows[0]!),
+          operation: mapOperationRow(opInsert.rows[0]!),
+          record: mapRecordRow(recUpsert.rows[0]!),
+          workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0]!),
+        };
+      });
+    },
+
+    async listOperationsSince(
+      workspaceId: string,
+      afterSeq: number,
+      limit = 500
+    ): Promise<SyncOperationRecord[]> {
+      const bounded = Math.max(1, Math.min(2000, Math.round(limit)));
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_operations
+         WHERE workspace_id = $1 AND seq_no > $2
+         ORDER BY seq_no ASC
+         LIMIT $3`,
+        [workspaceId, Math.max(0, Math.floor(afterSeq)), bounded]
+      );
+      return res.rows.map(mapOperationRow);
+    },
+
+    async listRecordsSince(
+      workspaceId: string,
+      afterSeq: number
+    ): Promise<SyncRecordHead[]> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND last_seq_no > $2
+         ORDER BY last_seq_no ASC`,
+        [workspaceId, Math.max(0, Math.floor(afterSeq))]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+
+    async listAllTemporaryRecordsUpToWatermark(
+      workspaceId: string,
+      watermarkSeq: number
+    ): Promise<SyncRecordHead[]> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND last_seq_no <= $2
+         ORDER BY last_seq_no ASC`,
+        [workspaceId, watermarkSeq]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+
+    async listOpenConflicts(workspaceId: string): Promise<SyncConflictItem[]> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_conflicts
+         WHERE workspace_id = $1 AND status = 'open'
+         ORDER BY created_at DESC`,
+        [workspaceId]
+      );
+      return res.rows.map(mapConflictRow);
+    },
+
+    async getWorkspaceStatusSummary(workspaceId: string): Promise<WorkspaceSyncStatusSummary> {
+      const state = await this.getWorkspaceState(workspaceId);
+      const [opsCountRes, recsCountRes, confCountRes] = await Promise.all([
+        executor.query<{ cnt: string | number }>(
+          'SELECT COUNT(*) AS cnt FROM sync_operations WHERE workspace_id = $1',
+          [workspaceId]
+        ),
+        executor.query<{ cnt: string | number }>(
+          'SELECT COUNT(*) AS cnt FROM sync_records WHERE workspace_id = $1',
+          [workspaceId]
+        ),
+        executor.query<{ cnt: string | number }>(
+          "SELECT COUNT(*) AS cnt FROM sync_conflicts WHERE workspace_id = $1 AND status = 'open'",
+          [workspaceId]
+        ),
+      ]);
+
+      const now = nowMs();
+      const dueMs = state.archiveDueAt ? Date.parse(state.archiveDueAt) : NaN;
+      const msUntilArchival = Number.isFinite(dueMs) ? Math.max(0, dueMs - now) : null;
+
+      return {
+        workspaceId,
+        state,
+        pendingTemporaryOpsCount: Number(opsCountRes.rows[0]?.cnt ?? 0),
+        pendingTemporaryRecordsCount: Number(recsCountRes.rows[0]?.cnt ?? 0),
+        openConflictCount: Number(confCountRes.rows[0]?.cnt ?? 0),
+        inactivityThresholdMs: archiveInactivityMs,
+        msUntilArchival,
+      };
+    },
+
+    async listWorkspacesDueForArchival(limit = 25): Promise<string[]> {
+      const nowIso = new Date(nowMs()).toISOString();
+      const res = await executor.query<{ workspace_id: string }>(
+        `SELECT workspace_id FROM sync_workspace_state
+         WHERE archive_due_at IS NOT NULL
+           AND archive_due_at <= $1::timestamptz
+           AND archival_status NOT IN ('archiving', 'verifying')
+         ORDER BY archive_due_at ASC
+         LIMIT $2`,
+        [nowIso, Math.max(1, Math.min(100, limit))]
+      );
+      return res.rows.map((r) => String(r.workspace_id));
+    },
+
+    async beginArchivalAttempt(params: {
+      workspaceId: string;
+      provider: string;
+      forceManual?: boolean;
+    }): Promise<
+      | {
+          proceed: true;
+          archiveId: string;
+          manifestVersion: number;
+          watermarkSeq: number;
+          state: WorkspaceSyncStateRow;
+        }
+      | {
+          proceed: false;
+          reason: 'activity_resumed' | 'already_archiving' | 'nothing_to_archive';
+          state: WorkspaceSyncStateRow;
+        }
+    > {
+      const nowEpoch = nowMs();
+      const nowIso = new Date(nowEpoch).toISOString();
+
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+        if (wsState.archivalStatus === 'archiving' || wsState.archivalStatus === 'verifying') {
+          return { proceed: false, reason: 'already_archiving', state: wsState };
+        }
+        if (!params.forceManual) {
+          if (!wsState.archiveDueAt) {
+            return { proceed: false, reason: 'nothing_to_archive', state: wsState };
+          }
+          const dueMs = Date.parse(wsState.archiveDueAt);
+          if (Number.isFinite(dueMs) && nowEpoch < dueMs) {
+            return { proceed: false, reason: 'activity_resumed', state: wsState };
+          }
+        }
+
+        const watermarkSeq = wsState.lastAcceptedSeqNo;
+        const opsCheck = await tx.query<{ cnt: string | number }>(
+          'SELECT COUNT(*) AS cnt FROM sync_operations WHERE workspace_id = $1 AND seq_no <= $2',
+          [params.workspaceId, watermarkSeq]
+        );
+        const recsCheck = await tx.query<{ cnt: string | number }>(
+          'SELECT COUNT(*) AS cnt FROM sync_records WHERE workspace_id = $1 AND last_seq_no <= $2',
+          [params.workspaceId, watermarkSeq]
+        );
+        const hasPendingTemp =
+          Number(opsCheck.rows[0]?.cnt ?? 0) > 0 || Number(recsCheck.rows[0]?.cnt ?? 0) > 0;
+        const hasUnarchivedSeq = watermarkSeq > wsState.lastVerifiedSeqWatermark;
+
+        if (!hasPendingTemp && !hasUnarchivedSeq && !params.forceManual) {
+          return { proceed: false, reason: 'nothing_to_archive', state: wsState };
+        }
+
+        const manifestVersion = wsState.lastVerifiedManifestVersion + 1;
+        // Reuse existing non-verified archive record for idempotent retry at the same version/watermark
+        const reusableRes = await tx.query<Record<string, unknown>>(
+          `SELECT archive_id, attempt_count FROM sync_archives
+           WHERE workspace_id = $1
+             AND manifest_version = $2
+             AND watermark_seq = $3
+             AND status IN ('building', 'uploaded', 'failed')
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          [params.workspaceId, manifestVersion, watermarkSeq]
+        );
+
+        let archiveId: string;
+        if (reusableRes.rows.length > 0) {
+          archiveId = String(reusableRes.rows[0]!.archive_id);
+          await tx.query(
+            `UPDATE sync_archives
+             SET provider = $2,
+                 status = 'building',
+                 attempt_count = attempt_count + 1,
+                 last_error = NULL,
+                 updated_at = $3::timestamptz
+             WHERE archive_id = $1`,
+            [archiveId, params.provider, nowIso]
+          );
+        } else {
+          archiveId = `arch_v${manifestVersion}_${watermarkSeq}_${crypto.randomBytes(6).toString('hex')}`;
+          await tx.query(
+            `INSERT INTO sync_archives (
+               archive_id, workspace_id, provider, manifest_version, watermark_seq,
+               schema_version, status, attempt_count, created_at, updated_at
+             ) VALUES (
+               $1, $2, $3, $4, $5,
+               $6, 'building', 1, $7::timestamptz, $7::timestamptz
+             )`,
+            [
+              archiveId,
+              params.workspaceId,
+              params.provider,
+              manifestVersion,
+              watermarkSeq,
+              SYNC_SCHEMA_VERSION,
+              nowIso,
+            ]
+          );
+        }
+
+        const updatedStateRes = await tx.query<Record<string, unknown>>(
+          `UPDATE sync_workspace_state
+           SET archival_status = 'archiving',
+               active_archive_id = $2,
+               active_archive_watermark = $3,
+               last_error = NULL,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [params.workspaceId, archiveId, watermarkSeq, nowIso]
+        );
+
+        return {
+          proceed: true,
+          archiveId,
+          manifestVersion,
+          watermarkSeq,
+          state: mapWorkspaceStateRow(updatedStateRes.rows[0]!),
+        };
+      });
+    },
+
+    async setArchivalStage(params: {
+      workspaceId: string;
+      archiveId: string;
+      archivalStatus: ArchivalStatus;
+      archiveStatus?: 'building' | 'uploaded' | 'verifying' | 'failed';
+      errorMessage?: string | null;
+      retryDelayMs?: number;
+    }): Promise<WorkspaceSyncStateRow> {
+      const nowEpoch = nowMs();
+      const nowIso = new Date(nowEpoch).toISOString();
+      const retryDueIso =
+        typeof params.retryDelayMs === 'number' && params.retryDelayMs > 0
+          ? new Date(nowEpoch + params.retryDelayMs).toISOString()
+          : null;
+
+      return executor.transaction(async (tx) => {
+        if (params.archiveStatus) {
+          await tx.query(
+            `UPDATE sync_archives
+             SET status = $2,
+                 last_error = $3,
+                 updated_at = $4::timestamptz
+             WHERE archive_id = $1`,
+            [params.archiveId, params.archiveStatus, params.errorMessage ?? null, nowIso]
+          );
+        }
+        const wsRes = await tx.query<Record<string, unknown>>(
+          `UPDATE sync_workspace_state
+           SET archival_status = $2,
+               last_error = $3,
+               active_archive_id = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_id END,
+               active_archive_watermark = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_watermark END,
+               archive_due_at = CASE
+                 WHEN $5::timestamptz IS NOT NULL AND (archive_due_at IS NULL OR archive_due_at < $5::timestamptz)
+                   THEN $5::timestamptz
+                 ELSE archive_due_at
+               END,
+               updated_at = $4::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [params.workspaceId, params.archivalStatus, params.errorMessage ?? null, nowIso, retryDueIso]
+        );
+        return mapWorkspaceStateRow(wsRes.rows[0]!);
+      });
+    },
+
+    async markArchiveVerifiedAndCleanup(params: {
+      workspaceId: string;
+      archiveId: string;
+      provider: string;
+      manifestVersion: number;
+      watermarkSeq: number;
+      manifestPath: string;
+      manifestSha256: string;
+      checksums: Record<string, string>;
+      driveFiles: string[];
+      opCount: number;
+      recordCount: number;
+      tombstoneCount: number;
+    }): Promise<{
+      deletedOpsCount: number;
+      deletedRecordsCount: number;
+      workspaceState: WorkspaceSyncStateRow;
+    }> {
+      const nowIso = new Date(nowMs()).toISOString();
+
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+
+        await tx.query(
+          `UPDATE sync_archives
+           SET status = 'verified',
+               manifest_sha256 = $2,
+               checksums_json = $3::jsonb,
+               drive_files_json = $4::jsonb,
+               op_count = $5,
+               record_count = $6,
+               tombstone_count = $7,
+               last_error = NULL,
+               verified_at = $8::timestamptz,
+               cleaned_at = $8::timestamptz,
+               updated_at = $8::timestamptz
+           WHERE archive_id = $1`,
+          [
+            params.archiveId,
+            params.manifestSha256,
+            JSON.stringify(params.checksums),
+            JSON.stringify(params.driveFiles),
+            params.opCount,
+            params.recordCount,
+            params.tombstoneCount,
+            nowIso,
+          ]
+        );
+
+        // Delete ONLY temporary operations safely captured inside watermarkSeq
+        const delOps = await tx.query(
+          `DELETE FROM sync_operations
+           WHERE workspace_id = $1 AND seq_no <= $2`,
+          [params.workspaceId, params.watermarkSeq]
+        );
+
+        // Delete ONLY temporary records untouched after watermarkSeq AND not referenced by open conflicts
+        const delRecs = await tx.query(
+          `DELETE FROM sync_records r
+           WHERE r.workspace_id = $1
+             AND r.last_seq_no <= $2
+             AND NOT EXISTS (
+               SELECT 1 FROM sync_conflicts c
+               WHERE c.workspace_id = r.workspace_id
+                 AND c.module = r.module
+                 AND c.record_id = r.record_id
+                 AND c.status = 'open'
+             )`,
+          [params.workspaceId, params.watermarkSeq]
+        );
+
+        // Preserve archive_due_at if new writes arrived while archival was running
+        const hasNewerWrites = wsState.lastAcceptedSeqNo > params.watermarkSeq;
+
+        const wsUpdate = await tx.query<Record<string, unknown>>(
+          `UPDATE sync_workspace_state
+           SET archival_status = 'idle',
+               active_archive_id = NULL,
+               active_archive_watermark = NULL,
+               last_verified_archive_id = $2,
+               last_verified_manifest_version = $3,
+               last_verified_seq_watermark = $4,
+               last_verified_drive_provider = $5,
+               last_verified_drive_path = $6,
+               last_verified_manifest_sha256 = $7,
+               last_verified_at = $8::timestamptz,
+               last_error = NULL,
+               archive_due_at = CASE WHEN $9 THEN archive_due_at ELSE NULL END,
+               updated_at = $8::timestamptz
+           WHERE workspace_id = $1
+           RETURNING *`,
+          [
+            params.workspaceId,
+            params.archiveId,
+            params.manifestVersion,
+            params.watermarkSeq,
+            params.provider,
+            params.manifestPath,
+            params.manifestSha256,
+            nowIso,
+            hasNewerWrites,
+          ]
+        );
+
+        return {
+          deletedOpsCount: delOps.rowCount,
+          deletedRecordsCount: delRecs.rowCount,
+          workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0]!),
+        };
+      });
+    },
+
+    async updateConsumerCursor(params: {
+      workspaceId: string;
+      consumerId: string;
+      userUid: string;
+      lastAckedSeq: number;
+    }): Promise<void> {
+      const nowIso = new Date(nowMs()).toISOString();
+      await executor.query(
+        `INSERT INTO sync_consumer_cursors (workspace_id, consumer_id, user_uid, last_acked_seq, last_seen_at)
+         VALUES ($1, $2, $3, $4, $5::timestamptz)
+         ON CONFLICT (workspace_id, consumer_id)
+         DO UPDATE SET
+           last_acked_seq = GREATEST(sync_consumer_cursors.last_acked_seq, EXCLUDED.last_acked_seq),
+           last_seen_at = EXCLUDED.last_seen_at`,
+        [params.workspaceId, params.consumerId, params.userUid, Math.max(0, params.lastAckedSeq), nowIso]
+      );
+    },
+
+    async issueSseTicket(params: {
+      workspaceId: string;
+      userUid: string;
+      role: string;
+      isMaster: boolean;
+      ttlMs?: number;
+    }): Promise<IssuedSseTicket> {
+      const ticket = `vsse_${crypto.randomBytes(24).toString('base64url')}`;
+      const ticketHash = crypto.createHash('sha256').update(ticket).digest('hex');
+      const nowEpoch = nowMs();
+      const nowIso = new Date(nowEpoch).toISOString();
+      const ttl = Math.max(10_000, Math.min(300_000, params.ttlMs ?? 60_000));
+      const expiresIso = new Date(nowEpoch + ttl).toISOString();
+
+      await executor.query(
+        `DELETE FROM sync_sse_tickets WHERE expires_at < $1::timestamptz`,
+        [nowIso]
+      );
+      await executor.query(
+        `INSERT INTO sync_sse_tickets (ticket_hash, workspace_id, user_uid, role, is_master, expires_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz)`,
+        [ticketHash, params.workspaceId, params.userUid, params.role, params.isMaster, expiresIso, nowIso]
+      );
+
+      return {
+        ticket,
+        expiresAt: expiresIso,
+        workspaceId: params.workspaceId,
+      };
+    },
+
+    async consumeSseTicket(params: {
+      workspaceId: string;
+      ticket: string;
+    }): Promise<VerifiedSseTicket | null> {
+      const raw = params.ticket.trim();
+      if (!raw) return null;
+      const ticketHash = crypto.createHash('sha256').update(raw).digest('hex');
+      const nowIso = new Date(nowMs()).toISOString();
+
+      return executor.transaction(async (tx) => {
+        const res = await tx.query<Record<string, unknown>>(
+          `UPDATE sync_sse_tickets
+           SET consumed_at = $3::timestamptz
+           WHERE ticket_hash = $1
+             AND workspace_id = $2
+             AND consumed_at IS NULL
+             AND expires_at > $3::timestamptz
+           RETURNING workspace_id, user_uid, role, is_master`,
+          [ticketHash, params.workspaceId, nowIso]
+        );
+        if (res.rows.length === 0) return null;
+        const row = res.rows[0]!;
+        return {
+          workspaceId: String(row.workspace_id),
+          userUid: String(row.user_uid),
+          role: String(row.role),
+          isMaster: Boolean(row.is_master),
+        };
+      });
+    },
+  };
+}
+
+export type PostgresSyncHub = ReturnType<typeof createPostgresSyncHub>;

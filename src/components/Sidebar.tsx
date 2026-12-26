@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  BarChart2,
   Building2,
   CalendarClock,
   CheckSquare,
@@ -105,7 +104,6 @@ const COMPLETE_NAV_GROUPS: {
     items: [
       { id: 'campaigns', label: 'Lead Forms', icon: ClipboardList },
       { id: 'scheduler', label: 'Scheduler', icon: CalendarClock },
-      { id: 'reports', label: 'Reports', icon: BarChart2 },
       { id: 'history', label: 'History', icon: History },
     ],
   },

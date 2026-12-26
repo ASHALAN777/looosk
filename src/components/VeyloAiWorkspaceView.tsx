@@ -14,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
+import { SectionHeader } from './SectionHeader';
 import {
   AiJobError,
   AiJobStatusResponse,
@@ -725,23 +726,15 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
       data-testid="veylo-ai-workspace-view"
       onPaste={handlePasteImage}
     >
-      {/* Flush Zero-Gap Sticky Header + Equal-Width 4-Tab Bar */}
-      <div className="sticky top-14 sm:top-16 z-20 -mt-4 sm:-mt-5 lg:-mt-6 -mx-4 sm:-mx-5 lg:-mx-6 bg-white dark:bg-[#0F1623] border-b border-slate-200 dark:border-[#1E293B]">
-        <div className="px-4 sm:px-5 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-[8px] bg-[#EFF6FF] dark:bg-[#172554] flex items-center justify-center shrink-0">
-              <Sparkles className="w-4 h-4 text-[#2563EB] dark:text-[#60A5FA]" />
-            </div>
-            <div className="min-w-0">
-              <h1 className="text-base font-semibold font-display tracking-[-0.02em] text-slate-900 dark:text-slate-100 truncate">
-                {VEYLO_AI_BRAND_NAME}
-              </h1>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                Chat assistant, note capture, voice memos, and business card scanning
-              </p>
-            </div>
-          </div>
-
+      {/* Canonical Flush Sticky Header + Equal-Width 4-Tab Bar */}
+      <SectionHeader
+        icon={Sparkles}
+        title={VEYLO_AI_BRAND_NAME}
+        subtitle="Chat assistant, note capture, voice memos, and business card scanning"
+        flush
+        flushTop
+        sticky
+        rightContent={
           <button
             type="button"
             data-testid="ai-workspace-balance-btn"
@@ -756,10 +749,10 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
                 onOpenAiSettings?.();
               }
             }}
-            className="min-h-[40px] px-3.5 py-1.5 rounded-[8px] border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#161F30] hover:border-blue-500/50 transition-colors inline-flex items-center gap-2.5 cursor-pointer shrink-0"
+            className="min-h-[36px] px-3 py-1.5 rounded-[8px] border border-slate-200 dark:border-[#1E293B] bg-slate-50 dark:bg-[#161F30] hover:border-blue-500/50 transition-colors inline-flex items-center gap-2 cursor-pointer shrink-0"
           >
-            <span className="text-[10px] uppercase tracking-wider font-semibold text-slate-500 dark:text-slate-400">
-              AI Credits Remaining
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              AI Credits
             </span>
             <span className="text-xs font-mono tabular-nums font-semibold text-slate-900 dark:text-blue-300">
               {creditBalanceLabel}
@@ -768,7 +761,8 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
               <Plus className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
             )}
           </button>
-        </div>
+        }
+      >
 
         <div
           role="tablist"
@@ -805,7 +799,7 @@ export const VeyloAiWorkspaceView: React.FC<VeyloAiWorkspaceViewProps> = ({
             );
           })}
         </div>
-      </div>
+      </SectionHeader>
 
       {/* Main Single-Column Workspace */}
       <div className="max-w-4xl mx-auto space-y-4">

@@ -50,7 +50,7 @@ describe('BYOS File Manager adapter & Sample Demo Vault fallback', () => {
     expect(inferMimeFromName('notes.csv')).toBe('text/csv');
 
     expect(getProviderDisplayLabel('google-drive')).toBe('Google Drive');
-    expect(getProviderDisplayLabel('onedrive')).toBe('OneDrive');
+    expect(getProviderDisplayLabel('onedrive')).toBe('OneDrive (Legacy · Discontinued)');
     expect(getProviderDisplayLabel('dropbox')).toBe('Dropbox');
     expect(getProviderDisplayLabel('local-folder')).toBe('Local Folder');
     expect(getProviderDisplayLabel('demo-vault')).toBe('Sample Demo Vault');
