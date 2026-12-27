@@ -23470,7 +23470,8 @@ var MAX_SINGLE_PREVIEW_CACHE_BYTES = 10 * 1024 * 1024;
 var PREVIEW_CACHE_TTL_MS = 15 * 60 * 1e3;
 
 // src/lib/storageProviders.ts
-var DRIVE_FOLDER_NAME = "Veylo_CRM_Data";
+var DRIVE_FOLDER_NAME = "Veylo CRM";
+var LEGACY_DRIVE_FOLDER_NAME = "Veylo_CRM_Data";
 var DRIVE_WORKSPACE_FILE_NAME = "veylo-crm-data.json";
 var LEGACY_WORKSPACE_FILE_NAME = "veylo_workspace.json";
 function isWorkspaceSnapshotFilename(name) {
@@ -23861,17 +23862,27 @@ function createServerCloudByosTransport(params) {
     };
     const resolveDirId = async (dirParts) => {
       let cur = await findFolder(DRIVE_FOLDER_NAME);
-      if (!cur) return null;
-      if (slug) {
-        cur = await findFolder(slug, cur);
-        if (!cur) return null;
+      if (cur) {
+        let twoLevelCur = cur;
+        for (let i = 0; i < dirParts.length; i += 1) {
+          const part = dirParts[i];
+          if (!part) continue;
+          const mapped = i === 0 && part.startsWith("user_") ? part.slice("user_".length) : part;
+          twoLevelCur = await findFolder(mapped, twoLevelCur);
+          if (!twoLevelCur) break;
+        }
+        if (twoLevelCur) return twoLevelCur;
       }
+      const legacyRoot = cur || await findFolder(LEGACY_DRIVE_FOLDER_NAME);
+      if (!legacyRoot) return null;
+      let legacyCur = slug ? await findFolder(slug, legacyRoot) : legacyRoot;
+      if (!legacyCur) return null;
       for (const part of dirParts) {
         if (!part) continue;
-        cur = await findFolder(part, cur);
-        if (!cur) return null;
+        legacyCur = await findFolder(part, legacyCur);
+        if (!legacyCur) return null;
       }
-      return cur;
+      return legacyCur;
     };
     return {
       providerId: "google-drive",
@@ -25014,6 +25025,9 @@ function mergeFileLinksConcurrent(params) {
 import fs9 from "node:fs/promises";
 import path9 from "node:path";
 var DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder";
+var CANONICAL_ROOT_FOLDER_NAME = "Veylo CRM";
+var LEGACY_ROOT_FOLDER_NAME = "Veylo_CRM_Data";
+var DRIVE_REGISTRY_VERSION = 2;
 var DriveFolderRepairError = class extends Error {
   constructor(code, message, extra) {
     super(message);
@@ -25030,12 +25044,24 @@ function isTestRuntime5() {
 function emptyRecord(workspaceId, nowIso2 = (/* @__PURE__ */ new Date()).toISOString()) {
   return {
     workspaceId,
+    adminUid: null,
     provider: "google-drive",
     driveAccountEmail: null,
     rootFolderId: null,
+    rootFolderName: CANONICAL_ROOT_FOLDER_NAME,
+    rootMimeType: null,
+    rootParentId: null,
+    registryVersion: DRIVE_REGISTRY_VERSION,
+    hierarchyMode: "two_level",
+    connectionStatus: "disconnected",
+    verificationStatus: "unverified",
     workspaceFolderId: null,
     sharedWorkspaceFolderId: null,
+    adminFolderId: null,
+    adminFolderMeta: null,
     memberFolderIds: {},
+    memberFolderMeta: {},
+    canonicalFileIds: {},
     subfolders: {},
     status: "healthy",
     repairReason: null,
@@ -25047,16 +25073,32 @@ function emptyRecord(workspaceId, nowIso2 = (/* @__PURE__ */ new Date()).toISOSt
 function normalizeRegistryRecord(workspaceId, raw) {
   const base = emptyRecord(workspaceId);
   if (!raw || typeof raw !== "object") return base;
+  const legacyWsFolderId = typeof raw.workspaceFolderId === "string" && raw.workspaceFolderId.trim() ? raw.workspaceFolderId.trim() : null;
+  const rootFolderId = typeof raw.rootFolderId === "string" && raw.rootFolderId.trim() ? raw.rootFolderId.trim() : null;
+  const adminFolderId = typeof raw.adminFolderId === "string" && raw.adminFolderId.trim() ? raw.adminFolderId.trim() : null;
+  const status = raw.status === "repair_required" ? "repair_required" : "healthy";
   return {
     workspaceId,
+    adminUid: typeof raw.adminUid === "string" && raw.adminUid.trim() ? raw.adminUid.trim() : null,
     provider: "google-drive",
     driveAccountEmail: typeof raw.driveAccountEmail === "string" && raw.driveAccountEmail.trim() ? raw.driveAccountEmail.trim().toLowerCase() : null,
-    rootFolderId: typeof raw.rootFolderId === "string" && raw.rootFolderId.trim() ? raw.rootFolderId.trim() : null,
-    workspaceFolderId: typeof raw.workspaceFolderId === "string" && raw.workspaceFolderId.trim() ? raw.workspaceFolderId.trim() : null,
+    rootFolderId,
+    rootFolderName: typeof raw.rootFolderName === "string" && raw.rootFolderName.trim() ? raw.rootFolderName.trim() : CANONICAL_ROOT_FOLDER_NAME,
+    rootMimeType: typeof raw.rootMimeType === "string" && raw.rootMimeType.trim() ? raw.rootMimeType.trim() : null,
+    rootParentId: typeof raw.rootParentId === "string" && raw.rootParentId.trim() ? raw.rootParentId.trim() : null,
+    registryVersion: typeof raw.registryVersion === "number" && Number.isFinite(raw.registryVersion) ? raw.registryVersion : DRIVE_REGISTRY_VERSION,
+    hierarchyMode: raw.hierarchyMode === "legacy_three_level" ? "legacy_three_level" : legacyWsFolderId && !adminFolderId ? "legacy_three_level" : "two_level",
+    connectionStatus: raw.connectionStatus === "connected" || raw.connectionStatus === "needs_reconnect" ? raw.connectionStatus : rootFolderId ? "connected" : "disconnected",
+    verificationStatus: raw.verificationStatus === "verified" || raw.verificationStatus === "repair_required" ? raw.verificationStatus : status === "repair_required" ? "repair_required" : "unverified",
+    workspaceFolderId: legacyWsFolderId,
     sharedWorkspaceFolderId: typeof raw.sharedWorkspaceFolderId === "string" && raw.sharedWorkspaceFolderId.trim() ? raw.sharedWorkspaceFolderId.trim() : null,
+    adminFolderId,
+    adminFolderMeta: raw.adminFolderMeta && typeof raw.adminFolderMeta === "object" ? { ...raw.adminFolderMeta } : null,
     memberFolderIds: raw.memberFolderIds && typeof raw.memberFolderIds === "object" && !Array.isArray(raw.memberFolderIds) ? { ...raw.memberFolderIds } : {},
+    memberFolderMeta: raw.memberFolderMeta && typeof raw.memberFolderMeta === "object" && !Array.isArray(raw.memberFolderMeta) ? { ...raw.memberFolderMeta } : {},
+    canonicalFileIds: raw.canonicalFileIds && typeof raw.canonicalFileIds === "object" && !Array.isArray(raw.canonicalFileIds) ? { ...raw.canonicalFileIds } : {},
     subfolders: raw.subfolders && typeof raw.subfolders === "object" && !Array.isArray(raw.subfolders) ? { ...raw.subfolders } : {},
-    status: raw.status === "repair_required" ? "repair_required" : "healthy",
+    status,
     repairReason: typeof raw.repairReason === "string" && raw.repairReason.trim() ? raw.repairReason.trim() : null,
     duplicateRootFolderIds: Array.isArray(raw.duplicateRootFolderIds) ? Array.from(new Set(raw.duplicateRootFolderIds.map(String).filter(Boolean))) : [],
     lastVerifiedAtIso: typeof raw.lastVerifiedAtIso === "string" ? raw.lastVerifiedAtIso : null,
@@ -25109,12 +25151,20 @@ function createDurableDirectoryFolderRegistryBackend(dirPath) {
   };
 }
 function createFirestoreFolderRegistryBackend(getDb = getFirebaseAdminFirestore) {
-  const docRef = (workspaceId) => {
+  const wsDocRef = (workspaceId) => {
     const safe = workspaceId.trim();
     if (!safe || safe.includes("/")) {
       throw new Error("Invalid workspace ID for Drive folder registry.");
     }
-    return getDb().collection("workspaces").doc(safe).collection("byos_folders").doc("canonical");
+    return getDb().collection("workspaces").doc(safe);
+  };
+  const docRef = (workspaceId) => wsDocRef(workspaceId).collection("byos_folders").doc("canonical");
+  const memberDocRef = (workspaceId, uid) => {
+    const safeUid = uid.trim();
+    if (!safeUid || safeUid.includes("/")) {
+      throw new Error("Invalid member UID for Drive folder registry.");
+    }
+    return wsDocRef(workspaceId).collection("byos_folders").doc(`member_${safeUid}`);
   };
   return {
     name: "firestore",
@@ -25127,7 +25177,30 @@ function createFirestoreFolderRegistryBackend(getDb = getFirebaseAdminFirestore)
       );
     },
     async set(record) {
-      await docRef(record.workspaceId).set({ ...record });
+      const db2 = getDb();
+      const batch = db2.batch();
+      batch.set(docRef(record.workspaceId), { ...record });
+      batch.set(
+        wsDocRef(record.workspaceId),
+        {
+          canonicalRootFolderId: record.rootFolderId,
+          canonicalRootFolderName: record.rootFolderName,
+          adminDriveFolderId: record.adminFolderId,
+          byosHierarchyVersion: record.registryVersion,
+          byosHierarchyMode: record.hierarchyMode,
+          byosDriveAccountEmail: record.driveAccountEmail,
+          byosConnectionStatus: record.connectionStatus,
+          byosVerificationStatus: record.verificationStatus,
+          byosRepairReason: record.repairReason,
+          byosLastVerifiedAtIso: record.lastVerifiedAtIso
+        },
+        { merge: true }
+      );
+      for (const [uid, meta] of Object.entries(record.memberFolderMeta || {})) {
+        if (!uid || uid.includes("/")) continue;
+        batch.set(memberDocRef(record.workspaceId, uid), { ...meta }, { merge: true });
+      }
+      await batch.commit();
     },
     async delete(workspaceId) {
       await docRef(workspaceId).delete().catch(() => void 0);
@@ -25456,12 +25529,484 @@ function createDriveFolderRegistry(options = {}) {
       });
     },
     /**
+     * Ensures the strict two-level Google Drive hierarchy for a Company Admin:
+     *   My Drive / Veylo CRM / <ADMIN_FIREBASE_UID>
+     * Persists real Drive file IDs directly to the Admin workspace record and canonical registry.
+     */
+    async ensureTwoLevelRootAndAdminFolder(params) {
+      const rootFolderId = await this.resolveOrCreateCanonicalFolder({
+        workspaceId: params.workspaceId,
+        nodeKey: "root",
+        folderName: CANONICAL_ROOT_FOLDER_NAME,
+        driveAccountEmail: params.driveAccountEmail ?? null,
+        createIfMissing: true,
+        fetchImpl: params.fetchImpl,
+        accessToken: params.accessToken
+      });
+      const rootVerify = await this.verifyFolderId({
+        fetchImpl: params.fetchImpl,
+        accessToken: params.accessToken,
+        folderId: rootFolderId,
+        expectedAccountEmail: params.driveAccountEmail ?? null
+      });
+      if (!rootVerify.ok) {
+        const rec = await this.getRecord(params.workspaceId);
+        await this.saveRecord({
+          ...rec,
+          status: "repair_required",
+          verificationStatus: "repair_required",
+          repairReason: rootVerify.reason
+        });
+        throw new DriveFolderRepairError("DRIVE_FOLDER_REPAIR_REQUIRED", rootVerify.reason, {
+          folderId: rootFolderId
+        });
+      }
+      const memberResult = await this.ensureTwoLevelMemberFolder({
+        workspaceId: params.workspaceId,
+        memberUid: params.adminUid,
+        expectedRootFolderId: rootFolderId,
+        driveAccountEmail: params.driveAccountEmail ?? null,
+        fetchImpl: params.fetchImpl,
+        accessToken: params.accessToken
+      });
+      const current = await this.getRecord(params.workspaceId);
+      const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+      const adminMeta = {
+        ...memberResult.meta,
+        uid: params.adminUid,
+        folderId: memberResult.folderId,
+        parentId: rootFolderId,
+        provisioningStatus: "completed",
+        verificationStatus: "verified",
+        lastCheckpoint: "completed",
+        lastError: null,
+        verifiedAtIso: nowIso2,
+        updatedAtIso: nowIso2
+      };
+      const updated = await this.saveRecord({
+        ...current,
+        adminUid: params.adminUid,
+        rootFolderId,
+        rootFolderName: CANONICAL_ROOT_FOLDER_NAME,
+        rootMimeType: rootVerify.meta.mimeType,
+        rootParentId: rootVerify.meta.parents?.[0] ?? null,
+        registryVersion: DRIVE_REGISTRY_VERSION,
+        hierarchyMode: "two_level",
+        connectionStatus: "connected",
+        verificationStatus: "verified",
+        adminFolderId: memberResult.folderId,
+        adminFolderMeta: adminMeta,
+        memberFolderIds: {
+          ...current.memberFolderIds,
+          [params.adminUid]: memberResult.folderId
+        },
+        memberFolderMeta: {
+          ...current.memberFolderMeta,
+          [params.adminUid]: adminMeta
+        },
+        status: "healthy",
+        repairReason: null,
+        lastVerifiedAtIso: nowIso2
+      });
+      return {
+        rootFolderId,
+        adminFolderId: memberResult.folderId,
+        record: updated
+      };
+    },
+    /**
+     * Locked, idempotent, checkpointed provisioning for any employee UID folder directly under
+     * the canonical `Veylo CRM` root folder. Verifies parent ID, connected Admin Drive account,
+     * MIME type, trashed status, and registry mapping BEFORE marking provisioning complete.
+     * On ANY error, preserves existing metadata, saves the failing checkpoint, and throws.
+     */
+    async ensureTwoLevelMemberFolder(params) {
+      const uid = params.memberUid.trim();
+      if (!uid || uid.includes("/")) {
+        throw new Error("Invalid Firebase UID for employee Drive folder provisioning.");
+      }
+      return withLock(`${params.workspaceId}::member:${uid}`, async () => {
+        const record = await this.getRecord(params.workspaceId);
+        const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+        const existingMeta = record.memberFolderMeta[uid];
+        const expectedEmail = params.driveAccountEmail ?? record.driveAccountEmail;
+        const saveCheckpoint = async (checkpoint, patch = {}) => {
+          const cur = await this.getRecord(params.workspaceId);
+          const prevMeta = cur.memberFolderMeta[uid];
+          const nextMeta = {
+            workspaceId: params.workspaceId,
+            uid,
+            folderId: patch.folderId ?? prevMeta?.folderId ?? cur.memberFolderIds[uid] ?? "",
+            parentId: patch.parentId ?? prevMeta?.parentId ?? cur.rootFolderId ?? "",
+            mimeType: patch.mimeType ?? prevMeta?.mimeType ?? DRIVE_FOLDER_MIME,
+            provisioningStatus: patch.provisioningStatus ?? "in_progress",
+            verificationStatus: patch.verificationStatus ?? "unverified",
+            lastCheckpoint: checkpoint,
+            lastError: patch.lastError ?? null,
+            verifiedAtIso: patch.verifiedAtIso ?? prevMeta?.verifiedAtIso ?? null,
+            updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
+          };
+          await this.saveRecord({
+            ...cur,
+            memberFolderMeta: {
+              ...cur.memberFolderMeta,
+              [uid]: nextMeta
+            }
+          });
+          await params.onCheckpoint?.(checkpoint);
+          return nextMeta;
+        };
+        try {
+          await saveCheckpoint("verify_root", { provisioningStatus: "in_progress" });
+          const rootFolderId = params.expectedRootFolderId || record.rootFolderId;
+          if (!rootFolderId) {
+            throw new DriveFolderRepairError(
+              "DRIVE_FOLDER_REPAIR_REQUIRED",
+              "Canonical Veylo CRM root folder ID is not bound to this workspace yet."
+            );
+          }
+          const rootCheck = await this.verifyFolderId({
+            fetchImpl: params.fetchImpl,
+            accessToken: params.accessToken,
+            folderId: rootFolderId,
+            expectedAccountEmail: expectedEmail
+          });
+          if (!rootCheck.ok) {
+            if (rootCheck.status === 401) {
+              const err = new Error(rootCheck.reason);
+              err.status = 401;
+              throw err;
+            }
+            const cur = await this.getRecord(params.workspaceId);
+            await this.saveRecord({
+              ...cur,
+              status: "repair_required",
+              verificationStatus: "repair_required",
+              repairReason: rootCheck.reason
+            });
+            throw new DriveFolderRepairError("DRIVE_FOLDER_REPAIR_REQUIRED", rootCheck.reason, {
+              folderId: rootFolderId
+            });
+          }
+          await saveCheckpoint("resolve_member_folder", {
+            parentId: rootFolderId,
+            provisioningStatus: "in_progress"
+          });
+          const existingFolderId = record.memberFolderIds[uid] || existingMeta?.folderId || null;
+          let targetFolderId;
+          if (existingFolderId) {
+            const check = await this.verifyFolderId({
+              fetchImpl: params.fetchImpl,
+              accessToken: params.accessToken,
+              folderId: existingFolderId,
+              expectedParentId: rootFolderId,
+              expectedAccountEmail: expectedEmail
+            });
+            if (!check.ok) {
+              if (check.status === 401) {
+                const err = new Error(check.reason);
+                err.status = 401;
+                throw err;
+              }
+              const cur = await this.getRecord(params.workspaceId);
+              await this.saveRecord({
+                ...cur,
+                status: "repair_required",
+                verificationStatus: "repair_required",
+                repairReason: check.reason
+              });
+              throw new DriveFolderRepairError("DRIVE_FOLDER_REPAIR_REQUIRED", check.reason, {
+                folderId: existingFolderId
+              });
+            }
+            targetFolderId = existingFolderId;
+          } else {
+            const qParts = [
+              `name='${uid.replace(/'/g, "\\'")}'`,
+              `mimeType='${DRIVE_FOLDER_MIME}'`,
+              `trashed=false`,
+              `'${rootFolderId}' in parents`
+            ];
+            const listResp = await params.fetchImpl(
+              `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(qParts.join(" and "))}&spaces=drive&orderBy=createdTime%20asc&fields=files(id,name,mimeType,trashed,parents,owners(emailAddress,me))&pageSize=20`,
+              { headers: { Authorization: `Bearer ${params.accessToken}` } }
+            );
+            if (listResp.status === 401) {
+              const err = new Error("Google Drive authorization expired.");
+              err.status = 401;
+              throw err;
+            }
+            if (!listResp.ok) {
+              throw new Error(`Google Drive employee folder lookup failed (${listResp.status}).`);
+            }
+            const listJson = await listResp.json();
+            const matches = (listJson.files || []).filter((f) => Boolean(f.id));
+            if (matches.length > 1) {
+              const dupIds = matches.map((m) => m.id);
+              const cur = await this.getRecord(params.workspaceId);
+              await this.saveRecord({
+                ...cur,
+                status: "repair_required",
+                verificationStatus: "repair_required",
+                repairReason: `Found ${matches.length} Drive folders named "${uid}" under Veylo CRM root. Manual canonical binding required.`
+              });
+              throw new DriveFolderRepairError(
+                "DUPLICATE_DRIVE_FOLDERS_DETECTED",
+                `Multiple (${matches.length}) Google Drive folders named "${uid}" were detected under Veylo CRM root. None were deleted or modified.`,
+                { duplicateFolderIds: dupIds }
+              );
+            }
+            if (matches.length === 1) {
+              targetFolderId = matches[0].id;
+            } else {
+              const createResp = await params.fetchImpl(
+                "https://www.googleapis.com/drive/v3/files?fields=id,name,mimeType,parents,owners(emailAddress,me)",
+                {
+                  method: "POST",
+                  headers: {
+                    Authorization: `Bearer ${params.accessToken}`,
+                    "Content-Type": "application/json"
+                  },
+                  body: JSON.stringify({
+                    name: uid,
+                    mimeType: DRIVE_FOLDER_MIME,
+                    parents: [rootFolderId]
+                  })
+                }
+              );
+              if (createResp.status === 401) {
+                const err = new Error("Google Drive authorization expired.");
+                err.status = 401;
+                throw err;
+              }
+              if (!createResp.ok) {
+                throw new Error(`Google Drive employee folder creation failed (${createResp.status}).`);
+              }
+              const created = await createResp.json();
+              if (!created.id) {
+                throw new Error("Google Drive did not return a valid folder ID for the employee folder.");
+              }
+              targetFolderId = created.id;
+            }
+          }
+          await saveCheckpoint("persist_mapping", {
+            folderId: targetFolderId,
+            parentId: rootFolderId,
+            provisioningStatus: "in_progress"
+          });
+          const preVerifyRec = await this.getRecord(params.workspaceId);
+          await this.saveRecord({
+            ...preVerifyRec,
+            rootFolderId,
+            rootFolderName: CANONICAL_ROOT_FOLDER_NAME,
+            registryVersion: DRIVE_REGISTRY_VERSION,
+            hierarchyMode: "two_level",
+            driveAccountEmail: expectedEmail || preVerifyRec.driveAccountEmail,
+            memberFolderIds: {
+              ...preVerifyRec.memberFolderIds,
+              [uid]: targetFolderId
+            }
+          });
+          await saveCheckpoint("verify_mapping", {
+            folderId: targetFolderId,
+            parentId: rootFolderId,
+            provisioningStatus: "in_progress"
+          });
+          const finalCheck = await this.verifyFolderId({
+            fetchImpl: params.fetchImpl,
+            accessToken: params.accessToken,
+            folderId: targetFolderId,
+            expectedParentId: rootFolderId,
+            expectedAccountEmail: expectedEmail
+          });
+          if (!finalCheck.ok) {
+            throw new DriveFolderRepairError("DRIVE_FOLDER_REPAIR_REQUIRED", finalCheck.reason, {
+              folderId: targetFolderId
+            });
+          }
+          const verifiedIso = (/* @__PURE__ */ new Date()).toISOString();
+          const finalMeta = {
+            workspaceId: params.workspaceId,
+            uid,
+            folderId: targetFolderId,
+            parentId: rootFolderId,
+            mimeType: finalCheck.meta.mimeType,
+            provisioningStatus: "completed",
+            verificationStatus: "verified",
+            lastCheckpoint: "completed",
+            lastError: null,
+            verifiedAtIso: verifiedIso,
+            updatedAtIso: verifiedIso
+          };
+          const latest = await this.getRecord(params.workspaceId);
+          const isAdmin = latest.adminUid === uid;
+          const savedRecord = await this.saveRecord({
+            ...latest,
+            rootFolderId,
+            connectionStatus: "connected",
+            verificationStatus: "verified",
+            ...isAdmin ? { adminFolderId: targetFolderId, adminFolderMeta: finalMeta } : {},
+            memberFolderIds: {
+              ...latest.memberFolderIds,
+              [uid]: targetFolderId
+            },
+            memberFolderMeta: {
+              ...latest.memberFolderMeta,
+              [uid]: finalMeta
+            },
+            status: latest.status === "repair_required" ? "healthy" : latest.status,
+            repairReason: latest.status === "repair_required" ? null : latest.repairReason,
+            lastVerifiedAtIso: verifiedIso
+          });
+          await params.onCheckpoint?.("completed");
+          return {
+            rootFolderId,
+            folderId: targetFolderId,
+            meta: finalMeta,
+            record: savedRecord
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const cur = await this.getRecord(params.workspaceId);
+          const prevMeta = cur.memberFolderMeta[uid];
+          const failedCheckpoint = prevMeta?.lastCheckpoint ?? "verify_root";
+          await this.saveRecord({
+            ...cur,
+            memberFolderMeta: {
+              ...cur.memberFolderMeta,
+              [uid]: {
+                workspaceId: params.workspaceId,
+                uid,
+                folderId: prevMeta?.folderId ?? cur.memberFolderIds[uid] ?? "",
+                parentId: prevMeta?.parentId ?? cur.rootFolderId ?? "",
+                mimeType: prevMeta?.mimeType ?? DRIVE_FOLDER_MIME,
+                provisioningStatus: "failed",
+                verificationStatus: err instanceof DriveFolderRepairError ? "repair_required" : "unverified",
+                lastCheckpoint: failedCheckpoint,
+                lastError: message,
+                verifiedAtIso: prevMeta?.verifiedAtIso ?? null,
+                updatedAtIso: nowIso2
+              }
+            }
+          });
+          throw err;
+        }
+      });
+    },
+    /**
+     * Strict read-only canonical identity-to-folder resolution for an employee UID.
+     * NEVER searches by name, NEVER assumes UID is a Drive file ID, and NEVER creates a folder.
+     */
+    async resolveCanonicalEmployeeFolderId(params) {
+      const uid = params.uid.trim();
+      const record = await this.getRecord(params.workspaceId);
+      if (!record.rootFolderId) {
+        throw new DriveFolderRepairError(
+          "DRIVE_FOLDER_REPAIR_REQUIRED",
+          "Canonical Veylo CRM root folder ID is missing from workspace registry."
+        );
+      }
+      const mappedFolderId = record.memberFolderIds[uid] || (record.adminUid === uid ? record.adminFolderId : null) || record.memberFolderMeta[uid]?.folderId || null;
+      if (!mappedFolderId) {
+        throw new DriveFolderRepairError(
+          "DRIVE_FOLDER_REPAIR_REQUIRED",
+          `Canonical Drive folder ID mapping is missing for user ${uid}.`
+        );
+      }
+      if (mappedFolderId === uid) {
+        throw new DriveFolderRepairError(
+          "DRIVE_FOLDER_REPAIR_REQUIRED",
+          `Invalid canonical mapping for ${uid}: stored Drive folder ID equals the Firebase UID.`
+        );
+      }
+      const check = await this.verifyFolderId({
+        fetchImpl: params.fetchImpl,
+        accessToken: params.accessToken,
+        folderId: mappedFolderId,
+        expectedParentId: record.rootFolderId,
+        expectedAccountEmail: params.expectedAccountEmail ?? record.driveAccountEmail
+      });
+      if (!check.ok) {
+        if (check.status === 401) {
+          const err = new Error(check.reason);
+          err.status = 401;
+          throw err;
+        }
+        await this.saveRecord({
+          ...record,
+          status: "repair_required",
+          verificationStatus: "repair_required",
+          repairReason: check.reason
+        });
+        throw new DriveFolderRepairError("DRIVE_FOLDER_REPAIR_REQUIRED", check.reason, {
+          folderId: mappedFolderId
+        });
+      }
+      const meta = {
+        workspaceId: params.workspaceId,
+        uid,
+        folderId: mappedFolderId,
+        parentId: record.rootFolderId,
+        mimeType: check.meta.mimeType,
+        provisioningStatus: "completed",
+        verificationStatus: "verified",
+        lastCheckpoint: "completed",
+        lastError: null,
+        verifiedAtIso: (/* @__PURE__ */ new Date()).toISOString(),
+        updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      return {
+        rootFolderId: record.rootFolderId,
+        folderId: mappedFolderId,
+        meta
+      };
+    },
+    async recordCanonicalFileId(params) {
+      const key = `${params.uid}::${params.relativePath.replace(/^\/+/, "")}`;
+      await withLock(`${params.workspaceId}::files`, async () => {
+        const current = await this.getRecord(params.workspaceId);
+        const existing = current.canonicalFileIds[key];
+        await this.saveRecord({
+          ...current,
+          canonicalFileIds: {
+            ...current.canonicalFileIds,
+            [key]: {
+              fileId: params.fileId,
+              workspaceId: params.workspaceId,
+              uid: params.uid,
+              parentFolderId: params.parentFolderId,
+              relativePath: params.relativePath.replace(/^\/+/, ""),
+              mimeType: params.mimeType || "application/json",
+              revision: params.revision ?? (existing ? existing.revision + 1 : 1),
+              checksum: params.checksum ?? existing?.checksum ?? null,
+              updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
+            }
+          }
+        });
+      });
+    },
+    async getCanonicalFileId(params) {
+      const key = `${params.uid}::${params.relativePath.replace(/^\/+/, "")}`;
+      const current = await this.getRecord(params.workspaceId);
+      return current.canonicalFileIds[key] ?? null;
+    },
+    async detectLegacyHierarchy(workspaceId) {
+      const record = await this.getRecord(workspaceId);
+      const isLegacy = record.hierarchyMode === "legacy_three_level" || Boolean(record.workspaceFolderId) || record.rootFolderName === LEGACY_ROOT_FOLDER_NAME;
+      return {
+        isLegacyThreeLevel: isLegacy,
+        legacyRootFolderName: record.rootFolderName === LEGACY_ROOT_FOLDER_NAME ? LEGACY_ROOT_FOLDER_NAME : null,
+        legacyWorkspaceFolderId: record.workspaceFolderId,
+        recommendation: isLegacy ? "Legacy three-level layout detected. Preserve existing folder IDs and run an authorized migration inventory before modifying Drive." : "Workspace uses the canonical two-level Veylo CRM hierarchy."
+      };
+    },
+    /**
      * Non-destructively inspects all non-trashed Google Drive folders matching `rootFolderName`
-     * (e.g. `Veylo_CRM_Data`), compares their contents/manifests, and recommends which folder ID
+     * (default `Veylo CRM`), compares their contents/manifests, and recommends which folder ID
      * should be bound as canonical — NEVER deleting or overwriting any folder.
      */
     async inspectDuplicateRootFolders(params) {
-      const folderName = params.rootFolderName || "Veylo_CRM_Data";
+      const folderName = params.rootFolderName || CANONICAL_ROOT_FOLDER_NAME;
       const record = await this.getRecord(params.workspaceId);
       const q = encodeURIComponent(
         `name='${folderName.replace(/'/g, "\\'")}' and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`
@@ -25852,6 +26397,7 @@ async function serverFetchWithByosRetry(fetchImpl, url, init, options) {
 function createFullServerCloudByosTransport(params) {
   const rawFetchImpl = params.fetchImpl ?? fetch;
   const canonicalWorkspaceId = extractCanonicalWorkspaceId(params.workspaceId) || params.workspaceId;
+  const hierarchyMode = params.hierarchyMode ?? "two_level";
   const slug = sanitizeWorkspaceFolderSlug(canonicalWorkspaceId);
   const fetchImpl = (url, init = {}, retryable = true) => serverFetchWithByosRetry(rawFetchImpl, url, init, {
     provider: params.provider,
@@ -25949,7 +26495,7 @@ function createFullServerCloudByosTransport(params) {
     const resolveDirId = async (dirParts, createIfMissing = true) => {
       let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, void 0, "root", createIfMissing);
       if (!cur) return null;
-      if (slug) {
+      if (hierarchyMode === "legacy_three_level" && slug) {
         cur = await findOrCreateFolder(slug, cur, "workspace", createIfMissing);
         if (!cur) return null;
       }
@@ -25958,8 +26504,11 @@ function createFullServerCloudByosTransport(params) {
         if (!part) continue;
         pathAcc.push(part);
         const relKey = pathAcc.join("/");
-        const nodeKey = relKey === "Shared_Workspace" ? "shared_workspace" : pathAcc.length === 1 && part.startsWith("user_") ? `member:${part.slice("user_".length)}` : `sub:${relKey}`;
-        cur = await findOrCreateFolder(part, cur, nodeKey, createIfMissing);
+        const isMemberRoot = hierarchyMode === "two_level" && pathAcc.length === 1 && (part.startsWith("user_") || Boolean(params.ownerUid && part === params.ownerUid));
+        const memberUid = part.startsWith("user_") ? part.slice("user_".length) : part;
+        const folderLabel = isMemberRoot && part.startsWith("user_") ? memberUid : part;
+        const nodeKey = relKey === "Shared_Workspace" ? "shared_workspace" : pathAcc.length === 1 && (part.startsWith("user_") || isMemberRoot) ? `member:${memberUid}` : `sub:${relKey}`;
+        cur = await findOrCreateFolder(folderLabel, cur, nodeKey, createIfMissing);
         if (!cur) return null;
       }
       return cur;
@@ -25968,13 +26517,46 @@ function createFullServerCloudByosTransport(params) {
       const clean = relPath.replace(/^\/+/, "");
       const parts = clean.split("/");
       const fileName = parts.pop() || clean;
-      return { dirParts: parts, fileName };
+      const memberUid = parts[0]?.startsWith("user_") ? parts[0].slice("user_".length) : params.ownerUid || "workspace";
+      return { dirParts: parts, fileName, cleanPath: clean, memberUid };
     };
     const lookup = async (relPath, createIfMissing = false) => {
-      const { dirParts, fileName } = parseRel(relPath);
+      const { dirParts, fileName, cleanPath, memberUid } = parseRel(relPath);
       const parentId = await resolveDirId(dirParts, createIfMissing);
       if (!parentId) {
-        return { parentId: null, fileName, file: null };
+        return { parentId: null, fileName, cleanPath, memberUid, file: null };
+      }
+      if (registry) {
+        const regEntry = await registry.getCanonicalFileId({
+          workspaceId: canonicalWorkspaceId,
+          uid: memberUid,
+          relativePath: cleanPath
+        }).catch(() => null);
+        if (regEntry?.fileId) {
+          const idResp = await fetchImpl(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(regEntry.fileId)}?fields=id,name,trashed,modifiedTime,version,headRevisionId`,
+            { headers: { Authorization: `Bearer ${params.accessToken}` } }
+          );
+          if (idResp.status === 401) {
+            throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
+          }
+          if (idResp.ok) {
+            const meta = await idResp.json();
+            if (meta.id && !meta.trashed) {
+              return {
+                parentId,
+                fileName,
+                cleanPath,
+                memberUid,
+                file: {
+                  id: meta.id,
+                  modifiedTime: meta.modifiedTime,
+                  versionToken: meta.headRevisionId || meta.version || meta.modifiedTime
+                }
+              };
+            }
+          }
+        }
       }
       const q = encodeURIComponent(
         `name='${fileName.replace(/'/g, "\\'")}' and '${parentId}' in parents and trashed=false`
@@ -25987,9 +26569,20 @@ function createFullServerCloudByosTransport(params) {
       if (!resp.ok) throw new Error(`Google Drive file lookup failed (${resp.status}).`);
       const json = await resp.json();
       const f = json.files?.[0];
+      if (f?.id && registry) {
+        await registry.recordCanonicalFileId({
+          workspaceId: canonicalWorkspaceId,
+          uid: memberUid,
+          relativePath: cleanPath,
+          fileId: f.id,
+          parentFolderId: parentId
+        }).catch(() => void 0);
+      }
       return {
         parentId,
         fileName,
+        cleanPath,
+        memberUid,
         file: f?.id ? {
           id: f.id,
           modifiedTime: f.modifiedTime,
@@ -26038,7 +26631,7 @@ function createFullServerCloudByosTransport(params) {
         };
       },
       async writeFileConditional(relPath, content, expectedVersionToken) {
-        const { parentId, fileName, file } = await lookup(relPath, true);
+        const { parentId, fileName, cleanPath, memberUid, file } = await lookup(relPath, true);
         if (!parentId) {
           throw new Error("Unable to resolve canonical Google Drive parent folder.");
         }
@@ -26061,6 +26654,15 @@ function createFullServerCloudByosTransport(params) {
           if (resp2.status === 401) throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
           if (!resp2.ok) throw new Error(`Google Drive update failed (${resp2.status}).`);
           const meta2 = await resp2.json();
+          if (registry) {
+            await registry.recordCanonicalFileId({
+              workspaceId: canonicalWorkspaceId,
+              uid: memberUid,
+              relativePath: cleanPath,
+              fileId: meta2.id || file.id,
+              parentFolderId: parentId
+            }).catch(() => void 0);
+          }
           return { versionToken: meta2.headRevisionId || meta2.version || meta2.modifiedTime, modifiedAt: meta2.modifiedTime };
         }
         const boundary = "veylo_srv_boundary_8x2";
@@ -26088,6 +26690,15 @@ ${content}\r
         if (resp.status === 401) throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
         if (!resp.ok) throw new Error(`Google Drive create failed (${resp.status}).`);
         const meta = await resp.json();
+        if (meta.id && registry) {
+          await registry.recordCanonicalFileId({
+            workspaceId: canonicalWorkspaceId,
+            uid: memberUid,
+            relativePath: cleanPath,
+            fileId: meta.id,
+            parentFolderId: parentId
+          }).catch(() => void 0);
+        }
         return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
       },
       async deleteFile(relPath) {
@@ -27154,8 +27765,169 @@ function createServerByosBroker(options) {
         fetchImpl,
         accessToken
       });
+    },
+    async ensureRootAndAdminFolder(params) {
+      const stored = await options.tokenStore.getWorkspaceSharedToken({ workspaceId: params.workspaceId, provider: "google-drive" }).catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          "BYOS_DISCONNECTED",
+          "Admin Google Drive is not connected for this workspace."
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          "BYOS_AUTH_EXPIRED",
+          "Admin Google Drive authorization expired. Reconnect Google Drive in Settings."
+        );
+      }
+      return folderRegistry.ensureTwoLevelRootAndAdminFolder({
+        workspaceId: params.workspaceId,
+        adminUid: params.adminUid,
+        driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken
+      });
+    },
+    async ensureMemberFolder(params) {
+      const stored = await options.tokenStore.getWorkspaceSharedToken({ workspaceId: params.workspaceId, provider: "google-drive" }).catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          "BYOS_DISCONNECTED",
+          "Admin Google Drive is not connected for this workspace."
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          "BYOS_AUTH_EXPIRED",
+          "Admin Google Drive authorization expired. Ask the Company Admin to reconnect Google Drive."
+        );
+      }
+      return folderRegistry.ensureTwoLevelMemberFolder({
+        workspaceId: params.workspaceId,
+        memberUid: params.memberUid,
+        expectedRootFolderId: params.expectedRootFolderId,
+        driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken,
+        onCheckpoint: params.onCheckpoint
+      });
+    },
+    async resolveCanonicalEmployeeFolderId(params) {
+      const stored = await options.tokenStore.getWorkspaceSharedToken({ workspaceId: params.workspaceId, provider: "google-drive" }).catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          "BYOS_DISCONNECTED",
+          "Admin Google Drive is not connected for this workspace."
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          "BYOS_AUTH_EXPIRED",
+          "Admin Google Drive authorization expired. Ask the Company Admin to reconnect Google Drive."
+        );
+      }
+      return folderRegistry.resolveCanonicalEmployeeFolderId({
+        workspaceId: params.workspaceId,
+        uid: params.uid,
+        expectedAccountEmail: stored.email,
+        fetchImpl,
+        accessToken
+      });
     }
   };
+}
+
+// src/lib/onboardingState.ts
+function resolveAuthoritativeOnboardingState(input) {
+  const byosStatus = input.byosStatus ?? "disconnected";
+  const byosVerificationStatus = input.byosVerificationStatus ?? "unverified";
+  const byosHierarchyMode = input.byosHierarchyMode ?? "two_level";
+  const rootFolderId = input.rootFolderId ?? null;
+  const memberFolderId = input.memberFolderId ?? null;
+  const repairReason = input.repairReason ?? null;
+  const staffStatus = input.staffProvisioningStatus ?? "not_started";
+  const staffCheckpoint = input.staffLastCheckpoint ?? null;
+  const staffError = input.staffLastError ?? null;
+  const base = {
+    ok: true,
+    uid: input.uid,
+    email: input.email,
+    emailVerified: input.emailVerified,
+    role: input.role,
+    workspaceId: input.workspaceId,
+    workspaceName: input.workspaceName,
+    byos: {
+      status: byosStatus,
+      verificationStatus: byosVerificationStatus,
+      hierarchyMode: byosHierarchyMode,
+      rootFolderId,
+      memberFolderId,
+      repairReason
+    },
+    pendingInvite: input.pendingInvite ?? null,
+    staffProvisioning: {
+      status: staffStatus,
+      lastCheckpoint: staffCheckpoint,
+      lastError: staffError,
+      canRetry: staffStatus === "failed" || staffStatus === "not_started"
+    }
+  };
+  if (input.suspended) {
+    return { ...base, state: "suspended", routeTarget: "blocked_suspended" };
+  }
+  if (!input.emailVerified) {
+    return { ...base, state: "email_verification_required", routeTarget: "verify_email" };
+  }
+  if (input.role === "master_admin") {
+    return { ...base, state: "admin_active", routeTarget: "crm_dashboard" };
+  }
+  if (input.role === "company_staff" || input.pendingInvite) {
+    if (input.pendingInvite && (input.pendingInvite.status === "expired" || input.pendingInvite.status === "invalid" || input.pendingInvite.status === "revoked") && !input.hasActiveMemberAccess) {
+      return { ...base, state: "invite_invalid_or_expired", routeTarget: "blocked_invite" };
+    }
+    if (byosVerificationStatus === "repair_required") {
+      return { ...base, state: "byos_repair_required", routeTarget: "byos_repair" };
+    }
+    if (staffStatus === "in_progress") {
+      return { ...base, state: "staff_provisioning_in_progress", routeTarget: "staff_onboarding" };
+    }
+    if (staffStatus === "failed") {
+      return { ...base, state: "staff_provisioning_failed", routeTarget: "staff_onboarding" };
+    }
+    if (input.hasActiveMemberAccess && staffStatus === "completed" && Boolean(memberFolderId)) {
+      if (byosStatus !== "connected") {
+        return { ...base, state: "byos_disconnected", routeTarget: "byos_repair" };
+      }
+      return { ...base, state: "staff_active", routeTarget: "crm_dashboard" };
+    }
+    return { ...base, state: "invited_staff_pending", routeTarget: "staff_onboarding" };
+  }
+  if (input.workspaceId && input.role === "company_admin") {
+    if (byosVerificationStatus === "repair_required") {
+      return { ...base, state: "byos_repair_required", routeTarget: "byos_repair" };
+    }
+    if (input.adminOnboardingCompleted === false) {
+      return {
+        ...base,
+        state: input.adminOnboardingInProgress ? "admin_onboarding_in_progress" : "admin_onboarding_required",
+        routeTarget: "admin_onboarding"
+      };
+    }
+    if (byosStatus !== "connected") {
+      return { ...base, state: "byos_disconnected", routeTarget: "byos_setup" };
+    }
+    return { ...base, state: "admin_active", routeTarget: "crm_dashboard" };
+  }
+  return { ...base, state: "admin_onboarding_required", routeTarget: "admin_onboarding" };
 }
 
 // src/lib/byosExclusivity.ts
@@ -35220,6 +35992,204 @@ async function createApp(options = {}) {
       res.status(500).json({ error: "Unable to create staff invite." });
     }
   });
+  app2.get("/api/auth/onboarding-state", readEndpointLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required (Bearer Firebase ID token)." });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    try {
+      if (options.resolveOnboardingState) {
+        const resolved = await options.resolveOnboardingState(caller);
+        res.status(200).json(resolved);
+        return;
+      }
+      if (caller.status && caller.status !== "active" && !(caller.emailVerified && caller.admin === true)) {
+        res.status(200).json(
+          resolveAuthoritativeOnboardingState({
+            uid: caller.uid,
+            email: caller.email,
+            emailVerified: caller.emailVerified,
+            suspended: true,
+            role: "none",
+            workspaceId: null,
+            workspaceName: null
+          })
+        );
+        return;
+      }
+      if (!caller.emailVerified) {
+        res.status(200).json(
+          resolveAuthoritativeOnboardingState({
+            uid: caller.uid,
+            email: caller.email,
+            emailVerified: false,
+            role: "none",
+            workspaceId: null,
+            workspaceName: null
+          })
+        );
+        return;
+      }
+      const db2 = getAdminFirestore();
+      const membershipSnap = await db2.collection("user_memberships").doc(caller.uid).get();
+      const membership = membershipSnap.exists ? membershipSnap.data() || {} : null;
+      const cleanEmail = (caller.email || "").trim().toLowerCase();
+      if (membership && membership.workspaceId) {
+        const wsId = String(membership.workspaceId);
+        const wsSnap = await db2.collection("workspaces").doc(wsId).get();
+        const wsData = wsSnap.exists ? wsSnap.data() || {} : {};
+        const role = caller.admin === true ? "master_admin" : String(membership.role || "") === "company_staff" ? "company_staff" : "company_admin";
+        const isSuspended = membership.status === "suspended" || wsData.suspended === true || wsData.licenseStatus === "suspended";
+        const regRecord = await serverByosBroker.getFolderRegistry().getRecord(wsId).catch(() => null);
+        const memberMeta = regRecord?.memberFolderMeta?.[caller.uid];
+        const memberFolderId = regRecord?.memberFolderIds?.[caller.uid] || (role === "company_admin" ? regRecord?.adminFolderId : null) || memberMeta?.folderId || null;
+        const byosStatus = regRecord?.connectionStatus ?? wsData.byosConnectionStatus ?? (wsData.canonicalRootFolderId ? "connected" : "disconnected");
+        const byosVerification = regRecord?.verificationStatus ?? wsData.byosVerificationStatus ?? "unverified";
+        res.status(200).json(
+          resolveAuthoritativeOnboardingState({
+            uid: caller.uid,
+            email: caller.email,
+            emailVerified: caller.emailVerified,
+            suspended: isSuspended,
+            role,
+            workspaceId: wsId,
+            workspaceName: String(wsData.name || membership.workspaceName || "Workspace"),
+            adminOnboardingCompleted: wsData.onboardingSetupCompleted !== false,
+            adminOnboardingInProgress: wsData.onboardingSetupStatus === "in_progress",
+            byosStatus,
+            byosVerificationStatus: byosVerification,
+            byosHierarchyMode: regRecord?.hierarchyMode ?? "two_level",
+            rootFolderId: regRecord?.rootFolderId ?? (wsData.canonicalRootFolderId ? String(wsData.canonicalRootFolderId) : null),
+            memberFolderId,
+            repairReason: regRecord?.repairReason ?? (wsData.byosRepairReason ? String(wsData.byosRepairReason) : null),
+            staffProvisioningStatus: memberMeta?.provisioningStatus === "completed" ? "completed" : memberMeta?.provisioningStatus === "failed" ? "failed" : memberMeta?.provisioningStatus === "in_progress" ? "in_progress" : membership.status === "active" && memberFolderId ? "completed" : "not_started",
+            staffLastCheckpoint: memberMeta?.lastCheckpoint ?? null,
+            staffLastError: memberMeta?.lastError ?? null,
+            hasActiveMemberAccess: membership.status === "active"
+          })
+        );
+        return;
+      }
+      let pendingInvite = null;
+      if (cleanEmail) {
+        const invSnap = await db2.collection("invite_directory").where("email", "==", cleanEmail).limit(5).get().catch(() => null);
+        const firstDoc = invSnap?.docs.find((d) => {
+          const data = d.data() || {};
+          return data.status === "pending" || data.status === "expired" || data.status === "revoked";
+        });
+        if (firstDoc) {
+          const inv = firstDoc.data() || {};
+          const rawExp = inv.expiresAt;
+          const expMs = rawExp && typeof rawExp.toDate === "function" ? rawExp.toDate().getTime() : typeof rawExp === "string" ? Date.parse(rawExp) : 0;
+          const isExpired = inv.status === "expired" || expMs > 0 && expMs <= Date.now();
+          pendingInvite = {
+            workspaceId: String(inv.workspaceId || ""),
+            workspaceName: String(inv.workspaceName || "Team Workspace"),
+            code: String(firstDoc.id),
+            status: inv.status === "revoked" ? "revoked" : isExpired ? "expired" : inv.status === "pending" ? "pending" : "invalid",
+            expiresAtIso: expMs > 0 ? new Date(expMs).toISOString() : null
+          };
+        }
+      }
+      res.status(200).json(
+        resolveAuthoritativeOnboardingState({
+          uid: caller.uid,
+          email: caller.email,
+          emailVerified: caller.emailVerified,
+          role: pendingInvite ? "company_staff" : "none",
+          workspaceId: pendingInvite?.workspaceId || null,
+          workspaceName: pendingInvite?.workspaceName || null,
+          pendingInvite
+        })
+      );
+    } catch (err) {
+      console.error(
+        "Onboarding state lookup failed:",
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(503).json({
+        code: "ONBOARDING_STATE_UNAVAILABLE",
+        error: "Unable to verify onboarding status right now. Please retry."
+      });
+    }
+  });
+  app2.get("/api/workspaces/:workspaceId/sync/folder-status", readEndpointLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || "";
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: "Authentication required (Bearer Firebase ID token)." });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: "Invalid or expired authentication token." });
+      return;
+    }
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!workspaceId || !isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId." });
+      return;
+    }
+    try {
+      const result = await serverByosBroker.resolveCanonicalEmployeeFolderId({
+        workspaceId,
+        uid: caller.uid
+      });
+      res.status(200).json({
+        ok: true,
+        workspaceId,
+        uid: caller.uid,
+        rootFolderId: result.rootFolderId,
+        folderId: result.folderId,
+        verificationStatus: result.meta.verificationStatus
+      });
+    } catch (err) {
+      if (err instanceof DriveFolderRepairError) {
+        res.status(409).json({
+          code: err.code,
+          error: err.message,
+          folderId: err.folderId ?? null,
+          duplicateFolderIds: err.duplicateFolderIds ?? [],
+          repairRequired: true
+        });
+        return;
+      }
+      if (err instanceof ByosBrokerError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(503).json({
+        code: "DRIVE_FOLDER_CHECK_FAILED",
+        error: "Unable to verify canonical Google Drive folder mapping."
+      });
+    }
+  });
+  const redeemInFlightLocks = /* @__PURE__ */ new Map();
+  const withRedeemLock = async (key, fn) => {
+    const prev = redeemInFlightLocks.get(key) ?? Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => void 0).then(() => gate);
+    redeemInFlightLocks.set(key, chained);
+    await prev.catch(() => void 0);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (redeemInFlightLocks.get(key) === chained) {
+        redeemInFlightLocks.delete(key);
+      }
+    }
+  };
   app2.post("/api/invites/redeem", authInviteRouteLimiter, async (req, res) => {
     const authHeader = req.headers.authorization || "";
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -35252,7 +36222,7 @@ async function createApp(options = {}) {
         return;
       }
     }
-    const useLegacyTestStub = !options.billingStore && (process.env.NODE_ENV === "test" || process.env.VITEST === "true") && Boolean(options.firestoreApi?.isWorkspaceSuspended);
+    const useLegacyTestStub = !options.billingStore && !options.provisionStaffDriveFolder && (process.env.NODE_ENV === "test" || process.env.VITEST === "true") && Boolean(options.firestoreApi?.isWorkspaceSuspended);
     if (useLegacyTestStub) {
       res.json({
         ok: true,
@@ -35263,25 +36233,105 @@ async function createApp(options = {}) {
       });
       return;
     }
+    const checkpoints = [];
+    let lastCheckpoint = "verify_root";
     try {
-      const result = await billingStore.redeemStaffInvite({
-        workspaceId: parsed.data.workspaceId,
-        code: parsed.data.code,
-        callerUid: caller.uid,
-        callerEmail: caller.email,
-        callerName: parsed.data.displayName || caller.email.split("@")[0] || "Team Member"
-      });
-      res.status(200).json(result);
+      const outcome = await withRedeemLock(
+        `${parsed.data.workspaceId}::${caller.uid}`,
+        async () => {
+          const provisionFn = options.provisionStaffDriveFolder ?? (async (p) => {
+            const out = await serverByosBroker.ensureMemberFolder({
+              workspaceId: p.workspaceId,
+              memberUid: p.memberUid,
+              onCheckpoint: p.onCheckpoint
+            });
+            return {
+              rootFolderId: out.rootFolderId,
+              folderId: out.folderId,
+              verified: out.meta.verificationStatus === "verified"
+            };
+          });
+          const provisioned = await provisionFn({
+            workspaceId: parsed.data.workspaceId,
+            memberUid: caller.uid,
+            onCheckpoint: (cp) => {
+              lastCheckpoint = cp;
+              checkpoints.push(cp);
+            }
+          });
+          if (!provisioned?.folderId || !provisioned?.rootFolderId || !provisioned.verified) {
+            throw new DriveFolderRepairError(
+              "DRIVE_FOLDER_REPAIR_REQUIRED",
+              "Staff Google Drive folder mapping could not be verified before activation."
+            );
+          }
+          const result = await billingStore.redeemStaffInvite({
+            workspaceId: parsed.data.workspaceId,
+            code: parsed.data.code,
+            callerUid: caller.uid,
+            callerEmail: caller.email,
+            callerName: parsed.data.displayName || caller.email.split("@")[0] || "Team Member"
+          });
+          return {
+            ...result,
+            rootFolderId: provisioned.rootFolderId,
+            folderId: provisioned.folderId,
+            provisioningStatus: "completed",
+            verificationStatus: "verified",
+            checkpoints
+          };
+        }
+      );
+      res.status(200).json(outcome);
     } catch (err) {
+      if (err instanceof DriveFolderRepairError) {
+        res.status(409).json({
+          code: err.code,
+          error: err.message,
+          provisioningStatus: "failed",
+          lastCheckpoint,
+          checkpoints,
+          canRetry: true,
+          crmAccessActive: false
+        });
+        return;
+      }
+      if (err instanceof ByosBrokerError) {
+        res.status(err.status).json({
+          code: err.code,
+          error: err.message,
+          provisioningStatus: "failed",
+          lastCheckpoint,
+          checkpoints,
+          canRetry: true,
+          crmAccessActive: false
+        });
+        return;
+      }
       if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
+        res.status(err.status).json({
+          error: err.message,
+          provisioningStatus: "failed",
+          lastCheckpoint,
+          checkpoints,
+          canRetry: err.status >= 500,
+          crmAccessActive: false
+        });
         return;
       }
       console.error(
         "Staff invite redemption failed:",
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
-      res.status(500).json({ error: "Unable to redeem workspace invite." });
+      res.status(503).json({
+        code: "STAFF_PROVISIONING_FAILED",
+        error: "Unable to finish setting up your workspace folder right now. Your invitation is preserved \u2014 please retry.",
+        provisioningStatus: "failed",
+        lastCheckpoint,
+        checkpoints,
+        canRetry: true,
+        crmAccessActive: false
+      });
     }
   });
   app2.post("/api/workspaces/bootstrap", authInviteRouteLimiter, async (req, res) => {
@@ -36449,6 +37499,21 @@ async function createApp(options = {}) {
           }
         }
       });
+      try {
+        const provisionAdmin = options.provisionAdminDriveRoot ?? ((p) => serverByosBroker.ensureRootAndAdminFolder({
+          workspaceId: p.workspaceId,
+          adminUid: p.adminUid
+        }));
+        await provisionAdmin({
+          workspaceId: pending.workspaceId,
+          adminUid: pending.uid
+        });
+      } catch (folderErr) {
+        console.warn(
+          "Google Drive connected; canonical folder setup requires attention:",
+          redactSecretsForLog(folderErr instanceof Error ? folderErr.message : String(folderErr))
+        );
+      }
       res.status(200).type("text/html").send(
         renderOAuthCallbackHtml(
           {

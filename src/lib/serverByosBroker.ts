@@ -28,6 +28,7 @@ import type { ByosWorkspaceCoordinator } from './byosExclusivity.ts';
 import {
   createDriveFolderRegistry,
   type DriveFolderRegistry,
+  type DriveProvisioningCheckpoint,
 } from './driveFolderRegistry.ts';
 import {
   DRIVE_FOLDER_NAME,
@@ -390,9 +391,12 @@ export function createFullServerCloudByosTransport(params: {
   fetchImpl?: typeof fetch;
   folderRegistry?: DriveFolderRegistry;
   driveAccountEmail?: string | null;
+  hierarchyMode?: 'two_level' | 'legacy_three_level';
+  ownerUid?: string;
 }): ServerCloudByosTransport {
   const rawFetchImpl = params.fetchImpl ?? fetch;
   const canonicalWorkspaceId = extractCanonicalWorkspaceId(params.workspaceId) || params.workspaceId;
+  const hierarchyMode = params.hierarchyMode ?? 'two_level';
   const slug = sanitizeWorkspaceFolderSlug(canonicalWorkspaceId);
   const fetchImpl = (url: string, init: RequestInit = {}, retryable = true) =>
     serverFetchWithByosRetry(rawFetchImpl, url, init, {
@@ -508,7 +512,9 @@ export function createFullServerCloudByosTransport(params: {
     ): Promise<string | null> => {
       let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, undefined, 'root', createIfMissing);
       if (!cur) return null;
-      if (slug) {
+      // Only legacy three-level mode uses an intermediate ws_<workspaceId> folder.
+      // Canonical two-level hierarchy places employee <UID> folders directly under `Veylo CRM`.
+      if (hierarchyMode === 'legacy_three_level' && slug) {
         cur = await findOrCreateFolder(slug, cur, 'workspace', createIfMissing);
         if (!cur) return null;
       }
@@ -517,13 +523,19 @@ export function createFullServerCloudByosTransport(params: {
         if (!part) continue;
         pathAcc.push(part);
         const relKey = pathAcc.join('/');
+        const isMemberRoot =
+          hierarchyMode === 'two_level' &&
+          pathAcc.length === 1 &&
+          (part.startsWith('user_') || Boolean(params.ownerUid && part === params.ownerUid));
+        const memberUid = part.startsWith('user_') ? part.slice('user_'.length) : part;
+        const folderLabel = isMemberRoot && part.startsWith('user_') ? memberUid : part;
         const nodeKey: 'shared_workspace' | `member:${string}` | `sub:${string}` =
           relKey === 'Shared_Workspace'
             ? 'shared_workspace'
-            : pathAcc.length === 1 && part.startsWith('user_')
-              ? `member:${part.slice('user_'.length)}`
+            : pathAcc.length === 1 && (part.startsWith('user_') || isMemberRoot)
+              ? `member:${memberUid}`
               : `sub:${relKey}`;
-        cur = await findOrCreateFolder(part, cur, nodeKey, createIfMissing);
+        cur = await findOrCreateFolder(folderLabel, cur, nodeKey, createIfMissing);
         if (!cur) return null;
       }
       return cur;
@@ -533,14 +545,59 @@ export function createFullServerCloudByosTransport(params: {
       const clean = relPath.replace(/^\/+/, '');
       const parts = clean.split('/');
       const fileName = parts.pop() || clean;
-      return { dirParts: parts, fileName };
+      const memberUid =
+        parts[0]?.startsWith('user_')
+          ? parts[0].slice('user_'.length)
+          : params.ownerUid || 'workspace';
+      return { dirParts: parts, fileName, cleanPath: clean, memberUid };
     };
 
     const lookup = async (relPath: string, createIfMissing = false) => {
-      const { dirParts, fileName } = parseRel(relPath);
+      const { dirParts, fileName, cleanPath, memberUid } = parseRel(relPath);
       const parentId = await resolveDirId(dirParts, createIfMissing);
       if (!parentId) {
-        return { parentId: null, fileName, file: null };
+        return { parentId: null, fileName, cleanPath, memberUid, file: null };
+      }
+      // Prefer canonical registered Drive file ID before searching by name
+      if (registry) {
+        const regEntry = await registry
+          .getCanonicalFileId({
+            workspaceId: canonicalWorkspaceId,
+            uid: memberUid,
+            relativePath: cleanPath,
+          })
+          .catch(() => null);
+        if (regEntry?.fileId) {
+          const idResp = await fetchImpl(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(regEntry.fileId)}?fields=id,name,trashed,modifiedTime,version,headRevisionId`,
+            { headers: { Authorization: `Bearer ${params.accessToken}` } }
+          );
+          if (idResp.status === 401) {
+            throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
+          }
+          if (idResp.ok) {
+            const meta = (await idResp.json()) as {
+              id?: string;
+              trashed?: boolean;
+              modifiedTime?: string;
+              version?: string;
+              headRevisionId?: string;
+            };
+            if (meta.id && !meta.trashed) {
+              return {
+                parentId,
+                fileName,
+                cleanPath,
+                memberUid,
+                file: {
+                  id: meta.id,
+                  modifiedTime: meta.modifiedTime,
+                  versionToken: meta.headRevisionId || meta.version || meta.modifiedTime,
+                },
+              };
+            }
+          }
+        }
       }
       const q = encodeURIComponent(
         `name='${fileName.replace(/'/g, "\\'")}' and '${parentId}' in parents and trashed=false`
@@ -555,9 +612,22 @@ export function createFullServerCloudByosTransport(params: {
         files?: Array<{ id?: string; modifiedTime?: string; version?: string; headRevisionId?: string }>;
       };
       const f = json.files?.[0];
+      if (f?.id && registry) {
+        await registry
+          .recordCanonicalFileId({
+            workspaceId: canonicalWorkspaceId,
+            uid: memberUid,
+            relativePath: cleanPath,
+            fileId: f.id,
+            parentFolderId: parentId,
+          })
+          .catch(() => undefined);
+      }
       return {
         parentId,
         fileName,
+        cleanPath,
+        memberUid,
         file: f?.id
           ? {
               id: f.id,
@@ -613,7 +683,7 @@ export function createFullServerCloudByosTransport(params: {
         };
       },
       async writeFileConditional(relPath, content, expectedVersionToken): Promise<ByosWriteResult> {
-        const { parentId, fileName, file } = await lookup(relPath, true);
+        const { parentId, fileName, cleanPath, memberUid, file } = await lookup(relPath, true);
         if (!parentId) {
           throw new Error('Unable to resolve canonical Google Drive parent folder.');
         }
@@ -639,7 +709,18 @@ export function createFullServerCloudByosTransport(params: {
           );
           if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
           if (!resp.ok) throw new Error(`Google Drive update failed (${resp.status}).`);
-          const meta = (await resp.json()) as { modifiedTime?: string; version?: string; headRevisionId?: string };
+          const meta = (await resp.json()) as { id?: string; modifiedTime?: string; version?: string; headRevisionId?: string };
+          if (registry) {
+            await registry
+              .recordCanonicalFileId({
+                workspaceId: canonicalWorkspaceId,
+                uid: memberUid,
+                relativePath: cleanPath,
+                fileId: meta.id || file.id,
+                parentFolderId: parentId,
+              })
+              .catch(() => undefined);
+          }
           return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
         }
         const boundary = 'veylo_srv_boundary_8x2';
@@ -660,7 +741,18 @@ export function createFullServerCloudByosTransport(params: {
         );
         if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
         if (!resp.ok) throw new Error(`Google Drive create failed (${resp.status}).`);
-        const meta = (await resp.json()) as { modifiedTime?: string; version?: string; headRevisionId?: string };
+        const meta = (await resp.json()) as { id?: string; modifiedTime?: string; version?: string; headRevisionId?: string };
+        if (meta.id && registry) {
+          await registry
+            .recordCanonicalFileId({
+              workspaceId: canonicalWorkspaceId,
+              uid: memberUid,
+              relativePath: cleanPath,
+              fileId: meta.id,
+              parentFolderId: parentId,
+            })
+            .catch(() => undefined);
+        }
         return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
       },
       async deleteFile(relPath): Promise<void> {
@@ -1932,6 +2024,100 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         workspaceFolderId,
         expectedRootFolderId,
         driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken,
+      });
+    },
+
+    async ensureRootAndAdminFolder(params: {
+      workspaceId: string;
+      adminUid: string;
+    }) {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId: params.workspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_DISCONNECTED',
+          'Admin Google Drive is not connected for this workspace.'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          'BYOS_AUTH_EXPIRED',
+          'Admin Google Drive authorization expired. Reconnect Google Drive in Settings.'
+        );
+      }
+      return folderRegistry.ensureTwoLevelRootAndAdminFolder({
+        workspaceId: params.workspaceId,
+        adminUid: params.adminUid,
+        driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken,
+      });
+    },
+
+    async ensureMemberFolder(params: {
+      workspaceId: string;
+      memberUid: string;
+      expectedRootFolderId?: string;
+      onCheckpoint?: (checkpoint: DriveProvisioningCheckpoint) => void | Promise<void>;
+    }) {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId: params.workspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_DISCONNECTED',
+          'Admin Google Drive is not connected for this workspace.'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          'BYOS_AUTH_EXPIRED',
+          'Admin Google Drive authorization expired. Ask the Company Admin to reconnect Google Drive.'
+        );
+      }
+      return folderRegistry.ensureTwoLevelMemberFolder({
+        workspaceId: params.workspaceId,
+        memberUid: params.memberUid,
+        expectedRootFolderId: params.expectedRootFolderId,
+        driveAccountEmail: stored.email,
+        fetchImpl,
+        accessToken,
+        onCheckpoint: params.onCheckpoint,
+      });
+    },
+
+    async resolveCanonicalEmployeeFolderId(params: { workspaceId: string; uid: string }) {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId: params.workspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_DISCONNECTED',
+          'Admin Google Drive is not connected for this workspace.'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          'BYOS_AUTH_EXPIRED',
+          'Admin Google Drive authorization expired. Ask the Company Admin to reconnect Google Drive.'
+        );
+      }
+      return folderRegistry.resolveCanonicalEmployeeFolderId({
+        workspaceId: params.workspaceId,
+        uid: params.uid,
+        expectedAccountEmail: stored.email,
         fetchImpl,
         accessToken,
       });

@@ -24,6 +24,7 @@ import {
 import { getAdminFirestore } from './dodoBilling.ts';
 import {
   DRIVE_FOLDER_NAME,
+  LEGACY_DRIVE_FOLDER_NAME,
   sanitizeWorkspaceFolderSlug,
 } from './storageProviders.ts';
 import { redactSecretsForLog } from './sanitization.ts';
@@ -571,18 +572,30 @@ export function createServerCloudByosTransport(params: {
     };
 
     const resolveDirId = async (dirParts: string[]): Promise<string | null> => {
+      // Check canonical two-level Veylo CRM root first
       let cur = await findFolder(DRIVE_FOLDER_NAME);
-      if (!cur) return null;
-      if (slug) {
-        cur = await findFolder(slug, cur);
-        if (!cur) return null;
+      if (cur) {
+        let twoLevelCur: string | null = cur;
+        for (let i = 0; i < dirParts.length; i += 1) {
+          const part = dirParts[i];
+          if (!part) continue;
+          const mapped = i === 0 && part.startsWith('user_') ? part.slice('user_'.length) : part;
+          twoLevelCur = await findFolder(mapped, twoLevelCur);
+          if (!twoLevelCur) break;
+        }
+        if (twoLevelCur) return twoLevelCur;
       }
+      // Read-only fallback for legacy three-level workspaces (never creates or moves folders)
+      const legacyRoot = cur || (await findFolder(LEGACY_DRIVE_FOLDER_NAME));
+      if (!legacyRoot) return null;
+      let legacyCur: string | null = slug ? await findFolder(slug, legacyRoot) : legacyRoot;
+      if (!legacyCur) return null;
       for (const part of dirParts) {
         if (!part) continue;
-        cur = await findFolder(part, cur);
-        if (!cur) return null;
+        legacyCur = await findFolder(part, legacyCur);
+        if (!legacyCur) return null;
       }
-      return cur;
+      return legacyCur;
     };
 
     return {

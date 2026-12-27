@@ -34,7 +34,9 @@ import {
   shouldOverwriteLocalWithRemote,
 } from './indexedDbStore';
 
-export const DRIVE_FOLDER_NAME = 'Veylo_CRM_Data';
+export const DRIVE_FOLDER_NAME = 'Veylo CRM';
+export const LEGACY_DRIVE_FOLDER_NAME = 'Veylo_CRM_Data';
+export const DRIVE_HIERARCHY_VERSION = 2;
 export const DRIVE_WORKSPACE_FILE_NAME = 'veylo-crm-data.json';
 export const LEGACY_WORKSPACE_FILE_NAME = 'veylo_workspace.json';
 
@@ -332,13 +334,16 @@ export function createGoogleDriveStorageProvider(
     if (!cachedRootFolderId) {
       return null;
     }
-    if (!workspaceFolderSlug) {
+    // Two-level hierarchy: employee UID folders sit directly under the canonical `Veylo CRM` root.
+    // Never create an intermediate `ws_<workspaceId>` folder.
+    const employeeUid = canonicalWorkspaceId || null;
+    if (!employeeUid) {
       return cachedRootFolderId;
     }
     if (!cachedWorkspaceFolderId) {
       cachedWorkspaceFolderId = await findOrCreateFolderByName(
         token,
-        workspaceFolderSlug,
+        employeeUid,
         cachedRootFolderId,
         createIfMissing
       );

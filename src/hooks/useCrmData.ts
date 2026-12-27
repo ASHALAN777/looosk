@@ -2260,80 +2260,25 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           setInviteNotice(`Joined ${wsLabel} as Company Staff.`);
           return { ok: true, workspaceId: targetWsId };
         }
-        const redeemBody = (await redeemRes.json().catch(() => ({}))) as { error?: string };
-        // Fail closed on 400/403/404/409/410 (e.g. 403 Seat Limit Reached, suspended, expired)
-        if (redeemRes.status !== 503) {
-          return {
-            ok: false,
-            error: redeemBody.error || 'Unable to join workspace with this invite code.',
-          };
-        }
-      } catch {
-        // Only fall back when backend IAM is unavailable / unreachable
-      }
-
-      const fallbackAuthoritativeName =
-        (typeof inviteData.workspaceName === 'string' && inviteData.workspaceName.trim()) ||
-        (inviteData.invitedByEmail
-          ? `${String(inviteData.invitedByEmail).split('@')[0]} Workspace`
-          : '') ||
-        'Team Workspace';
-      const wsLabel = clampString(fallbackAuthoritativeName, FIELD_LIMITS.workspaceName) || 'Team Workspace';
-
-      try {
-        const batch = writeBatch(db);
-        batch.update(doc(db, 'invite_directory', code), {
-          status: 'accepted',
-          acceptedByUid: currentUser.uid,
-          updatedAt: serverTimestamp(),
-        });
-        batch.update(doc(db, 'workspaces', targetWsId, 'inviteCodes', inviteDocId), {
-          status: 'accepted',
-          updatedAt: serverTimestamp(),
-        });
-        batch.set(doc(db, 'workspaces', targetWsId, 'members', currentUser.uid), {
-          uid: currentUser.uid,
-          email: callerEmailLower,
-          displayName: callerName,
-          workspaceId: targetWsId,
-          companyId: inviteCompanyId,
-          role: 'company_staff',
-          status: 'active',
-          inviteCode: code,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        if (!existingMembershipSnap?.exists()) {
-          batch.set(doc(db, 'user_memberships', currentUser.uid), {
-            uid: currentUser.uid,
-            workspaceId: targetWsId,
-            companyId: inviteCompanyId,
-            workspaceName: wsLabel,
-            role: 'company_staff',
-            status: 'active',
-            inviteCode: code,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-        await batch.commit();
-      } catch (err) {
+        const redeemBody = (await redeemRes.json().catch(() => ({}))) as {
+          error?: string;
+          lastCheckpoint?: string;
+        };
+        // Fail closed on ALL server errors — never self-activate Staff membership in Firestore
+        // before the server verifies the Staff Google Drive folder under Veylo CRM root.
         return {
           ok: false,
           error:
-            err instanceof Error
-              ? err.message
-              : 'Failed to join team workspace with invite code.',
+            redeemBody.error ||
+            'Unable to finish workspace folder setup right now. Your invitation is preserved — please retry.',
+        };
+      } catch {
+        return {
+          ok: false,
+          error:
+            'Workspace server is temporarily unreachable. Your invitation is preserved — please retry once connected.',
         };
       }
-
-      clearStoredPendingInviteCode();
-      setPendingInviteCodeState('');
-      setMembershipRole('company_staff');
-      setActiveWorkspaceId(targetWsId);
-      setInviteError(null);
-      setInviteNotice(`Joined ${wsLabel} as Company Staff.`);
-      return { ok: true, workspaceId: targetWsId };
     },
     []
   );
@@ -3998,30 +3943,37 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           },
         });
 
-        const sqliteStore = sqliteStoreRef.current ?? getSharedSqliteWorkspaceStore();
-        sqliteStoreRef.current = sqliteStore;
+        // Online-first PostgreSQL architecture (Rule 1):
+        // Do NOT write CRM mutations into SQLite/OPFS as an offline fallback.
+        // Block confirmation whenever offline or backend unavailable and keep edits in memory.
+        const isBrowserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
         if (activeStorageProvider !== 'local-folder') {
-          const { enqueuedOps } = await sqliteStore.commitLocalSnapshotDiff({
-            workspaceKey,
-            snapshot: snap,
-            activeProviderId: activeStorageProvider,
-            queueOutboxOps: true,
-          });
-          if (enqueuedOps.length > 0) {
-            syncControllerRef.current?.scheduleFlush(150);
+          if (isBrowserOffline) {
+            setSyncStatus('offline-queued');
+            setPendingSyncCount((c) => c + 1);
+            setHasByosUnsyncedChanges(true);
+            throw new Error(
+              'You are offline. Save was blocked and your changes remain in browser memory until you reconnect and retry.'
+            );
           }
+          if (syncControllerRef.current) {
+            // Submit through online PostgreSQL sync controller; do NOT auto-mask failures as saved.
+            await syncControllerRef.current.flushOutbox();
+            const controllerSnap = syncControllerRef.current.getState?.();
+            const remaining = controllerSnap?.pendingCount ?? 0;
+            setPendingSyncCount(remaining);
+            setHasByosUnsyncedChanges(remaining > 0);
+            if (remaining > 0) {
+              setSyncStatus('error');
+            }
+          }
+        } else {
+          const remainingOps = await getPendingSyncOperations(workspaceKey).catch(() => []);
+          setPendingSyncCount(remainingOps.length);
+          setHasByosUnsyncedChanges(remainingOps.length > 0);
         }
-
-        const remainingOps =
-          activeStorageProvider !== 'local-folder'
-            ? await sqliteStore.getPendingOutboxOperations(workspaceKey).catch(() => [])
-            : await getPendingSyncOperations(workspaceKey).catch(() => []);
-        setPendingSyncCount(remainingOps.length);
-        setHasByosUnsyncedChanges(remainingOps.length > 0);
         if (activeStorageProvider === 'none') {
           setSyncStatus('local-only');
-        } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          setSyncStatus('offline-queued');
         }
         baselineSnapshotRef.current = {
           workspaceKey,
@@ -9470,7 +9422,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     setPendingLegacyMigration({
       detected: true,
       legacyFileName: fileName,
-      sourcePath: `Veylo_CRM_Data/${fileName}`,
+      sourcePath: `Veylo CRM/${fileName}`,
       recordCounts: {
         companies: Array.isArray(snap.companies) ? snap.companies.length : 0,
         contacts: Array.isArray(snap.contacts) ? snap.contacts.length : 0,
@@ -9764,9 +9716,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       return;
     }
 
-    const sqliteStore = sqliteStoreRef.current ?? getSharedSqliteWorkspaceStore();
-    sqliteStoreRef.current = sqliteStore;
-    void sqliteStore.init().catch(() => undefined);
+    // Legacy SQLite/OPFS store is retained strictly for read-only migration inventory.
+    // Do NOT initialize SQLite as the active CRM storage engine.
 
     const existingSameProvider =
       storageProviderRef.current?.id === activeStorageProvider
@@ -10069,23 +10020,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     });
   }, [isDemoMode, hasUnsyncedChanges]);
 
-  // Flush queued SQLite/PG outbox or local-folder BYOS writes on reconnect or tab focus
+  // On reconnect or tab focus, only recheck connectivity (Rule 1: never silently auto-submit pending changes)
   useEffect(() => {
     if (!user || isDemoMode) return;
     const handleOnlineOrVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return;
-      }
-      if (activeStorageProvider === 'local-folder') {
-        if (
-          (hasByosUnsyncedChanges || pendingSyncCount > 0) &&
-          storageProviderRef.current?.isConnected()
-        ) {
-          void autoSyncRef.current?.flushNow().then(async () => {
-            const remaining = await getPendingSyncOperations(workspaceKey).catch(() => []);
-            setPendingSyncCount(remaining.length);
-          });
-        }
         return;
       }
       if (syncControllerRef.current) {
@@ -10098,7 +10037,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       window.removeEventListener('online', handleOnlineOrVisible);
       document.removeEventListener('visibilitychange', handleOnlineOrVisible);
     };
-  }, [user, isDemoMode, activeStorageProvider, hasByosUnsyncedChanges, pendingSyncCount, workspaceKey]);
+  }, [user, isDemoMode]);
 
   const setStorageProvider = useCallback<CrmActions['setStorageProvider']>(
     (id) => {
@@ -10258,7 +10197,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         await handleMigrationOutcome(result);
       } catch (err) {
         const reason =
-          err instanceof Error ? err.message : 'Unable to reach remote Veylo_CRM_Data.';
+          err instanceof Error ? err.message : 'Unable to reach remote Veylo CRM folder.';
         byosSyncPausedRef.current = true;
         setByosSyncPaused(true);
         setByosSyncPausedReason(reason);
@@ -10366,7 +10305,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       await handleMigrationOutcome(result);
     } catch (err) {
       const reason =
-        err instanceof Error ? err.message : 'Unable to reach remote Veylo_CRM_Data.';
+        err instanceof Error ? err.message : 'Unable to reach remote Veylo CRM folder.';
       byosSyncPausedRef.current = true;
       setByosSyncPaused(true);
       setByosSyncPausedReason(reason);

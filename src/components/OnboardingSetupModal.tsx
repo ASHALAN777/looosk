@@ -1,6 +1,23 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, ArrowRight, Building2, Check, Cloud, CreditCard, Lock, User } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Building2,
+  Check,
+  Cloud,
+  CreditCard,
+  Loader2,
+  Lock,
+  RefreshCw,
+  User,
+} from 'lucide-react';
 import { getClientPlanCatalog } from '../lib/billingPlans';
+import {
+  getStaffStepIndex,
+  STAFF_PROVISIONING_STEPS,
+  type StaffProvisioningStepId,
+} from '../lib/onboardingState';
 import { StorageProviderId } from '../types/crm';
 
 export interface OnboardingSetupResult {
@@ -18,6 +35,10 @@ interface OnboardingSetupModalProps {
   initialWorkspaceName: string;
   initialDisplayName?: string;
   initialEmail?: string;
+  staffProvisioningStatus?: 'not_started' | 'in_progress' | 'completed' | 'failed';
+  staffProvisioningCheckpoint?: StaffProvisioningStepId | null;
+  staffProvisioningError?: string | null;
+  onRetryStaffProvisioning?: () => Promise<void>;
   onComplete: (result: OnboardingSetupResult) => Promise<void>;
   onSkip: (partial?: {
     workspaceName?: string;
@@ -27,7 +48,7 @@ interface OnboardingSetupModalProps {
   }) => Promise<void>;
 }
 
-const STORAGE_CHOICES: Array<{
+const ADMIN_STORAGE_CHOICES: Array<{
   id: StorageProviderId | 'later';
   title: string;
   subtitle: string;
@@ -36,7 +57,7 @@ const STORAGE_CHOICES: Array<{
   {
     id: 'google-drive',
     title: 'Google Drive',
-    subtitle: 'App-folder isolation',
+    subtitle: 'Canonical Veylo CRM folder',
     detail: 'Auto-sync workspace snapshots inside your own Google Drive.',
   },
   {
@@ -53,6 +74,10 @@ export function OnboardingSetupModal({
   initialWorkspaceName,
   initialDisplayName = '',
   initialEmail = '',
+  staffProvisioningStatus = 'not_started',
+  staffProvisioningCheckpoint = null,
+  staffProvisioningError = null,
+  onRetryStaffProvisioning,
   onComplete,
   onSkip,
 }: OnboardingSetupModalProps) {
@@ -90,12 +115,23 @@ export function OnboardingSetupModal({
       await onComplete({
         workspaceName: initialWorkspaceName,
         displayName: displayName.trim() || initialDisplayName || undefined,
-        storageProvider: selectedProvider,
-        skippedStorage: !selectedProvider,
         goToBilling: false,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save your profile.');
+      setError(err instanceof Error ? err.message : 'Unable to finish workspace activation.');
+      setSubmitting(false);
+    }
+  };
+
+  const handleRetryStaff = async () => {
+    if (submitting || !onRetryStaffProvisioning) return;
+    setError(null);
+    setSubmitting(true);
+    try {
+      await onRetryStaffProvisioning();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Retry failed. Please try again.');
+    } finally {
       setSubmitting(false);
     }
   };
@@ -123,10 +159,7 @@ export function OnboardingSetupModal({
     setSubmitting(true);
     try {
       await onSkip({
-        workspaceName: isStaffMode ? initialWorkspaceName : workspaceName.trim() || undefined,
-        displayName: isStaffMode ? displayName.trim() || initialDisplayName || undefined : undefined,
-        storageProvider: selectedProvider,
-        skippedStorage: isStaffMode ? !selectedProvider : undefined,
+        workspaceName: workspaceName.trim() || undefined,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to skip setup.');
@@ -134,41 +167,197 @@ export function OnboardingSetupModal({
     }
   };
 
-  const totalSteps = isStaffMode ? 2 : 3;
+  // Dedicated Staff onboarding view: NO Drive connection, NO workspace creation, NO billing
+  if (isStaffMode) {
+    const activeIndex = getStaffStepIndex(staffProvisioningCheckpoint);
+    const isFailed = staffProvisioningStatus === 'failed' || Boolean(staffProvisioningError);
+    const isInProgress = staffProvisioningStatus === 'in_progress' || submitting;
+    const isReady = staffProvisioningStatus === 'completed';
+
+    return (
+      <div
+        data-testid="staff-onboarding-modal"
+        className="min-h-screen w-full overflow-y-auto overflow-x-hidden bg-[#F8FAFC] dark:bg-[#090D16] py-6 px-4 sm:px-6 flex flex-col items-center justify-start sm:justify-center"
+      >
+        <div className="studio-card studio-animate-in my-auto w-full max-w-2xl bg-white dark:bg-[#0F1623] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-2xl overflow-hidden">
+          <div className="px-5 sm:px-6 py-4 sm:py-5 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B]">
+            <p className="text-xs font-mono tabular-nums text-[#2563EB] dark:text-blue-400 font-semibold">
+              Team Member Invitation Setup
+            </p>
+            <h1 className="text-xl font-semibold text-[#0F172A] dark:text-slate-100 font-display mt-0.5">
+              Joining {initialWorkspaceName || 'Team Workspace'}
+            </h1>
+            <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
+              Your personal folder inside the company&apos;s Veylo CRM Google Drive root is provisioned automatically by your workspace. You do not need to connect your own Drive or choose a plan.
+            </p>
+          </div>
+
+          <div className="p-5 sm:p-6 space-y-5">
+            {(error || staffProvisioningError) && (
+              <div
+                role="alert"
+                data-testid="staff-provisioning-error"
+                className="p-3.5 bg-[#FEF2F2] dark:bg-rose-950/40 border border-[#FCA5A5]/40 dark:border-rose-800/60 rounded-lg text-xs text-[#DC2626] dark:text-rose-300 flex items-start gap-2.5"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-semibold">Workspace folder setup paused</p>
+                  <p>{error || staffProvisioningError}</p>
+                  <p className="text-[#991B1B] dark:text-rose-200/80">
+                    Your invitation is safely preserved and CRM access stays inactive until verification succeeds.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
+                  <span>Workspace (Managed by Admin)</span>
+                </label>
+                <div
+                  data-testid="staff-onboarding-locked-workspace"
+                  className="w-full h-11 px-3.5 rounded-lg border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-sm font-medium text-[#0F172A] dark:text-slate-100 flex items-center justify-between gap-2"
+                >
+                  <span className="truncate">{initialWorkspaceName || 'Team Workspace'}</span>
+                  <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400 shrink-0">
+                    Read-only
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="staff-display-name"
+                  className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5"
+                >
+                  <User className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
+                  <span>Your Display Name</span>
+                </label>
+                <input
+                  id="staff-display-name"
+                  data-testid="staff-onboarding-display-name"
+                  type="text"
+                  maxLength={120}
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="e.g. Jordan Rivera"
+                  className="studio-input w-full h-11 px-3.5 text-sm text-[#0F172A] dark:text-slate-100 dark:bg-[#161F30] dark:border-[#1E293B] dark:placeholder:text-slate-500"
+                />
+                {initialEmail && (
+                  <p className="text-xs text-[#64748B] dark:text-slate-400">
+                    Signed in as <span className="font-medium">{initialEmail}</span>
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Live Step-by-Step Provisioning Progress */}
+            <div
+              data-testid="staff-provisioning-steps"
+              className="border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-xl divide-y divide-[rgba(15,23,42,0.06)] dark:divide-[#1E293B]"
+            >
+              {STAFF_PROVISIONING_STEPS.map((s, idx) => {
+                const isDone = isReady || (activeIndex > idx);
+                const isCurrent = !isReady && activeIndex === idx;
+                const isStepFailed = isFailed && isCurrent;
+                return (
+                  <div
+                    key={s.id}
+                    data-step-id={s.id}
+                    className="px-4 py-3 flex items-center gap-3 bg-white dark:bg-[#0F1623]"
+                  >
+                    <div
+                      className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 border text-xs font-semibold ${
+                        isDone
+                          ? 'bg-[#059669]/10 border-[#059669]/40 text-[#059669] dark:text-emerald-400'
+                          : isStepFailed
+                            ? 'bg-[#DC2626]/10 border-[#DC2626]/40 text-[#DC2626] dark:text-rose-400'
+                            : isCurrent && isInProgress
+                              ? 'bg-[#2563EB]/10 border-[#2563EB]/40 text-[#2563EB] dark:text-blue-400'
+                              : 'bg-[#F8FAFC] dark:bg-[#161F30] border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] text-[#64748B] dark:text-slate-400'
+                      }`}
+                    >
+                      {isDone ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : isStepFailed ? (
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                      ) : isCurrent && isInProgress ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <span className="font-mono tabular-nums">{idx + 1}</span>
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-[#0F172A] dark:text-slate-100">
+                        {s.label}
+                      </p>
+                      <p className="text-xs text-[#64748B] dark:text-slate-400 truncate">
+                        {s.description}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="pt-3 border-t border-[rgba(15,23,42,0.06)] dark:border-[#1E293B] flex flex-wrap items-center justify-end gap-2.5">
+              {isFailed && onRetryStaffProvisioning ? (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  data-testid="staff-provisioning-retry"
+                  onClick={() => void handleRetryStaff()}
+                  className="studio-press h-10 px-5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${submitting ? 'animate-spin' : ''}`} />
+                  <span>{submitting ? 'Retrying setup...' : 'Retry Setup'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  data-testid="staff-onboarding-enter-crm"
+                  onClick={() => void handleFinishStaff()}
+                  className="studio-press h-10 px-5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {isInProgress && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isReady ? 'Enter CRM' : isInProgress ? 'Setting up folder...' : 'Complete Setup & Enter CRM'}</span>
+                  {!isInProgress && <ArrowRight className="w-3.5 h-3.5" />}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
-      data-testid={isStaffMode ? 'staff-onboarding-modal' : 'onboarding-setup-modal'}
+      data-testid="onboarding-setup-modal"
       className="min-h-screen w-full overflow-y-auto overflow-x-hidden bg-[#F8FAFC] dark:bg-[#090D16] py-6 px-4 sm:px-6 flex flex-col items-center justify-start sm:justify-center"
     >
       <div className="studio-card studio-animate-in my-auto w-full max-w-3xl bg-white dark:bg-[#0F1623] border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] rounded-2xl overflow-hidden">
-        {/* Header + Skip CTA always visible */}
         <div className="px-5 sm:px-6 py-4 sm:py-5 border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-xs font-mono tabular-nums text-[#2563EB] dark:text-blue-400 font-semibold">
-              Step {step} of {totalSteps} · {isStaffMode ? 'Team Member Onboarding' : '30-Second Workspace Setup'}
+              Step {step} of 3 · 30-Second Workspace Setup
             </p>
             <h1 className="text-xl font-semibold text-[#0F172A] dark:text-slate-100 font-display mt-0.5">
-              {isStaffMode
-                ? step === 1
-                  ? 'Confirm Your Workspace & Profile'
-                  : 'Connect Your CRM Storage (Optional)'
-                : step === 1
-                  ? 'Name Your Workspace'
-                  : step === 2
-                    ? 'Optional BYOS Storage Choice'
-                    : 'Choose Your Workspace Pass'}
+              {step === 1
+                ? 'Name Your Workspace'
+                : step === 2
+                  ? 'Optional BYOS Storage Choice'
+                  : 'Choose Your Workspace Pass'}
             </h1>
             <p className="text-xs text-[#64748B] dark:text-slate-400 mt-0.5">
-              {isStaffMode
-                ? step === 1
-                  ? 'You are joining your company workspace below. Confirm your display name to continue.'
-                  : 'Connect your own storage to accept transferred Leads, or skip for now and enter the CRM.'
-                : step === 1
-                  ? 'Give your team workspace a recognizable name, or skip directly to your dashboard.'
-                  : step === 2
-                    ? 'Select where your CRM snapshots stay stored under your own account (optional).'
-                    : 'Compare our 30-Day Pass and 1–2 Year Multi-Year Passes — zero recurring lock-in.'}
+              {step === 1
+                ? 'Give your team workspace a recognizable name, or skip directly to your dashboard.'
+                : step === 2
+                  ? 'Select where your CRM snapshots stay stored under your own Google Drive account.'
+                  : 'Compare our 30-Day Pass and 1–2 Year Multi-Year Passes — zero recurring lock-in.'}
             </p>
           </div>
           <button
@@ -178,25 +367,16 @@ export function OnboardingSetupModal({
             onClick={() => void handleSkipToDashboard()}
             className="studio-press min-h-[40px] px-4 bg-white dark:bg-[#161F30] border border-[rgba(15,23,42,0.12)] dark:border-[#1E293B] hover:bg-[#F4F7FA] dark:hover:bg-[#1E293B] text-[#0F172A] dark:text-slate-100 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 transition-colors self-start sm:self-center"
           >
-            {isStaffMode ? 'Skip for now' : 'Skip to Dashboard'}
+            Skip to Dashboard
           </button>
         </div>
 
-        {/* Step Progress Strip */}
-        <div
-          className={`px-5 sm:px-6 py-2.5 bg-[#F4F7FA] dark:bg-[#161F30] border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] grid ${isStaffMode ? 'grid-cols-2' : 'grid-cols-3'} gap-2 text-xs`}
-        >
-          {(isStaffMode
-            ? [
-                { num: 1 as const, label: '01. Workspace & Profile' },
-                { num: 2 as const, label: '02. Optional Storage' },
-              ]
-            : [
-                { num: 1 as const, label: '01. Workspace Name' },
-                { num: 2 as const, label: '02. Optional Storage' },
-                { num: 3 as const, label: '03. Plan Showcase' },
-              ]
-          ).map((item) => {
+        <div className="px-5 sm:px-6 py-2.5 bg-[#F4F7FA] dark:bg-[#161F30] border-b border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] grid grid-cols-3 gap-2 text-xs">
+          {[
+            { num: 1 as const, label: '01. Workspace Name' },
+            { num: 2 as const, label: '02. Optional Storage' },
+            { num: 3 as const, label: '03. Plan Showcase' },
+          ].map((item) => {
             const active = step === item.num;
             const done = step > item.num;
             return (
@@ -229,52 +409,7 @@ export function OnboardingSetupModal({
             </div>
           )}
 
-          {/* STEP 1: Workspace Name (Admin) or Locked Workspace & Profile (Staff) */}
-          {step === 1 && isStaffMode && (
-            <div className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5">
-                  <Lock className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
-                  <span>Workspace (Managed by your Company Admin)</span>
-                </label>
-                <div
-                  data-testid="staff-onboarding-locked-workspace"
-                  className="w-full h-11 px-3.5 rounded-lg border border-[rgba(15,23,42,0.08)] dark:border-[#1E293B] bg-[#F1F5F9] dark:bg-[#161F30] text-sm font-medium text-[#0F172A] dark:text-slate-100 flex items-center justify-between gap-2"
-                >
-                  <span className="truncate">{initialWorkspaceName || 'Team Workspace'}</span>
-                  <span className="text-[11px] font-medium text-[#64748B] dark:text-slate-400 shrink-0">
-                    Read-only
-                  </span>
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="staff-display-name"
-                  className="text-xs font-semibold text-[#0F172A] dark:text-slate-100 flex items-center gap-1.5"
-                >
-                  <User className="w-3.5 h-3.5 text-[#64748B] dark:text-slate-400" />
-                  <span>Your Display Name</span>
-                </label>
-                <input
-                  id="staff-display-name"
-                  data-testid="staff-onboarding-display-name"
-                  type="text"
-                  maxLength={120}
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="e.g. Jordan Rivera"
-                  className="studio-input w-full h-11 px-3.5 text-sm text-[#0F172A] dark:text-slate-100 dark:bg-[#161F30] dark:border-[#1E293B] dark:placeholder:text-slate-500"
-                />
-                {initialEmail && (
-                  <p className="text-xs text-[#64748B] dark:text-slate-400">
-                    Signed in as <span className="font-medium">{initialEmail}</span>
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-
-          {step === 1 && !isStaffMode && (
+          {step === 1 && (
             <div className="space-y-4">
               <div className="space-y-1.5">
                 <label
@@ -301,7 +436,6 @@ export function OnboardingSetupModal({
             </div>
           )}
 
-          {/* STEP 2: Optional BYOS Storage Choice */}
           {step === 2 && (
             <div className="space-y-3">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A] dark:text-slate-100">
@@ -309,7 +443,7 @@ export function OnboardingSetupModal({
                 <span>Preferred Customer-Owned Storage Adapter (Optional)</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {STORAGE_CHOICES.map((opt) => {
+                {ADMIN_STORAGE_CHOICES.map((opt) => {
                   const selected = storageChoice === opt.id;
                   return (
                     <button
@@ -350,8 +484,7 @@ export function OnboardingSetupModal({
             </div>
           )}
 
-          {/* STEP 3: Plan Showcase (Admin only — never shown to Staff) */}
-          {!isStaffMode && step === 3 && (
+          {step === 3 && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#64748B] dark:text-slate-400">
                 <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F172A] dark:text-slate-100">
@@ -401,7 +534,6 @@ export function OnboardingSetupModal({
             </div>
           )}
 
-          {/* Footer Navigation */}
           <div className="pt-3 border-t border-[rgba(15,23,42,0.06)] dark:border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               {step > 1 && (
@@ -418,30 +550,7 @@ export function OnboardingSetupModal({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              {isStaffMode ? (
-                step === 1 ? (
-                  <button
-                    type="button"
-                    data-testid="onboarding-setup-next"
-                    onClick={() => setStep(2)}
-                    className="studio-press h-10 px-5 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-500 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <span>Next: Optional Storage</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={submitting}
-                    data-testid="staff-onboarding-enter-crm"
-                    onClick={() => void handleFinishStaff()}
-                    className="studio-press h-10 px-5 bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <span>{submitting ? 'Saving...' : 'Enter CRM'}</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                )
-              ) : step < 3 ? (
+              {step < 3 ? (
                 <button
                   type="button"
                   data-testid="onboarding-setup-next"

@@ -1153,6 +1153,11 @@ describe('Dodo Payments Checkout, Webhooks, License Redemption & Owner-Excluded 
         return null;
       },
       billingStore: store,
+      provisionStaffDriveFolder: async ({ memberUid }) => ({
+        rootFolderId: 'drv_root_billing_test',
+        folderId: `drv_folder_${memberUid}`,
+        verified: true,
+      }),
     });
 
     // Unactivated workspace cannot generate staff invites

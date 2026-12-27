@@ -15,7 +15,8 @@ import {
 import heroImg from '../assets/images/crm_login_hero_1794328076182.jpg';
 import { CrmActions } from '../hooks/useCrmData';
 import type { AuthViewMode } from '../lib/authRouting';
-import { isFirebaseConfigured } from '../lib/firebase';
+import { auth, isFirebaseConfigured } from '../lib/firebase';
+import type { AuthoritativeOnboardingStateResponse } from '../lib/onboardingState';
 import { BrandLogo } from './BrandLogo';
 
 export type { AuthViewMode };
@@ -32,6 +33,7 @@ interface AuthPortalProps {
   onPlatformInviteCodeChange?: (code: string) => void;
   onModeChange?: (mode: AuthViewMode) => void;
   onTryLiveDemo?: () => void;
+  onOnboardingResolved?: (state: AuthoritativeOnboardingStateResponse) => void;
   onClose: () => void;
   actions: CrmActions;
 }
@@ -48,6 +50,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   onPlatformInviteCodeChange,
   onModeChange,
   onTryLiveDemo,
+  onOnboardingResolved,
   onClose,
   actions,
 }) => {
@@ -246,11 +249,35 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setSubmitting(true);
     try {
       const verified = await actions.refreshAuthUser();
-      if (verified) {
-        onClose();
-      } else {
+      if (!verified) {
         setError('Email is not verified yet. Click the verification link in your inbox, then retry.');
+        return;
       }
+      const currentUser = auth?.currentUser;
+      if (currentUser) {
+        const idToken = await currentUser.getIdToken(true);
+        const stateResp = await fetch('/api/auth/onboarding-state', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (!stateResp.ok) {
+          const body = (await stateResp.json().catch(() => ({}))) as { error?: string };
+          setError(
+            body.error ||
+              'Email verified, but we could not verify your workspace onboarding state right now. Please retry.'
+          );
+          return;
+        }
+        const resolved = (await stateResp.json()) as AuthoritativeOnboardingStateResponse;
+        if (resolved.state === 'email_verification_required') {
+          setError('Email verification has not propagated yet. Wait a moment and click refresh again.');
+          return;
+        }
+        onOnboardingResolved?.(resolved);
+        onClose();
+        return;
+      }
+      setNotice('Email verified. Sign in to continue workspace setup.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to refresh verification status.');
     } finally {
