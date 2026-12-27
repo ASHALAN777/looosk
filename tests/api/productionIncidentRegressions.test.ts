@@ -376,7 +376,7 @@ describe('Production incident regressions', () => {
       .expect(200);
     expect(statusRes.body.credentialErrorCode).toBe('BYOS_CREDENTIAL_DECRYPT_FAILED');
 
-    // Callback without refresh_token when existing envelope cannot be decrypted must return KESTREL_OAUTH_ERROR (400)
+    // Callback without refresh_token when existing envelope cannot be decrypted must return VEYLO_OAUTH_ERROR (400)
     const authUrlRes = await request(app)
       .get('/api/byos/google/auth-url')
       .set('Authorization', 'Bearer owner-tok')
@@ -386,7 +386,7 @@ describe('Production incident regressions', () => {
       .get('/api/byos/google/callback')
       .query({ code: 'no-refresh-code', state })
       .expect(400);
-    expect(cbRes.text).toContain('KESTREL_OAUTH_ERROR');
+    expect(cbRes.text).toContain('VEYLO_OAUTH_ERROR');
     expect(cbRes.text).toContain('offline refresh token');
   });
 

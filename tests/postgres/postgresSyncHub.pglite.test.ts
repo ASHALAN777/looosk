@@ -255,11 +255,12 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     await runPostgresSyncMigrations(executor);
 
     let fakeNowMs = Date.parse('2026-12-25T10:00:00.000Z');
+    const fourHoursMs = 4 * 60 * 60 * 1000;
     const syncHub = createPostgresSyncHub(executor, {
       nowMs: () => fakeNowMs,
-      archiveInactivityMs: DEFAULT_ARCHIVE_INACTIVITY_MS,
+      archiveInactivityMs: fourHoursMs,
     });
-    expect(DEFAULT_ARCHIVE_INACTIVITY_MS).toBe(14_400_000);
+    expect(DEFAULT_ARCHIVE_INACTIVITY_MS).toBe(180_000);
 
     const { cloudBroker, files } = createMemoryCloudBroker({ provider: 'google-drive' });
     const archiveEngine = createCloudArchiveEngine({

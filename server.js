@@ -6,7 +6,7 @@ import { rateLimit, ipKeyGenerator } from "express-rate-limit";
 import { z as z4 } from "zod";
 import { FieldValue as FieldValue6 } from "firebase-admin/firestore";
 import nodemailer from "nodemailer";
-import crypto24 from "node:crypto";
+import crypto25 from "node:crypto";
 import fs11 from "node:fs/promises";
 import net4 from "node:net";
 import dns3 from "node:dns/promises";
@@ -12446,10 +12446,11 @@ function createEmptyPurgeSummary(workspaceId) {
 
 // src/lib/dodoBilling.ts
 var BillingHttpError = class extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.name = "BillingHttpError";
     this.status = status;
+    this.code = code;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 };
@@ -14180,7 +14181,7 @@ function createFirebaseBillingStore(deps) {
             tx.get(wsRef.collection("members"))
           ]);
           if (!wsSnap.exists) {
-            throw new BillingHttpError(404, "Workspace not found.");
+            throw new BillingHttpError(404, "Workspace not found.", "WORKSPACE_NOT_FOUND");
           }
           const wsData = wsSnap.data() || {};
           if (callerUid) {
@@ -20312,6 +20313,26 @@ function resolveKeyVersion(explicitVersion) {
   }
   const envVer = Number(process.env.BYOS_TOKEN_KEY_VERSION || "1");
   return Number.isInteger(envVer) && envVer >= 1 ? envVer : 1;
+}
+function getByosEncryptionKeyDiagnostics(env = process.env) {
+  const keyVersionRaw = Number(env.BYOS_TOKEN_KEY_VERSION || "1");
+  const keyVersion = Number.isInteger(keyVersionRaw) && keyVersionRaw >= 1 ? keyVersionRaw : 1;
+  const previousKeyConfigured = Boolean(
+    (env.BYOS_TOKEN_ENCRYPTION_KEY_PREV || "").trim()
+  );
+  if ((env.BYOS_TOKEN_ENCRYPTION_KEY || "").trim()) {
+    return { configured: true, source: "BYOS_TOKEN_ENCRYPTION_KEY", keyVersion, previousKeyConfigured };
+  }
+  if ((env.APP_SECRET || "").trim()) {
+    return { configured: true, source: "APP_SECRET", keyVersion, previousKeyConfigured };
+  }
+  if ((env.MASTER_SESSION_SECRET || "").trim()) {
+    return { configured: true, source: "MASTER_SESSION_SECRET", keyVersion, previousKeyConfigured };
+  }
+  if (isTestRuntime()) {
+    return { configured: true, source: "test-default", keyVersion, previousKeyConfigured };
+  }
+  return { configured: false, source: "missing", keyVersion, previousKeyConfigured };
 }
 function encryptGoogleRefreshToken(refreshToken, secretSource, keyVersion) {
   const ver = resolveKeyVersion(keyVersion);
@@ -29757,8 +29778,47 @@ function detectAndMergeSyncConflict(input) {
   };
 }
 
+// src/lib/drivePersistenceConfig.ts
+var DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES = 3;
+var DRIVE_PERSISTENCE_ENV_KEY = "VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES";
+var DrivePersistenceConfigError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.code = "INVALID_DRIVE_PERSISTENCE_IDLE_MINUTES";
+    this.name = "DrivePersistenceConfigError";
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+};
+function resolveDrivePersistenceIdleConfig(env = process.env) {
+  const raw = env[DRIVE_PERSISTENCE_ENV_KEY];
+  if (raw === void 0 || raw.trim() === "") {
+    return {
+      idleMinutes: DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES,
+      idleMs: DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES * 60 * 1e3,
+      source: "default"
+    };
+  }
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    throw new DrivePersistenceConfigError(
+      `Invalid ${DRIVE_PERSISTENCE_ENV_KEY} value "${raw}". Must be a positive integer (e.g., 1, 3, 5, 15, 60, 240). Startup aborted.`
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new DrivePersistenceConfigError(
+      `Invalid ${DRIVE_PERSISTENCE_ENV_KEY} value "${raw}". Must be a safe positive integer. Startup aborted.`
+    );
+  }
+  return {
+    idleMinutes: parsed,
+    idleMs: parsed * 60 * 1e3,
+    source: "env"
+  };
+}
+
 // src/lib/postgresSyncHub.ts
-var DEFAULT_ARCHIVE_INACTIVITY_MS = 4 * 60 * 60 * 1e3;
+var DEFAULT_ARCHIVE_INACTIVITY_MS = DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES * 60 * 1e3;
 var SYNC_SCHEMA_VERSION = 2;
 function toIsoStringOrNull2(val) {
   if (!val) return null;
@@ -29915,6 +29975,9 @@ function createPostgresSyncHub(executor, options = {}) {
   return {
     getInactivityThresholdMs() {
       return archiveInactivityMs;
+    },
+    getInactivityMinutes() {
+      return Math.max(1, Math.round(archiveInactivityMs / 6e4));
     },
     async getWorkspaceState(workspaceId) {
       return executor.transaction(async (tx) => ensureWorkspaceStateTx(tx, workspaceId, false));
@@ -30375,6 +30438,7 @@ function createPostgresSyncHub(executor, options = {}) {
         pendingTemporaryRecordsCount: Number(recsCountRes.rows[0]?.cnt ?? 0),
         openConflictCount: Number(confCountRes.rows[0]?.cnt ?? 0),
         inactivityThresholdMs: archiveInactivityMs,
+        drivePersistenceIdleMinutes: Math.max(1, Math.round(archiveInactivityMs / 6e4)),
         msUntilArchival
       };
     },
@@ -30897,8 +30961,84 @@ function createSyncSseBroker(options = {}) {
 }
 
 // src/lib/cloudArchiveEngine.ts
-import crypto23 from "node:crypto";
+import crypto24 from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
+
+// src/lib/syncTimingTelemetry.ts
+import crypto23 from "node:crypto";
+var MAX_RECENT_EVENTS = 250;
+var SyncTimingRecorder = class {
+  constructor(options) {
+    this.events = [];
+    this.logger = options?.logger !== void 0 ? options.logger : process.env.NODE_ENV === "test" || process.env.VITEST === "true" ? null : console;
+    this.nowMs = options?.nowMs ?? (() => Date.now());
+  }
+  newRequestId() {
+    return crypto23.randomBytes(6).toString("hex");
+  }
+  record(event) {
+    const safeEvent = {
+      requestId: redactSecretsForLog(String(event.requestId || "n/a")).slice(0, 64),
+      workspaceId: event.workspaceId ? redactSecretsForLog(String(event.workspaceId)).slice(0, 128) : null,
+      stage: event.stage,
+      durationMs: Math.max(0, Math.round(Number(event.durationMs) || 0)),
+      outcome: event.outcome,
+      errorCode: event.errorCode ? redactSecretsForLog(String(event.errorCode)).slice(0, 80) : null,
+      timestampIso: new Date(this.nowMs()).toISOString()
+    };
+    this.events.push(safeEvent);
+    if (this.events.length > MAX_RECENT_EVENTS) {
+      this.events.splice(0, this.events.length - MAX_RECENT_EVENTS);
+    }
+    if (this.logger) {
+      this.logger.log(
+        JSON.stringify({
+          tag: "veylo_sync_timing",
+          ...safeEvent
+        })
+      );
+    }
+    return safeEvent;
+  }
+  async measure(params, fn) {
+    const started = this.nowMs();
+    try {
+      const result = await fn();
+      const classified = params.classifyOutcome ? params.classifyOutcome(result) : { outcome: "ok" };
+      this.record({
+        requestId: params.requestId,
+        workspaceId: params.workspaceId,
+        stage: params.stage,
+        durationMs: this.nowMs() - started,
+        outcome: classified.outcome,
+        errorCode: classified.errorCode ?? null
+      });
+      return result;
+    } catch (err) {
+      const errorCode = params.classifyError ? params.classifyError(err) : err && typeof err === "object" && "code" in err && typeof err.code === "string" ? String(err.code) : "UNEXPECTED_ERROR";
+      this.record({
+        requestId: params.requestId,
+        workspaceId: params.workspaceId,
+        stage: params.stage,
+        durationMs: this.nowMs() - started,
+        outcome: "error",
+        errorCode
+      });
+      throw err;
+    }
+  }
+  getRecentForWorkspace(workspaceId, limit = 50) {
+    const safeLimit = Math.max(1, Math.min(MAX_RECENT_EVENTS, limit));
+    return this.events.filter((e) => e.workspaceId === workspaceId).slice(-safeLimit);
+  }
+  getAllRecent(limit = 50) {
+    const safeLimit = Math.max(1, Math.min(MAX_RECENT_EVENTS, limit));
+    return this.events.slice(-safeLimit);
+  }
+};
+var globalSyncTimingRecorder = new SyncTimingRecorder();
+
+// src/lib/cloudArchiveEngine.ts
 var ARCHIVE_MODULES = [
   ...PARTITIONED_COLLECTIONS,
   "customRoles"
@@ -30907,7 +31047,7 @@ var ARCHIVE_MANIFEST_PATH = "archive/manifest.json";
 var ARCHIVE_SCHEMA_PATH = "archive/metadata/schema-version.json";
 var ARCHIVE_CHECKSUMS_PATH = "archive/metadata/checksums.json";
 function sha256Buffer(buf) {
-  return crypto23.createHash("sha256").update(buf).digest("hex");
+  return crypto24.createHash("sha256").update(buf).digest("hex");
 }
 function createEmptyWorkspaceSnapshot(workspaceId, nowIso2) {
   return {
@@ -31491,6 +31631,14 @@ function createCloudArchiveEngine(options) {
           tombstoneCount: merged.tombstones.length
         });
         options.sseBroker?.publishArchivalStatus(cleaned.workspaceState);
+        globalSyncTimingRecorder.record({
+          requestId: archiveId,
+          workspaceId,
+          stage: "first_drive_persistence",
+          durationMs: Math.max(0, nowMs() - Date.parse(nowIso2)),
+          outcome: "ok",
+          errorCode: null
+        });
         return {
           archived: true,
           archiveId,
@@ -31598,16 +31746,40 @@ function createCloudArchiveEngine(options) {
           cloudError: null
         };
       }
+      const timingReqId = globalSyncTimingRecorder.newRequestId();
       let legacySnapshot = null;
       if (conn) {
         try {
-          manifest = await readVerifiedCloudManifest(conn.transport, params.workspaceId);
+          manifest = await globalSyncTimingRecorder.measure(
+            {
+              requestId: timingReqId,
+              workspaceId: params.workspaceId,
+              stage: "drive_snapshot_discovery",
+              classifyOutcome: (m) => ({ outcome: m ? "ok" : "empty" })
+            },
+            () => readVerifiedCloudManifest(conn.transport, params.workspaceId)
+          );
           if (manifest) {
-            verifiedDoc = await downloadAndVerifySnapshotGz(
-              conn.transport,
-              params.workspaceId,
-              manifest
+            verifiedDoc = await globalSyncTimingRecorder.measure(
+              {
+                requestId: timingReqId,
+                workspaceId: params.workspaceId,
+                stage: "snapshot_download"
+              },
+              () => downloadAndVerifySnapshotGz(
+                conn.transport,
+                params.workspaceId,
+                manifest
+              )
             );
+            globalSyncTimingRecorder.record({
+              requestId: timingReqId,
+              workspaceId: params.workspaceId,
+              stage: "snapshot_validation",
+              durationMs: 0,
+              outcome: verifiedDoc ? "ok" : "empty",
+              errorCode: null
+            });
           } else {
             const legacy = await loadPartitionedWorkspace(
               conn.transport,
@@ -31618,6 +31790,14 @@ function createCloudArchiveEngine(options) {
         } catch (err) {
           const classified = classifyCloudArchiveError(err);
           cloudError = { code: classified.code, message: classified.message };
+          globalSyncTimingRecorder.record({
+            requestId: timingReqId,
+            workspaceId: params.workspaceId,
+            stage: "snapshot_validation",
+            durationMs: 0,
+            outcome: "error",
+            errorCode: classified.code
+          });
         }
       }
       const watermarkFloor = Math.max(
@@ -31751,11 +31931,12 @@ function handleSyncRouteError(res, err, fallbackMsg) {
 }
 function createSyncApiRouter(deps) {
   const router = express3.Router({ mergeParams: true });
+  const inFlightRestores = /* @__PURE__ */ new Map();
   const getReadySyncDeps = (res) => {
     if (!deps.syncHub || !deps.sseBroker || !deps.archiveEngine) {
       res.status(503).json({
         code: deps.postgresConfigError ? "POSTGRES_CONFIG_ERROR" : "POSTGRES_UNCONFIGURED",
-        error: deps.postgresConfigError || "Temporary PostgreSQL synchronization is unavailable (DATABASE_URL is not configured). Local device edits remain safely saved."
+        error: deps.postgresConfigError || "Online-first PostgreSQL synchronization is unavailable (DATABASE_URL is not configured). CRM saves are blocked until PostgreSQL reconnects; unsaved form drafts stay in browser memory while this tab remains open."
       });
       return null;
     }
@@ -31786,10 +31967,53 @@ function createSyncApiRouter(deps) {
         ok: true,
         postgresAvailable: true,
         ...summary,
+        drivePersistenceIdleMinutes: summary.drivePersistenceIdleMinutes ?? Math.max(1, Math.round(summary.inactivityThresholdMs / 6e4)),
         openConflicts: conflicts
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Unable to read workspace sync status.");
+    }
+  });
+  router.get("/api/workspaces/:workspaceId/sync/diagnostics", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false
+    });
+    if (!auth2) return;
+    const keyDiag = getByosEncryptionKeyDiagnostics();
+    if (!deps.syncHub) {
+      res.json({
+        ok: true,
+        postgresConfigured: deps.postgresConfigured,
+        postgresAvailable: false,
+        postgresErrorCode: deps.postgresConfigError ? "POSTGRES_CONFIG_ERROR" : "POSTGRES_UNCONFIGURED",
+        credentialKey: keyDiag,
+        drivePersistenceIdleMinutes: null,
+        recentTimings: globalSyncTimingRecorder.getRecentForWorkspace(workspaceId, 50)
+      });
+      return;
+    }
+    try {
+      const summary = await deps.syncHub.getWorkspaceStatusSummary(workspaceId);
+      res.json({
+        ok: true,
+        postgresConfigured: deps.postgresConfigured,
+        postgresAvailable: true,
+        credentialKey: keyDiag,
+        drivePersistenceIdleMinutes: summary.drivePersistenceIdleMinutes ?? Math.max(1, Math.round(summary.inactivityThresholdMs / 6e4)),
+        inactivityThresholdMs: summary.inactivityThresholdMs,
+        archivalStatus: summary.state.archivalStatus,
+        lastVerifiedAt: summary.state.lastVerifiedAt,
+        lastError: summary.state.lastError,
+        recentTimings: globalSyncTimingRecorder.getRecentForWorkspace(workspaceId, 50)
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Unable to read sync diagnostics.");
     }
   });
   router.post("/api/workspaces/:workspaceId/sync/operations", async (req, res) => {
@@ -31866,6 +32090,8 @@ function createSyncApiRouter(deps) {
         }
       }
       const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
+      const saveReqId = globalSyncTimingRecorder.newRequestId();
+      const saveStarted = Date.now();
       const result = await ready.syncHub.commitOperation({
         workspaceId,
         operationId: op.operationId,
@@ -31882,6 +32108,14 @@ function createSyncApiRouter(deps) {
         clientCreatedAt: op.clientCreatedAt,
         schemaVersion: op.schemaVersion
       });
+      globalSyncTimingRecorder.record({
+        requestId: saveReqId,
+        workspaceId,
+        stage: "first_save",
+        durationMs: Date.now() - saveStarted,
+        outcome: result.status === "conflict" ? "error" : "ok",
+        errorCode: result.status === "conflict" ? "SYNC_CONFLICT" : null
+      });
       if (result.status === "conflict") {
         ready.sseBroker.publishConflict(result.conflict);
         res.status(409).json({
@@ -31894,8 +32128,17 @@ function createSyncApiRouter(deps) {
         return;
       }
       if (result.status === "accepted") {
+        const sseStarted = Date.now();
         const visMode = deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : void 0;
         ready.sseBroker.publishOperation(result.operation, visMode);
+        globalSyncTimingRecorder.record({
+          requestId: saveReqId,
+          workspaceId,
+          stage: "first_sse_broadcast",
+          durationMs: Date.now() - sseStarted,
+          outcome: "ok",
+          errorCode: null
+        });
       }
       res.status(200).json({
         ok: true,
@@ -31928,17 +32171,49 @@ function createSyncApiRouter(deps) {
     const localManifestSha256 = typeof req.query.localManifestSha256 === "string" && req.query.localManifestSha256.trim() ? req.query.localManifestSha256.trim() : void 0;
     const forceFullSnapshot = req.query.forceFullSnapshot === "true";
     try {
-      const restored = await ready.archiveEngine.restoreWorkspaceForCaller({
-        workspaceId,
-        caller: {
-          uid: auth2.caller.uid,
-          role: auth2.teamCaller.role,
-          isMaster: auth2.teamCaller.isMaster
+      const restoreReqId = globalSyncTimingRecorder.newRequestId();
+      const dedupeKey = `${workspaceId}:${auth2.caller.uid}:${auth2.teamCaller.role}:${localVerifiedWatermark ?? ""}:${localLastSeqNo ?? ""}:${localManifestSha256 ?? ""}`;
+      const runRestore = () => globalSyncTimingRecorder.measure(
+        {
+          requestId: restoreReqId,
+          workspaceId,
+          stage: "postgres_restore_tx",
+          classifyOutcome: (r) => ({
+            outcome: r && typeof r === "object" && "snapshot" in r && r.snapshot ? "ok" : "empty"
+          })
         },
-        localVerifiedWatermark,
-        localManifestSha256,
-        localLastSeqNo,
-        forceFullSnapshot
+        () => ready.archiveEngine.restoreWorkspaceForCaller({
+          workspaceId,
+          caller: {
+            uid: auth2.caller.uid,
+            role: auth2.teamCaller.role,
+            isMaster: auth2.teamCaller.isMaster
+          },
+          localVerifiedWatermark,
+          localManifestSha256,
+          localLastSeqNo,
+          forceFullSnapshot
+        })
+      );
+      let restored;
+      if (!forceFullSnapshot && inFlightRestores.has(dedupeKey)) {
+        restored = await inFlightRestores.get(dedupeKey);
+      } else {
+        const promise = runRestore().finally(() => {
+          inFlightRestores.delete(dedupeKey);
+        });
+        if (!forceFullSnapshot) {
+          inFlightRestores.set(dedupeKey, promise);
+        }
+        restored = await promise;
+      }
+      globalSyncTimingRecorder.record({
+        requestId: restoreReqId,
+        workspaceId,
+        stage: "workspace_readiness",
+        durationMs: 0,
+        outcome: "ok",
+        errorCode: null
       });
       res.json({
         ok: true,
@@ -32508,7 +32783,7 @@ function signMasterSessionToken(uid, role, secret, twoFactorVerified = true) {
       exp
     })
   ).toString("base64url");
-  const sig = crypto24.createHmac("sha256", secret).update(payload).digest("base64url");
+  const sig = crypto25.createHmac("sha256", secret).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 function verifyMasterSessionToken(token, secret) {
@@ -32517,10 +32792,10 @@ function verifyMasterSessionToken(token, secret) {
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
-  const expectedSig = crypto24.createHmac("sha256", secret).update(payload).digest("base64url");
+  const expectedSig = crypto25.createHmac("sha256", secret).update(payload).digest("base64url");
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto24.timingSafeEqual(sigBuf, expectedBuf)) {
+  if (sigBuf.length !== expectedBuf.length || !crypto25.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -32541,9 +32816,9 @@ function verifyMasterSessionToken(token, secret) {
   }
 }
 function constantTimeSecretEquals(a, b) {
-  const hashA = crypto24.createHash("sha256").update(a).digest();
-  const hashB = crypto24.createHash("sha256").update(b).digest();
-  return crypto24.timingSafeEqual(hashA, hashB);
+  const hashA = crypto25.createHash("sha256").update(a).digest();
+  const hashB = crypto25.createHash("sha256").update(b).digest();
+  return crypto25.timingSafeEqual(hashA, hashB);
 }
 async function createApp(options = {}) {
   const app2 = express4();
@@ -32779,7 +33054,7 @@ async function createApp(options = {}) {
     const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (bearer && bearer.length >= 24) {
-      return `tok:${crypto24.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
+      return `tok:${crypto25.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
     }
     const rawIp = req.ip || req.socket.remoteAddress || "unknown";
     return `ip:${ipKeyGenerator(rawIp)}`;
@@ -33487,8 +33762,12 @@ async function createApp(options = {}) {
       );
     }
   }
-  const parsedEnvInactivityMs = Number(process.env.SYNC_ARCHIVE_INACTIVITY_MS);
-  const resolvedArchiveInactivityMs = typeof options.archiveInactivityMs === "number" && options.archiveInactivityMs > 0 ? options.archiveInactivityMs : Number.isFinite(parsedEnvInactivityMs) && parsedEnvInactivityMs >= 1e3 ? parsedEnvInactivityMs : DEFAULT_ARCHIVE_INACTIVITY_MS;
+  const drivePersistenceIdleConfig = resolveDrivePersistenceIdleConfig(process.env);
+  const resolvedArchiveInactivityMs = typeof options.archiveInactivityMs === "number" && options.archiveInactivityMs > 0 ? options.archiveInactivityMs : drivePersistenceIdleConfig.idleMs;
+  const resolvedDrivePersistenceIdleMinutes = Math.max(
+    1,
+    Math.round(resolvedArchiveInactivityMs / 6e4)
+  );
   const syncHub = postgresExecutor ? createPostgresSyncHub(postgresExecutor, {
     nowMs: options.syncClock,
     archiveInactivityMs: resolvedArchiveInactivityMs
@@ -33496,7 +33775,7 @@ async function createApp(options = {}) {
   const syncSseBroker = postgresExecutor ? options.syncSseBroker ?? createSyncSseBroker() : null;
   const archiveRedisLock = redisPool.isConfigured() ? {
     async withLock(key, fn, ttlMs = 12e4) {
-      const token = crypto24.randomBytes(16).toString("hex");
+      const token = crypto25.randomBytes(16).toString("hex");
       const [setRes] = await redisPool.executePipeline([["SET", key, token, "PX", String(ttlMs), "NX"]]).catch(() => [null]);
       if (setRes !== "OK") {
         return { acquired: false };
@@ -34169,10 +34448,10 @@ async function createApp(options = {}) {
       return;
     }
     const rawIdemHeader = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"].trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) : "";
-    const randSuffix = `${Date.now().toString(36)}_${crypto24.randomBytes(5).toString("hex")}`;
+    const randSuffix = `${Date.now().toString(36)}_${crypto25.randomBytes(5).toString("hex")}`;
     const jobId = rawIdemHeader ? `aijob_${rawIdemHeader}` : `aijob_${randSuffix}`;
     const reservationId = rawIdemHeader ? `airesv_${rawIdemHeader}` : `airesv_${randSuffix}`;
-    const payloadSha256 = crypto24.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
+    const payloadSha256 = crypto25.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
     if (rawIdemHeader) {
       try {
         const existingRes = await aiCreditStore.getReservation(ctx.workspaceId, reservationId);
@@ -35168,7 +35447,7 @@ async function createApp(options = {}) {
   });
   const rawSessionSecretEnv = (options.masterSessionSecret ?? process.env.MASTER_SESSION_SECRET ?? "").trim();
   const hasConfiguredSessionSecret = Boolean(rawSessionSecretEnv);
-  const masterSessionSecret = rawSessionSecretEnv || crypto24.randomBytes(32).toString("hex");
+  const masterSessionSecret = rawSessionSecretEnv || crypto25.randomBytes(32).toString("hex");
   const configuredTotpSecret = (options.masterTotpSecret ?? process.env.MASTER_TOTP_SECRET ?? "").trim();
   const bootstrapTotpSecret = configuredTotpSecret ? "" : generateBase32Secret(20);
   const totpReplayGuard = new TotpReplayGuard({ ttlMs: 9e4, redisPool });
@@ -35796,7 +36075,7 @@ async function createApp(options = {}) {
       res.status(400).json({ error: "Name, email, and message are required." });
       return;
     }
-    const ticketId = `INQ-${crypto24.randomBytes(4).toString("hex").toUpperCase()}`;
+    const ticketId = `INQ-${crypto25.randomBytes(4).toString("hex").toUpperCase()}`;
     const formattedDescription = [
       `[${ticketId}] Public Inquiry (${cleanTopic})`,
       `From: ${cleanName} <${cleanEmail}>${cleanCompany ? ` \xB7 Company: ${cleanCompany}` : ""}`,
@@ -35804,7 +36083,7 @@ async function createApp(options = {}) {
     ].join("\n");
     try {
       const saved = await feedbackService.submitReport({
-        userId: `public:${crypto24.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
+        userId: `public:${crypto25.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
         userEmail: cleanEmail,
         userDisplayName: cleanName,
         workspaceId: "public-contact-enquiries",
@@ -35937,7 +36216,10 @@ async function createApp(options = {}) {
       });
     } catch (err) {
       if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
+        res.status(err.status).json({
+          ...err.code ? { code: err.code } : {},
+          error: err.message
+        });
         return;
       }
       console.error(
@@ -36753,7 +37035,7 @@ async function createApp(options = {}) {
     }
     const session = res.locals.masterSession;
     const targetUid = parsed.data.targetUid || workspaceId;
-    const refId = `gift_${workspaceId}_${Date.now()}_${crypto24.randomBytes(3).toString("hex")}`;
+    const refId = `gift_${workspaceId}_${Date.now()}_${crypto25.randomBytes(3).toString("hex")}`;
     try {
       const result = await aiCreditStore.grantPurchasedCredits({
         workspaceId,
@@ -37200,7 +37482,7 @@ async function createApp(options = {}) {
     const safePayloadJson = JSON.stringify(payload).replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
     const resolvedTargetOrigin = targetOrigin && targetOrigin !== "*" ? targetOrigin : "";
     const safeOriginJson = JSON.stringify(resolvedTargetOrigin).replace(/</g, "\\u003c");
-    const isSuccess = payload.type === "VEYLO_OAUTH_SUCCESS" || payload.type === "VEYLO_OAUTH_SUCCESS";
+    const isSuccess = payload.type === "VEYLO_OAUTH_SUCCESS";
     const statusText = isSuccess ? "Connection verified. Returning to Veylo CRM..." : sanitizeExternalText(String(payload.error || "Authentication was not completed."), 240);
     return `<!doctype html>
 <html lang="en">
@@ -37332,9 +37614,9 @@ async function createApp(options = {}) {
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto24.randomBytes(24).toString("hex");
-    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto25.randomBytes(24).toString("hex");
+    const codeVerifier = crypto25.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto25.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleByosStates.set(state, {
       uid,
       workspaceId,
@@ -37371,7 +37653,7 @@ async function createApp(options = {}) {
       res.status(200).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_ERROR",
+            type: "VEYLO_OAUTH_ERROR",
             provider: "google-drive",
             error: sanitizeExternalText(desc, 300) || "Google Drive authorization was declined."
           },
@@ -37384,7 +37666,7 @@ async function createApp(options = {}) {
       res.status(400).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_ERROR",
+            type: "VEYLO_OAUTH_ERROR",
             provider: "google-drive",
             error: "OAuth session expired or state mismatch. Please click Connect Google Drive again."
           },
@@ -37398,7 +37680,7 @@ async function createApp(options = {}) {
       res.status(400).type("text/html").send(
         renderOAuthCallbackHtml(
           {
-            type: "KESTREL_OAUTH_ERROR",
+            type: "VEYLO_OAUTH_ERROR",
             provider: "google-drive",
             error: "Missing authorization code from Google."
           },
@@ -37428,7 +37710,7 @@ async function createApp(options = {}) {
         res.status(400).type("text/html").send(
           renderOAuthCallbackHtml(
             {
-              type: "KESTREL_OAUTH_ERROR",
+              type: "VEYLO_OAUTH_ERROR",
               provider: "google-drive",
               error: sanitizeExternalText(msg, 300)
             },
@@ -37472,8 +37754,9 @@ async function createApp(options = {}) {
           res.status(400).type("text/html").send(
             renderOAuthCallbackHtml(
               {
-                type: "KESTREL_OAUTH_ERROR",
+                type: "VEYLO_OAUTH_ERROR",
                 provider: "google-drive",
+                errorCode: "GOOGLE_REFRESH_TOKEN_MISSING",
                 error: "Google did not return an offline refresh token. Remove Veylo from your Google Account permissions (myaccount.google.com/permissions) and click Connect Google Drive again."
               },
               targetOrigin
@@ -37482,20 +37765,30 @@ async function createApp(options = {}) {
           return;
         }
       }
+      const oauthReqId = globalSyncTimingRecorder.newRequestId();
+      const callbackStartMs = Date.now();
+      const effectiveRefreshToken = tokenData.refresh_token || existingStoredToken?.refreshToken || "";
       await byosCoordinator.commitConnection(pending.workspaceId, "google-drive", {
         email: accountEmail,
         onExclusiveReady: async () => {
-          if (tokenData.refresh_token) {
-            await googleByosTokenStore.saveToken({
-              workspaceId: pending.workspaceId,
-              uid: pending.uid,
-              provider: "google-drive",
-              credentialScope: "owner_workspace_shared",
-              email: accountEmail,
-              refreshToken: tokenData.refresh_token,
-              accessToken: tokenData.access_token,
-              accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString()
-            });
+          if (effectiveRefreshToken) {
+            await globalSyncTimingRecorder.measure(
+              {
+                requestId: oauthReqId,
+                workspaceId: pending.workspaceId,
+                stage: "credential_save_verify"
+              },
+              () => googleByosTokenStore.saveToken({
+                workspaceId: pending.workspaceId,
+                uid: pending.uid,
+                provider: "google-drive",
+                credentialScope: "owner_workspace_shared",
+                email: accountEmail,
+                refreshToken: effectiveRefreshToken,
+                accessToken: tokenData.access_token,
+                accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1e3).toISOString()
+              })
+            );
           }
         }
       });
@@ -37504,16 +37797,57 @@ async function createApp(options = {}) {
           workspaceId: p.workspaceId,
           adminUid: p.adminUid
         }));
-        await provisionAdmin({
-          workspaceId: pending.workspaceId,
-          adminUid: pending.uid
-        });
-      } catch (folderErr) {
-        console.warn(
-          "Google Drive connected; canonical folder setup requires attention:",
-          redactSecretsForLog(folderErr instanceof Error ? folderErr.message : String(folderErr))
+        await globalSyncTimingRecorder.measure(
+          {
+            requestId: oauthReqId,
+            workspaceId: pending.workspaceId,
+            stage: "drive_folder_resolution"
+          },
+          () => provisionAdmin({
+            workspaceId: pending.workspaceId,
+            adminUid: pending.uid
+          })
         );
+      } catch (folderErr) {
+        const folderErrorCode = folderErr instanceof DriveFolderRepairError ? folderErr.code : "DRIVE_FOLDER_VERIFICATION_FAILED";
+        const folderMessage = sanitizeExternalText(
+          folderErr instanceof Error ? folderErr.message : String(folderErr),
+          280
+        );
+        console.warn(
+          "Google Drive verification failed during OAuth callback:",
+          folderErrorCode,
+          redactSecretsForLog(folderMessage)
+        );
+        globalSyncTimingRecorder.record({
+          requestId: oauthReqId,
+          workspaceId: pending.workspaceId,
+          stage: "oauth_callback",
+          durationMs: Date.now() - callbackStartMs,
+          outcome: "error",
+          errorCode: folderErrorCode
+        });
+        res.status(502).type("text/html").send(
+          renderOAuthCallbackHtml(
+            {
+              type: "VEYLO_OAUTH_ERROR",
+              provider: "google-drive",
+              errorCode: folderErrorCode,
+              error: folderMessage || "Google Drive authorization succeeded, but verifying the canonical Veylo CRM folder failed. Please retry connecting."
+            },
+            targetOrigin
+          )
+        );
+        return;
       }
+      globalSyncTimingRecorder.record({
+        requestId: oauthReqId,
+        workspaceId: pending.workspaceId,
+        stage: "oauth_callback",
+        durationMs: Date.now() - callbackStartMs,
+        outcome: "ok",
+        errorCode: null
+      });
       res.status(200).type("text/html").send(
         renderOAuthCallbackHtml(
           {
@@ -37522,7 +37856,8 @@ async function createApp(options = {}) {
             accessToken: tokenData.access_token,
             expiresIn: Number(tokenData.expires_in) || 3500,
             accountEmail,
-            hasRefreshToken: Boolean(tokenData.refresh_token || existingStoredToken?.refreshToken)
+            hasRefreshToken: Boolean(effectiveRefreshToken),
+            verified: true
           },
           targetOrigin
         )
@@ -37666,6 +38001,136 @@ async function createApp(options = {}) {
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: "Unable to refresh Google Drive session right now." });
+    }
+  });
+  app2.get("/api/byos/google/status", readEndpointLimiter, async (req, res) => {
+    const resolvedCaller = await resolveGoogleByosCaller(req);
+    if (!resolvedCaller) {
+      res.status(401).json({ error: "Authentication required (Bearer Firebase ID token)." });
+      return;
+    }
+    const { caller, workspaceId, idToken } = resolvedCaller;
+    const isOwner = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
+    const keyDiag = getByosEncryptionKeyDiagnostics();
+    if (!isOwner) {
+      res.status(200).json({
+        ok: true,
+        connected: false,
+        tokenAvailable: false,
+        ownerCredentialIsolated: true,
+        drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+        credentialHealth: {
+          status: "isolated",
+          keyConfigured: keyDiag.configured,
+          keyVersion: keyDiag.keyVersion,
+          errorCode: "OWNER_CREDENTIAL_ISOLATED"
+        },
+        folderCheck: {
+          verified: false,
+          hierarchyVersion: 2,
+          repairReason: null
+        },
+        errorCode: "OWNER_CREDENTIAL_ISOLATED",
+        message: "Staff members inherit the Company Admin Google Drive connection through server routes."
+      });
+      return;
+    }
+    try {
+      const stored = await googleByosTokenStore.getWorkspaceSharedToken({
+        workspaceId,
+        provider: "google-drive"
+      }) ?? await googleByosTokenStore.getToken({
+        workspaceId,
+        uid: caller.uid,
+        provider: "google-drive"
+      });
+      if (!stored || !stored.refreshToken) {
+        res.status(200).json({
+          ok: true,
+          connected: false,
+          tokenAvailable: false,
+          accountEmail: null,
+          drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+          credentialHealth: {
+            status: "missing",
+            keyConfigured: keyDiag.configured,
+            keyVersion: keyDiag.keyVersion,
+            errorCode: "GOOGLE_REFRESH_TOKEN_MISSING"
+          },
+          folderCheck: {
+            verified: false,
+            rootFolderId: null,
+            adminFolderId: null,
+            hierarchyVersion: 2,
+            repairReason: null
+          },
+          errorCode: "GOOGLE_REFRESH_TOKEN_MISSING",
+          message: "No valid Google Drive refresh token is stored for this workspace."
+        });
+        return;
+      }
+      const folderRecord = await serverByosBroker.getFolderRegistry().getRecord(workspaceId).catch(() => null);
+      const rootFolderId = folderRecord?.rootFolderId || null;
+      const adminFolderId = folderRecord?.adminFolderId || folderRecord?.memberFolderIds?.[caller.uid] || null;
+      const repairRequired = folderRecord?.status === "repair_required";
+      const folderVerified = Boolean(
+        rootFolderId && adminFolderId && !repairRequired && folderRecord?.verificationStatus === "verified"
+      );
+      const connected = Boolean(stored.refreshToken && folderVerified);
+      res.status(200).json({
+        ok: true,
+        connected,
+        tokenAvailable: true,
+        accountEmail: stored.email,
+        drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+        credentialHealth: {
+          status: "healthy",
+          keyConfigured: keyDiag.configured,
+          keyVersion: stored.keyVersion,
+          errorCode: null
+        },
+        folderCheck: {
+          verified: folderVerified,
+          rootFolderId,
+          adminFolderId,
+          hierarchyVersion: folderRecord?.registryVersion ?? 2,
+          repairReason: folderRecord?.repairReason || null
+        },
+        errorCode: connected ? null : repairRequired ? "DRIVE_FOLDER_REPAIR_REQUIRED" : "DRIVE_FOLDER_NOT_VERIFIED",
+        message: connected ? "Google Drive token and canonical two-level folders are verified." : folderRecord?.repairReason || "Google Drive token is stored, but canonical two-level folder verification has not passed yet."
+      });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(200).json({
+          ok: true,
+          connected: false,
+          tokenAvailable: false,
+          accountEmail: null,
+          drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+          credentialHealth: {
+            status: "error",
+            keyConfigured: keyDiag.configured,
+            keyVersion: keyDiag.keyVersion,
+            errorCode: err.code
+          },
+          folderCheck: {
+            verified: false,
+            rootFolderId: null,
+            adminFolderId: null,
+            hierarchyVersion: 2,
+            repairReason: null
+          },
+          errorCode: err.code,
+          message: err.message
+        });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        connected: false,
+        errorCode: "GOOGLE_STATUS_CHECK_FAILED",
+        error: "Unable to verify Google Drive status right now."
+      });
     }
   });
   app2.post("/api/byos/google/disconnect", async (req, res) => {
@@ -37864,9 +38329,9 @@ async function createApp(options = {}) {
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
     const requestedSenderId = typeof req.query.senderId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim()) ? req.query.senderId.trim() : void 0;
     const requestedLabel = typeof req.query.label === "string" ? sanitizeExternalText(req.query.label, 120) : void 0;
-    const state = crypto24.randomBytes(24).toString("hex");
-    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto25.randomBytes(24).toString("hex");
+    const codeVerifier = crypto25.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto25.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGmailSenderStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -38289,7 +38754,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto24.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto25.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 0,
         lastError: reason,
@@ -38312,7 +38777,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto24.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto25.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 1,
         lastError: errMsg,
@@ -38414,11 +38879,11 @@ ${bodyLines.join("\n")}`,
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto24.randomBytes(24).toString("hex");
-    const rawNonce = crypto24.randomBytes(24).toString("hex");
-    const nonceHash = crypto24.createHash("sha256").update(rawNonce).digest("hex");
-    const codeVerifier = crypto24.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto24.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto25.randomBytes(24).toString("hex");
+    const rawNonce = crypto25.randomBytes(24).toString("hex");
+    const nonceHash = crypto25.createHash("sha256").update(rawNonce).digest("hex");
+    const codeVerifier = crypto25.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto25.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleCalendarStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -38488,7 +38953,7 @@ ${bodyLines.join("\n")}`,
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[GCAL_NONCE_COOKIE];
     if (cookieNonce) {
-      const actualHash = crypto24.createHash("sha256").update(cookieNonce).digest("hex");
+      const actualHash = crypto25.createHash("sha256").update(cookieNonce).digest("hex");
       if (actualHash !== pending.nonceHash) {
         res.status(403).type("text/html").send(
           renderOAuthCallbackHtml(
@@ -38727,7 +39192,7 @@ ${bodyLines.join("\n")}`,
     }
     const tokenData = await googleCalendarTokenStore.getToken({ workspaceId: ctx.workspaceId, uid: ctx.caller.uid }).catch(() => null);
     const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
-    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto24.randomBytes(4).toString("hex")}`;
+    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto25.randomBytes(4).toString("hex")}`;
     const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, id);
     const rawTz = typeof body.timezone === "string" ? body.timezone.trim() : "UTC";
     const timezone = isValidIanaTimezone(rawTz) ? rawTz : "UTC";
@@ -38739,7 +39204,7 @@ ${bodyLines.join("\n")}`,
       id,
       workspaceId: ctx.workspaceId,
       workspaceName: sanitizeExternalText(String(body.workspaceName || ""), 120) || void 0,
-      publicToken: existing?.publicToken || `bk_${crypto24.randomBytes(12).toString("base64url")}`,
+      publicToken: existing?.publicToken || `bk_${crypto25.randomBytes(12).toString("base64url")}`,
       slug: sanitizeExternalText(String(body.slug || ""), 80).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `meet-${Date.now().toString(36)}`,
       title,
       description: sanitizeExternalText(String(body.description || ""), 500),
@@ -38834,7 +39299,7 @@ ${bodyLines.join("\n")}`,
     }
     const saved = await googleCalendarBookingStore.upsertBookingLink({
       ...existing,
-      publicToken: `bk_${crypto24.randomBytes(12).toString("base64url")}`,
+      publicToken: `bk_${crypto25.randomBytes(12).toString("base64url")}`,
       updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
     });
     const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, "");
@@ -39259,7 +39724,7 @@ ${bodyLines.join("\n")}`,
             "Sorry \u2014 that time slot was just booked or became unavailable. Please select another time."
           );
         }
-        const rawManageToken = `mgt_${crypto24.randomBytes(20).toString("base64url")}`;
+        const rawManageToken = `mgt_${crypto25.randomBytes(20).toString("base64url")}`;
         const manageUrl = `${baseUrl}/booking/manage/${encodeURIComponent(rawManageToken)}`;
         const eventSummary = `${link.title} \xB7 ${guestName}`;
         const eventDescription = [
@@ -39282,7 +39747,7 @@ ${bodyLines.join("\n")}`,
             effectiveEnableMeet = false;
           }
         }
-        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto24.randomBytes(12).toString("hex")}` : void 0;
+        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto25.randomBytes(12).toString("hex")}` : void 0;
         const eventResult = await createGoogleCalendarEventWithMeet({
           accessToken,
           calendarId: targetCalendarId,
@@ -39309,7 +39774,7 @@ ${bodyLines.join("\n")}`,
           }
         }
         const bookingRecord = {
-          id: `gbook_${Date.now().toString(36)}_${crypto24.randomBytes(4).toString("hex")}`,
+          id: `gbook_${Date.now().toString(36)}_${crypto25.randomBytes(4).toString("hex")}`,
           workspaceId: link.workspaceId,
           bookingLinkId: link.id,
           bookingLinkTitle: link.title,
