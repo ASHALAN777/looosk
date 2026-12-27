@@ -11,6 +11,10 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import type { StorageProviderId, WorkspaceSyncUiState } from '../types/crm';
+import {
+  DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES,
+  formatIdleDurationLabel,
+} from '../lib/drivePersistenceConfig';
 
 export interface SyncStatusControlProps {
   syncUiState: WorkspaceSyncUiState;
@@ -38,8 +42,9 @@ function formatShortTimestamp(iso: string | null): string {
   });
 }
 
-function formatRemainingWindow(ms: number | null): string {
-  if (ms === null || ms <= 0) return 'Due after 4h inactivity';
+function formatRemainingWindow(ms: number | null, idleMinutes: number): string {
+  const idleLabel = formatIdleDurationLabel(idleMinutes);
+  if (ms === null || ms <= 0) return `Due after ${idleLabel} idle`;
   const totalMins = Math.ceil(ms / 60_000);
   const hrs = Math.floor(totalMins / 60);
   const mins = totalMins % 60;
@@ -85,8 +90,8 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
     switch (state) {
       case 'restoring':
         return {
-          label: 'Recovery in progress',
-          shortLabel: 'Recovering...',
+          label: 'Restoring workspace',
+          shortLabel: 'Restoring...',
           toneClass:
             'bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200',
           Icon: RefreshCw,
@@ -94,16 +99,16 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
         };
       case 'conflict':
         return {
-          label: 'Conflict needs attention',
-          shortLabel: `Conflicts (${syncUiState.openConflicts.length})`,
+          label: 'Recovery required',
+          shortLabel: `Recovery (${syncUiState.openConflicts.length})`,
           toneClass:
             'bg-amber-50 dark:bg-amber-950/70 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100',
           Icon: AlertTriangle,
         };
       case 'drive-needs-reconnect':
         return {
-          label: `${cloudLabel} needs reconnection`,
-          shortLabel: `Reconnect ${cloudLabel}`,
+          label: 'Google Drive verification failed',
+          shortLabel: 'Drive Check Failed',
           toneClass:
             'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200',
           Icon: CloudOff,
@@ -111,15 +116,15 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
       case 'pg-unavailable':
         return {
           label: 'PostgreSQL unavailable',
-          shortLabel: 'Team sync paused',
+          shortLabel: 'DB Unavailable',
           toneClass:
-            'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200',
+            'bg-rose-50 dark:bg-rose-950/60 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200',
           Icon: Database,
         };
       case 'archiving':
         return {
-          label: `Archiving to ${cloudLabel}`,
-          shortLabel: 'Archiving...',
+          label: 'Drive persistence in progress',
+          shortLabel: 'Persisting...',
           toneClass:
             'bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200',
           Icon: Archive,
@@ -127,8 +132,8 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
         };
       case 'verifying-backup':
         return {
-          label: `Verifying ${cloudLabel} backup`,
-          shortLabel: 'Verifying backup...',
+          label: 'Verifying Drive persistence',
+          shortLabel: 'Verifying Drive...',
           toneClass:
             'bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-200',
           Icon: RefreshCw,
@@ -136,24 +141,24 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
         };
       case 'waiting-archive':
         return {
-          label: `Waiting for ${cloudLabel} archival`,
-          shortLabel: 'Synced · Pending archive',
+          label: 'Drive persistence pending',
+          shortLabel: 'Drive Pending',
           toneClass:
             'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200',
           Icon: Clock,
         };
       case 'backed-up':
         return {
-          label: `Backed up to ${cloudLabel}`,
-          shortLabel: `${cloudLabel} Verified`,
+          label: 'Drive persistence verified',
+          shortLabel: 'Drive Verified',
           toneClass:
             'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200',
           Icon: CheckCircle2,
         };
       case 'shared-team':
         return {
-          label: 'Shared with team',
-          shortLabel: 'Live · Team Synced',
+          label: 'Workspace ready',
+          shortLabel: 'Workspace Ready',
           toneClass:
             'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200',
           Icon: Cloud,
@@ -161,17 +166,25 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
       case 'saved-device':
       default:
         return {
-          label: 'Saved on this device',
+          label:
+            syncUiState.pendingOutboxCount > 0
+              ? 'Save retry available'
+              : 'Workspace ready',
           shortLabel:
             syncUiState.pendingOutboxCount > 0
-              ? `Saved locally (${syncUiState.pendingOutboxCount})`
-              : 'Saved on device',
+              ? `Retry (${syncUiState.pendingOutboxCount})`
+              : 'Workspace Ready',
           toneClass:
-            'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200',
+            syncUiState.pendingOutboxCount > 0
+              ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200',
           Icon: HardDrive,
         };
     }
   })();
+
+  const idleMinutes =
+    syncUiState.drivePersistenceIdleMinutes ?? DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES;
 
   const Icon = presentation.Icon;
   const isCloudProvider = storageProvider === 'google-drive';
@@ -220,34 +233,32 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
               <p className="text-sm font-semibold mt-0.5">{presentation.label}</p>
             </div>
             <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              {syncUiState.storageEngine === 'sqlite-opfs'
-                ? 'SQLite OPFS'
-                : syncUiState.storageEngine === 'sqlite-memory-idb'
-                  ? 'SQLite + IDB'
-                  : 'IndexedDB'}
+              Online-first
             </span>
           </div>
 
           <div className="py-3 space-y-2 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Pending device queue</span>
+              <span className="text-slate-500 dark:text-slate-400">Unsaved / pending review</span>
               <span className="font-semibold tabular-nums">
                 {syncUiState.pendingOutboxCount}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Last verified backup</span>
+              <span className="text-slate-500 dark:text-slate-400">Last verified Drive save</span>
               <span className="font-medium tabular-nums">
                 {formatShortTimestamp(syncUiState.lastVerifiedBackupAt)}
               </span>
             </div>
             {isCloudProvider && (
               <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400">4-hour quiet archive</span>
+                <span className="text-slate-500 dark:text-slate-400">
+                  {formatIdleDurationLabel(idleMinutes)} idle persistence
+                </span>
                 <span className="font-medium tabular-nums">
                   {state === 'backed-up'
                     ? 'Up to date'
-                    : formatRemainingWindow(syncUiState.msUntilArchival)}
+                    : formatRemainingWindow(syncUiState.msUntilArchival, idleMinutes)}
                 </span>
               </div>
             )}

@@ -197,6 +197,7 @@ import {
   ByosCredentialStoreError,
   CloudByosProviderId,
   createGoogleByosTokenStore,
+  getByosEncryptionKeyDiagnostics,
   GoogleByosTokenStore,
 } from './src/lib/googleByosTokens.ts';
 import {
@@ -295,6 +296,8 @@ import {
   type CloudArchiveEngine,
 } from './src/lib/cloudArchiveEngine.ts';
 import { createSyncApiRouter } from './src/lib/syncApiRouter.ts';
+import { resolveDrivePersistenceIdleConfig } from './src/lib/drivePersistenceConfig.ts';
+import { globalSyncTimingRecorder } from './src/lib/syncTimingTelemetry.ts';
 import { AttachmentOrphanRecoveryRecord, WorkspaceBackupSnapshot } from './src/types/crm.ts';
 import {
   BASELINE_UNITS_PER_USD,
@@ -2311,13 +2314,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   }
 
-  const parsedEnvInactivityMs = Number(process.env.SYNC_ARCHIVE_INACTIVITY_MS);
+  // Fail startup immediately if VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES is explicitly invalid.
+  const drivePersistenceIdleConfig = resolveDrivePersistenceIdleConfig(process.env);
   const resolvedArchiveInactivityMs =
     typeof options.archiveInactivityMs === 'number' && options.archiveInactivityMs > 0
       ? options.archiveInactivityMs
-      : Number.isFinite(parsedEnvInactivityMs) && parsedEnvInactivityMs >= 1_000
-        ? parsedEnvInactivityMs
-        : DEFAULT_ARCHIVE_INACTIVITY_MS;
+      : drivePersistenceIdleConfig.idleMs;
+  const resolvedDrivePersistenceIdleMinutes = Math.max(
+    1,
+    Math.round(resolvedArchiveInactivityMs / 60_000)
+  );
 
   const syncHub: PostgresSyncHub | null = postgresExecutor
     ? createPostgresSyncHub(postgresExecutor, {
@@ -5233,7 +5239,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
     } catch (err) {
       if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
+        res.status(err.status).json({
+          ...(err.code ? { code: err.code } : {}),
+          error: err.message,
+        });
         return;
       }
       console.error(
@@ -6672,8 +6681,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const resolvedTargetOrigin =
       targetOrigin && targetOrigin !== '*' ? targetOrigin : '';
     const safeOriginJson = JSON.stringify(resolvedTargetOrigin).replace(/</g, '\\u003c');
-    const isSuccess =
-      payload.type === 'VEYLO_OAUTH_SUCCESS' || payload.type === 'VEYLO_OAUTH_SUCCESS';
+    const isSuccess = payload.type === 'VEYLO_OAUTH_SUCCESS';
     const statusText = isSuccess
       ? 'Connection verified. Returning to Veylo CRM...'
       : sanitizeExternalText(String(payload.error || 'Authentication was not completed.'), 240);
@@ -6899,7 +6907,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: 'google-drive',
               error: sanitizeExternalText(desc, 300) || 'Google Drive authorization was declined.',
             },
@@ -6916,7 +6924,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: 'google-drive',
               error: 'OAuth session expired or state mismatch. Please click Connect Google Drive again.',
             },
@@ -6934,7 +6942,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .send(
           renderOAuthCallbackHtml(
             {
-              type: 'KESTREL_OAUTH_ERROR',
+              type: 'VEYLO_OAUTH_ERROR',
               provider: 'google-drive',
               error: 'Missing authorization code from Google.',
             },
@@ -6980,7 +6988,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           .send(
             renderOAuthCallbackHtml(
               {
-                type: 'KESTREL_OAUTH_ERROR',
+                type: 'VEYLO_OAUTH_ERROR',
                 provider: 'google-drive',
                 error: sanitizeExternalText(msg, 300),
               },
@@ -7035,8 +7043,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             .send(
               renderOAuthCallbackHtml(
                 {
-                  type: 'KESTREL_OAUTH_ERROR',
+                  type: 'VEYLO_OAUTH_ERROR',
                   provider: 'google-drive',
+                  errorCode: 'GOOGLE_REFRESH_TOKEN_MISSING',
                   error:
                     'Google did not return an offline refresh token. Remove Veylo from your Google Account permissions (myaccount.google.com/permissions) and click Connect Google Drive again.',
                 },
@@ -7047,25 +7056,39 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         }
       }
 
+      const oauthReqId = globalSyncTimingRecorder.newRequestId();
+      const callbackStartMs = Date.now();
+      const effectiveRefreshToken =
+        tokenData.refresh_token || existingStoredToken?.refreshToken || '';
+
       await byosCoordinator.commitConnection(pending.workspaceId, 'google-drive', {
         email: accountEmail,
         onExclusiveReady: async () => {
-          if (tokenData.refresh_token) {
-            await googleByosTokenStore.saveToken({
-              workspaceId: pending.workspaceId,
-              uid: pending.uid,
-              provider: 'google-drive',
-              credentialScope: 'owner_workspace_shared',
-              email: accountEmail,
-              refreshToken: tokenData.refresh_token,
-              accessToken: tokenData.access_token,
-              accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
-            });
+          if (effectiveRefreshToken) {
+            await globalSyncTimingRecorder.measure(
+              {
+                requestId: oauthReqId,
+                workspaceId: pending.workspaceId,
+                stage: 'credential_save_verify',
+              },
+              () =>
+                googleByosTokenStore.saveToken({
+                  workspaceId: pending.workspaceId,
+                  uid: pending.uid,
+                  provider: 'google-drive',
+                  credentialScope: 'owner_workspace_shared',
+                  email: accountEmail,
+                  refreshToken: effectiveRefreshToken,
+                  accessToken: tokenData.access_token,
+                  accessTokenExpiresAtIso: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+                })
+            );
           }
         },
       });
 
-      // Provision/verify canonical two-level `Veylo CRM` root and Admin UID folder immediately on connect
+      // Enforce BOTH verified token persistence AND canonical two-level `Veylo CRM` root + Admin UID folder check
+      // before reporting Google Drive as Connected.
       try {
         const provisionAdmin =
           options.provisionAdminDriveRoot ??
@@ -7074,16 +7097,67 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
               workspaceId: p.workspaceId,
               adminUid: p.adminUid,
             }));
-        await provisionAdmin({
-          workspaceId: pending.workspaceId,
-          adminUid: pending.uid,
-        });
-      } catch (folderErr) {
-        console.warn(
-          'Google Drive connected; canonical folder setup requires attention:',
-          redactSecretsForLog(folderErr instanceof Error ? folderErr.message : String(folderErr))
+        await globalSyncTimingRecorder.measure(
+          {
+            requestId: oauthReqId,
+            workspaceId: pending.workspaceId,
+            stage: 'drive_folder_resolution',
+          },
+          () =>
+            provisionAdmin({
+              workspaceId: pending.workspaceId,
+              adminUid: pending.uid,
+            })
         );
+      } catch (folderErr) {
+        const folderErrorCode =
+          folderErr instanceof DriveFolderRepairError
+            ? folderErr.code
+            : 'DRIVE_FOLDER_VERIFICATION_FAILED';
+        const folderMessage = sanitizeExternalText(
+          folderErr instanceof Error ? folderErr.message : String(folderErr),
+          280
+        );
+        console.warn(
+          'Google Drive verification failed during OAuth callback:',
+          folderErrorCode,
+          redactSecretsForLog(folderMessage)
+        );
+        globalSyncTimingRecorder.record({
+          requestId: oauthReqId,
+          workspaceId: pending.workspaceId,
+          stage: 'oauth_callback',
+          durationMs: Date.now() - callbackStartMs,
+          outcome: 'error',
+          errorCode: folderErrorCode,
+        });
+        res
+          .status(502)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_ERROR',
+                provider: 'google-drive',
+                errorCode: folderErrorCode,
+                error:
+                  folderMessage ||
+                  'Google Drive authorization succeeded, but verifying the canonical Veylo CRM folder failed. Please retry connecting.',
+              },
+              targetOrigin
+            )
+          );
+        return;
       }
+
+      globalSyncTimingRecorder.record({
+        requestId: oauthReqId,
+        workspaceId: pending.workspaceId,
+        stage: 'oauth_callback',
+        durationMs: Date.now() - callbackStartMs,
+        outcome: 'ok',
+        errorCode: null,
+      });
 
       res
         .status(200)
@@ -7096,7 +7170,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
               accessToken: tokenData.access_token,
               expiresIn: Number(tokenData.expires_in) || 3500,
               accountEmail,
-              hasRefreshToken: Boolean(tokenData.refresh_token || existingStoredToken?.refreshToken),
+              hasRefreshToken: Boolean(effectiveRefreshToken),
+              verified: true,
             },
             targetOrigin
           )
@@ -7273,6 +7348,160 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
       res.status(500).json({ error: 'Unable to refresh Google Drive session right now.' });
+    }
+  });
+
+  // Read-only server-side Google Drive connection & verification status (never exposes tokens or keys)
+  app.get('/api/byos/google/status', readEndpointLimiter, async (req, res) => {
+    const resolvedCaller = await resolveGoogleByosCaller(req);
+    if (!resolvedCaller) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const { caller, workspaceId, idToken } = resolvedCaller;
+    const isOwner = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
+    const keyDiag = getByosEncryptionKeyDiagnostics();
+
+    if (!isOwner) {
+      // Staff inherit Admin Drive and never inspect/receive owner credentials.
+      res.status(200).json({
+        ok: true,
+        connected: false,
+        tokenAvailable: false,
+        ownerCredentialIsolated: true,
+        drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+        credentialHealth: {
+          status: 'isolated',
+          keyConfigured: keyDiag.configured,
+          keyVersion: keyDiag.keyVersion,
+          errorCode: 'OWNER_CREDENTIAL_ISOLATED',
+        },
+        folderCheck: {
+          verified: false,
+          hierarchyVersion: 2,
+          repairReason: null,
+        },
+        errorCode: 'OWNER_CREDENTIAL_ISOLATED',
+        message: 'Staff members inherit the Company Admin Google Drive connection through server routes.',
+      });
+      return;
+    }
+
+    try {
+      const stored =
+        (await googleByosTokenStore.getWorkspaceSharedToken({
+          workspaceId,
+          provider: 'google-drive',
+        })) ??
+        (await googleByosTokenStore.getToken({
+          workspaceId,
+          uid: caller.uid,
+          provider: 'google-drive',
+        }));
+
+      if (!stored || !stored.refreshToken) {
+        res.status(200).json({
+          ok: true,
+          connected: false,
+          tokenAvailable: false,
+          accountEmail: null,
+          drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+          credentialHealth: {
+            status: 'missing',
+            keyConfigured: keyDiag.configured,
+            keyVersion: keyDiag.keyVersion,
+            errorCode: 'GOOGLE_REFRESH_TOKEN_MISSING',
+          },
+          folderCheck: {
+            verified: false,
+            rootFolderId: null,
+            adminFolderId: null,
+            hierarchyVersion: 2,
+            repairReason: null,
+          },
+          errorCode: 'GOOGLE_REFRESH_TOKEN_MISSING',
+          message: 'No valid Google Drive refresh token is stored for this workspace.',
+        });
+        return;
+      }
+
+      const folderRecord = await serverByosBroker
+        .getFolderRegistry()
+        .getRecord(workspaceId)
+        .catch(() => null);
+      const rootFolderId = folderRecord?.rootFolderId || null;
+      const adminFolderId =
+        folderRecord?.adminFolderId || folderRecord?.memberFolderIds?.[caller.uid] || null;
+      const repairRequired = folderRecord?.status === 'repair_required';
+      const folderVerified = Boolean(
+        rootFolderId &&
+          adminFolderId &&
+          !repairRequired &&
+          folderRecord?.verificationStatus === 'verified'
+      );
+      const connected = Boolean(stored.refreshToken && folderVerified);
+
+      res.status(200).json({
+        ok: true,
+        connected,
+        tokenAvailable: true,
+        accountEmail: stored.email,
+        drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+        credentialHealth: {
+          status: 'healthy',
+          keyConfigured: keyDiag.configured,
+          keyVersion: stored.keyVersion,
+          errorCode: null,
+        },
+        folderCheck: {
+          verified: folderVerified,
+          rootFolderId,
+          adminFolderId,
+          hierarchyVersion: folderRecord?.registryVersion ?? 2,
+          repairReason: folderRecord?.repairReason || null,
+        },
+        errorCode: connected
+          ? null
+          : repairRequired
+            ? 'DRIVE_FOLDER_REPAIR_REQUIRED'
+            : 'DRIVE_FOLDER_NOT_VERIFIED',
+        message: connected
+          ? 'Google Drive token and canonical two-level folders are verified.'
+          : folderRecord?.repairReason ||
+            'Google Drive token is stored, but canonical two-level folder verification has not passed yet.',
+      });
+    } catch (err) {
+      if (err instanceof ByosCredentialStoreError) {
+        res.status(200).json({
+          ok: true,
+          connected: false,
+          tokenAvailable: false,
+          accountEmail: null,
+          drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+          credentialHealth: {
+            status: 'error',
+            keyConfigured: keyDiag.configured,
+            keyVersion: keyDiag.keyVersion,
+            errorCode: err.code,
+          },
+          folderCheck: {
+            verified: false,
+            rootFolderId: null,
+            adminFolderId: null,
+            hierarchyVersion: 2,
+            repairReason: null,
+          },
+          errorCode: err.code,
+          message: err.message,
+        });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        connected: false,
+        errorCode: 'GOOGLE_STATUS_CHECK_FAILED',
+        error: 'Unable to verify Google Drive status right now.',
+      });
     }
   });
 

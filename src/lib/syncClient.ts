@@ -26,6 +26,7 @@ export interface SyncStatusApiResponse {
   pendingTemporaryOpsCount: number;
   openConflictCount: number;
   msUntilArchival: number | null;
+  drivePersistenceIdleMinutes?: number;
   openConflicts: SyncConflictUiRecord[];
 }
 
@@ -136,6 +137,7 @@ export class WorkspaceSyncController {
   private lastVerifiedProvider: 'google-drive' | null = null;
   private archiveDueAt: string | null = null;
   private msUntilArchival: number | null = null;
+  private drivePersistenceIdleMinutes: number | undefined = undefined;
   private pendingTemporaryOpsCount = 0;
   private openConflicts: SyncConflictUiRecord[] = [];
   private processedOpIds = new Set<string>();
@@ -261,6 +263,7 @@ export class WorkspaceSyncController {
       lastVerifiedProvider: this.lastVerifiedProvider,
       archiveDueAt: this.archiveDueAt,
       msUntilArchival: this.msUntilArchival,
+      drivePersistenceIdleMinutes: this.drivePersistenceIdleMinutes,
       archivalStatus: this.archivalStatus,
       archivalError: this.archivalError,
       postgresAvailable: this.postgresAvailable,
@@ -468,6 +471,9 @@ export class WorkspaceSyncController {
         }
         this.pendingTemporaryOpsCount = data.pendingTemporaryOpsCount;
         this.msUntilArchival = data.msUntilArchival;
+        if (typeof data.drivePersistenceIdleMinutes === 'number' && data.drivePersistenceIdleMinutes > 0) {
+          this.drivePersistenceIdleMinutes = data.drivePersistenceIdleMinutes;
+        }
         this.applyStatusStateFromServer(data.state, data.openConflicts || []);
         this.emitUiState(pending.length);
       }

@@ -402,6 +402,7 @@ export interface WorkspaceSyncUiState {
   lastVerifiedProvider: 'google-drive' | null;
   archiveDueAt: string | null;
   msUntilArchival: number | null;
+  drivePersistenceIdleMinutes?: number;
   archivalStatus: 'idle' | 'archiving' | 'verifying' | 'error' | 'auth_expired';
   archivalError: string | null;
   postgresAvailable: boolean;

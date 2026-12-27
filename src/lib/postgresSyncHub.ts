@@ -5,7 +5,9 @@ import {
   type SyncConflictType,
 } from './syncConflictEngine.ts';
 
-export const DEFAULT_ARCHIVE_INACTIVITY_MS = 4 * 60 * 60 * 1000; // 4 continuous hours
+import { DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES } from './drivePersistenceConfig.ts';
+
+export const DEFAULT_ARCHIVE_INACTIVITY_MS = DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES * 60 * 1000;
 export const SYNC_SCHEMA_VERSION = 2;
 
 export type ArchivalStatus =
@@ -137,6 +139,7 @@ export interface WorkspaceSyncStatusSummary {
   pendingTemporaryRecordsCount: number;
   openConflictCount: number;
   inactivityThresholdMs: number;
+  drivePersistenceIdleMinutes?: number;
   msUntilArchival: number | null;
 }
 
@@ -347,6 +350,10 @@ export function createPostgresSyncHub(
   return {
     getInactivityThresholdMs(): number {
       return archiveInactivityMs;
+    },
+
+    getInactivityMinutes(): number {
+      return Math.max(1, Math.round(archiveInactivityMs / 60_000));
     },
 
     async getWorkspaceState(workspaceId: string): Promise<WorkspaceSyncStateRow> {
@@ -879,6 +886,7 @@ export function createPostgresSyncHub(
         pendingTemporaryRecordsCount: Number(recsCountRes.rows[0]?.cnt ?? 0),
         openConflictCount: Number(confCountRes.rows[0]?.cnt ?? 0),
         inactivityThresholdMs: archiveInactivityMs,
+        drivePersistenceIdleMinutes: Math.max(1, Math.round(archiveInactivityMs / 60_000)),
         msUntilArchival,
       };
     },

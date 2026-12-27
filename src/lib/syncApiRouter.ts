@@ -15,6 +15,8 @@ import {
 import type { PostgresSyncHub } from './postgresSyncHub.ts';
 import { redactSecretsForLog } from './sanitization.ts';
 import type { SyncSseBroker } from './syncSseBroker.ts';
+import { globalSyncTimingRecorder } from './syncTimingTelemetry.ts';
+import { getByosEncryptionKeyDiagnostics } from './googleByosTokens.ts';
 
 export const ALLOWED_SYNC_MODULES = new Set([
   'companies',
@@ -144,6 +146,8 @@ function handleSyncRouteError(res: express.Response, err: unknown, fallbackMsg: 
 export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Router {
   const router = express.Router({ mergeParams: true });
 
+  const inFlightRestores = new Map<string, Promise<unknown>>();
+
   const getReadySyncDeps = (
     res: express.Response
   ): {
@@ -156,7 +160,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         code: deps.postgresConfigError ? 'POSTGRES_CONFIG_ERROR' : 'POSTGRES_UNCONFIGURED',
         error:
           deps.postgresConfigError ||
-          'Temporary PostgreSQL synchronization is unavailable (DATABASE_URL is not configured). Local device edits remain safely saved.',
+          'Online-first PostgreSQL synchronization is unavailable (DATABASE_URL is not configured). CRM saves are blocked until PostgreSQL reconnects; unsaved form drafts stay in browser memory while this tab remains open.',
       });
       return null;
     }
@@ -190,10 +194,61 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         ok: true,
         postgresAvailable: true,
         ...summary,
+        drivePersistenceIdleMinutes:
+          summary.drivePersistenceIdleMinutes ??
+          Math.max(1, Math.round(summary.inactivityThresholdMs / 60_000)),
         openConflicts: conflicts,
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to read workspace sync status.');
+    }
+  });
+
+  // 1b. Admin-Only Sync & Persistence Diagnostics (Redacted — Never Secrets)
+  router.get('/api/workspaces/:workspaceId/sync/diagnostics', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const keyDiag = getByosEncryptionKeyDiagnostics();
+    if (!deps.syncHub) {
+      res.json({
+        ok: true,
+        postgresConfigured: deps.postgresConfigured,
+        postgresAvailable: false,
+        postgresErrorCode: deps.postgresConfigError
+          ? 'POSTGRES_CONFIG_ERROR'
+          : 'POSTGRES_UNCONFIGURED',
+        credentialKey: keyDiag,
+        drivePersistenceIdleMinutes: null,
+        recentTimings: globalSyncTimingRecorder.getRecentForWorkspace(workspaceId, 50),
+      });
+      return;
+    }
+    try {
+      const summary = await deps.syncHub.getWorkspaceStatusSummary(workspaceId);
+      res.json({
+        ok: true,
+        postgresConfigured: deps.postgresConfigured,
+        postgresAvailable: true,
+        credentialKey: keyDiag,
+        drivePersistenceIdleMinutes:
+          summary.drivePersistenceIdleMinutes ??
+          Math.max(1, Math.round(summary.inactivityThresholdMs / 60_000)),
+        inactivityThresholdMs: summary.inactivityThresholdMs,
+        archivalStatus: summary.state.archivalStatus,
+        lastVerifiedAt: summary.state.lastVerifiedAt,
+        lastError: summary.state.lastError,
+        recentTimings: globalSyncTimingRecorder.getRecentForWorkspace(workspaceId, 50),
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, 'Unable to read sync diagnostics.');
     }
   });
 
@@ -300,6 +355,8 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       const actorName =
         auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || auth.caller.uid;
 
+      const saveReqId = globalSyncTimingRecorder.newRequestId();
+      const saveStarted = Date.now();
       const result = await ready.syncHub.commitOperation({
         workspaceId,
         operationId: op.operationId,
@@ -316,6 +373,14 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         clientCreatedAt: op.clientCreatedAt,
         schemaVersion: op.schemaVersion,
       });
+      globalSyncTimingRecorder.record({
+        requestId: saveReqId,
+        workspaceId,
+        stage: 'first_save',
+        durationMs: Date.now() - saveStarted,
+        outcome: result.status === 'conflict' ? 'error' : 'ok',
+        errorCode: result.status === 'conflict' ? 'SYNC_CONFLICT' : null,
+      });
 
       if (result.status === 'conflict') {
         ready.sseBroker.publishConflict(result.conflict);
@@ -330,10 +395,19 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       }
 
       if (result.status === 'accepted') {
+        const sseStarted = Date.now();
         const visMode = deps.getWorkspaceStaffVisibilityMode
           ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const)
           : undefined;
         ready.sseBroker.publishOperation(result.operation, visMode);
+        globalSyncTimingRecorder.record({
+          requestId: saveReqId,
+          workspaceId,
+          stage: 'first_sse_broadcast',
+          durationMs: Date.now() - sseStarted,
+          outcome: 'ok',
+          errorCode: null,
+        });
       }
 
       res.status(200).json({
@@ -380,21 +454,61 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     const forceFullSnapshot = req.query.forceFullSnapshot === 'true';
 
     try {
-      const restored = await ready.archiveEngine.restoreWorkspaceForCaller({
+      const restoreReqId = globalSyncTimingRecorder.newRequestId();
+      const dedupeKey = `${workspaceId}:${auth.caller.uid}:${auth.teamCaller.role}:${localVerifiedWatermark ?? ''}:${localLastSeqNo ?? ''}:${localManifestSha256 ?? ''}`;
+      const runRestore = () =>
+        globalSyncTimingRecorder.measure(
+          {
+            requestId: restoreReqId,
+            workspaceId,
+            stage: 'postgres_restore_tx',
+            classifyOutcome: (r) => ({
+              outcome:
+                r && typeof r === 'object' && 'snapshot' in r && (r as { snapshot?: unknown }).snapshot
+                  ? 'ok'
+                  : 'empty',
+            }),
+          },
+          () =>
+            ready.archiveEngine.restoreWorkspaceForCaller({
+              workspaceId,
+              caller: {
+                uid: auth.caller.uid,
+                role: auth.teamCaller.role,
+                isMaster: auth.teamCaller.isMaster,
+              },
+              localVerifiedWatermark,
+              localManifestSha256,
+              localLastSeqNo,
+              forceFullSnapshot,
+            })
+        );
+
+      let restored: unknown;
+      if (!forceFullSnapshot && inFlightRestores.has(dedupeKey)) {
+        restored = await inFlightRestores.get(dedupeKey);
+      } else {
+        const promise = runRestore().finally(() => {
+          inFlightRestores.delete(dedupeKey);
+        });
+        if (!forceFullSnapshot) {
+          inFlightRestores.set(dedupeKey, promise);
+        }
+        restored = await promise;
+      }
+
+      globalSyncTimingRecorder.record({
+        requestId: restoreReqId,
         workspaceId,
-        caller: {
-          uid: auth.caller.uid,
-          role: auth.teamCaller.role,
-          isMaster: auth.teamCaller.isMaster,
-        },
-        localVerifiedWatermark,
-        localManifestSha256,
-        localLastSeqNo,
-        forceFullSnapshot,
+        stage: 'workspace_readiness',
+        durationMs: 0,
+        outcome: 'ok',
+        errorCode: null,
       });
+
       res.json({
         ok: true,
-        ...restored,
+        ...(restored as Record<string, unknown>),
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to restore workspace data.');

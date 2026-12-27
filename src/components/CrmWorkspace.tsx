@@ -1600,7 +1600,7 @@ export function CrmWorkspace() {
                   ? `Synchronizing workspace data (${migrationState.completedRecords} of ${migrationState.totalRecords} records)...`
                   : migrationState.status === 'conflict'
                     ? 'Storage sync found an existing remote copy'
-                    : 'Storage synchronization interrupted — ready to resume'}
+                    : 'Storage verification paused — retry when ready'}
               </p>
               {migrationState.lastError && (
                 <p className="text-blue-900 dark:text-blue-200 mt-0.5">{migrationState.lastError}</p>
@@ -1613,7 +1613,7 @@ export function CrmWorkspace() {
                 onClick={() => void actions.retryByosSync()}
                 className="studio-press h-8 px-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
               >
-                {retryingByosSync ? 'Resuming...' : 'Resume Sync'}
+                {retryingByosSync ? 'Verifying...' : 'Retry Verification'}
               </button>
             )}
           </div>

@@ -38,10 +38,12 @@ import {
 
 export class BillingHttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = 'BillingHttpError';
     this.status = status;
+    this.code = code;
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }
@@ -2409,7 +2411,7 @@ export function createFirebaseBillingStore(deps?: {
             tx.get(wsRef.collection('members')),
           ]);
           if (!wsSnap.exists) {
-            throw new BillingHttpError(404, 'Workspace not found.');
+            throw new BillingHttpError(404, 'Workspace not found.', 'WORKSPACE_NOT_FOUND');
           }
           const wsData = wsSnap.data() || {};
           if (callerUid) {

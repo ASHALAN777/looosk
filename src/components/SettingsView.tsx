@@ -2228,7 +2228,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onClick={() => void (onRetryByosSync ? onRetryByosSync() : actions.retryByosSync())}
                       className="h-8 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-semibold rounded-lg cursor-pointer shrink-0"
                     >
-                      {retryingByosSync ? 'Resuming...' : 'Resume Sync'}
+                      {retryingByosSync ? 'Verifying...' : 'Retry Verification'}
                     </button>
                   )}
                 </div>
@@ -2311,10 +2311,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="p-3 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 rounded-lg text-xs text-blue-950 dark:text-blue-200 flex flex-wrap items-center justify-between gap-2"
               >
                 <span>
-                  <strong className="font-mono">{pendingSyncCount}</strong> local CRM edit{pendingSyncCount === 1 ? '' : 's'} waiting on this device — will upload automatically once storage is connected and online.
+                  <strong className="font-mono">{pendingSyncCount}</strong> unconfirmed CRM edit{pendingSyncCount === 1 ? '' : 's'} detected from a previous session — review and explicitly retry once PostgreSQL and Google Drive are verified.
                 </span>
                 <span className="text-[11px] text-blue-700 dark:text-blue-300">
-                  Works offline: Deals, Contacts, Companies, Quotes, Tasks &amp; Bookings · Online-only: AI, Billing, Lead Forms &amp; Email Dispatch
+                  Online-only: CRM saves require live PostgreSQL confirmation and never auto-upload offline edits.
                 </span>
               </div>
             )}

@@ -200,12 +200,57 @@ export async function launchOAuthPopup(
       }
     };
 
+    const reconcileOnPopupClose = async () => {
+      if (provider !== 'google-drive') {
+        reject(new Error('Sign-in popup was closed before finishing connection.'));
+        return;
+      }
+      try {
+        const headers = await getAuthRequestHeaders(
+          options.workspaceId ? { 'X-Workspace-Id': options.workspaceId } : {}
+        );
+        const qs = options.workspaceId
+          ? `?workspaceId=${encodeURIComponent(options.workspaceId)}`
+          : '';
+        const statusResp = await fetch(`/api/byos/google/status${qs}`, { headers });
+        const statusData = (await statusResp.json().catch(() => null)) as {
+          connected?: boolean;
+          accountEmail?: string | null;
+          errorCode?: string | null;
+          message?: string;
+        } | null;
+        if (statusResp.ok && statusData?.connected) {
+          resolve({
+            provider,
+            accessToken: 'server_managed',
+            expiresIn: 3500,
+            accountEmail:
+              typeof statusData.accountEmail === 'string' ? statusData.accountEmail : null,
+            senderId: null,
+          });
+          return;
+        }
+        if (statusResp.ok && statusData?.errorCode && statusData.errorCode !== 'GOOGLE_REFRESH_TOKEN_MISSING') {
+          reject(
+            new Error(
+              statusData.message ||
+                `Google Drive verification failed (${statusData.errorCode}).`
+            )
+          );
+          return;
+        }
+      } catch {
+        // Fall through to popup-closed message if server check itself is unreachable.
+      }
+      reject(new Error('Sign-in popup was closed before finishing connection.'));
+    };
+
     const closedCheckTimer = window.setInterval(() => {
       if (settled) return;
       if (safeIsPopupClosed(popup)) {
         settled = true;
         cleanup();
-        reject(new Error('Sign-in popup was closed before finishing connection.'));
+        void reconcileOnPopupClose();
       }
     }, 400);
 

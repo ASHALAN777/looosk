@@ -448,11 +448,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                   data-testid="topbar-sync-status"
                   data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                   onClick={onReconnectStorage}
-                  title="Offline — changes are stored on this device until you reconnect."
-                  className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Connection unavailable — CRM saves are blocked until PostgreSQL reconnects. Unsaved form drafts remain in browser memory while this tab stays open."
+                  className="h-9 px-2 2xl:px-2.5 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-900 dark:text-rose-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-                  <span className="hidden 2xl:inline">Offline · Local</span>
+                  <CloudOff className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                  <span className="hidden 2xl:inline">DB Unavailable</span>
                 </button>
               ) : (
                 <button
@@ -525,11 +525,11 @@ export const TopBar: React.FC<TopBarProps> = ({
               <span
                 data-testid="topbar-sync-status"
                 data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
-                title="Offline — changes are saved on this device and will synchronize automatically when internet returns."
-                className="h-9 px-2 2xl:px-2.5 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                title="Connection unavailable — CRM saves are blocked until PostgreSQL reconnects. Unsaved form drafts remain in browser memory while this tab stays open."
+                className="h-9 px-2 2xl:px-2.5 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <CloudOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-                <span className="hidden 2xl:inline">Offline</span>
+                <CloudOff className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span className="hidden 2xl:inline">DB Unavailable</span>
               </span>
             ) : (
               <span

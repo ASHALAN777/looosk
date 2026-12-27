@@ -30,6 +30,7 @@ import {
   sanitizeOperationPayloadForCaller,
   type SyncSseBroker,
 } from './syncSseBroker.ts';
+import { globalSyncTimingRecorder } from './syncTimingTelemetry.ts';
 
 export const ARCHIVE_MODULES: readonly string[] = [
   ...PARTITIONED_COLLECTIONS,
@@ -860,6 +861,14 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         });
         options.sseBroker?.publishArchivalStatus(cleaned.workspaceState);
 
+        globalSyncTimingRecorder.record({
+          requestId: archiveId,
+          workspaceId,
+          stage: 'first_drive_persistence',
+          durationMs: Math.max(0, nowMs() - Date.parse(nowIso)),
+          outcome: 'ok',
+          errorCode: null,
+        });
         return {
           archived: true,
           archiveId,
@@ -995,16 +1004,41 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         };
       }
 
+      const timingReqId = globalSyncTimingRecorder.newRequestId();
       let legacySnapshot: WorkspaceBackupSnapshot | null = null;
       if (conn) {
         try {
-          manifest = await readVerifiedCloudManifest(conn.transport, params.workspaceId);
+          manifest = await globalSyncTimingRecorder.measure(
+            {
+              requestId: timingReqId,
+              workspaceId: params.workspaceId,
+              stage: 'drive_snapshot_discovery',
+              classifyOutcome: (m) => ({ outcome: m ? 'ok' : 'empty' }),
+            },
+            () => readVerifiedCloudManifest(conn.transport, params.workspaceId)
+          );
           if (manifest) {
-            verifiedDoc = await downloadAndVerifySnapshotGz(
-              conn.transport,
-              params.workspaceId,
-              manifest
+            verifiedDoc = await globalSyncTimingRecorder.measure(
+              {
+                requestId: timingReqId,
+                workspaceId: params.workspaceId,
+                stage: 'snapshot_download',
+              },
+              () =>
+                downloadAndVerifySnapshotGz(
+                  conn.transport,
+                  params.workspaceId,
+                  manifest!
+                )
             );
+            globalSyncTimingRecorder.record({
+              requestId: timingReqId,
+              workspaceId: params.workspaceId,
+              stage: 'snapshot_validation',
+              durationMs: 0,
+              outcome: verifiedDoc ? 'ok' : 'empty',
+              errorCode: null,
+            });
           } else {
             const legacy = await loadPartitionedWorkspace(
               conn.transport,
@@ -1015,6 +1049,14 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         } catch (err) {
           const classified = classifyCloudArchiveError(err);
           cloudError = { code: classified.code, message: classified.message };
+          globalSyncTimingRecorder.record({
+            requestId: timingReqId,
+            workspaceId: params.workspaceId,
+            stage: 'snapshot_validation',
+            durationMs: 0,
+            outcome: 'error',
+            errorCode: classified.code,
+          });
         }
       }
 

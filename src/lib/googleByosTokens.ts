@@ -129,6 +129,40 @@ function resolveKeyVersion(explicitVersion?: number): number {
   return Number.isInteger(envVer) && envVer >= 1 ? envVer : 1;
 }
 
+export function getByosEncryptionKeyDiagnostics(
+  env: Record<string, string | undefined> = process.env
+): {
+  configured: boolean;
+  source:
+    | 'BYOS_TOKEN_ENCRYPTION_KEY'
+    | 'APP_SECRET'
+    | 'MASTER_SESSION_SECRET'
+    | 'test-default'
+    | 'missing';
+  keyVersion: number;
+  previousKeyConfigured: boolean;
+} {
+  const keyVersionRaw = Number(env.BYOS_TOKEN_KEY_VERSION || '1');
+  const keyVersion =
+    Number.isInteger(keyVersionRaw) && keyVersionRaw >= 1 ? keyVersionRaw : 1;
+  const previousKeyConfigured = Boolean(
+    (env.BYOS_TOKEN_ENCRYPTION_KEY_PREV || '').trim()
+  );
+  if ((env.BYOS_TOKEN_ENCRYPTION_KEY || '').trim()) {
+    return { configured: true, source: 'BYOS_TOKEN_ENCRYPTION_KEY', keyVersion, previousKeyConfigured };
+  }
+  if ((env.APP_SECRET || '').trim()) {
+    return { configured: true, source: 'APP_SECRET', keyVersion, previousKeyConfigured };
+  }
+  if ((env.MASTER_SESSION_SECRET || '').trim()) {
+    return { configured: true, source: 'MASTER_SESSION_SECRET', keyVersion, previousKeyConfigured };
+  }
+  if (isTestRuntime()) {
+    return { configured: true, source: 'test-default', keyVersion, previousKeyConfigured };
+  }
+  return { configured: false, source: 'missing', keyVersion, previousKeyConfigured };
+}
+
 export function encryptGoogleRefreshToken(
   refreshToken: string,
   secretSource?: string,
