@@ -201,7 +201,7 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
         registry.resolveOrCreateCanonicalFolder({
           workspaceId: 'ws_alpha',
           nodeKey: 'root',
-          folderName: 'Veylo_CRM_Data',
+          folderName: 'Veylo CRM',
           driveAccountEmail: 'admin@veylo.test',
           fetchImpl: drive.fetchImpl,
           accessToken: 'tok',
@@ -217,7 +217,7 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
     const reused = await registry.resolveOrCreateCanonicalFolder({
       workspaceId: 'ws_alpha',
       nodeKey: 'root',
-      folderName: 'Veylo_CRM_Data',
+      folderName: 'Veylo CRM',
       driveAccountEmail: 'admin@veylo.test',
       fetchImpl: drive.fetchImpl,
       accessToken: 'tok',
@@ -230,7 +230,7 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
     const drive = createFakeDriveFetch([
       {
         id: 'drv_root_1',
-        name: 'Veylo_CRM_Data',
+        name: 'Veylo CRM',
         mimeType: 'application/vnd.google-apps.folder',
         parents: [],
         trashed: true,
@@ -251,7 +251,7 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
       registry.resolveOrCreateCanonicalFolder({
         workspaceId: 'ws_repair',
         nodeKey: 'root',
-        folderName: 'Veylo_CRM_Data',
+        folderName: 'Veylo CRM',
         driveAccountEmail: 'admin@veylo.test',
         fetchImpl: drive.fetchImpl,
         accessToken: 'tok',
@@ -263,11 +263,11 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
     expect(after.status).toBe('repair_required');
   });
 
-  it('detects duplicate Veylo_CRM_Data folders without deleting or creating another, inspects manifests, and recommends latest valid folder ID', async () => {
+  it('detects duplicate Veylo CRM folders without deleting or creating another, inspects manifests, and recommends latest valid folder ID', async () => {
     const drive = createFakeDriveFetch([
       {
         id: 'drv_dup_old',
-        name: 'Veylo_CRM_Data',
+        name: 'Veylo CRM',
         mimeType: 'application/vnd.google-apps.folder',
         parents: [],
         trashed: false,
@@ -276,7 +276,7 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
       },
       {
         id: 'drv_dup_new',
-        name: 'Veylo_CRM_Data',
+        name: 'Veylo CRM',
         mimeType: 'application/vnd.google-apps.folder',
         parents: [],
         trashed: false,
@@ -359,7 +359,7 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
       registry.resolveOrCreateCanonicalFolder({
         workspaceId: 'ws_co',
         nodeKey: 'root',
-        folderName: 'Veylo_CRM_Data',
+        folderName: 'Veylo CRM',
         driveAccountEmail: 'admin@veylo.test',
         fetchImpl: drive.fetchImpl,
         accessToken: 'tok',
@@ -368,7 +368,7 @@ describe('Google Drive canonical folder ID registry, locking & duplicate inspect
 
     const report = await registry.inspectDuplicateRootFolders({
       workspaceId: 'ws_co',
-      rootFolderName: 'Veylo_CRM_Data',
+      rootFolderName: 'Veylo CRM',
       fetchImpl: drive.fetchImpl,
       accessToken: 'tok',
     });

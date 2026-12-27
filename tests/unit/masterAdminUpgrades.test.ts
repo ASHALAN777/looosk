@@ -58,7 +58,7 @@ function makeUserRow(overrides: Partial<MasterUserDirectoryRow>): MasterUserDire
 
 describe('Veylo 7-Upgrade Guarantees', () => {
   it('separates Auth logins from BYOS storage, defaults to unconfigured none, and uses Veylo folder/file names', () => {
-    expect(DRIVE_FOLDER_NAME).toBe('Veylo_CRM_Data');
+    expect(DRIVE_FOLDER_NAME).toBe('Veylo CRM');
     expect(DRIVE_WORKSPACE_FILE_NAME).toBe('veylo-crm-data.json');
     expect(LEGACY_WORKSPACE_FILE_NAME).toBe('veylo_workspace.json');
 

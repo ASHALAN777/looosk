@@ -275,11 +275,16 @@ export function createGoogleDriveByosTransport(
   ): Promise<string | null> => {
     let current = await findOrCreateFolder(token, DRIVE_FOLDER_NAME, undefined, createIfMissing);
     if (!current) return null;
-    if (slug) {
-      current = await findOrCreateFolder(token, slug, current, createIfMissing);
-      if (!current) return null;
-    }
-    for (const part of relativeDirParts) {
+    for (let i = 0; i < relativeDirParts.length; i += 1) {
+      const rawPart = relativeDirParts[i];
+      if (!rawPart) continue;
+      // Canonical two-level hierarchy places employee <UID> folders directly under `Veylo CRM`.
+      const part =
+        i === 0 && rawPart.startsWith('user_')
+          ? rawPart.slice('user_'.length)
+          : i === 0 && slug && rawPart === slug
+            ? ''
+            : rawPart;
       if (!part) continue;
       current = await findOrCreateFolder(token, part, current, createIfMissing);
       if (!current) return null;

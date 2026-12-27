@@ -178,7 +178,7 @@ describe('Offline-First Sync, Conflict Copies, BYOS Isolation & Privacy Readines
       expect.stringContaining('googleapis.com'),
       expect.objectContaining({ method: 'POST' })
     );
-    expect(DRIVE_FOLDER_NAME).toBe('Veylo_CRM_Data');
+    expect(DRIVE_FOLDER_NAME).toBe('Veylo CRM');
     expect(DRIVE_WORKSPACE_FILE_NAME).toBe('veylo-crm-data.json');
 
     clearInMemoryGoogleToken();

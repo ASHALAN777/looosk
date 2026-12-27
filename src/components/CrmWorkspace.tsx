@@ -1202,27 +1202,18 @@ export function CrmWorkspace() {
   if (shouldShowStaffOnboarding && staffKey) {
     const finishStaff = async (partial?: {
       displayName?: string;
-      storageProvider?: StorageProviderId;
-      skippedStorage?: boolean;
     }) => {
       try {
         window.localStorage.setItem('veylo_staff_onboarding_done', staffKey);
         if (partial?.displayName) {
           window.localStorage.setItem(`veylo_staff_display_name_${staffKey}`, partial.displayName);
         }
-        if (partial?.skippedStorage) {
-          window.localStorage.removeItem('veylo_staff_byos_nudge_dismissed');
-          setStaffByosNudgeDismissed(false);
-        }
       } catch {
         // Ignore storage errors
       }
       setStaffOnboardingDoneKey(staffKey);
-      if (partial?.storageProvider) {
-        handleOpenSettingsTab('byos');
-      } else {
-        setActiveSection('dashboard');
-      }
+      // Staff never connect their own Drive or visit BYOS setup — go directly to CRM dashboard.
+      setActiveSection('dashboard');
     };
     return (
       <OnboardingSetupModal
@@ -1231,6 +1222,8 @@ export function CrmWorkspace() {
         initialWorkspaceName={workspace?.name || 'Team Workspace'}
         initialDisplayName={user?.displayName || ''}
         initialEmail={user?.email || ''}
+        staffProvisioningStatus="completed"
+        staffProvisioningCheckpoint="completed"
         onComplete={finishStaff}
         onSkip={finishStaff}
       />

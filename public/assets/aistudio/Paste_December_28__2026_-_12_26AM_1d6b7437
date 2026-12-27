@@ -1,0 +1,1241 @@
+# Veylo CRM — Complete Online-First BYOS Architecture, Two-Level Google Drive UID Hierarchy, Workspace Data Isolation, PostgreSQL Persistence, and Correct Signup/Onboarding
+
+## OBJECTIVE
+
+Refactor and finalize Veylo CRM into a reliable, online-first, multi-user CRM architecture.
+
+The system must use:
+
+- Google Drive as permanent canonical storage for customer CRM business data.
+- PostgreSQL as the temporary shared working and synchronization database.
+- Firebase Authentication for user identity.
+- Firestore exclusively for SaaS metadata, workspace membership, permissions, billing, entitlements, and canonical Google Drive folder/file ID mappings.
+- Existing Redis/Upstash and BullMQ infrastructure for temporary coordination and background jobs.
+- Server-Sent Events (SSE) for authorized real-time team updates.
+
+The application must not depend on browser SQLite/OPFS as its active CRM working database after the migration is safely completed.
+
+This is an online-first architecture. Users need an internet connection to perform and save CRM operations.
+
+Do not introduce another database, storage provider, authentication system, payment engine, or permission system.
+
+Inspect the existing repository and extend its existing architecture. Do not create a parallel BYOS implementation.
+
+---
+
+# PART 1 — CRITICAL GOOGLE DRIVE FOLDER HIERARCHY
+
+## 1. Exact two-level folder structure
+
+This is the most important requirement in this implementation.
+
+The company has ONE canonical Google Drive root folder named:
+
+`Veylo CRM`
+
+Inside this root folder, create or identify:
+
+1. One folder named after the Company Admin's Firebase UID.
+2. One separate folder named after each Staff member's Firebase UID.
+
+The Admin folder and all Staff folders must be direct children of the same root folder.
+
+There must NOT be an additional Workspace UID folder between the root and the employee folders.
+
+There must NOT be a Staff folder nested inside the Admin folder.
+
+There must NOT be another Admin CRM Data folder between the Admin UID folder and the Admin's CRM data unless an existing internal file-format requirement genuinely requires it. Preserve the existing CRM data organization within the employee folder.
+
+### Exact required hierarchy
+
+```text
+My Drive/
+└── Veylo CRM/                         [ROOT FOLDER]
+    │
+    ├── ADMIN_FIREBASE_UID/            [ADMIN FOLDER]
+    │   └── Admin's CRM business data
+    │
+    ├── STAFF_FIREBASE_UID_1/          [STAFF 1 FOLDER]
+    │   └── Staff 1's CRM business data
+    │
+    ├── STAFF_FIREBASE_UID_2/          [STAFF 2 FOLDER]
+    │   └── Staff 2's CRM business data
+    │
+    └── STAFF_FIREBASE_UID_N/          [STAFF N FOLDER]
+        └── Staff N's CRM business data
+```
+
+This is exactly two folder levels:
+
+- Level 1: Veylo CRM root.
+- Level 2: Admin UID folder and Staff UID folders.
+
+The folder names are organizational labels. They are NOT the folder identities.
+
+## 2. Google Drive unique ID is the actual folder identity
+
+Every folder must be identified using its actual, unique Google Drive file ID.
+
+Never use the folder name or Firebase UID as a substitute for a Google Drive file ID.
+
+For example:
+
+```text
+Folder name: Veylo CRM
+Google Drive ID: DRIVE_ROOT_ABC123
+
+Folder name: ADMIN_123
+Google Drive ID: DRIVE_ADMIN_XYZ456
+
+Folder name: STAFF_456
+Google Drive ID: DRIVE_STAFF_PQR789
+```
+
+The values above are illustrative only.
+
+The application must persist the real IDs returned by Google Drive.
+
+The Firebase UID determines the expected employee folder identity/name. The Google Drive file ID determines which physical folder the backend accesses.
+
+These are three separate concepts:
+
+- Workspace ID: identifies the company workspace.
+- Firebase UID: identifies the individual user.
+- Google Drive file ID: identifies the actual Drive folder.
+
+Never confuse them.
+
+## 3. Root folder ID must be bound directly to the Admin workspace
+
+When a Company Admin creates a workspace and connects Google Drive:
+
+1. Complete the existing Google OAuth flow.
+2. Verify the connected Google account.
+3. Create or identify the canonical `Veylo CRM` root folder.
+4. Obtain the actual Google Drive root folder ID.
+5. Save that canonical root folder ID directly in the Admin's workspace BYOS metadata in Firestore.
+6. Create or identify the Admin UID folder directly inside that root.
+7. Obtain the Admin folder's actual Google Drive file ID.
+8. Save that ID against the Admin's Firebase UID and workspace membership.
+9. Verify the parent relationship between the root and Admin folder.
+10. Mark BYOS ready only after all required checks pass.
+
+The root folder must be bound to the Admin workspace record.
+
+Do not create an additional Workspace UID folder.
+
+Do not create multiple root folders for the same workspace.
+
+## 4. Admin folder ID binding
+
+The Admin folder must:
+
+- Be named using the verified Admin Firebase UID.
+- Be a direct child of the canonical Veylo CRM root.
+- Have its own actual Google Drive file ID.
+- Be mapped to the Admin Firebase UID.
+- Be mapped to the Admin's workspace.
+- Have its parent root folder ID stored and verified.
+
+The Admin's CRM data belongs in this folder.
+
+## 5. Staff folder ID binding
+
+Every Staff member must have an individual folder directly inside the same Veylo CRM root.
+
+For each Staff member:
+
+1. Verify the Staff member's Firebase UID.
+2. Verify the active workspace membership.
+3. Confirm the Staff member belongs to the correct Admin workspace.
+4. Use the existing Admin-connected Google Drive credentials.
+5. Create or identify a folder named using that Staff member's Firebase UID directly under the canonical Veylo CRM root.
+6. Obtain the actual Google Drive folder ID.
+7. Persist the ID against that Staff UID and workspace membership in Firestore.
+8. Store and verify the canonical root folder ID as its parent.
+9. Mark Staff folder provisioning complete only after verification.
+
+Do not put Staff folders inside the Admin folder.
+
+Do not give Staff a separate Google Drive connection.
+
+Do not create another Veylo CRM root for each Staff member.
+
+## 6. Firestore canonical folder registry
+
+Extend the existing canonical Drive folder registry if it already exists. Do not create a competing registry.
+
+Persist the following metadata:
+
+### Workspace BYOS metadata
+
+- Workspace ID.
+- Company Admin Firebase UID.
+- Connected Google account identity.
+- Canonical Veylo CRM root folder ID.
+- Root folder name for display and verification only.
+- Root folder MIME type.
+- Root folder parent relationship, if applicable.
+- Registry version.
+- Connection status.
+- Verification status.
+- Repair status.
+
+### Admin folder metadata
+
+- Workspace ID.
+- Admin Firebase UID.
+- Actual Admin Google Drive folder ID.
+- Canonical root folder ID as parent.
+- Folder MIME type.
+- Verification status.
+
+### Staff folder metadata
+
+For every Staff member:
+
+- Workspace ID.
+- Staff Firebase UID.
+- Actual Staff Google Drive folder ID.
+- Canonical root folder ID as parent.
+- Folder MIME type.
+- Provisioning status.
+- Verification status.
+
+Use deterministic document IDs or another safe mapping that prevents duplicate registrations.
+
+The Admin workspace metadata must point to the canonical root ID. Each employee's membership or workspace metadata must point to that employee's actual folder ID.
+
+Never store only the UID and assume that the Drive folder ID can be reconstructed from it.
+
+## 7. Canonical folder verification
+
+Every folder lookup must verify:
+
+1. The stored Drive file ID exists.
+2. It belongs to the expected Admin-connected Google Drive account.
+3. It has the expected parent folder ID.
+4. It has the Google Drive folder MIME type.
+5. It is not trashed.
+6. It belongs to the expected workspace.
+7. Its UID mapping matches the verified Firebase UID.
+8. Its folder ID matches the canonical Firestore registry.
+
+Never search by name and silently select the first result.
+
+Never treat a Firebase UID as a Drive file ID.
+
+Never reconstruct or guess a Drive file ID.
+
+Never create a replacement folder simply because a user refreshes, logs in again, or starts synchronization.
+
+If a canonical ID is missing, invalid, duplicated, or mismatched:
+
+- Set the relevant mapping to `repair_required`.
+- Preserve all existing data.
+- Do not silently create a replacement.
+- Do not select another same-name folder.
+- Do not delete duplicate folders.
+- Require safe reconciliation and authorized repair.
+
+Preserve existing canonical IDs wherever valid.
+
+---
+
+# PART 2 — ONE ADMIN GOOGLE DRIVE FOR THE ENTIRE COMPANY
+
+## 8. One shared BYOS connection
+
+The Company Admin connects Google Drive once.
+
+All authorized Staff members under that workspace inherit the same Admin-connected Google Drive account.
+
+The backend uses the Admin's encrypted workspace-level OAuth credentials.
+
+Staff must never connect their own Google Drive for company CRM storage.
+
+Staff browsers must never receive the Admin's refresh token.
+
+Do not create one OAuth connection per Staff member.
+
+Do not create a separate Drive root for each Staff member.
+
+Do not silently switch the connected Drive account.
+
+If the Admin disconnects or changes the connected provider, preserve the existing safety checks for pending uploads, sync operations, background jobs, transfers, conflicts, and recovery.
+
+## 9. Shared connection does not mean shared private data
+
+All employees use the same Drive account and root folder, but their individual CRM data remains separated.
+
+Example:
+
+```text
+Veylo CRM/
+│
+├── ADMIN_123/
+│   └── Admin CRM data
+│
+├── STAFF_456/
+│   └── Staff A CRM data
+│
+└── STAFF_789/
+    └── Staff B CRM data
+```
+
+When Staff A signs in:
+
+- Authenticate Staff A through Firebase.
+- Resolve Staff A's active workspace membership.
+- Obtain Staff A's verified Firebase UID.
+- Resolve Staff A's canonical folder ID from Firestore.
+- Access that exact Drive folder ID.
+- Load only Staff A's authorized CRM data.
+
+When Staff B signs in, use Staff B's own canonical folder ID.
+
+When the Admin signs in, use the Admin's own canonical folder ID and preserve existing authorized administrative oversight and record-sharing rules.
+
+Do not restore all employee folders into every Staff member's CRM session.
+
+Do not confuse shared Drive access with unrestricted CRM data access.
+
+---
+
+# PART 3 — STAFF IDENTITY AND FOLDER RESOLUTION
+
+## 10. Exact identity-to-folder lookup
+
+All Staff access must follow this sequence:
+
+```text
+Firebase Authentication
+        ↓
+Verified Firebase UID
+        ↓
+Firestore workspace membership lookup
+        ↓
+Verify active Staff membership
+        ↓
+Resolve Staff UID
+        ↓
+Retrieve actual Staff Google Drive folder ID from Firestore
+        ↓
+Verify canonical root folder ID as parent
+        ↓
+Verify Drive account, MIME type and trashed status
+        ↓
+Access that exact Google Drive folder ID
+        ↓
+Load authorized Staff CRM data
+```
+
+Example:
+
+```text
+Staff membership number: 123456
+
+Verified Firebase UID: 54321
+
+Firestore mapping:
+54321 → DRIVE_FOLDER_XYZ
+
+Canonical root:
+DRIVE_ROOT_ABC
+
+Expected parent:
+DRIVE_ROOT_ABC
+```
+
+The backend must access `DRIVE_FOLDER_XYZ` directly after verifying its parent is `DRIVE_ROOT_ABC`.
+
+Do not search Google Drive using membership number `123456`.
+
+Do not search Drive by Staff name.
+
+Do not assume UID `54321` is the Drive folder ID.
+
+Do not construct a Drive folder ID from a UID.
+
+Firestore is responsible for resolving the verified identity to the actual canonical Drive file ID.
+
+## 11. Backend record-level authorization
+
+Folder separation alone is not sufficient.
+
+For every CRM API operation:
+
+- Verify Firebase authentication.
+- Verify active workspace membership.
+- Verify the user's role and permissions.
+- Resolve the correct canonical folder ID server-side.
+- Verify the requested record's owner and sharing state.
+- Apply existing assignments and record-sharing permissions.
+- Enforce ownership transfer rules.
+- Reject cross-workspace and unauthorized record access.
+
+A Staff member must not access another Staff member's private data by changing a UID, folder ID, workspace ID, record ID, or API request parameter.
+
+Preserve existing RBAC, Custom Role Builder, sharing, assignments, and Team Departure & Safe Reassignment functionality.
+
+---
+
+# PART 4 — ONLINE-FIRST POSTGRESQL WORKING DATABASE
+
+## 12. Remove SQLite/OPFS from the active CRM workflow
+
+The required architecture is:
+
+```text
+Browser UI
+    ↓
+Firebase Auth
+    ↓
+Authenticated Backend API
+    ↓
+PostgreSQL
+    ↓
+Google Drive
+```
+
+Inspect every existing SQLite WASM/OPFS dependency.
+
+Identify all CRM operations currently reading or writing SQLite.
+
+Migrate those operations to the PostgreSQL-backed API and service layer.
+
+Remove from the active CRM workflow:
+
+- SQLite WASM initialization.
+- OPFS CRM database initialization.
+- Browser SQLite migrations.
+- SQLite CRM restore logic.
+- SQLite CRM outbox dependencies.
+- IndexedDB CRM persistence when it acts as a competing working database.
+- localStorage/sessionStorage CRM business-data persistence.
+
+Preserve unrelated application settings, authentication behavior, and temporary UI-only memory caching.
+
+Do not remove features such as:
+
+- Contacts and Leads.
+- Companies.
+- Deals and pipelines.
+- Activities and tasks.
+- Quotes and invoices.
+- CRM notes and history.
+- Attachments and file previews.
+- Reports.
+- AI features.
+- Team sharing and assignments.
+- Import/export.
+- Existing record conflict resolution.
+
+Do not leave two competing CRM databases.
+
+Do not reintroduce browser SQLite as an offline fallback.
+
+## 13. Existing data safety before SQLite removal
+
+Before disabling the existing SQLite/OPFS workflow:
+
+1. Inspect existing browser databases.
+2. Inspect pending operations and unsynchronized changes.
+3. Inspect PostgreSQL records and operation history.
+4. Inspect existing Drive folder and file IDs.
+5. Inspect current Firestore canonical folder registry.
+6. Identify which data is already persisted in Drive.
+7. Identify unsynchronized or conflicting changes.
+8. Generate a read-only migration inventory.
+9. Reconcile and verify data before migration.
+10. Keep a recoverable migration path.
+
+Never delete the existing SQLite database before all relevant accepted changes have been verified in PostgreSQL or canonical Google Drive storage.
+
+Do not blindly merge private employee data.
+
+Do not silently discard pending operations.
+
+---
+
+# PART 5 — POSTGRESQL RESPONSIBILITIES
+
+## 14. Temporary shared working database
+
+Use the existing PostgreSQL sync infrastructure and versioned migrations.
+
+PostgreSQL is the temporary shared working database for active CRM data.
+
+It must support:
+
+- Contacts and Leads.
+- Companies.
+- Deals and pipelines.
+- Activities and tasks.
+- Quotes and invoices.
+- CRM notes and history.
+- Assignments and sharing metadata.
+- CRM file references and manifests.
+- Record revisions.
+- Conflict detection.
+- Workspace synchronization state.
+- Snapshot and recovery coordination.
+
+Extend the existing schema safely instead of creating a second set of CRM tables.
+
+Do not use Firestore as a customer CRM database.
+
+Google Drive remains the permanent canonical CRM storage.
+
+## 15. Immediate online save
+
+Whenever a user creates or updates a CRM record:
+
+1. Authenticate the request.
+2. Verify workspace membership.
+3. Verify authorization.
+4. Resolve the user's verified Firebase UID.
+5. Resolve the correct canonical Drive mapping.
+6. Validate the operation.
+7. Commit the change to PostgreSQL transactionally.
+8. Record its unique operation ID and revision.
+9. Return success only after the PostgreSQL commit succeeds.
+10. Notify authorized workspace subscribers through SSE.
+
+The UI must not display a false saved confirmation before the backend confirms persistence.
+
+Use idempotency for repeated requests.
+
+Preserve record revisions and conflict detection.
+
+Do not silently overwrite conflicting updates.
+
+If PostgreSQL or the internet is unavailable:
+
+- Display a clear connection or saving error.
+- Do not claim the change was saved.
+- Preserve unsent form input where practical.
+- Allow safe retry.
+- Do not silently discard user input.
+- Do not fall back to SQLite.
+
+## 16. Real-time team updates
+
+Use the existing SSE infrastructure.
+
+When an accepted CRM mutation commits:
+
+- Notify only authorized subscribers.
+- Verify workspace membership and record-level permissions.
+- Avoid exposing private employee records through broad workspace events.
+- Handle reconnects and expired SSE tickets.
+- Prevent unlimited reconnect loops.
+- Use bounded exponential backoff with jitter.
+- Stop retries for permanent authentication and authorization errors.
+
+Preserve the existing PostgreSQL connection error handling, including structured 503 responses for unavailable database connections.
+
+Do not introduce a new real-time provider.
+
+---
+
+# PART 6 — FOUR-HOUR GOOGLE DRIVE PERSISTENCE
+
+## 17. Workspace-level inactivity timer
+
+Use the existing four-hour inactivity policy.
+
+The timer is controlled by the backend, not the browser.
+
+Every accepted CRM mutation by any authorized workspace member resets the workspace inactivity timer.
+
+Examples:
+
+- Admin creates a Contact: reset timer.
+- Staff A updates a Deal: reset timer.
+- Staff B creates an Activity: reset timer.
+- Read-only browsing: no reset.
+- Failed or rejected requests: no reset.
+
+The inactivity timer is shared across the workspace, not separate for each employee.
+
+## 18. Snapshot after four continuous hours of inactivity
+
+After four hours without accepted CRM changes:
+
+1. Acquire the workspace snapshot lock.
+2. Record the snapshot watermark.
+3. Collect the latest authoritative CRM data from PostgreSQL.
+4. Resolve the Admin's canonical Drive connection.
+5. Resolve the canonical `Veylo CRM` root folder ID.
+6. Resolve the Admin or Staff folder IDs required for the snapshot.
+7. Generate a consistent workspace snapshot.
+8. Save each employee's data to the appropriate canonical UID folder.
+9. Reuse existing canonical Drive file IDs when updating existing files.
+10. Use idempotent creation only when a genuinely new file is required.
+11. Read the uploaded content back.
+12. Verify checksums and snapshot manifests.
+13. Confirm every accepted operation through the watermark is represented.
+14. Confirm newer operations and active recovery dependencies remain safe.
+15. Mark the snapshot verified.
+16. Only then clean up eligible temporary PostgreSQL CRM payload.
+
+Do not create another root folder.
+
+Do not create another Admin folder.
+
+Do not create another Staff folder.
+
+Do not use folder names as identifiers during snapshot generation.
+
+Use the exact canonical IDs stored in Firestore.
+
+## 19. Protect concurrent changes
+
+The snapshot process must use:
+
+- Snapshot watermarks.
+- Unique operation IDs.
+- Per-record revisions.
+- Workspace locks and fencing.
+- Idempotent upload operations.
+- Read-back verification.
+- Recovery checkpoints.
+
+If a new CRM change arrives during upload:
+
+- Do not incorrectly include it under an earlier watermark.
+- Do not delete it during cleanup.
+- Preserve it for the next snapshot or safe reconciliation.
+
+If the Drive upload fails, verification fails, or the server crashes:
+
+- Keep PostgreSQL data.
+- Preserve recovery metadata.
+- Mark the snapshot failed or recoverable.
+- Retry safely.
+- Never clean up unverified CRM payload.
+
+Never delete PostgreSQL CRM data merely because four hours elapsed.
+
+Cleanup is permitted only when the complete canonical Drive snapshot is verified and no active consumer, pending operation, or recovery process depends on the temporary payload.
+
+## 20. New-device restoration
+
+When an authorized user signs in from a new device:
+
+1. Verify Firebase authentication.
+2. Resolve the active workspace membership.
+3. Resolve the user's UID.
+4. Retrieve the canonical Drive folder ID from Firestore.
+5. Verify the folder and its parent root.
+6. Load the latest verified Drive snapshot.
+7. Restore the authorized records into PostgreSQL.
+8. Reconcile any newer pending operations.
+9. Apply existing record-sharing and ownership permissions.
+10. Open the CRM only when the user's authorized working data is ready.
+
+Do not restore the entire company's private data into every Staff session.
+
+PostgreSQL must use durable storage and backups while it contains the only current server-side copy of recent accepted CRM changes.
+
+---
+
+# PART 7 — SIGNUP, EMAIL VERIFICATION AND ONBOARDING
+
+## 21. Fix the verification-page Sync button
+
+There is an existing bug:
+
+After email/password signup, a user receives a Firebase email verification message. After verifying their email, they return to the verification page and click Sync.
+
+Currently, Sync can open the CRM dashboard directly.
+
+This is incorrect.
+
+The Sync button must:
+
+1. Reload or refresh the Firebase authentication state.
+2. Re-check the actual email verification status.
+3. Obtain a fresh authenticated token when necessary.
+4. Ask the backend for the authoritative onboarding and membership state.
+5. Determine whether the user is a new Admin, invited Staff, existing Admin, or existing Staff.
+6. Route the user to the correct next step.
+
+The button must never bypass required onboarding.
+
+## 22. New Company Admin onboarding
+
+For a newly registered independent user:
+
+1. Verify email.
+2. Complete Firebase authentication.
+3. Ask the backend whether an active Staff invitation exists.
+4. If not an invited Staff member, route to Company Admin onboarding.
+5. Collect required company/workspace details.
+6. Apply existing subscription and seat eligibility rules.
+7. Initialize the workspace.
+8. Connect the Admin's Google Drive.
+9. Create or identify the canonical `Veylo CRM` root folder.
+10. Save the root Drive file ID directly in the Admin workspace metadata.
+11. Create or identify the Admin UID folder directly inside the root.
+12. Save the Admin folder's actual Drive file ID against the Admin UID.
+13. Verify the two-level hierarchy.
+14. Restore or initialize the Admin CRM data.
+15. Complete onboarding.
+16. Open the CRM dashboard.
+
+Do not open the dashboard before required onboarding is complete.
+
+Do not create duplicate workspaces or duplicate folders on refresh, retry, or server restart.
+
+Use existing SaaS metadata and idempotent server-side operations.
+
+## 23. Invited Staff onboarding
+
+Invited Staff must never go through Company Admin onboarding.
+
+When Staff registers:
+
+1. Verify email.
+2. Authenticate through Firebase.
+3. Obtain the verified Firebase UID.
+4. Resolve the invitation using verified identity and existing invitation rules.
+5. Verify that the invitation is valid and unexpired.
+6. Verify that it belongs to an active workspace.
+7. Verify the workspace's Company Admin and connected BYOS state.
+8. Resolve the existing canonical Veylo CRM root folder ID from the Admin workspace metadata.
+9. Verify the Staff UID and workspace membership.
+10. Create or identify the Staff UID folder directly under the existing root.
+11. Obtain the actual Google Drive folder ID.
+12. Persist the Staff UID-to-Drive-folder-ID mapping in Firestore.
+13. Verify the parent folder ID is the canonical root.
+14. Activate membership according to existing invitation acceptance rules.
+15. Load only the Staff member's authorized CRM data.
+16. Open the Staff CRM dashboard.
+
+Staff must never be asked to:
+
+- Create a company.
+- Create another workspace.
+- Purchase a Company Admin subscription.
+- Connect their own Google Drive.
+- Create another Veylo CRM root.
+- Create an Admin folder.
+- Reconnect the Admin's Google Drive.
+- Go through Company Admin onboarding.
+
+Staff inherits the company's existing BYOS connection.
+
+## 24. Existing and returning users
+
+Determine onboarding state using authoritative server-side information.
+
+Support these states:
+
+- Email verification required.
+- New independent user awaiting Admin onboarding.
+- Admin onboarding in progress.
+- Admin onboarding complete.
+- Invited Staff awaiting acceptance.
+- Staff provisioning in progress.
+- Staff onboarding complete.
+- Existing active Admin.
+- Existing active Staff.
+- Suspended member.
+- Expired or invalid invitation.
+- BYOS disconnected.
+- BYOS requiring repair.
+
+Route each state correctly.
+
+Never infer that every authenticated user is an Admin.
+
+Never send invited Staff through Admin onboarding.
+
+Prevent redirect loops and repeated provisioning.
+
+Preserve direct navigation and browser refresh behavior.
+
+---
+
+# PART 8 — COMPANY SUBSCRIPTION AND STAFF LIFECYCLE
+
+## 25. One company subscription and one shared BYOS
+
+The Company Admin's subscription governs the workspace and purchased seats.
+
+All eligible Staff use the same Admin-connected Drive connection.
+
+Preserve:
+
+- Existing subscription rules.
+- Purchased seat limits.
+- Active membership limits.
+- Pending invitation accounting.
+- Workspace authorization.
+- Subscription entitlement checks.
+- Staff suspension and reactivation.
+- Existing payment and pricing rules.
+
+Do not introduce a second Staff subscription.
+
+Do not allow invited Staff to create an independent company workspace through their invitation registration flow.
+
+Do not change pricing or payment rules.
+
+## 26. Staff invitation and departure
+
+When an Admin invites Staff:
+
+- Verify the invitation.
+- Resolve the Staff Firebase UID.
+- Provision the Staff UID folder directly under the canonical root.
+- Save its actual Drive file ID.
+- Complete membership provisioning.
+
+When Staff leaves:
+
+- Preserve the existing Team Departure & Safe Reassignment workflow.
+- Preserve CRM ownership transfer.
+- Preserve AI credit handover rules.
+- Preserve the employee's historical records.
+- Do not automatically delete the employee's Drive folder.
+- Do not silently reassign records.
+- Preserve financial and AI credit provenance.
+- Apply existing suspension and departure verification rules.
+
+Do not create a new departure workflow.
+
+---
+
+# PART 9 — FIRESTORE DATA BOUNDARIES
+
+## 27. Allowed Firestore metadata
+
+Firestore may store:
+
+- Firebase UID references.
+- Workspace membership.
+- Admin and Staff roles.
+- RBAC and custom permissions.
+- Subscription and seat metadata.
+- Billing and payment metadata.
+- AI wallet and credit metadata.
+- Invitation and onboarding state.
+- Workspace BYOS provider state.
+- Encrypted BYOS OAuth credentials under existing server-only security rules.
+- Canonical Veylo CRM root folder ID.
+- Admin UID and Admin folder ID.
+- Staff UID and corresponding Staff folder IDs.
+- Folder parent relationships.
+- Google Drive account identity.
+- File IDs and metadata.
+- Snapshot and recovery coordination metadata.
+- Integration health and repair status.
+
+## 28. Prohibited Firestore CRM business data
+
+Never store customer CRM business data permanently in Firestore, including:
+
+- Contacts.
+- Leads.
+- Companies.
+- Deals.
+- Activities.
+- Quotes.
+- Invoices.
+- CRM notes.
+- Customer attachments or binaries.
+- CRM history.
+- Permanent CRM snapshots.
+
+All customer CRM business data must remain in PostgreSQL temporarily and Google Drive permanently.
+
+Maintain existing Firestore security rules.
+
+Clients must not be able to directly alter canonical folder IDs, financial metadata, or protected BYOS integration state.
+
+---
+
+# PART 10 — GOOGLE DRIVE FILE ID MANAGEMENT
+
+## 29. Canonical file identity
+
+Apply the same unique-ID rule to files as folders.
+
+For every CRM file:
+
+- Persist its actual Google Drive file ID.
+- Associate it with the correct workspace.
+- Associate it with the correct Firebase UID.
+- Record its parent folder ID.
+- Record file type and revision metadata.
+- Reuse the existing file ID for future updates.
+
+Never assume a file is correct just because its name matches.
+
+Do not create duplicate CRM files during restoration or synchronization.
+
+Do not overwrite unrelated user-owned Drive files.
+
+Use idempotent creation and update operations.
+
+## 30. Staff-specific restoration
+
+Use this exact process:
+
+```text
+Verified Firebase UID
+        ↓
+Verified active workspace membership
+        ↓
+Firestore canonical UID-to-folder mapping
+        ↓
+Actual Google Drive folder ID
+        ↓
+Verify parent is canonical Veylo CRM root
+        ↓
+Read authorized CRM files
+        ↓
+Restore into temporary PostgreSQL working database
+```
+
+Staff A must load only Staff A's authorized data.
+
+Staff B must load only Staff B's authorized data.
+
+Do not restore the entire root folder into every employee session.
+
+The Admin can access additional records only according to existing administrative and sharing permissions.
+
+---
+
+# PART 11 — SECURITY AND FAILURE HANDLING
+
+## 31. Backend authorization
+
+Never trust client-supplied:
+
+- Firebase UID.
+- Workspace ID.
+- Admin UID.
+- Staff UID.
+- Google Drive folder ID.
+- Google Drive file ID.
+- Role or permission.
+- Subscription status.
+- Seat count.
+- Record ownership.
+- Onboarding completion state.
+
+Verify all values using Firebase Authentication, authoritative membership metadata, backend permissions, and the canonical Drive registry.
+
+Never expose refresh tokens to the browser.
+
+Never log passwords, OAuth tokens, private keys, or complete database connection strings.
+
+## 32. Failure handling
+
+Handle:
+
+- PostgreSQL unavailable.
+- Google Drive API unavailable.
+- Expired OAuth access token.
+- Missing refresh token.
+- OAuth encryption/decryption failure.
+- Missing or mismatched folder ID.
+- Duplicate folder mappings.
+- Missing or duplicated file IDs.
+- Concurrent snapshot attempts.
+- Duplicate operations.
+- Partial uploads.
+- Server restart.
+- Redis outage.
+- Network loss.
+- Workspace membership changes during synchronization.
+
+Never report a successful save or completed snapshot before authoritative persistence is confirmed.
+
+Never clean temporary PostgreSQL data after a failed or unverified Drive upload.
+
+Do not introduce unsafe in-memory-only persistence.
+
+Preserve existing structured database error handling and bounded retry behavior.
+
+---
+
+# PART 12 — SAFE MIGRATION
+
+## 33. Existing customer data inventory
+
+Before changing the active CRM architecture:
+
+- Inspect SQLite and OPFS databases.
+- Inspect pending browser operations.
+- Inspect PostgreSQL sync state.
+- Inspect existing Drive roots and employee folders.
+- Inspect canonical Firestore folder mappings.
+- Inspect existing CRM files and snapshots.
+- Inspect Admin and Staff ownership.
+- Inspect active and pending memberships.
+- Identify legacy folder structures.
+- Identify duplicate folders and files.
+- Identify conflicts and missing mappings.
+
+Create a read-only migration inventory first.
+
+Do not assume every existing workspace follows the same hierarchy.
+
+## 34. Safe migration to the two-level hierarchy
+
+For every existing workspace:
+
+1. Resolve its existing canonical Drive root using its registered file ID.
+2. Verify the Drive account.
+3. Identify the Admin folder ID.
+4. Identify every Staff folder ID.
+5. Verify all parent relationships.
+6. Identify files and their actual IDs.
+7. Inspect their contents.
+8. Reconcile PostgreSQL operations.
+9. Reconcile pending local operations.
+10. Identify whether existing folders already follow the required two-level structure.
+11. Generate a migration report.
+12. Prepare an idempotent, resumable migration.
+
+If an existing workspace uses an older three-level hierarchy or another layout:
+
+- Do not assume the folders are safe to move.
+- Do not silently reorganize or delete anything.
+- Inspect folder IDs, parent relationships, contents, and ownership.
+- Preserve the existing canonical IDs wherever possible.
+- Define a recoverable migration path.
+- Enter `repair_required` when the correct mapping cannot be established.
+- Require explicit authorization for destructive or irreversible changes.
+
+Never blindly migrate browser cache data into PostgreSQL.
+
+Never merge private employee data without verified ownership.
+
+Never select folders using names alone.
+
+Never automatically delete duplicates.
+
+Do not delete SQLite, Drive, or PostgreSQL data until all relevant data is verified and recoverable.
+
+---
+
+# PART 13 — REQUIRED TESTING
+
+## 35. Google Drive hierarchy tests
+
+Test:
+
+- First Admin connection creates or identifies one canonical root.
+- Root ID is saved directly in Admin workspace metadata.
+- No Workspace UID folder is created.
+- Admin UID folder is a direct child of the root.
+- Every Staff UID folder is a direct child of the same root.
+- Staff folders are not nested inside the Admin folder.
+- Each folder has its own unique actual Drive file ID.
+- UID-to-folder-ID mappings are stored correctly in Firestore.
+- Repeated connection reuses the original root ID.
+- Repeated provisioning reuses the original employee folder ID.
+- Concurrent provisioning cannot create duplicates.
+- Browser refresh does not create duplicates.
+- Server restart does not create duplicates.
+- Incorrect parent IDs trigger repair.
+- Missing IDs trigger repair.
+- Duplicate same-name folders do not cause incorrect selection.
+- Existing canonical IDs survive restoration.
+
+## 36. Identity and data isolation tests
+
+Test:
+
+- Staff A resolves only Staff A's folder ID.
+- Staff B resolves only Staff B's folder ID.
+- Staff A cannot access Staff B's private records.
+- Staff B cannot access Staff A's private records.
+- Membership number resolves through Firestore to Firebase UID.
+- Firebase UID resolves through Firestore to actual Drive folder ID.
+- The backend never assumes Firebase UID is a Drive file ID.
+- Folder parent validation is enforced.
+- Cross-workspace folder access is rejected.
+- Client-supplied UID spoofing is rejected.
+- Admin access follows existing administrative and sharing permissions.
+- Record sharing continues to work.
+- Ownership transfers continue to work.
+
+## 37. Signup and onboarding tests
+
+Test:
+
+- New Admin verifies email and enters Admin onboarding.
+- New Staff verifies email and enters Staff invitation acceptance.
+- Staff never sees company creation.
+- Staff never sees subscription purchase.
+- Staff never sees their own Drive connection flow.
+- Verification Sync button does not bypass onboarding.
+- Refreshing Admin onboarding does not create duplicate workspaces.
+- Refreshing Staff provisioning does not create duplicate folders.
+- Existing Admin bypasses completed onboarding.
+- Existing Staff bypasses completed onboarding.
+- Invalid invitation is rejected.
+- Expired invitation is rejected.
+- Suspended Staff cannot access CRM data.
+- BYOS repair state blocks unsafe CRM access.
+
+## 38. PostgreSQL and four-hour persistence tests
+
+Test:
+
+- CRM writes commit transactionally.
+- SSE updates reach only authorized teammates.
+- Accepted mutations reset the workspace timer.
+- Read-only requests do not reset the timer.
+- Failed requests do not reset the timer.
+- Snapshot watermark is correct.
+- Concurrent writes during snapshot upload are preserved.
+- Drive upload failure prevents cleanup.
+- Checksum mismatch prevents cleanup.
+- Successful verified snapshot allows eligible cleanup.
+- Server restart during snapshot permits safe recovery.
+- New device restores the latest verified snapshot.
+- Missing Drive files enter repair instead of silently creating replacements.
+- PostgreSQL outage does not produce false save confirmations.
+- Retry logic is bounded.
+
+## 39. Security tests
+
+Test:
+
+- Firebase UID spoofing is rejected.
+- Workspace spoofing is rejected.
+- Cross-workspace access is rejected.
+- Staff cannot access another Staff member's private data.
+- Admin refresh tokens never reach Staff browsers.
+- Clients cannot modify canonical folder IDs.
+- Firestore does not receive CRM business records.
+- Unauthorized PostgreSQL access is denied.
+- Unauthorized Google Drive access is denied.
+- OAuth credentials remain server-side.
+
+---
+
+# PART 14 — IMPLEMENTATION CONSTRAINTS
+
+- Inspect the actual repository before editing.
+- Preserve existing architecture and working functionality.
+- Extend the existing canonical Drive folder registry.
+- Extend existing PostgreSQL migrations and sync services.
+- Use existing Firebase Auth, Firestore, PostgreSQL, Redis, BullMQ, Google Drive, and Dodo integrations.
+- Do not add another database.
+- Do not add another queue.
+- Do not add another authentication provider.
+- Do not add another permission engine.
+- Do not introduce a new BYOS provider.
+- Do not reintroduce OneDrive BYOS.
+- Preserve Microsoft Sign-in, Outlook, and Microsoft Calendar.
+- Do not change subscription pricing or payment rules.
+- Preserve existing AI credit rules and employee resignation handover.
+- Preserve the existing Custom Role Builder.
+- Preserve the existing Tally Support integration.
+- Do not modify `bun.lock`.
+- Do not deploy automatically.
+- Do not run destructive production migrations without explicit authorization.
+- Preserve existing light and dark themes.
+- Preserve responsive behavior.
+- Avoid unnecessary UI redesign.
+- Do not remove working features unrelated to this architecture.
+
+---
+
+# PART 15 — FINAL IMPLEMENTATION REPORT
+
+After implementation, report:
+
+1. Exact root causes found.
+2. Architecture before and after.
+3. Exact files created, modified, and removed.
+4. SQLite/OPFS dependencies removed from the active CRM workflow.
+5. PostgreSQL migrations created or modified.
+6. Firestore metadata changes.
+7. Canonical Drive folder registry changes.
+8. Confirmation that the hierarchy is exactly two levels.
+9. Confirmation that the root folder ID is saved directly against the Admin workspace.
+10. Confirmation that the Admin UID folder is directly under the root.
+11. Confirmation that every Staff UID folder is directly under the same root.
+12. Confirmation that every folder is mapped using its actual Drive file ID.
+13. Confirmation that Staff membership resolves to Firebase UID and then to the actual Drive folder ID.
+14. Admin onboarding changes.
+15. Staff onboarding changes.
+16. Data isolation and authorization changes.
+17. Existing customer migration strategy.
+18. Tests executed with exact pass/fail results.
+19. Tests not executed.
+20. Live integration tests still required.
+21. Remaining data-loss, recovery, security, and performance risks.
+
+Do not claim tests passed unless they were actually executed.
+
+Do not claim production readiness based only on compilation or unit tests.
+
+Do not claim live Google Drive or PostgreSQL verification if those integrations were not tested.
+
+---
+
+# FINAL ACCEPTANCE CRITERIA
+
+The finished architecture must behave exactly as follows:
+
+```text
+ONE COMPANY ADMIN
+        ↓
+ONE COMPANY SUBSCRIPTION
+        ↓
+ONE ADMIN-CONNECTED GOOGLE DRIVE
+        ↓
+ONE CANONICAL VEYLO CRM ROOT FOLDER
+        ↓
+TWO-LEVEL GOOGLE DRIVE HIERARCHY
+        │
+        ├── ADMIN FIREBASE UID FOLDER
+        │
+        ├── STAFF FIREBASE UID FOLDER
+        │
+        ├── STAFF FIREBASE UID FOLDER
+        │
+        └── STAFF FIREBASE UID FOLDER
+        ↓
+EVERY FOLDER IDENTIFIED BY ITS ACTUAL GOOGLE DRIVE FILE ID
+        ↓
+ROOT ID BOUND TO ADMIN WORKSPACE METADATA
+        ↓
+ADMIN AND STAFF FOLDER IDS BOUND TO THEIR VERIFIED UID/MEMBERSHIP
+        ↓
+EACH USER LOADS ONLY AUTHORIZED CRM DATA
+        ↓
+ACCEPTED ONLINE CHANGES COMMIT TO POSTGRESQL
+        ↓
+AUTHORIZED TEAM MEMBERS RECEIVE REAL-TIME UPDATES
+        ↓
+FOUR HOURS OF WORKSPACE INACTIVITY
+        ↓
+LATEST VERIFIED CRM DATA SAVED TO GOOGLE DRIVE
+        ↓
+SAFE CLEANUP OF TEMPORARY POSTGRESQL CRM PAYLOAD
+        ↓
+NEXT LOGIN RESTORES DATA USING CANONICAL DRIVE FILE IDS
+```
+
+**Non-negotiable folder rule:**
+
+`Veylo CRM` is the only root folder. Its unique Google Drive file ID is saved directly in the Admin's workspace metadata. The Admin Firebase UID folder and every Staff Firebase UID folder are direct children of that root. Each folder has its own actual Google Drive file ID, stored in Firestore against the correct workspace and user identity.
+
+There is no Workspace UID folder. There is no Staff folder inside the Admin folder. There are exactly two folder levels.
+
+The Admin connects Google Drive once. All eligible Staff inherit that company BYOS connection. Every employee's data is resolved using their verified Firebase UID and the corresponding canonical Google Drive folder ID.
+
+Google Drive remains the permanent canonical CRM storage. PostgreSQL is the temporary online working database.

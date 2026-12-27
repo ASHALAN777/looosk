@@ -247,7 +247,7 @@ describe('P0: Duplicate Google Drive workspace folder prevention', () => {
     expect(sanitizeWorkspaceFolderSlug('ws-tenant/01')).toBe('ws_ws-tenant_01');
   });
 
-  it('creates or reuses one canonical workspace folder even if a caller passes uid::workspaceId partition key', async () => {
+  it('creates or reuses canonical two-level Veylo CRM root without intermediate ws_ slug folder', async () => {
     const drive = createFakeDrive();
     const provider = createPartitionedStorageProvider({
       providerId: 'google-drive',
@@ -262,9 +262,8 @@ describe('P0: Duplicate Google Drive workspace folder prevention', () => {
 
     const names = drive.getStats().createdFolderNames.map((f) => f.name);
     expect(names).toContain(DRIVE_FOLDER_NAME);
-    expect(names).toContain(`ws_${realUid}`);
+    expect(names.some((n) => n.startsWith('ws_'))).toBe(false);
     expect(names.some((n) => n.includes('__'))).toBe(false);
-    expect(new Set(names.filter((n) => n.startsWith('ws_'))).size).toBe(1);
   });
 
   it('does not create any folder during read-only sync/restore checks (listFiles, readFile, loadWorkspace)', async () => {
@@ -316,8 +315,7 @@ describe('P0: Duplicate Google Drive workspace folder prevention', () => {
     const roots = drive.getStats().createdFolderNames.filter((f) => f.name === DRIVE_FOLDER_NAME);
     const wsFolders = drive.getStats().createdFolderNames.filter((f) => f.name === `ws_${realUid}`);
     expect(roots.length).toBe(1);
-    expect(wsFolders.length).toBe(1);
-    expect(wsFolders[0]!.parents).toEqual([roots[0]!.id]);
+    expect(wsFolders.length).toBe(0);
     expect(drive.getStats().createdFolderNames.some((f) => f.name.includes('__'))).toBe(false);
   });
 
@@ -377,18 +375,18 @@ describe('P0: Duplicate Google Drive workspace folder prevention', () => {
 
     const reg = await registry.getRecord(realUid);
     const staffFolderId = reg.memberFolderIds['staffB']!;
-    expect(drive.nodes.get(staffFolderId)?.parents).toEqual([reg.workspaceFolderId!]);
-    expect(drive.nodes.get(reg.workspaceFolderId!)?.parents).toEqual([reg.rootFolderId!]);
+    expect(reg.workspaceFolderId).toBeNull();
+    expect(drive.nodes.get(staffFolderId)?.parents).toEqual([reg.rootFolderId!]);
 
-    // Reparent staff folder outside canonical workspace folder
+    // Reparent staff folder outside canonical Veylo CRM root folder
     drive.nodes.get(staffFolderId)!.parents = ['wrong_parent_id'];
 
     await expect(
       registry.resolveOrCreateCanonicalFolder({
         workspaceId: realUid,
         nodeKey: 'member:staffB',
-        folderName: 'user_staffB',
-        parentId: reg.workspaceFolderId!,
+        folderName: 'staffB',
+        parentId: reg.rootFolderId!,
         driveAccountEmail: 'admin@veylo.test',
         fetchImpl: drive.fetchImpl,
         accessToken: 'tok',

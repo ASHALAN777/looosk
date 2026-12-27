@@ -243,6 +243,11 @@ import {
   ByosBrokerError,
   createServerByosBroker,
 } from './src/lib/serverByosBroker.ts';
+import type { DriveProvisioningCheckpoint } from './src/lib/driveFolderRegistry.ts';
+import {
+  resolveAuthoritativeOnboardingState,
+  type AuthoritativeOnboardingStateResponse,
+} from './src/lib/onboardingState.ts';
 import {
   ByosExclusiveConflictError,
   ByosWorkspaceCoordinator,
@@ -457,6 +462,23 @@ export interface CreateAppOptions {
   archiveInactivityMs?: number;
   syncSseBroker?: SyncSseBroker;
   startArchiveScheduler?: boolean;
+  resolveOnboardingState?: (caller: {
+    uid: string;
+    email: string;
+    emailVerified: boolean;
+    status?: string;
+    admin?: boolean;
+  }) => Promise<AuthoritativeOnboardingStateResponse>;
+  provisionStaffDriveFolder?: (params: {
+    workspaceId: string;
+    memberUid: string;
+    expectedRootFolderId?: string;
+    onCheckpoint?: (checkpoint: DriveProvisioningCheckpoint) => void | Promise<void>;
+  }) => Promise<{ rootFolderId: string; folderId: string; verified: boolean }>;
+  provisionAdminDriveRoot?: (params: {
+    workspaceId: string;
+    adminUid: string;
+  }) => Promise<{ rootFolderId: string; adminFolderId: string }>;
 }
 
 const workspaceBootstrapSchema = z
@@ -5271,7 +5293,269 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  // Verified staff invite redemption with atomic owner-excluded active seat enforcement (activeStaff < totalAllowedStaff)
+  // Authoritative server-side onboarding & routing state resolver.
+  // Never trusts client-supplied UID, role, or workspaceId.
+  app.get('/api/auth/onboarding-state', readEndpointLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+
+    try {
+      if (options.resolveOnboardingState) {
+        const resolved = await options.resolveOnboardingState(caller);
+        res.status(200).json(resolved);
+        return;
+      }
+
+      if (caller.status && caller.status !== 'active' && !(caller.emailVerified && caller.admin === true)) {
+        res.status(200).json(
+          resolveAuthoritativeOnboardingState({
+            uid: caller.uid,
+            email: caller.email,
+            emailVerified: caller.emailVerified,
+            suspended: true,
+            role: 'none',
+            workspaceId: null,
+            workspaceName: null,
+          })
+        );
+        return;
+      }
+
+      if (!caller.emailVerified) {
+        res.status(200).json(
+          resolveAuthoritativeOnboardingState({
+            uid: caller.uid,
+            email: caller.email,
+            emailVerified: false,
+            role: 'none',
+            workspaceId: null,
+            workspaceName: null,
+          })
+        );
+        return;
+      }
+
+      const db = getAdminFirestore();
+      const membershipSnap = await db.collection('user_memberships').doc(caller.uid).get();
+      const membership = membershipSnap.exists ? (membershipSnap.data() || {}) : null;
+      const cleanEmail = (caller.email || '').trim().toLowerCase();
+
+      if (membership && membership.workspaceId) {
+        const wsId = String(membership.workspaceId);
+        const wsSnap = await db.collection('workspaces').doc(wsId).get();
+        const wsData = wsSnap.exists ? (wsSnap.data() || {}) : {};
+        const role: 'master_admin' | 'company_admin' | 'company_staff' =
+          caller.admin === true
+            ? 'master_admin'
+            : String(membership.role || '') === 'company_staff'
+              ? 'company_staff'
+              : 'company_admin';
+        const isSuspended =
+          membership.status === 'suspended' ||
+          wsData.suspended === true ||
+          wsData.licenseStatus === 'suspended';
+
+        const regRecord = await serverByosBroker.getFolderRegistry().getRecord(wsId).catch(() => null);
+        const memberMeta = regRecord?.memberFolderMeta?.[caller.uid];
+        const memberFolderId =
+          regRecord?.memberFolderIds?.[caller.uid] ||
+          (role === 'company_admin' ? regRecord?.adminFolderId : null) ||
+          memberMeta?.folderId ||
+          null;
+
+        const byosStatus =
+          regRecord?.connectionStatus ??
+          (wsData.byosConnectionStatus as 'connected' | 'disconnected' | 'needs_reconnect' | undefined) ??
+          (wsData.canonicalRootFolderId ? 'connected' : 'disconnected');
+        const byosVerification =
+          regRecord?.verificationStatus ??
+          (wsData.byosVerificationStatus as 'verified' | 'unverified' | 'repair_required' | undefined) ??
+          'unverified';
+
+        res.status(200).json(
+          resolveAuthoritativeOnboardingState({
+            uid: caller.uid,
+            email: caller.email,
+            emailVerified: caller.emailVerified,
+            suspended: isSuspended,
+            role,
+            workspaceId: wsId,
+            workspaceName: String(wsData.name || membership.workspaceName || 'Workspace'),
+            adminOnboardingCompleted: wsData.onboardingSetupCompleted !== false,
+            adminOnboardingInProgress: wsData.onboardingSetupStatus === 'in_progress',
+            byosStatus,
+            byosVerificationStatus: byosVerification,
+            byosHierarchyMode: regRecord?.hierarchyMode ?? 'two_level',
+            rootFolderId: regRecord?.rootFolderId ?? (wsData.canonicalRootFolderId ? String(wsData.canonicalRootFolderId) : null),
+            memberFolderId,
+            repairReason: regRecord?.repairReason ?? (wsData.byosRepairReason ? String(wsData.byosRepairReason) : null),
+            staffProvisioningStatus:
+              memberMeta?.provisioningStatus === 'completed'
+                ? 'completed'
+                : memberMeta?.provisioningStatus === 'failed'
+                  ? 'failed'
+                  : memberMeta?.provisioningStatus === 'in_progress'
+                    ? 'in_progress'
+                    : membership.status === 'active' && memberFolderId
+                      ? 'completed'
+                      : 'not_started',
+            staffLastCheckpoint: memberMeta?.lastCheckpoint ?? null,
+            staffLastError: memberMeta?.lastError ?? null,
+            hasActiveMemberAccess: membership.status === 'active',
+          })
+        );
+        return;
+      }
+
+      // Check for any pending invitation addressed to this verified email
+      let pendingInvite: AuthoritativeOnboardingStateResponse['pendingInvite'] = null;
+      if (cleanEmail) {
+        const invSnap = await db
+          .collection('invite_directory')
+          .where('email', '==', cleanEmail)
+          .limit(5)
+          .get()
+          .catch(() => null);
+        const firstDoc = invSnap?.docs.find((d) => {
+          const data = d.data() || {};
+          return data.status === 'pending' || data.status === 'expired' || data.status === 'revoked';
+        });
+        if (firstDoc) {
+          const inv = firstDoc.data() || {};
+          const rawExp = inv.expiresAt;
+          const expMs =
+            rawExp && typeof rawExp.toDate === 'function'
+              ? rawExp.toDate().getTime()
+              : typeof rawExp === 'string'
+                ? Date.parse(rawExp)
+                : 0;
+          const isExpired = inv.status === 'expired' || (expMs > 0 && expMs <= Date.now());
+          pendingInvite = {
+            workspaceId: String(inv.workspaceId || ''),
+            workspaceName: String(inv.workspaceName || 'Team Workspace'),
+            code: String(firstDoc.id),
+            status:
+              inv.status === 'revoked'
+                ? 'revoked'
+                : isExpired
+                  ? 'expired'
+                  : inv.status === 'pending'
+                    ? 'pending'
+                    : 'invalid',
+            expiresAtIso: expMs > 0 ? new Date(expMs).toISOString() : null,
+          };
+        }
+      }
+
+      res.status(200).json(
+        resolveAuthoritativeOnboardingState({
+          uid: caller.uid,
+          email: caller.email,
+          emailVerified: caller.emailVerified,
+          role: pendingInvite ? 'company_staff' : 'none',
+          workspaceId: pendingInvite?.workspaceId || null,
+          workspaceName: pendingInvite?.workspaceName || null,
+          pendingInvite,
+        })
+      );
+    } catch (err) {
+      console.error(
+        'Onboarding state lookup failed:',
+        redactSecretsForLog(err instanceof Error ? err.message : String(err))
+      );
+      res.status(503).json({
+        code: 'ONBOARDING_STATE_UNAVAILABLE',
+        error: 'Unable to verify onboarding status right now. Please retry.',
+      });
+    }
+  });
+
+  // Read-only canonical employee Drive folder status check for sync & UI recovery
+  app.get('/api/workspaces/:workspaceId/sync/folder-status', readEndpointLimiter, async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!bearerMatch || !bearerMatch[1].trim()) {
+      res.status(401).json({ error: 'Authentication required (Bearer Firebase ID token).' });
+      return;
+    }
+    const caller = await masterTokenVerifier(bearerMatch[1].trim());
+    if (!caller) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!workspaceId || !isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId.' });
+      return;
+    }
+    try {
+      const result = await serverByosBroker.resolveCanonicalEmployeeFolderId({
+        workspaceId,
+        uid: caller.uid,
+      });
+      res.status(200).json({
+        ok: true,
+        workspaceId,
+        uid: caller.uid,
+        rootFolderId: result.rootFolderId,
+        folderId: result.folderId,
+        verificationStatus: result.meta.verificationStatus,
+      });
+    } catch (err) {
+      if (err instanceof DriveFolderRepairError) {
+        res.status(409).json({
+          code: err.code,
+          error: err.message,
+          folderId: err.folderId ?? null,
+          duplicateFolderIds: err.duplicateFolderIds ?? [],
+          repairRequired: true,
+        });
+        return;
+      }
+      if (err instanceof ByosBrokerError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(503).json({
+        code: 'DRIVE_FOLDER_CHECK_FAILED',
+        error: 'Unable to verify canonical Google Drive folder mapping.',
+      });
+    }
+  });
+
+  // Verified staff invite redemption with:
+  // 1) Atomic owner-excluded active seat enforcement (activeStaff < totalAllowedStaff)
+  // 2) Mandatory locked, checkpointed Staff UID folder provisioning directly under Admin's Veylo CRM root
+  // 3) Strict verification BEFORE activating Staff membership in Firestore
+  const redeemInFlightLocks = new Map<string, Promise<unknown>>();
+  const withRedeemLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = redeemInFlightLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => gate);
+    redeemInFlightLocks.set(key, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (redeemInFlightLocks.get(key) === chained) {
+        redeemInFlightLocks.delete(key);
+      }
+    }
+  };
+
   app.post('/api/invites/redeem', authInviteRouteLimiter, async (req, res) => {
     const authHeader = req.headers.authorization || '';
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
@@ -5307,6 +5591,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
     const useLegacyTestStub =
       !options.billingStore &&
+      !options.provisionStaffDriveFolder &&
       (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') &&
       Boolean(options.firestoreApi?.isWorkspaceSuspended);
 
@@ -5321,25 +5606,120 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
 
+    const checkpoints: DriveProvisioningCheckpoint[] = [];
+    let lastCheckpoint: DriveProvisioningCheckpoint = 'verify_root';
+
     try {
-      const result = await billingStore.redeemStaffInvite({
-        workspaceId: parsed.data.workspaceId,
-        code: parsed.data.code,
-        callerUid: caller.uid,
-        callerEmail: caller.email,
-        callerName: parsed.data.displayName || caller.email.split('@')[0] || 'Team Member',
-      });
-      res.status(200).json(result);
+      const outcome = await withRedeemLock(
+        `${parsed.data.workspaceId}::${caller.uid}`,
+        async () => {
+          // Step 1: Provision & verify Staff's personal UID folder directly inside Admin's canonical Veylo CRM root
+          // BEFORE activating Staff membership in Firestore.
+          const provisionFn =
+            options.provisionStaffDriveFolder ??
+            (async (p: {
+              workspaceId: string;
+              memberUid: string;
+              onCheckpoint?: (cp: DriveProvisioningCheckpoint) => void | Promise<void>;
+            }) => {
+              const out = await serverByosBroker.ensureMemberFolder({
+                workspaceId: p.workspaceId,
+                memberUid: p.memberUid,
+                onCheckpoint: p.onCheckpoint,
+              });
+              return {
+                rootFolderId: out.rootFolderId,
+                folderId: out.folderId,
+                verified: out.meta.verificationStatus === 'verified',
+              };
+            });
+
+          const provisioned = await provisionFn({
+            workspaceId: parsed.data.workspaceId,
+            memberUid: caller.uid,
+            onCheckpoint: (cp) => {
+              lastCheckpoint = cp;
+              checkpoints.push(cp);
+            },
+          });
+
+          if (!provisioned?.folderId || !provisioned?.rootFolderId || !provisioned.verified) {
+            throw new DriveFolderRepairError(
+              'DRIVE_FOLDER_REPAIR_REQUIRED',
+              'Staff Google Drive folder mapping could not be verified before activation.'
+            );
+          }
+
+          // Step 2: Activate membership transactionally in Firestore only after verified folder provisioning
+          const result = await billingStore.redeemStaffInvite({
+            workspaceId: parsed.data.workspaceId,
+            code: parsed.data.code,
+            callerUid: caller.uid,
+            callerEmail: caller.email,
+            callerName: parsed.data.displayName || caller.email.split('@')[0] || 'Team Member',
+          });
+
+          return {
+            ...result,
+            rootFolderId: provisioned.rootFolderId,
+            folderId: provisioned.folderId,
+            provisioningStatus: 'completed' as const,
+            verificationStatus: 'verified' as const,
+            checkpoints,
+          };
+        }
+      );
+
+      res.status(200).json(outcome);
     } catch (err) {
+      if (err instanceof DriveFolderRepairError) {
+        res.status(409).json({
+          code: err.code,
+          error: err.message,
+          provisioningStatus: 'failed',
+          lastCheckpoint,
+          checkpoints,
+          canRetry: true,
+          crmAccessActive: false,
+        });
+        return;
+      }
+      if (err instanceof ByosBrokerError) {
+        res.status(err.status).json({
+          code: err.code,
+          error: err.message,
+          provisioningStatus: 'failed',
+          lastCheckpoint,
+          checkpoints,
+          canRetry: true,
+          crmAccessActive: false,
+        });
+        return;
+      }
       if (err instanceof BillingHttpError) {
-        res.status(err.status).json({ error: err.message });
+        res.status(err.status).json({
+          error: err.message,
+          provisioningStatus: 'failed',
+          lastCheckpoint,
+          checkpoints,
+          canRetry: err.status >= 500,
+          crmAccessActive: false,
+        });
         return;
       }
       console.error(
         'Staff invite redemption failed:',
         redactSecretsForLog(err instanceof Error ? err.message : String(err))
       );
-      res.status(500).json({ error: 'Unable to redeem workspace invite.' });
+      res.status(503).json({
+        code: 'STAFF_PROVISIONING_FAILED',
+        error: 'Unable to finish setting up your workspace folder right now. Your invitation is preserved — please retry.',
+        provisioningStatus: 'failed',
+        lastCheckpoint,
+        checkpoints,
+        canRetry: true,
+        crmAccessActive: false,
+      });
     }
   });
 
@@ -6684,6 +7064,26 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           }
         },
       });
+
+      // Provision/verify canonical two-level `Veylo CRM` root and Admin UID folder immediately on connect
+      try {
+        const provisionAdmin =
+          options.provisionAdminDriveRoot ??
+          ((p: { workspaceId: string; adminUid: string }) =>
+            serverByosBroker.ensureRootAndAdminFolder({
+              workspaceId: p.workspaceId,
+              adminUid: p.adminUid,
+            }));
+        await provisionAdmin({
+          workspaceId: pending.workspaceId,
+          adminUid: pending.uid,
+        });
+      } catch (folderErr) {
+        console.warn(
+          'Google Drive connected; canonical folder setup requires attention:',
+          redactSecretsForLog(folderErr instanceof Error ? folderErr.message : String(folderErr))
+        );
+      }
 
       res
         .status(200)

@@ -198,6 +198,18 @@ export class WorkspaceSyncController {
     return this.restoreRetryAttempt;
   }
 
+  getState(): {
+    pausedForPermanentError: boolean;
+    permanentErrorCode: number | null;
+    pendingCount: number;
+  } {
+    return {
+      pausedForPermanentError: this.syncPausedForPermanentError,
+      permanentErrorCode: this.permanentErrorCode,
+      pendingCount: this.pendingTemporaryOpsCount,
+    };
+  }
+
   retryConnection(): void {
     if (this.destroyed) return;
     this.sseRetryAttempt = 0;
