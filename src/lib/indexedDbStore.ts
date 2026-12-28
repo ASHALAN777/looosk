@@ -1745,6 +1745,9 @@ export async function loadPartitionCacheEntry(
 
 const ENTITY_DEPENDENCY_RANK: Record<SyncQueueOperation['entityType'], number> = {
   workspace: 0,
+  teamSettings: 0,
+  customRoles: 1,
+  outboundWebhooks: 1,
   teamMember: 1,
   company: 1,
   contact: 2,
@@ -1754,6 +1757,9 @@ const ENTITY_DEPENDENCY_RANK: Record<SyncQueueOperation['entityType'], number> =
   deal: 4,
   quote: 5,
   activity: 6,
+  teamActivity: 7,
+  teamNotifications: 7,
+  crmHistory: 7,
   auditLog: 7,
   trash: 8,
   snapshot: 9,

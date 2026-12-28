@@ -11952,6 +11952,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const member = teamHubService.updateMember(workspaceId, auth.teamCaller, memberUid, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      if (member.status === 'suspended' || member.status === 'revoked') {
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
+        await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
+      } else if (parsed.data.customRoleId !== undefined || parsed.data.status !== undefined) {
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, 'permissions_changed');
+      }
       res.json({ ok: true, member, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to update team member.');
@@ -12029,6 +12035,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
+        await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
 
         res.json({
           ok: true,
@@ -12190,6 +12198,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
+        await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
 
         res.json({
           ok: true,
@@ -12262,6 +12272,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const role = teamHubService.createOrUpdateCustomRole(workspaceId, auth.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      syncSseBroker?.disconnectWorkspaceNonAdmins(workspaceId, 'permissions_changed');
       res.status(201).json({ ok: true, role, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to save custom role.');
@@ -12284,6 +12295,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const out = teamHubService.deleteCustomRole(workspaceId, auth.teamCaller, roleId);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      syncSseBroker?.disconnectWorkspaceNonAdmins(workspaceId, 'permissions_changed');
       res.json({ ok: true, ...out, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to delete custom role.');
@@ -12903,6 +12915,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             callerUid: caller.uid,
             deleteAuthAccount,
           });
+          syncSseBroker?.disconnectUser(wsId, caller.uid, 'access_revoked');
+          await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => undefined);
           res.json({ ok: true, scope: 'self', ...result, deletedWorkspace: false });
           return;
         }
@@ -12937,8 +12951,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           .deleteReportsForDeletion({ userId: caller.uid })
           .catch(() => undefined);
 
-        // Always revoke refresh tokens on self-deletion so active sessions stop immediately
+        // Always revoke refresh tokens and SSE streams on self-deletion so active sessions stop immediately
         await getFirebaseAdminAuth().revokeRefreshTokens(caller.uid).catch(() => undefined);
+        syncSseBroker?.disconnectUser(wsId, caller.uid, 'access_revoked');
+        await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => undefined);
 
         let deletedAuthAccount = false;
         if (deleteAuthAccount) {
@@ -12976,6 +12992,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           callerUid: caller.uid,
           deleteAuthAccount,
         });
+        syncSseBroker?.disconnectWorkspaceAll(wsId, 'workspace_removed');
         res.json({ ok: true, ...result });
         return;
       }
@@ -13113,6 +13130,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .deleteReportsForDeletion({ userId: caller.uid, workspaceId: wsId })
         .catch(() => undefined);
       teamHubService.removeWorkspaceState(wsId);
+      syncSseBroker?.disconnectWorkspaceAll(wsId, 'workspace_removed');
       await adminDb.collection('byos_google_tokens').doc(`${wsId}__${caller.uid}`).delete().catch(() => undefined);
       await adminDb.collection('byos_google_tokens').doc(`${wsId}_${caller.uid}`).delete().catch(() => undefined);
 
@@ -13166,6 +13184,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
+      syncSseBroker?.disconnectUserEverywhere(caller.uid, 'access_revoked');
       const revokedAtIso = new Date().toISOString();
       res.status(200).json({
         ok: true,
@@ -13302,17 +13321,43 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return teamHubService.getEffectivePermissions(workspaceId, teamCaller);
       },
       getWorkspaceStaffVisibilityMode: async (workspaceId) => {
+        if (!syncHub) return 'all';
         try {
-          const snapRes = await serverByosBroker.readBrokeredSnapshot({
-            workspaceId,
-            caller: { uid: 'system', role: 'company_admin', isMaster: true },
-          });
-          return snapRes.snapshot?.workspace?.staffVisibilityMode === 'assigned'
-            ? 'assigned'
-            : 'all';
+          const recs = await syncHub.listRecordsSince(workspaceId, 0);
+          const wsRecs = recs.filter((r) => r.module === 'workspace' && !r.isDeleted);
+          const latest = wsRecs.reduce<(typeof wsRecs)[number] | null>(
+            (acc, cur) => (!acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc),
+            null
+          );
+          return latest?.data?.staffVisibilityMode === 'assigned' ? 'assigned' : 'all';
         } catch {
           return 'all';
         }
+      },
+      verifyStreamTicketUser: async (workspaceId, userUid) => {
+        let liveStatus = teamHubService.getMemberLiveStatus(workspaceId, userUid);
+        if (liveStatus === null) {
+          await teamHubService.hydrateWorkspace(workspaceId).catch(() => undefined);
+          liveStatus = teamHubService.getMemberLiveStatus(workspaceId, userUid);
+        }
+        if (liveStatus === 'suspended' || liveStatus === 'revoked') {
+          return false;
+        }
+        if (handoverPersistenceStore.isConfigured()) {
+          try {
+            const persistedMember = await handoverPersistenceStore.getMember(workspaceId, userUid);
+            if (
+              persistedMember &&
+              (persistedMember.status === 'suspended' || persistedMember.status === 'revoked')
+            ) {
+              teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
+              return false;
+            }
+          } catch {
+            // Fall through if Firestore read fails transiently
+          }
+        }
+        return true;
       },
     })
   );

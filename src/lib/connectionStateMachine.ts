@@ -92,7 +92,7 @@ export function getConnectionPersistencePresentation(
         shortLabel: 'Connect Drive',
         tone: 'warning',
         allowAutomaticRetry: false,
-        blocksCrmSaves: true,
+        blocksCrmSaves: false,
       };
     case 'connecting-drive':
       return {

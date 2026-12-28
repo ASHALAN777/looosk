@@ -282,6 +282,7 @@ export function CrmWorkspace() {
     storageQuotaWarning,
     localCacheError,
     migrationState,
+    crmHistoryEvents,
     teamSettings,
     teamNotifications,
     teamActivity,
@@ -2264,6 +2265,10 @@ export function CrmWorkspace() {
                         deals={deals}
                         activities={activities}
                         quotes={quotes}
+                        persistedHistoryEvents={crmHistoryEvents}
+                        useLegacyIndexedDbHistory={
+                          !demoEntryActive && activeStorageProvider === 'local-folder'
+                        }
                         staffVisibilityMode={workspace?.staffVisibilityMode}
                         isCompanyStaff={Boolean(accessContext.isCompanyStaff)}
                         onSelectRecord={(kind, id) => setSelectedRecord({ kind, id })}

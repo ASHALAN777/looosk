@@ -260,7 +260,7 @@ export function buildAttachmentRelativePath(params: {
       ? 'library'
       : sanitizeEntitySegment(params.linkedEntityId, 'unlinked');
   const safeFile = sanitizeAttachmentFilename(params.fileName);
-  return `attachments/${entityType}/${entityFolder}/${safeId}-${safeFile}`;
+  return `attachment_${entityType}_${entityFolder}_${safeId}-${safeFile}`;
 }
 
 export function isAttachmentRelativePathValid(relativePath: string): boolean {
@@ -268,6 +268,11 @@ export function isAttachmentRelativePathValid(relativePath: string): boolean {
   if (relativePath.startsWith('/') || relativePath.includes('..') || relativePath.includes('\\')) {
     return false;
   }
+  // Canonical flat two-level filename (stored directly inside <ADMIN_UID> or <STAFF_UID>)
+  if (/^attachment_[a-z]+_[a-zA-Z0-9_-]+_att_[a-zA-Z0-9_-]+-.+$/.test(relativePath)) {
+    return !relativePath.includes('/');
+  }
+  // Legacy nested path accepted strictly for read-only inventory / recovery compatibility
   return /^attachments\/[a-z]+\/[a-zA-Z0-9_-]+\/att_[a-zA-Z0-9_-]+-.+$/.test(relativePath);
 }
 

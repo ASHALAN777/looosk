@@ -1044,6 +1044,7 @@ export async function recoverAndRepairWorkspace(
   for (const entry of allFiles) {
     if (
       !entry.path.startsWith('attachments/') &&
+      !entry.path.startsWith('attachment_') &&
       !entry.path.startsWith('_journal/') &&
       !activePaths.has(entry.path) &&
       (entry.path.endsWith('.json'))

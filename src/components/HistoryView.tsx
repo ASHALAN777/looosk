@@ -40,6 +40,7 @@ interface HistoryViewProps {
   activities: Activity[];
   quotes: Quote[];
   persistedHistoryEvents?: CrmHistoryEvent[];
+  useLegacyIndexedDbHistory?: boolean;
   staffVisibilityMode?: 'all' | 'assigned';
   isCompanyStaff?: boolean;
   onSelectRecord?: (kind: 'contact' | 'company' | 'deal', id: string) => void;
@@ -82,6 +83,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   activities,
   quotes,
   persistedHistoryEvents,
+  useLegacyIndexedDbHistory = false,
   staffVisibilityMode,
   isCompanyStaff = false,
   onSelectRecord,
@@ -96,8 +98,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
   const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
-  const [indexedDbEvents, setIndexedDbEvents] = useState<CrmHistoryEvent[]>(() =>
-    loadByosCrmHistoryEvents(workspaceId, currentUid)
+  const [legacyIndexedDbEvents, setLegacyIndexedDbEvents] = useState<CrmHistoryEvent[]>(() =>
+    useLegacyIndexedDbHistory ? loadByosCrmHistoryEvents(workspaceId, currentUid) : []
   );
 
   // Compact mini date-picker: sleek 7-day Week bar default, expandable mini Month grid
@@ -120,24 +122,29 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   });
 
   useEffect(() => {
+    if (!useLegacyIndexedDbHistory) {
+      setLegacyIndexedDbEvents([]);
+      return;
+    }
     let cancelled = false;
     void loadByosCrmHistoryEventsAsync(workspaceId, currentUid)
       .then((rows) => {
         if (!cancelled) {
-          setIndexedDbEvents(rows);
+          setLegacyIndexedDbEvents(rows);
         }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [workspaceId, currentUid]);
+  }, [useLegacyIndexedDbHistory, workspaceId, currentUid]);
 
   const allEvents = useMemo<CrmHistoryEvent[]>(() => {
-    const localPersisted =
-      indexedDbEvents.length > 0
-        ? indexedDbEvents
-        : loadByosCrmHistoryEvents(workspaceId, currentUid);
+    const localPersisted = useLegacyIndexedDbHistory
+      ? legacyIndexedDbEvents.length > 0
+        ? legacyIndexedDbEvents
+        : loadByosCrmHistoryEvents(workspaceId, currentUid)
+      : [];
     let mergedPersisted = [...(persistedHistoryEvents || []), ...localPersisted];
     if (isCompanyStaff && staffVisibilityMode === 'assigned') {
       const contactIds = new Set(contacts.map((c) => c.id));
@@ -163,9 +170,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       persistedEvents: mergedPersisted,
     });
   }, [
+    useLegacyIndexedDbHistory,
     workspaceId,
     currentUid,
-    indexedDbEvents,
+    legacyIndexedDbEvents,
     contacts,
     companies,
     deals,

@@ -10,6 +10,9 @@ export interface LegacyLocalOperation {
   ownerUid?: string | null;
   assignedToUid?: string | null;
   createdAtIso: string;
+  itemKind?: 'crm_record' | 'binary_attachment';
+  attachmentChecksum?: string | null;
+  destinationDriveFileId?: string | null;
 }
 
 export interface ServerEntityHead {
@@ -118,6 +121,120 @@ export function buildReadOnlyLegacyInventory(params: {
     pendingOperationsCount: uniqueOps.length,
     unsynchronizedRecordsCount: uniqueEntityKeys.size,
     operations: uniqueOps,
+    readOnly: true,
+    localDataDeleted: false,
+  };
+}
+
+export interface Stage0InventoryReport {
+  workspaceId: string;
+  userUid: string;
+  inspectedAtIso: string;
+  totalItems: number;
+  eligibleCrmCount: number;
+  eligibleBinaryCount: number;
+  duplicateCount: number;
+  conflictCount: number;
+  ambiguousOwnershipCount: number;
+  unauthorizedCount: number;
+  requiresUserConfirmation: boolean;
+  summaryMessage: string;
+  classifiedOperations: ClassifiedMigrationOperation[];
+  readOnly: true;
+  localDataDeleted: false;
+}
+
+/**
+ * Stage 0 read-only inventory report separating CRM operations from binary attachments.
+ * Never assumes total outbox count equals binary uploads and never triggers uploads automatically.
+ */
+export function buildStage0ReadOnlyInventoryReport(params: {
+  inventory: LegacyDatabaseInventorySummary;
+  callerRole: 'company_admin' | 'company_staff' | 'master_admin';
+  serverHeadsByKey: Record<string, ServerEntityHead>;
+  committedOperationIds: Set<string>;
+  authorizedMemberUids?: Set<string>;
+}): Stage0InventoryReport {
+  const { inventory } = params;
+  const classifiedOperations = inventory.operations.map((op) =>
+    classifyMigrationOperation({
+      op,
+      callerUid: inventory.userUid,
+      callerWorkspaceId: inventory.workspaceKey,
+      callerRole: params.callerRole,
+      serverHeadsByKey: params.serverHeadsByKey,
+      committedOperationIds: params.committedOperationIds,
+      authorizedMemberUids: params.authorizedMemberUids,
+    })
+  );
+
+  let eligibleCrmCount = 0;
+  let eligibleBinaryCount = 0;
+  let duplicateCount = 0;
+  let conflictCount = 0;
+  let ambiguousOwnershipCount = 0;
+  let unauthorizedCount = 0;
+
+  for (const item of classifiedOperations) {
+    const isBinary =
+      item.operation.itemKind === 'binary_attachment' ||
+      item.operation.entityType === 'attachment' ||
+      item.operation.entityType === 'file_attachment';
+
+    if (item.classification === 'eligible_missing_non_conflicting') {
+      if (isBinary) eligibleBinaryCount += 1;
+      else eligibleCrmCount += 1;
+    } else if (item.classification === 'duplicate_already_committed') {
+      duplicateCount += 1;
+    } else if (
+      item.classification === 'conflict_concurrent_edit' ||
+      item.classification === 'conflict_deletion'
+    ) {
+      conflictCount += 1;
+    } else if (item.classification === 'ambiguous_ownership') {
+      ambiguousOwnershipCount += 1;
+    } else {
+      unauthorizedCount += 1;
+    }
+  }
+
+  const totalNeedsReview = conflictCount + ambiguousOwnershipCount + unauthorizedCount;
+  const parts: string[] = [];
+  if (classifiedOperations.length === 0) {
+    parts.push('No pending legacy local items found.');
+  } else {
+    if (eligibleCrmCount > 0) {
+      parts.push(`${eligibleCrmCount} CRM change${eligibleCrmCount === 1 ? '' : 's'} eligible`);
+    }
+    if (eligibleBinaryCount > 0) {
+      parts.push(
+        `${eligibleBinaryCount} attachment${eligibleBinaryCount === 1 ? '' : 's'} awaiting Drive verification`
+      );
+    }
+    if (duplicateCount > 0) {
+      parts.push(`${duplicateCount} duplicate${duplicateCount === 1 ? '' : 's'} already committed`);
+    }
+    if (totalNeedsReview > 0) {
+      parts.push(
+        `${totalNeedsReview} item${totalNeedsReview === 1 ? '' : 's'} require${totalNeedsReview === 1 ? 's' : ''} review`
+      );
+    }
+  }
+
+  return {
+    workspaceId: inventory.workspaceKey,
+    userUid: inventory.userUid,
+    inspectedAtIso: inventory.inspectedAtIso,
+    totalItems: classifiedOperations.length,
+    eligibleCrmCount,
+    eligibleBinaryCount,
+    duplicateCount,
+    conflictCount,
+    ambiguousOwnershipCount,
+    unauthorizedCount,
+    requiresUserConfirmation: eligibleCrmCount + eligibleBinaryCount > 0,
+    summaryMessage: parts.join(', '),
+    classifiedOperations,
     readOnly: true,
     localDataDeleted: false,
   };
@@ -269,7 +386,12 @@ export async function executeVerifiedLegacyLocalMigration(params: {
   authorizedMemberUids?: Set<string>;
   adapter: LegacyMigrationStoreAdapter;
   commitOperationToPostgres: (op: LegacyLocalOperation) => Promise<LegacyMigrationCommitResult>;
+  /** Explicit user confirmation required before uploading/migrating eligible items. */
+  userConfirmedUpload?: boolean;
 }): Promise<LegacyMigrationCheckpoint> {
+  if (params.userConfirmedUpload === false) {
+    throw new Error('LEGACY_UPLOAD_CONFIRMATION_REQUIRED: User must confirm before migrating pending legacy items.');
+  }
   const inventory = await params.adapter.readInventory({
     workspaceId: params.workspaceId,
     userUid: params.userUid,

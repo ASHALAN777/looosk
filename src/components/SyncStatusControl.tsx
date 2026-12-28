@@ -262,6 +262,11 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
                 </span>
               </div>
             )}
+            {syncUiState.restoreError && (
+              <p className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-[11px] leading-relaxed">
+                {syncUiState.restoreError}
+              </p>
+            )}
             {syncUiState.archivalError && (
               <p className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-[11px] leading-relaxed">
                 {syncUiState.archivalError}
@@ -292,10 +297,13 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                data-testid="sync-retry-btn"
                 onClick={() => void onRetrySync()}
                 className="flex-1 h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium cursor-pointer"
               >
-                Refresh sync
+                {(syncUiState.pendingMemoryDraftsCount ?? syncUiState.pendingOutboxCount) > 0
+                  ? 'Retry pending'
+                  : 'Refresh sync'}
               </button>
 
               {isCompanyAdmin && isCloudProvider && (

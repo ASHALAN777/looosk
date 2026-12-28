@@ -6,7 +6,6 @@ import {
   executeDepartureAiHandover,
   previewDepartureAiHandover,
 } from '../lib/aiJobClient';
-import { appendByosCrmHistoryEventAsync } from '../lib/crmHistory';
 import {
   AiHandoverExecutionState,
   DepartureBatchState,
@@ -311,19 +310,16 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
             ? `Transferred ${outcome.state.aiHandover.transferredCredits} unused AI credits to replacement wallet (departing eligible balance = 0).`
             : 'No eligible unused AI credits required transfer.';
         await Promise.allSettled([
-          appendByosCrmHistoryEventAsync(
-            workspaceId,
-            {
-              entityKind: 'team',
-              entityId: outcome.state.batchId,
-              entityLabel: `Reassignment & AI Handover Batch (${outcome.manifest.totalToReassign} records)`,
-              action: 'Ownership & AI Credits Reassigned',
-              actorUid: currentUid,
-              timestampIso: new Date().toISOString(),
-              details: `Transferred verified workspace records from ${departingUid} to ${replacementUid}. ${aiSummary} Original creator and purchaser attribution preserved.`,
-            },
-            currentUid
-          ),
+          actions.recordCrmHistoryEvent({
+            eventKey: `team:handover:${outcome.state.batchId}`,
+            entityKind: 'team',
+            entityId: outcome.state.batchId,
+            entityLabel: `Reassignment & AI Handover Batch (${outcome.manifest.totalToReassign} records)`,
+            action: 'Ownership & AI Credits Reassigned',
+            actorUid: currentUid,
+            timestampIso: new Date().toISOString(),
+            details: `Transferred verified workspace records from ${departingUid} to ${replacementUid}. ${aiSummary} Original creator and purchaser attribution preserved.`,
+          }),
           actions.recordAuditLog({
             action: 'OWNERSHIP_TRANSFERRED',
             entityType: 'team',
@@ -498,19 +494,16 @@ export const TeamDepartureWizard: React.FC<TeamDepartureWizardProps> = ({
               timestampIso: nowIso,
             },
           }),
-          appendByosCrmHistoryEventAsync(
-            workspaceId,
-            {
-              entityKind: 'team',
-              entityId: authoritativeOpId,
-              entityLabel: `Emergency Access Suspension (${departingUid})`,
-              action: 'Access Suspended — Handover Pending',
-              actorUid: currentUid,
-              timestampIso: nowIso,
-              details: `Reason: ${cleanReason}. AI credits were NOT transferred. Resume this handover later from Step 1 to reassign and verify remaining BYOS records.`,
-            },
-            currentUid
-          ),
+          actions.recordCrmHistoryEvent({
+            eventKey: `team:emergency_suspend:${authoritativeOpId}`,
+            entityKind: 'team',
+            entityId: authoritativeOpId,
+            entityLabel: `Emergency Access Suspension (${departingUid})`,
+            action: 'Access Suspended — Handover Pending',
+            actorUid: currentUid,
+            timestampIso: nowIso,
+            details: `Reason: ${cleanReason}. AI credits were NOT transferred. Resume this handover later from Step 1 to reassign and verify remaining BYOS records.`,
+          }),
         ]);
       }
 
