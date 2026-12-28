@@ -10,7 +10,6 @@ import {
   ShieldAlert,
   XCircle,
 } from 'lucide-react';
-import { buildQuoteOrInvoicePdf, downloadQuoteOrInvoicePdf } from '../lib/pdfExport';
 import { Quote, QuoteApprovalEvent } from '../types/crm';
 import { formatCurrency, formatShortDate } from '../utils/formatters';
 
@@ -235,6 +234,7 @@ export const PublicQuotePage: React.FC<PublicQuotePageProps> = ({ workspaceId, t
         updatedAt: new Date(),
       };
 
+      const { downloadQuoteOrInvoicePdf } = await import('../lib/pdfExport');
       await downloadQuoteOrInvoicePdf({
         quote: mockQuoteObj,
         workspaceName: quote.workspaceName,

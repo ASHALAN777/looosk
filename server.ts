@@ -1393,12 +1393,24 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           req.path.startsWith('/ai/jobs/') ||
           req.path === '/fx-rates' ||
           req.path === '/feedback' ||
-          req.path.startsWith('/master/'))) ||
+          req.path.startsWith('/master/') ||
+          /^\/workspaces\/[^/]+\/team\/(?:seats|members|my-permissions|custom-roles|settings|shares|assignments|transfers|performance)$/.test(
+            req.path
+          ) ||
+          /^\/workspaces\/[^/]+\/sync\/(?:status|restore|diagnostics)$/.test(req.path) ||
+          /^\/workspaces\/[^/]+\/quotes\/[^/]+\/share-status$/.test(req.path))) ||
         (req.method === 'POST' && req.path === '/billing/sync-entitlements'));
 
     const activeGlobalLimiter = isReadOrSyncEndpoint ? readStatusLimiter : apiLimiter;
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const apiCheck = await activeGlobalLimiter.check(clientIp);
+    const globalBucketKey =
+      isReadOrSyncEndpoint &&
+      typeof req.headers.authorization === 'string' &&
+      req.headers.authorization.startsWith('Bearer ') &&
+      req.headers.authorization.slice(7).trim().length >= 24
+        ? `tok:${crypto.createHash('sha256').update(req.headers.authorization.slice(7).trim()).digest('hex').slice(0, 20)}`
+        : clientIp;
+    const apiCheck = await activeGlobalLimiter.check(globalBucketKey);
     applyRateLimitHeaders(res, apiCheck);
     if (!apiCheck.allowed) {
       res.status(429).json({
@@ -1494,6 +1506,27 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     45,
     'Too many authentication or invite requests. Please wait a moment.',
     false
+  );
+  const workspaceReadLimiter = makeLimiter(
+    'workspace-read',
+    60_000,
+    300,
+    'Too many workspace read requests. Please wait a moment.',
+    true
+  );
+  const workspaceDrainLimiter = makeLimiter(
+    'workspace-drain',
+    60_000,
+    60,
+    'Too many queue drain requests. Please wait a moment.',
+    true
+  );
+  const workspaceWriteLimiter = makeLimiter(
+    'workspace-write',
+    60_000,
+    120,
+    'Too many workspace update requests. Please wait a moment.',
+    true
   );
   const billingSyncRouteLimiter = makeLimiter(
     'billing-sync',
@@ -11289,7 +11322,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/public/leads/:workspaceId/drain', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/public/leads/:workspaceId/drain', workspaceDrainLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -11307,7 +11340,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.json({ ok: true, leads: items });
   });
 
-  app.post('/api/public/leads/:workspaceId/:leadId/ack', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/public/leads/:workspaceId/:leadId/ack', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const leadId = String(req.params.leadId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(leadId)) {
@@ -11332,7 +11365,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/public/leads/:workspaceId/:leadId/nack', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/public/leads/:workspaceId/:leadId/nack', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const leadId = String(req.params.leadId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(leadId)) {
@@ -11354,7 +11387,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/public/leads/:workspaceId/dlq', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/public/leads/:workspaceId/dlq', workspaceDrainLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -11438,7 +11471,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/quotes/:quoteId/share-status', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/quotes/:quoteId/share-status', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const quoteId = String(req.params.quoteId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !quoteId) {
@@ -11583,7 +11616,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/quotes/pending-sync/drain', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/quotes/pending-sync/drain', workspaceDrainLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspace identifier.' });
@@ -11596,7 +11629,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.json({ ok: true, pending });
   });
 
-  app.post('/api/workspaces/:workspaceId/quotes/:quoteId/pending-sync/ack', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/quotes/:quoteId/pending-sync/ack', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const quoteId = String(req.params.quoteId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !quoteId) {
@@ -11642,10 +11675,27 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.status(500).json({ error: fallback });
   };
 
+  const teamBillingSyncInFlight = new Map<string, Promise<void>>();
+  const teamBillingSyncLastAt = new Map<string, number>();
+  const TEAM_BILLING_SYNC_TTL_MS = 5_000;
+
   const syncTeamHubAuthoritativeBilling = async (
     workspaceId: string,
-    idToken?: string
+    idToken?: string,
+    opts: { force?: boolean } = {}
   ): Promise<void> => {
+    const now = Date.now();
+    if (
+      !opts.force &&
+      now - (teamBillingSyncLastAt.get(workspaceId) ?? 0) < TEAM_BILLING_SYNC_TTL_MS
+    ) {
+      return;
+    }
+    const existing = teamBillingSyncInFlight.get(workspaceId);
+    if (!opts.force && existing) {
+      return existing;
+    }
+    const run = (async () => {
     try {
       const db = getFirebaseAdminFirestore();
       const wsRef = db.collection('workspaces').doc(workspaceId);
@@ -11752,10 +11802,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
     } catch {
       // Non-fatal: keep existing Team Hub state
+    } finally {
+      teamBillingSyncLastAt.set(workspaceId, Date.now());
+    }
+    })();
+    if (!opts.force) {
+      teamBillingSyncInFlight.set(workspaceId, run);
+    }
+    try {
+      await run;
+    } finally {
+      if (teamBillingSyncInFlight.get(workspaceId) === run) {
+        teamBillingSyncInFlight.delete(workspaceId);
+      }
     }
   };
 
-  app.get('/api/workspaces/:workspaceId/team/seats', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/seats', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -11773,7 +11836,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/members', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/members', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -11807,7 +11870,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/my-permissions', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/my-permissions', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -11926,7 +11989,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.patch('/api/workspaces/:workspaceId/team/members/:memberUid', authInviteRouteLimiter, async (req, res) => {
+  app.patch('/api/workspaces/:workspaceId/team/members/:memberUid', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const memberUid = String(req.params.memberUid || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(memberUid)) {
@@ -12228,7 +12291,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   );
 
-  app.get('/api/workspaces/:workspaceId/team/custom-roles', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/custom-roles', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12245,7 +12308,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/custom-roles', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/custom-roles', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12280,7 +12343,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.delete('/api/workspaces/:workspaceId/team/custom-roles/:roleId', authInviteRouteLimiter, async (req, res) => {
+  app.delete('/api/workspaces/:workspaceId/team/custom-roles/:roleId', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const roleId = String(req.params.roleId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(roleId)) {
@@ -12303,7 +12366,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/settings', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/settings', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12325,7 +12388,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.put('/api/workspaces/:workspaceId/team/settings', authInviteRouteLimiter, async (req, res) => {
+  app.put('/api/workspaces/:workspaceId/team/settings', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12358,7 +12421,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/shares', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/shares', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12375,7 +12438,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/shares', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/shares', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12410,7 +12473,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/shares/:shareId/action', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/shares/:shareId/action', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const shareId = String(req.params.shareId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(shareId)) {
@@ -12449,7 +12512,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/assignments', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/assignments', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12466,7 +12529,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/assignments', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/assignments', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12499,7 +12562,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.patch('/api/workspaces/:workspaceId/team/assignments/settings', authInviteRouteLimiter, async (req, res) => {
+  app.patch('/api/workspaces/:workspaceId/team/assignments/settings', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12525,7 +12588,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/transfers', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/transfers', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12542,7 +12605,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/transfers', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/transfers', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12576,7 +12639,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/transfers/:transferId/pull', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/transfers/:transferId/pull', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const transferId = String(req.params.transferId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
@@ -12594,7 +12657,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/transfers/:transferId/commit', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/transfers/:transferId/commit', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const transferId = String(req.params.transferId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
@@ -12626,7 +12689,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/transfers/:transferId/cancel', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/transfers/:transferId/cancel', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     const transferId = String(req.params.transferId || '').trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
@@ -12644,7 +12707,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.get('/api/workspaces/:workspaceId/team/performance', authInviteRouteLimiter, async (req, res) => {
+  app.get('/api/workspaces/:workspaceId/team/performance', workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
@@ -12710,7 +12773,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
-  app.post('/api/workspaces/:workspaceId/team/performance/attest', authInviteRouteLimiter, async (req, res) => {
+  app.post('/api/workspaces/:workspaceId/team/performance/attest', workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });

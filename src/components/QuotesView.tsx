@@ -29,7 +29,6 @@ import {
 import { ByosConnectionState } from '../lib/byosFiles';
 import { createEmailProvider } from '../lib/emailProviders';
 import { listEmailSenders, sendEmailWithSender } from '../lib/emailSendersClient';
-import { buildQuoteOrInvoicePdf, downloadQuoteOrInvoicePdf } from '../lib/pdfExport';
 import { AccessibleDialog } from './AccessibleDialog';
 import { AiProgressPanel } from './AiProgressPanel';
 import { PublicShareQuoteModal } from './PublicShareQuoteModal';
@@ -616,6 +615,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
           | Array<{ filename: string; mimeType: string; contentBase64: string }>
           | undefined;
         if (nudgeAttachPdf) {
+          const { buildQuoteOrInvoicePdf } = await import('../lib/pdfExport');
           const pdf = await buildQuoteOrInvoicePdf({
             quote: nudgeQuote,
             workspaceName,
@@ -875,6 +875,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     try {
       const linkedContact = contacts.find((c) => c.id === q.contactId);
       const linkedCompany = companies.find((c) => c.id === q.companyId);
+      const { downloadQuoteOrInvoicePdf } = await import('../lib/pdfExport');
       await downloadQuoteOrInvoicePdf({
         quote: q,
         workspaceName,

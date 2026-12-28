@@ -59,6 +59,10 @@ import {
 import { IndustryBlueprint } from '../lib/blueprints';
 import { getAuthRequestHeaders, setClientAuthContext } from '../lib/authHeaders';
 import {
+  fetchWithRetryAfter,
+  parseRetryAfterMs,
+} from '../lib/httpRetry';
+import {
   canCallerDeleteAttachment,
   mergeFileLinksConcurrent,
 } from '../lib/byosAttachmentPolicy';
@@ -6754,7 +6758,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     get updateDeal() { return updateDeal; },
   });
 
-  // Drain encrypted bounded-TTL inbound public form leads from /api/public/leads/:workspaceId/drain -> BYOS -> SHA-256 ACK
+  // Drain encrypted bounded-TTL inbound public form leads from /api/public/leads/:workspaceId/drain -> BYOS -> SHA-256 ACK.
+  // Stage 1: Automatic polling is disabled whenever Drive/BYOS storage is disconnected so normal CRM traffic never waits on or polls legacy Drive queues.
+  const drainBackoffUntilRef = useRef<number>(0);
   useEffect(() => {
     if (
       isDemoMode ||
@@ -6772,16 +6778,36 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     const wsId = activeWorkspaceId;
     let cancelled = false;
     let draining = false;
+    let lastResumeCheckAt = 0;
+    const abortController = new AbortController();
 
     const drainOnce = async () => {
       if (draining || cancelled) return;
+      if (Date.now() < drainBackoffUntilRef.current) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      // Stage 1 guard: do not poll legacy BYOS lead/quote drain endpoints unless a BYOS provider is actively connected and auto-sync is enabled.
+      const activeProvider = storageProviderRef.current;
+      const autoSync = autoSyncRef.current;
+      if (!activeProvider || !activeProvider.isConnected() || !autoSync) {
+        return;
+      }
       draining = true;
       try {
         const token = await user.getIdToken();
-        const resp = await fetch(`/api/public/leads/${encodeURIComponent(wsId)}/drain`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        if (cancelled) return;
+        const resp = await fetchWithRetryAfter(
+          `/api/public/leads/${encodeURIComponent(wsId)}/drain`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: abortController.signal,
+          },
+          { maxRetries: 1, baseDelayMs: 1_000, maxDelayMs: 15_000 }
+        );
+        if (resp.status === 429) {
+          const retryMs = parseRetryAfterMs(resp.headers.get('Retry-After'), Date.now(), 60_000) ?? 30_000;
+          drainBackoffUntilRef.current = Date.now() + retryMs;
+          return;
+        }
         if (!resp.ok || cancelled) return;
         const body = (await resp.json().catch(() => ({}))) as {
           ok?: boolean;
@@ -7027,11 +7053,22 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
         // Reconcile pending public quote approvals / rejections with local BYOS
         try {
-          const quoteResp = await fetch(`/api/workspaces/${encodeURIComponent(wsId)}/quotes/pending-sync/drain`, {
-            headers: {
-              Authorization: `Bearer ${token}`,
+          if (cancelled || Date.now() < drainBackoffUntilRef.current) return;
+          const quoteResp = await fetchWithRetryAfter(
+            `/api/workspaces/${encodeURIComponent(wsId)}/quotes/pending-sync/drain`,
+            {
+              headers: {
+                Authorization: `Bearer ${token}`,
+              },
+              signal: abortController.signal,
             },
-          });
+            { maxRetries: 1, baseDelayMs: 1_000, maxDelayMs: 15_000 }
+          );
+          if (quoteResp.status === 429) {
+            const retryMs = parseRetryAfterMs(quoteResp.headers.get('Retry-After'), Date.now(), 60_000) ?? 30_000;
+            drainBackoffUntilRef.current = Date.now() + retryMs;
+            return;
+          }
           if (quoteResp.ok) {
             const quoteBody = (await quoteResp.json().catch(() => ({}))) as {
               ok?: boolean;
@@ -7103,14 +7140,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     };
     scheduleNextPoll();
     const onResume = () => {
-      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
-        void drainOnce();
-      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastResumeCheckAt < 30_000) return;
+      lastResumeCheckAt = now;
+      void drainOnce();
     };
     window.addEventListener('online', onResume);
     document.addEventListener('visibilitychange', onResume);
     return () => {
       cancelled = true;
+      abortController.abort();
       if (timer !== null) window.clearTimeout(timer);
       window.removeEventListener('online', onResume);
       document.removeEventListener('visibilitychange', onResume);
@@ -11164,67 +11204,77 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [accessContext, workspace, workspaceKey, activeWorkspaceId, user]
   );
 
-  const refreshWorkspaceBilling = useCallback<CrmActions['refreshWorkspaceBilling']>(async () => {
-    if (!user) return;
-    const wsId = activeWorkspaceId || workspace?.id || user.uid;
-    try {
-      const [snap] = await Promise.all([
-        getDocFromServer(doc(db, 'workspaces', wsId)),
-        fetchEntitlementsOnce(wsId),
-        canManageBilling(accessContext) ? fetchPaymentsOnce(wsId) : Promise.resolve(),
-      ]);
-      if (!snap.exists()) return;
-      const data = snap.data();
-      setWorkspace((prev) =>
-        prev
-          ? {
-              ...prev,
-              suspended: Boolean(data.suspended),
-              plan: normalizeLegacyOrTierPlan(data.plan),
-              licenseStatus:
-                data.licenseStatus === 'active' ||
-                data.licenseStatus === 'expired' ||
-                data.licenseStatus === 'suspended' ||
-                data.licenseStatus === 'refunded'
-                  ? data.licenseStatus
-                  : 'unactivated',
-              baseSeats: Math.max(0, Number(data.baseSeats) || 0),
-              extraSeats: Math.max(0, Number(data.extraSeats) || 0),
-              licenseExpiresAt: coerceDateOrNull(data.licenseExpiresAt),
-              licenseGraceEndsAt: coerceDateOrNull(data.licenseGraceEndsAt),
-              activeEntitlementId:
-                typeof data.activeEntitlementId === 'string' && data.activeEntitlementId
-                  ? data.activeEntitlementId
-                  : null,
-              activatedAt: coerceDateOrNull(data.activatedAt),
-              lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : undefined,
-              dodoSubscriptionId:
-                typeof data.dodoSubscriptionId === 'string' ? data.dodoSubscriptionId : undefined,
-              activatedLicenseKey:
-                typeof data.activatedLicenseKey === 'string' ? data.activatedLicenseKey : undefined,
-            }
-          : prev
-      );
-      if (refreshTeamHubRef.current) {
-        void refreshTeamHubRef.current().catch(() => undefined);
+  const refreshWorkspaceBillingImpl = useCallback(
+    async (opts?: { refreshTeamHub?: boolean }) => {
+      if (!user) return;
+      const wsId = activeWorkspaceId || workspace?.id || user.uid;
+      try {
+        const [snap] = await Promise.all([
+          getDocFromServer(doc(db, 'workspaces', wsId)),
+          fetchEntitlementsOnce(wsId),
+          canManageBilling(accessContext) ? fetchPaymentsOnce(wsId) : Promise.resolve(),
+        ]);
+        if (!snap.exists()) return;
+        const data = snap.data();
+        setWorkspace((prev) =>
+          prev
+            ? {
+                ...prev,
+                suspended: Boolean(data.suspended),
+                plan: normalizeLegacyOrTierPlan(data.plan),
+                licenseStatus:
+                  data.licenseStatus === 'active' ||
+                  data.licenseStatus === 'expired' ||
+                  data.licenseStatus === 'suspended' ||
+                  data.licenseStatus === 'refunded'
+                    ? data.licenseStatus
+                    : 'unactivated',
+                baseSeats: Math.max(0, Number(data.baseSeats) || 0),
+                extraSeats: Math.max(0, Number(data.extraSeats) || 0),
+                licenseExpiresAt: coerceDateOrNull(data.licenseExpiresAt),
+                licenseGraceEndsAt: coerceDateOrNull(data.licenseGraceEndsAt),
+                activeEntitlementId:
+                  typeof data.activeEntitlementId === 'string' && data.activeEntitlementId
+                    ? data.activeEntitlementId
+                    : null,
+                activatedAt: coerceDateOrNull(data.activatedAt),
+                lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : undefined,
+                dodoSubscriptionId:
+                  typeof data.dodoSubscriptionId === 'string' ? data.dodoSubscriptionId : undefined,
+                activatedLicenseKey:
+                  typeof data.activatedLicenseKey === 'string' ? data.activatedLicenseKey : undefined,
+              }
+            : prev
+        );
+        if (opts?.refreshTeamHub && refreshTeamHubRef.current) {
+          void refreshTeamHubRef.current().catch(() => undefined);
+        }
+      } catch {
+        // Non-fatal on transient billing read failures
       }
-    } catch {
-      // Non-fatal on transient billing read failures
-    }
-  }, [
-    user,
-    activeWorkspaceId,
-    workspace?.id,
-    accessContext,
-    fetchEntitlementsOnce,
-    fetchPaymentsOnce,
-  ]);
+    },
+    [
+      user,
+      activeWorkspaceId,
+      workspace?.id,
+      accessContext,
+      fetchEntitlementsOnce,
+      fetchPaymentsOnce,
+    ]
+  );
+
+  const refreshWorkspaceBilling = useCallback<CrmActions['refreshWorkspaceBilling']>(
+    () => refreshWorkspaceBillingImpl({ refreshTeamHub: true }),
+    [refreshWorkspaceBillingImpl]
+  );
 
   const syncEntitlementsInFlightRef = useRef<Promise<void> | null>(null);
   const syncEntitlementsBlockedRef = useRef(false);
+  const syncEntitlementsRetryAfterRef = useRef(0);
 
   const syncEntitlements = useCallback<CrmActions['syncEntitlements']>(async () => {
     if (!user || syncEntitlementsBlockedRef.current) return;
+    if (Date.now() < syncEntitlementsRetryAfterRef.current) return;
     if (syncEntitlementsInFlightRef.current) {
       return syncEntitlementsInFlightRef.current;
     }
@@ -11241,12 +11291,20 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           },
           body: JSON.stringify({ workspaceId: wsId }),
         });
-        if (resp.status === 404 || resp.status === 429) {
+        if (resp.status === 404) {
           syncEntitlementsBlockedRef.current = true;
           return;
         }
+        if (resp.status === 429) {
+          const retryMs =
+            parseRetryAfterMs(resp.headers.get('Retry-After'), Date.now(), 60_000) ?? 30_000;
+          syncEntitlementsRetryAfterRef.current = Date.now() + retryMs;
+          return;
+        }
         if (resp.ok) {
-          await refreshWorkspaceBilling();
+          syncEntitlementsRetryAfterRef.current = 0;
+          // Automatic entitlement sync must not trigger a duplicate full Team Hub fetch burst.
+          await refreshWorkspaceBillingImpl({ refreshTeamHub: false });
         }
       } catch {
         // Non-fatal: client summary already recalculates entitlements cleanly
@@ -11256,7 +11314,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     })();
     syncEntitlementsInFlightRef.current = runSync;
     return runSync;
-  }, [user, activeWorkspaceId, workspace?.id, refreshWorkspaceBilling]);
+  }, [user, activeWorkspaceId, workspace?.id, refreshWorkspaceBillingImpl]);
 
   const lastEntitlementSyncKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -11624,174 +11682,322 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     [user, isDemoMode, workspaceKey, commitDirectBatchOperations]
   );
 
+  const accessContextRef = useRef(accessContext);
+  accessContextRef.current = accessContext;
+  const activeTeamHubKeyRef = useRef<string | null>(null);
+  const teamHubInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null);
+  const teamHubAbortRef = useRef<AbortController | null>(null);
+  const teamHubBackoffUntilRef = useRef<number>(0);
+  const lastTeamHubFocusRefreshRef = useRef<number>(0);
+
   const refreshTeamHub = useCallback<CrmActions['refreshTeamHub']>(async () => {
     if (isDemoMode || !user) {
       return;
     }
     const wsId = activeWorkspaceId || workspace?.id || user.uid;
-    const idToken = await user.getIdToken();
-    const headers = { Authorization: `Bearer ${idToken}` };
-    const [seatsRes, membersRes, rolesRes, sharesRes, assignRes, xferRes, perfRes] = await Promise.all([
-      fetch(`/api/workspaces/${encodeURIComponent(wsId)}/team/seats`, { headers }).then((r) => r.json().catch(() => null)),
-      fetch(`/api/workspaces/${encodeURIComponent(wsId)}/team/members`, { headers }).then((r) => r.json().catch(() => null)),
-      fetch(`/api/workspaces/${encodeURIComponent(wsId)}/team/custom-roles`, { headers }).then((r) => r.json().catch(() => null)),
-      fetch(`/api/workspaces/${encodeURIComponent(wsId)}/team/shares`, { headers }).then((r) => r.json().catch(() => null)),
-      fetch(`/api/workspaces/${encodeURIComponent(wsId)}/team/assignments`, { headers }).then((r) => r.json().catch(() => null)),
-      fetch(`/api/workspaces/${encodeURIComponent(wsId)}/team/transfers`, { headers }).then((r) => r.json().catch(() => null)),
-      fetch(`/api/workspaces/${encodeURIComponent(wsId)}/team/performance`, { headers }).then((r) => r.json().catch(() => null)),
-    ]);
+    if (!wsId) return;
+    const requestKey = `${user.uid}:${wsId}`;
+    activeTeamHubKeyRef.current = requestKey;
 
-    if (seatsRes?.ok && seatsRes.seats) {
-      setTeamSeats(seatsRes.seats as AuthoritativeSeatBreakdown);
+    if (Date.now() < teamHubBackoffUntilRef.current) {
+      return;
     }
-    if (membersRes?.ok && Array.isArray(membersRes.members)) {
-      const serverMembers = membersRes.members as TeamMemberDirectoryEntry[];
-      setTeamDirectoryMembers(serverMembers);
-      setWorkspaceMembers((prev) => {
-        const byUid = new Map(prev.map((m) => [m.uid, m]));
-        for (const sm of serverMembers) {
-          const existing = byUid.get(sm.uid);
-          if (existing) {
-            byUid.set(sm.uid, {
-              ...existing,
-              status: sm.status,
-              handoverPending: sm.handoverPending ?? existing.handoverPending,
-              handoverOperationId: sm.handoverOperationId ?? existing.handoverOperationId ?? null,
-              handoverStage: sm.handoverStage ?? existing.handoverStage ?? null,
-              handoverCrmVerified: sm.handoverCrmVerified ?? existing.handoverCrmVerified,
-              handoverAiStatus: sm.handoverAiStatus ?? existing.handoverAiStatus ?? null,
-              handoverAiTransferredCredits:
-                sm.handoverAiTransferredCredits ?? existing.handoverAiTransferredCredits,
-              handoverReason: sm.handoverReason ?? existing.handoverReason ?? null,
-              handoverSuspendedAt: sm.handoverSuspendedAt ?? existing.handoverSuspendedAt ?? null,
-              handoverSuspendedByUid: sm.handoverSuspendedByUid ?? existing.handoverSuspendedByUid ?? null,
-              handoverReplacementUid: sm.handoverReplacementUid ?? existing.handoverReplacementUid ?? null,
-              handoverCompletedAt: sm.handoverCompletedAt ?? existing.handoverCompletedAt ?? null,
-              handoverCompletedByUid: sm.handoverCompletedByUid ?? existing.handoverCompletedByUid ?? null,
-            });
-          } else {
-            byUid.set(sm.uid, {
-              id: sm.uid,
-              uid: sm.uid,
-              email: sm.email,
-              displayName: sm.displayName,
-              workspaceId: sm.workspaceId,
-              companyId: sm.companyId,
-              role: sm.systemRole,
-              status: sm.status,
-              handoverPending: sm.handoverPending,
-              handoverOperationId: sm.handoverOperationId ?? null,
-              handoverStage: sm.handoverStage ?? null,
-              handoverCrmVerified: sm.handoverCrmVerified,
-              handoverAiStatus: sm.handoverAiStatus ?? null,
-              handoverAiTransferredCredits: sm.handoverAiTransferredCredits,
-              handoverReason: sm.handoverReason ?? null,
-              handoverSuspendedAt: sm.handoverSuspendedAt ?? null,
-              handoverSuspendedByUid: sm.handoverSuspendedByUid ?? null,
-              handoverReplacementUid: sm.handoverReplacementUid ?? null,
-              handoverCompletedAt: sm.handoverCompletedAt ?? null,
-              handoverCompletedByUid: sm.handoverCompletedByUid ?? null,
-              createdAt: toDate(sm.joinedAt),
-              updatedAt: toDate(sm.updatedAt),
-            });
+
+    // Deduplicate concurrent identical refreshes for the same user + workspace
+    if (teamHubInFlightRef.current && teamHubInFlightRef.current.key === requestKey) {
+      return teamHubInFlightRef.current.promise;
+    }
+
+    // Abort any stale in-flight request belonging to a previous workspace/user
+    if (teamHubAbortRef.current && teamHubInFlightRef.current?.key !== requestKey) {
+      teamHubAbortRef.current.abort();
+      teamHubAbortRef.current = null;
+    }
+
+    const abortController = new AbortController();
+    teamHubAbortRef.current = abortController;
+
+    let runRefresh: Promise<void> | undefined;
+    const executeRefresh = async () => {
+      try {
+        const idToken = await user.getIdToken();
+        if (abortController.signal.aborted || activeTeamHubKeyRef.current !== requestKey) {
+          return;
+        }
+        const headers = { Authorization: `Bearer ${idToken}` };
+        let sawRateLimit = false;
+        let maxRetryAfterMs = 0;
+
+        const fetchTeamJson = async (url: string): Promise<{
+          ok: boolean;
+          status: number;
+          body: Record<string, unknown> | null;
+        }> => {
+          const resp = await fetchWithRetryAfter(
+            url,
+            { headers, signal: abortController.signal },
+            { maxRetries: 2, baseDelayMs: 600, maxDelayMs: 10_000 }
+          );
+          if (resp.status === 429) {
+            sawRateLimit = true;
+            const retryMs =
+              parseRetryAfterMs(resp.headers.get('Retry-After'), Date.now(), 30_000) ?? 15_000;
+            if (retryMs > maxRetryAfterMs) maxRetryAfterMs = retryMs;
+            return { ok: false, status: 429, body: null };
+          }
+          const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+          return { ok: resp.ok, status: resp.status, body };
+        };
+
+        const encodedWs = encodeURIComponent(wsId);
+        // /team/members authoritatively includes customRoles & effectivePermissions, so omit redundant /team/custom-roles fetch.
+        const [seatsResp, membersResp, sharesResp, assignResp, xferResp, perfResp] =
+          await Promise.all([
+            fetchTeamJson(`/api/workspaces/${encodedWs}/team/seats`),
+            fetchTeamJson(`/api/workspaces/${encodedWs}/team/members`),
+            fetchTeamJson(`/api/workspaces/${encodedWs}/team/shares`),
+            fetchTeamJson(`/api/workspaces/${encodedWs}/team/assignments`),
+            fetchTeamJson(`/api/workspaces/${encodedWs}/team/transfers`),
+            fetchTeamJson(`/api/workspaces/${encodedWs}/team/performance`),
+          ]);
+
+        if (abortController.signal.aborted || activeTeamHubKeyRef.current !== requestKey) {
+          return;
+        }
+
+        if (sawRateLimit) {
+          teamHubBackoffUntilRef.current = Date.now() + Math.max(5_000, maxRetryAfterMs);
+        }
+
+        const seatsRes = seatsResp.body as { ok?: boolean; seats?: unknown } | null;
+        const membersRes = membersResp.body as {
+          ok?: boolean;
+          members?: unknown;
+          invites?: unknown;
+          customRoles?: unknown;
+          effectivePermissions?: unknown;
+        } | null;
+        const sharesRes = sharesResp.body as { ok?: boolean; shares?: unknown } | null;
+        const assignRes = assignResp.body as {
+          ok?: boolean;
+          assignments?: unknown;
+          roundRobinEnabled?: unknown;
+        } | null;
+        const xferRes = xferResp.body as { ok?: boolean; transfers?: unknown } | null;
+        const perfRes = perfResp.body as { ok?: boolean; members?: unknown } | null;
+
+        if (seatsRes?.ok && seatsRes.seats) {
+          setTeamSeats(seatsRes.seats as AuthoritativeSeatBreakdown);
+        }
+        if (membersRes?.ok && Array.isArray(membersRes.members)) {
+          const serverMembers = membersRes.members as TeamMemberDirectoryEntry[];
+          setTeamDirectoryMembers(serverMembers);
+          setWorkspaceMembers((prev) => {
+            const byUid = new Map(prev.map((m) => [m.uid, m]));
+            for (const sm of serverMembers) {
+              const existing = byUid.get(sm.uid);
+              if (existing) {
+                byUid.set(sm.uid, {
+                  ...existing,
+                  status: sm.status,
+                  handoverPending: sm.handoverPending ?? existing.handoverPending,
+                  handoverOperationId: sm.handoverOperationId ?? existing.handoverOperationId ?? null,
+                  handoverStage: sm.handoverStage ?? existing.handoverStage ?? null,
+                  handoverCrmVerified: sm.handoverCrmVerified ?? existing.handoverCrmVerified,
+                  handoverAiStatus: sm.handoverAiStatus ?? existing.handoverAiStatus ?? null,
+                  handoverAiTransferredCredits:
+                    sm.handoverAiTransferredCredits ?? existing.handoverAiTransferredCredits,
+                  handoverReason: sm.handoverReason ?? existing.handoverReason ?? null,
+                  handoverSuspendedAt: sm.handoverSuspendedAt ?? existing.handoverSuspendedAt ?? null,
+                  handoverSuspendedByUid: sm.handoverSuspendedByUid ?? existing.handoverSuspendedByUid ?? null,
+                  handoverReplacementUid: sm.handoverReplacementUid ?? existing.handoverReplacementUid ?? null,
+                  handoverCompletedAt: sm.handoverCompletedAt ?? existing.handoverCompletedAt ?? null,
+                  handoverCompletedByUid: sm.handoverCompletedByUid ?? existing.handoverCompletedByUid ?? null,
+                });
+              } else {
+                byUid.set(sm.uid, {
+                  id: sm.uid,
+                  uid: sm.uid,
+                  email: sm.email,
+                  displayName: sm.displayName,
+                  workspaceId: sm.workspaceId,
+                  companyId: sm.companyId,
+                  role: sm.systemRole,
+                  status: sm.status,
+                  handoverPending: sm.handoverPending,
+                  handoverOperationId: sm.handoverOperationId ?? null,
+                  handoverStage: sm.handoverStage ?? null,
+                  handoverCrmVerified: sm.handoverCrmVerified,
+                  handoverAiStatus: sm.handoverAiStatus ?? null,
+                  handoverAiTransferredCredits: sm.handoverAiTransferredCredits,
+                  handoverReason: sm.handoverReason ?? null,
+                  handoverSuspendedAt: sm.handoverSuspendedAt ?? null,
+                  handoverSuspendedByUid: sm.handoverSuspendedByUid ?? null,
+                  handoverReplacementUid: sm.handoverReplacementUid ?? null,
+                  handoverCompletedAt: sm.handoverCompletedAt ?? null,
+                  handoverCompletedByUid: sm.handoverCompletedByUid ?? null,
+                  createdAt: toDate(sm.joinedAt),
+                  updatedAt: toDate(sm.updatedAt),
+                });
+              }
+            }
+            return Array.from(byUid.values());
+          });
+        }
+
+        let resolvedEffective: EffectiveCustomRolePermissions | null = null;
+        if (membersRes?.ok && membersRes.effectivePermissions) {
+          resolvedEffective = membersRes.effectivePermissions as EffectiveCustomRolePermissions;
+          setServerEffectivePermissions(resolvedEffective);
+        } else if (!sawRateLimit && membersResp.status !== 429 && !abortController.signal.aborted) {
+          // Only fall back to /team/my-permissions when not rate-limited or aborted
+          const myPermsResp = await fetchTeamJson(
+            `/api/workspaces/${encodedWs}/team/my-permissions`
+          ).catch(() => null);
+          const myPermsRes = myPermsResp?.body as {
+            ok?: boolean;
+            isCompanyAdmin?: boolean;
+            hasCustomRole?: boolean;
+            customRoleId?: unknown;
+            customRoleName?: unknown;
+            permissions?: unknown;
+          } | null;
+          if (
+            !abortController.signal.aborted &&
+            activeTeamHubKeyRef.current === requestKey &&
+            myPermsRes?.ok &&
+            Array.isArray(myPermsRes.permissions)
+          ) {
+            resolvedEffective = {
+              isCompanyAdmin: Boolean(myPermsRes.isCompanyAdmin),
+              hasCustomRole: Boolean(myPermsRes.hasCustomRole),
+              customRoleId: typeof myPermsRes.customRoleId === 'string' ? myPermsRes.customRoleId : null,
+              customRoleName: typeof myPermsRes.customRoleName === 'string' ? myPermsRes.customRoleName : null,
+              permissions: myPermsRes.permissions as CustomRolePermissionKey[],
+            };
+            setServerEffectivePermissions(resolvedEffective);
           }
         }
-        return Array.from(byUid.values());
-      });
-    }
-    let resolvedEffective: EffectiveCustomRolePermissions | null = null;
-    if (membersRes?.ok && membersRes.effectivePermissions) {
-      resolvedEffective = membersRes.effectivePermissions as EffectiveCustomRolePermissions;
-      setServerEffectivePermissions(resolvedEffective);
-    } else {
-      const myPermsRes = await fetch(
-        `/api/workspaces/${encodeURIComponent(wsId)}/team/my-permissions`,
-        { headers }
-      )
-        .then((r) => r.json().catch(() => null))
-        .catch(() => null);
-      if (myPermsRes?.ok && Array.isArray(myPermsRes.permissions)) {
-        resolvedEffective = {
-          isCompanyAdmin: Boolean(myPermsRes.isCompanyAdmin),
-          hasCustomRole: Boolean(myPermsRes.hasCustomRole),
-          customRoleId: typeof myPermsRes.customRoleId === 'string' ? myPermsRes.customRoleId : null,
-          customRoleName: typeof myPermsRes.customRoleName === 'string' ? myPermsRes.customRoleName : null,
-          permissions: myPermsRes.permissions as CustomRolePermissionKey[],
-        };
-        setServerEffectivePermissions(resolvedEffective);
-      }
-    }
 
-    if (
-      !canManageTeam(accessContext) &&
-      membersRes?.ok &&
-      Array.isArray(membersRes.invites) &&
-      canPerformCustomRoleAction(resolvedEffective, 'invite_team_members')
-    ) {
-      const mappedInvites: StaffInvite[] = (
-        membersRes.invites as Array<{
-          id: string;
-          code: string;
-          email: string;
-          companyId: string;
-          systemRole: 'company_staff';
-          status: 'pending' | 'accepted' | 'revoked' | 'expired';
-          invitedByUid: string;
-          invitedByEmail: string;
-          expiresAt: string;
-          createdAt: string;
-          updatedAt: string;
-        }>
-      )
-        .map((inv) => ({
-          id: inv.id,
-          code: inv.code,
-          email: inv.email,
-          companyId: inv.companyId,
-          systemRole: 'company_staff' as const,
-          status: (
-            inv.status === 'accepted' || inv.status === 'revoked'
-              ? inv.status
-              : inv.status === 'expired'
-                ? 'revoked'
-                : 'pending'
-          ) as StaffInvite['status'],
-          invitedByUid: inv.invitedByUid,
-          invitedByEmail: inv.invitedByEmail,
-          expiresAt: toDate(inv.expiresAt),
-          createdAt: toDate(inv.createdAt),
-          updatedAt: toDate(inv.updatedAt),
-        }))
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-      setInviteCodes(mappedInvites);
-    }
+        if (
+          !canManageTeam(accessContextRef.current) &&
+          membersRes?.ok &&
+          Array.isArray(membersRes.invites) &&
+          canPerformCustomRoleAction(resolvedEffective, 'invite_team_members')
+        ) {
+          const mappedInvites: StaffInvite[] = (
+            membersRes.invites as Array<{
+              id: string;
+              code: string;
+              email: string;
+              companyId: string;
+              systemRole: 'company_staff';
+              status: 'pending' | 'accepted' | 'revoked' | 'expired';
+              invitedByUid: string;
+              invitedByEmail: string;
+              expiresAt: string;
+              createdAt: string;
+              updatedAt: string;
+            }>
+          )
+            .map((inv) => ({
+              id: inv.id,
+              code: inv.code,
+              email: inv.email,
+              companyId: inv.companyId,
+              systemRole: 'company_staff' as const,
+              status: (
+                inv.status === 'accepted' || inv.status === 'revoked'
+                  ? inv.status
+                  : inv.status === 'expired'
+                    ? 'revoked'
+                    : 'pending'
+              ) as StaffInvite['status'],
+              invitedByUid: inv.invitedByUid,
+              invitedByEmail: inv.invitedByEmail,
+              expiresAt: toDate(inv.expiresAt),
+              createdAt: toDate(inv.createdAt),
+              updatedAt: toDate(inv.updatedAt),
+            }))
+            .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+          setInviteCodes(mappedInvites);
+        }
 
-    if (rolesRes?.ok && Array.isArray(rolesRes.roles)) {
-      setTeamCustomRoles(rolesRes.roles as CompanyCustomRole[]);
-    } else if (membersRes?.ok && Array.isArray(membersRes.customRoles)) {
-      setTeamCustomRoles(membersRes.customRoles as CompanyCustomRole[]);
-    }
-    if (sharesRes?.ok && Array.isArray(sharesRes.shares)) {
-      setTeamShares(sharesRes.shares as ScopedShareCoordination[]);
-    }
-    if (assignRes?.ok) {
-      if (Array.isArray(assignRes.assignments)) {
-        setLeadAssignments(assignRes.assignments as LeadAssignmentRecord[]);
+        if (membersRes?.ok && Array.isArray(membersRes.customRoles)) {
+          setTeamCustomRoles(membersRes.customRoles as CompanyCustomRole[]);
+        } else if (!sawRateLimit && !abortController.signal.aborted) {
+          const rolesResp = await fetchTeamJson(`/api/workspaces/${encodedWs}/team/custom-roles`).catch(
+            () => null
+          );
+          const rolesRes = rolesResp?.body as { ok?: boolean; roles?: unknown } | null;
+          if (
+            !abortController.signal.aborted &&
+            activeTeamHubKeyRef.current === requestKey &&
+            rolesRes?.ok &&
+            Array.isArray(rolesRes.roles)
+          ) {
+            setTeamCustomRoles(rolesRes.roles as CompanyCustomRole[]);
+          }
+        }
+
+        if (sharesRes?.ok && Array.isArray(sharesRes.shares)) {
+          setTeamShares(sharesRes.shares as ScopedShareCoordination[]);
+        }
+        if (assignRes?.ok) {
+          if (Array.isArray(assignRes.assignments)) {
+            setLeadAssignments(assignRes.assignments as LeadAssignmentRecord[]);
+          }
+          if (typeof assignRes.roundRobinEnabled === 'boolean') {
+            setTeamSettings((prev) => ({
+              ...prev,
+              roundRobinEnabled: assignRes.roundRobinEnabled as boolean,
+            }));
+          }
+        }
+        if (xferRes?.ok && Array.isArray(xferRes.transfers)) {
+          setOwnershipTransfers(xferRes.transfers as OwnershipTransferCoordination[]);
+        }
+        if (perfRes?.ok && Array.isArray(perfRes.members)) {
+          setTeamPerformanceAttestations(perfRes.members as MemberRevenueAttestation[]);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        throw err;
+      } finally {
+        if (runRefresh && teamHubInFlightRef.current?.promise === runRefresh) {
+          teamHubInFlightRef.current = null;
+        }
+        if (teamHubAbortRef.current === abortController) {
+          teamHubAbortRef.current = null;
+        }
       }
-      if (typeof assignRes.roundRobinEnabled === 'boolean') {
-        setTeamSettings((prev) => ({
-          ...prev,
-          roundRobinEnabled: assignRes.roundRobinEnabled,
-        }));
+    };
+    runRefresh = executeRefresh();
+
+    teamHubInFlightRef.current = { key: requestKey, promise: runRefresh };
+    return runRefresh;
+  }, [isDemoMode, user, activeWorkspaceId, workspace?.id]);
+
+  // Cancel any in-flight Team Hub requests immediately when workspace or signed-in user changes/clears
+  useEffect(() => {
+    const nextKey = !isDemoMode && user && (activeWorkspaceId || workspace?.id)
+      ? `${user.uid}:${activeWorkspaceId || workspace?.id}`
+      : null;
+    if (activeTeamHubKeyRef.current && activeTeamHubKeyRef.current !== nextKey) {
+      teamHubAbortRef.current?.abort();
+      teamHubAbortRef.current = null;
+      teamHubInFlightRef.current = null;
+      teamHubBackoffUntilRef.current = 0;
+    }
+    activeTeamHubKeyRef.current = nextKey;
+    return () => {
+      if (!nextKey) {
+        teamHubAbortRef.current?.abort();
+        teamHubAbortRef.current = null;
+        teamHubInFlightRef.current = null;
       }
-    }
-    if (xferRes?.ok && Array.isArray(xferRes.transfers)) {
-      setOwnershipTransfers(xferRes.transfers as OwnershipTransferCoordination[]);
-    }
-    if (perfRes?.ok && Array.isArray(perfRes.members)) {
-      setTeamPerformanceAttestations(perfRes.members as MemberRevenueAttestation[]);
-    }
-  }, [isDemoMode, user, activeWorkspaceId, workspace?.id, accessContext]);
+    };
+  }, [isDemoMode, user, activeWorkspaceId, workspace?.id]);
 
   const refreshTeamHubRef = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
@@ -11804,21 +12010,23 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     const key = `${userUid}:${workspace.id}`;
     if (lastTeamHubHydrateKeyRef.current === key) return;
     lastTeamHubHydrateKeyRef.current = key;
+    lastTeamHubFocusRefreshRef.current = Date.now();
     void refreshTeamHub().catch(() => undefined);
   }, [crmHydrationReady, workspace?.id, userUid, refreshTeamHub]);
 
   useEffect(() => {
-    if (isDemoMode || !user || !workspace?.id) return;
-    let lastFocusRefresh = 0;
+    if (isDemoMode || !user || !workspace?.id || !crmHydrationReady) return;
     const onFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (now - lastFocusRefresh < 15_000) return;
-      lastFocusRefresh = now;
+      // Persistent ref-backed 60s cooldown prevents workspace updates from resetting debounce
+      if (now - lastTeamHubFocusRefreshRef.current < 60_000) return;
+      lastTeamHubFocusRefreshRef.current = now;
       void refreshTeamHub().catch(() => undefined);
     };
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
-  }, [isDemoMode, user, workspace?.id, refreshTeamHub]);
+  }, [isDemoMode, user, workspace?.id, crmHydrationReady, refreshTeamHub]);
 
   const updateTeamMemberAccess = useCallback<CrmActions['updateTeamMemberAccess']>(
     async (memberUid, patch) => {

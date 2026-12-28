@@ -85,6 +85,15 @@ describe('PostgreSQL error classification & sync API 503 handling', () => {
       listRecordsSince: async () => {
         throw sslErr;
       },
+      getRecordByKey: async () => {
+        throw sslErr;
+      },
+      getRecordsByKeys: async () => {
+        throw sslErr;
+      },
+      getLatestWorkspaceSettingsRecord: async () => {
+        throw sslErr;
+      },
       commitOperation: async () => {
         throw sslErr;
       },

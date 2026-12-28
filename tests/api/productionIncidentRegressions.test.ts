@@ -86,6 +86,15 @@ describe('Production incident regressions', () => {
       listOperationsSince: async () => {
         throw ipv6Err;
       },
+      getRecordByKey: async () => {
+        throw ipv6Err;
+      },
+      getRecordsByKeys: async () => {
+        throw ipv6Err;
+      },
+      getLatestWorkspaceSettingsRecord: async () => {
+        throw ipv6Err;
+      },
     } as unknown as PostgresSyncHub;
 
     const app = express();

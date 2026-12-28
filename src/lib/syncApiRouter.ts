@@ -182,6 +182,19 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     return 'all';
   };
 
+  const resolveStaffVisibilityModeDirect = async (
+    syncHub: PostgresSyncHub,
+    workspaceId: string
+  ): Promise<'all' | 'assigned'> => {
+    const wsHead = await syncHub.getLatestWorkspaceSettingsRecord(workspaceId);
+    if (wsHead?.data?.staffVisibilityMode === 'assigned') return 'assigned';
+    if (wsHead?.data?.staffVisibilityMode === 'all') return 'all';
+    if (deps.getWorkspaceStaffVisibilityMode) {
+      return deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const);
+    }
+    return 'all';
+  };
+
   const buildVisibleIdsByKindFromRecords = (
     allRecs: SyncRecordHead[],
     caller: { uid: string; role: string; isMaster?: boolean },
@@ -465,18 +478,31 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       });
       let visibleConflicts: SyncConflictItem[] = conflicts;
       if (!isAdmin && conflicts.length > 0) {
-        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
-        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
-        const visibleIdsByKind = buildVisibleIdsByKindFromRecords(
-          allRecs,
-          {
-            uid: auth.caller.uid,
-            role: auth.teamCaller.role,
-            isMaster: auth.teamCaller.isMaster,
-          },
-          visMode
-        );
-        const recMap = new Map(allRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        const directVisMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+        const targetRecs =
+          directVisMode === 'assigned'
+            ? await ready.syncHub.listRecordsSince(workspaceId, 0)
+            : await ready.syncHub.getRecordsByKeys(
+                workspaceId,
+                conflicts.map((c) => ({ module: c.module, recordId: c.recordId }))
+              );
+        const visMode =
+          directVisMode === 'assigned'
+            ? await resolveStaffVisibilityMode(workspaceId, targetRecs)
+            : directVisMode;
+        const visibleIdsByKind =
+          visMode === 'assigned'
+            ? buildVisibleIdsByKindFromRecords(
+                targetRecs,
+                {
+                  uid: auth.caller.uid,
+                  role: auth.teamCaller.role,
+                  isMaster: auth.teamCaller.isMaster,
+                },
+                visMode
+              )
+            : undefined;
+        const recMap = new Map(targetRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
         const callerCtx = {
           uid: auth.caller.uid,
           role: auth.teamCaller.role,
@@ -586,38 +612,45 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     try {
       // Custom Role, RBAC, assigned-record ownership, and notification authorization
       const perms = await deps.getEffectivePermissions(workspaceId, auth.teamCaller);
+      const needsFullWorkspaceScan = !isAdmin && op.module === 'crmHistory';
       const needsRecordLookup =
+        needsFullWorkspaceScan ||
         (!isAdmin &&
           (op.module === 'teamNotifications' ||
-            op.module === 'crmHistory' ||
             STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module))) ||
         (op.module === 'deals' && op.opType === 'update') ||
         ((op.module === 'contacts' || op.module === 'companies' || op.module === 'deals') &&
           (op.opType === 'update' || op.opType === 'restore') &&
           (op.changedFields?.includes('ownerId') || typeof op.payload.ownerId === 'string'));
 
-      const allRecs = needsRecordLookup
-        ? await ready.syncHub.listRecordsSince(workspaceId, 0)
-        : [];
-      const visMode = needsRecordLookup
-        ? await resolveStaffVisibilityMode(workspaceId, allRecs)
-        : deps.getWorkspaceStaffVisibilityMode
-          ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const)
-          : 'all';
-      const existingRec =
-        allRecs.find((r) => r.module === op.module && r.recordId === op.recordId) ?? null;
-      const visibleRecordIdsByKind =
-        !isAdmin && op.module === 'crmHistory'
-          ? buildVisibleIdsByKindFromRecords(
-              allRecs,
-              {
-                uid: auth.caller.uid,
-                role: auth.teamCaller.role,
-                isMaster: auth.teamCaller.isMaster,
-              },
-              visMode
-            )
-          : undefined;
+      let visMode: 'all' | 'assigned';
+      let existingRec: SyncRecordHead | null = null;
+      let visibleRecordIdsByKind: Record<string, Set<string>> | undefined;
+
+      if (needsFullWorkspaceScan) {
+        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+        visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        existingRec =
+          allRecs.find((r) => r.module === op.module && r.recordId === op.recordId) ?? null;
+        visibleRecordIdsByKind = buildVisibleIdsByKindFromRecords(
+          allRecs,
+          {
+            uid: auth.caller.uid,
+            role: auth.teamCaller.role,
+            isMaster: auth.teamCaller.isMaster,
+          },
+          visMode
+        );
+      } else if (needsRecordLookup) {
+        const [directRec, directVisMode] = await Promise.all([
+          ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId),
+          resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId),
+        ]);
+        existingRec = directRec;
+        visMode = directVisMode;
+      } else {
+        visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      }
 
       const authDenial = checkOperationWriteAuthorization({
         op,
@@ -787,23 +820,38 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
 
     try {
       const perms = await deps.getEffectivePermissions(workspaceId, auth.teamCaller);
-      const existingRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+      const batchTouchesCrmHistoryAsStaff =
+        !isAdmin && parsed.data.operations.some((op) => op.module === 'crmHistory');
+      const batchUpdatesWorkspaceWithSse =
+        parsed.data.operations.some((op) => op.module === 'workspace') &&
+        ready.sseBroker.getConnectedCount(workspaceId) > 0;
+      const needsFullBatchScan = batchTouchesCrmHistoryAsStaff || batchUpdatesWorkspaceWithSse;
+
+      const existingRecs = needsFullBatchScan
+        ? await ready.syncHub.listRecordsSince(workspaceId, 0)
+        : await ready.syncHub.getRecordsByKeys(
+            workspaceId,
+            parsed.data.operations.map((op) => ({ module: op.module, recordId: op.recordId }))
+          );
       const existingByKey = new Map<string, (typeof existingRecs)[number]>();
       for (const rec of existingRecs) {
         existingByKey.set(`${rec.module}::${rec.recordId}`, rec);
       }
-      const batchVisMode = await resolveStaffVisibilityMode(workspaceId, existingRecs);
-      const batchVisibleIdsByKind = !isAdmin
-        ? buildVisibleIdsByKindFromRecords(
-            existingRecs,
-            {
-              uid: auth.caller.uid,
-              role: auth.teamCaller.role,
-              isMaster: auth.teamCaller.isMaster,
-            },
-            batchVisMode
-          )
-        : undefined;
+      const batchVisMode = needsFullBatchScan
+        ? await resolveStaffVisibilityMode(workspaceId, existingRecs)
+        : await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      const batchVisibleIdsByKind =
+        !isAdmin && needsFullBatchScan
+          ? buildVisibleIdsByKindFromRecords(
+              existingRecs,
+              {
+                uid: auth.caller.uid,
+                role: auth.teamCaller.role,
+                isMaster: auth.teamCaller.isMaster,
+              },
+              batchVisMode
+            )
+          : undefined;
       let latestState: Awaited<ReturnType<PostgresSyncHub['getWorkspaceStatusSummary']>>['state'] | null = null;
       const results: Array<{
         operationId: string;

@@ -1253,17 +1253,18 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
       localLastSeqNo?: number;
       forceFullSnapshot?: boolean;
     }): Promise<RestoreWorkspaceResult> {
-      const summary = await options.syncHub.getWorkspaceStatusSummary(params.workspaceId);
-      const openConflicts = await options.syncHub.listOpenConflicts(params.workspaceId);
+      const [summary, openConflicts, conn] = await Promise.all([
+        options.syncHub.getWorkspaceStatusSummary(params.workspaceId),
+        options.syncHub.listOpenConflicts(params.workspaceId),
+        options.cloudBroker
+          .resolveActiveCloudConnection(params.workspaceId)
+          .catch(() => null),
+      ]);
       const state = summary.state;
 
       let manifest: CloudArchiveManifest | null = null;
       let verifiedDoc: CompleteWorkspaceArchiveDocument | null = null;
       let cloudError: { code: string; message: string } | null = null;
-
-      const conn = await options.cloudBroker
-        .resolveActiveCloudConnection(params.workspaceId)
-        .catch(() => null);
 
       const canAttemptIncrementalOnly =
         !params.forceFullSnapshot &&
@@ -1277,9 +1278,30 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           params.localLastSeqNo ?? 0,
           params.localVerifiedWatermark ?? 0
         );
-        const ops = await options.syncHub.listOperationsSince(params.workspaceId, afterSeq, 2000);
-        const recs = await options.syncHub.listRecordsSince(params.workspaceId, afterSeq);
-        const allWsRecs = await options.syncHub.listRecordsSince(params.workspaceId, 0);
+        const isAdminCaller =
+          Boolean(params.caller.isMaster) || params.caller.role === 'company_admin';
+        const [ops, recs, allWsRecs] = await Promise.all([
+          options.syncHub.listOperationsSince(params.workspaceId, afterSeq, 2000),
+          options.syncHub.listRecordsSince(params.workspaceId, afterSeq),
+          isAdminCaller
+            ? Promise.resolve([] as SyncRecordHead[])
+            : options.syncHub.listRecordsSince(params.workspaceId, 0),
+        ]);
+        if (isAdminCaller) {
+          return {
+            mode: 'incremental_delta',
+            workspaceId: params.workspaceId,
+            state,
+            manifest: null,
+            snapshot: null,
+            customRoles: [],
+            tombstones: [],
+            pendingOperations: ops,
+            pendingRecords: recs,
+            openConflicts,
+            cloudError: null,
+          };
+        }
         const wsHead = allWsRecs
           .filter((r) => r.module === 'workspace' && !r.isDeleted)
           .reduce<SyncRecordHead | null>(

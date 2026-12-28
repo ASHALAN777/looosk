@@ -234,6 +234,10 @@ function nowIso(now = new Date()): string {
 export class TeamHubService {
   private readonly workspaces = new Map<string, WorkspaceTeamState>();
   private readonly hydratedWorkspaces = new Set<string>();
+  private readonly hydrationInFlight = new Map<
+    string,
+    Promise<{ mode: ByosPersistenceMode; provider: CloudByosProviderId | 'local-folder' | 'none' }>
+  >();
   private readonly spool: EncryptedTtlSpool;
   private readonly byosPersistence?: TeamHubByosPersistenceAdapter;
 
@@ -248,6 +252,7 @@ export class TeamHubService {
   public reset(): void {
     this.workspaces.clear();
     this.hydratedWorkspaces.clear();
+    this.hydrationInFlight.clear();
   }
 
   public getMemberLiveStatus(
@@ -491,10 +496,19 @@ export class TeamHubService {
         provider: opts.storageProvider === 'local-folder' ? 'local-folder' : 'none',
       };
     }
+    const persistence = this.byosPersistence;
     if (!opts.force && this.hydratedWorkspaces.has(workspaceId)) {
-      return this.byosPersistence.getPersistenceMode(workspaceId, opts.storageProvider);
+      return persistence.getPersistenceMode(workspaceId, opts.storageProvider);
     }
-    const loaded = await this.byosPersistence.loadTeamHubBundle(workspaceId).catch(() => ({
+    const existingInFlight = this.hydrationInFlight.get(workspaceId);
+    if (!opts.force && existingInFlight) {
+      return existingInFlight;
+    }
+    const runHydration = (async (): Promise<{
+      mode: ByosPersistenceMode;
+      provider: CloudByosProviderId | 'local-folder' | 'none';
+    }> => {
+    const loaded = await persistence.loadTeamHubBundle(workspaceId).catch(() => ({
       mode: (opts.storageProvider === 'local-folder' ? 'single_device_local_only' : 'byos_disconnected') as ByosPersistenceMode,
       provider: null,
       bundle: null,
@@ -570,7 +584,18 @@ export class TeamHubService {
         provider: loaded.provider ?? 'none',
       };
     }
-    return this.byosPersistence.getPersistenceMode(workspaceId, opts.storageProvider);
+    return persistence.getPersistenceMode(workspaceId, opts.storageProvider);
+    })();
+    if (!opts.force) {
+      this.hydrationInFlight.set(workspaceId, runHydration);
+    }
+    try {
+      return await runHydration;
+    } finally {
+      if (this.hydrationInFlight.get(workspaceId) === runHydration) {
+        this.hydrationInFlight.delete(workspaceId);
+      }
+    }
   }
 
   public async persistWorkspace(

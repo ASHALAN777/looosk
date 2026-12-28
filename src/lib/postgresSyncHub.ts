@@ -881,6 +881,59 @@ export function createPostgresSyncHub(
       return res.rows.map(mapRecordRow);
     },
 
+    async getRecordByKey(
+      workspaceId: string,
+      module: string,
+      recordId: string
+    ): Promise<SyncRecordHead | null> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+         LIMIT 1`,
+        [workspaceId, module, recordId]
+      );
+      return res.rows[0] ? mapRecordRow(res.rows[0]) : null;
+    },
+
+    async getRecordsByKeys(
+      workspaceId: string,
+      keys: ReadonlyArray<{ module: string; recordId: string }>
+    ): Promise<SyncRecordHead[]> {
+      if (keys.length === 0) return [];
+      const seen = new Set<string>();
+      const modules: string[] = [];
+      const recordIds: string[] = [];
+      for (const k of keys) {
+        const sig = `${k.module}::${k.recordId}`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        modules.push(k.module);
+        recordIds.push(k.recordId);
+      }
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT r.*
+         FROM sync_records r
+         INNER JOIN unnest($2::text[], $3::text[]) AS k(module, record_id)
+           ON r.module = k.module AND r.record_id = k.record_id
+         WHERE r.workspace_id = $1`,
+        [workspaceId, modules, recordIds]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+
+    async getLatestWorkspaceSettingsRecord(
+      workspaceId: string
+    ): Promise<SyncRecordHead | null> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND module = 'workspace' AND is_deleted = FALSE
+         ORDER BY last_seq_no DESC
+         LIMIT 1`,
+        [workspaceId]
+      );
+      return res.rows[0] ? mapRecordRow(res.rows[0]) : null;
+    },
+
     async listAllTemporaryRecordsUpToWatermark(
       workspaceId: string,
       watermarkSeq: number
@@ -918,8 +971,8 @@ export function createPostgresSyncHub(
     },
 
     async getWorkspaceStatusSummary(workspaceId: string): Promise<WorkspaceSyncStatusSummary> {
-      const state = await this.getWorkspaceState(workspaceId);
-      const [opsCountRes, recsCountRes, confCountRes] = await Promise.all([
+      const [state, opsCountRes, recsCountRes, confCountRes] = await Promise.all([
+        this.getWorkspaceState(workspaceId),
         executor.query<{ cnt: string | number }>(
           'SELECT COUNT(*) AS cnt FROM sync_operations WHERE workspace_id = $1',
           [workspaceId]
