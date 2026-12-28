@@ -24922,7 +24922,7 @@ function buildAttachmentRelativePath(params) {
   const entityType = normalizeLinkedEntityType(params.linkedEntityType);
   const entityFolder = entityType === "workspace" ? "library" : sanitizeEntitySegment(params.linkedEntityId, "unlinked");
   const safeFile = sanitizeAttachmentFilename(params.fileName);
-  return `attachments/${entityType}/${entityFolder}/${safeId}-${safeFile}`;
+  return `attachment_${entityType}_${entityFolder}_${safeId}-${safeFile}`;
 }
 function isCallerAdmin(caller) {
   return Boolean(
@@ -26514,6 +26514,13 @@ function createFullServerCloudByosTransport(params) {
       }
     };
     const resolveDirId = async (dirParts, createIfMissing = true) => {
+      const normalizedParts = dirParts.filter(Boolean);
+      if (hierarchyMode === "two_level" && createIfMissing && normalizedParts.length > 1) {
+        throw new ByosTransportError(
+          "conflict",
+          `DRIVE_FOLDER_REPAIR_REQUIRED: Creating nested folder "${normalizedParts.join("/")}" violates the strict two-level Veylo CRM Google Drive hierarchy.`
+        );
+      }
       let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, void 0, "root", createIfMissing);
       if (!cur) return null;
       if (hierarchyMode === "legacy_three_level" && slug) {
@@ -26521,19 +26528,25 @@ function createFullServerCloudByosTransport(params) {
         if (!cur) return null;
       }
       const pathAcc = [];
-      for (const part of dirParts) {
-        if (!part) continue;
+      for (const part of normalizedParts) {
         pathAcc.push(part);
         const relKey = pathAcc.join("/");
         const isMemberRoot = hierarchyMode === "two_level" && pathAcc.length === 1 && (part.startsWith("user_") || Boolean(params.ownerUid && part === params.ownerUid));
         const memberUid = part.startsWith("user_") ? part.slice("user_".length) : part;
         const folderLabel = isMemberRoot && part.startsWith("user_") ? memberUid : part;
         const nodeKey = relKey === "Shared_Workspace" ? "shared_workspace" : pathAcc.length === 1 && (part.startsWith("user_") || isMemberRoot) ? `member:${memberUid}` : `sub:${relKey}`;
+        if (hierarchyMode === "two_level" && nodeKey.startsWith("sub:") && createIfMissing) {
+          throw new ByosTransportError(
+            "conflict",
+            `DRIVE_FOLDER_REPAIR_REQUIRED: Creating nested folder "${relKey}" violates the strict two-level Veylo CRM Google Drive hierarchy.`
+          );
+        }
         cur = await findOrCreateFolder(folderLabel, cur, nodeKey, createIfMissing);
         if (!cur) return null;
       }
       return cur;
     };
+    const fileMetaCache = /* @__PURE__ */ new Map();
     const parseRel = (relPath) => {
       const clean = relPath.replace(/^\/+/, "");
       const parts = clean.split("/");
@@ -26543,6 +26556,20 @@ function createFullServerCloudByosTransport(params) {
     };
     const lookup = async (relPath, createIfMissing = false) => {
       const { dirParts, fileName, cleanPath, memberUid } = parseRel(relPath);
+      const cachedMeta = fileMetaCache.get(cleanPath);
+      if (cachedMeta) {
+        return {
+          parentId: cachedMeta.parentId,
+          fileName,
+          cleanPath,
+          memberUid,
+          file: {
+            id: cachedMeta.id,
+            modifiedTime: cachedMeta.modifiedTime,
+            versionToken: cachedMeta.versionToken
+          }
+        };
+      }
       const parentId = await resolveDirId(dirParts, createIfMissing);
       if (!parentId) {
         return { parentId: null, fileName, cleanPath, memberUid, file: null };
@@ -26564,6 +26591,13 @@ function createFullServerCloudByosTransport(params) {
           if (idResp.ok) {
             const meta = await idResp.json();
             if (meta.id && !meta.trashed) {
+              const versionToken = meta.headRevisionId || meta.version || meta.modifiedTime;
+              fileMetaCache.set(cleanPath, {
+                parentId,
+                id: meta.id,
+                modifiedTime: meta.modifiedTime,
+                versionToken
+              });
               return {
                 parentId,
                 fileName,
@@ -26572,7 +26606,7 @@ function createFullServerCloudByosTransport(params) {
                 file: {
                   id: meta.id,
                   modifiedTime: meta.modifiedTime,
-                  versionToken: meta.headRevisionId || meta.version || meta.modifiedTime
+                  versionToken
                 }
               };
             }
@@ -26590,14 +26624,23 @@ function createFullServerCloudByosTransport(params) {
       if (!resp.ok) throw new Error(`Google Drive file lookup failed (${resp.status}).`);
       const json = await resp.json();
       const f = json.files?.[0];
-      if (f?.id && registry) {
-        await registry.recordCanonicalFileId({
-          workspaceId: canonicalWorkspaceId,
-          uid: memberUid,
-          relativePath: cleanPath,
-          fileId: f.id,
-          parentFolderId: parentId
-        }).catch(() => void 0);
+      if (f?.id) {
+        const versionToken = f.headRevisionId || f.version || f.modifiedTime;
+        fileMetaCache.set(cleanPath, {
+          parentId,
+          id: f.id,
+          modifiedTime: f.modifiedTime,
+          versionToken
+        });
+        if (registry) {
+          await registry.recordCanonicalFileId({
+            workspaceId: canonicalWorkspaceId,
+            uid: memberUid,
+            relativePath: cleanPath,
+            fileId: f.id,
+            parentFolderId: parentId
+          }).catch(() => void 0);
+        }
       }
       return {
         parentId,
@@ -26675,16 +26718,24 @@ function createFullServerCloudByosTransport(params) {
           if (resp2.status === 401) throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
           if (!resp2.ok) throw new Error(`Google Drive update failed (${resp2.status}).`);
           const meta2 = await resp2.json();
+          const resolvedId = meta2.id || file.id;
+          const versionToken2 = meta2.headRevisionId || meta2.version || meta2.modifiedTime;
+          fileMetaCache.set(cleanPath, {
+            parentId,
+            id: resolvedId,
+            modifiedTime: meta2.modifiedTime,
+            versionToken: versionToken2
+          });
           if (registry) {
             await registry.recordCanonicalFileId({
               workspaceId: canonicalWorkspaceId,
               uid: memberUid,
               relativePath: cleanPath,
-              fileId: meta2.id || file.id,
+              fileId: resolvedId,
               parentFolderId: parentId
             }).catch(() => void 0);
           }
-          return { versionToken: meta2.headRevisionId || meta2.version || meta2.modifiedTime, modifiedAt: meta2.modifiedTime };
+          return { versionToken: versionToken2, modifiedAt: meta2.modifiedTime };
         }
         const boundary = "veylo_srv_boundary_8x2";
         const metadata = JSON.stringify({ name: fileName, parents: [parentId], mimeType: "application/json" });
@@ -26711,19 +26762,29 @@ ${content}\r
         if (resp.status === 401) throw new ByosTransportError("auth_expired", "Owner Google Drive session expired.");
         if (!resp.ok) throw new Error(`Google Drive create failed (${resp.status}).`);
         const meta = await resp.json();
-        if (meta.id && registry) {
-          await registry.recordCanonicalFileId({
-            workspaceId: canonicalWorkspaceId,
-            uid: memberUid,
-            relativePath: cleanPath,
-            fileId: meta.id,
-            parentFolderId: parentId
-          }).catch(() => void 0);
+        const versionToken = meta.headRevisionId || meta.version || meta.modifiedTime;
+        if (meta.id) {
+          fileMetaCache.set(cleanPath, {
+            parentId,
+            id: meta.id,
+            modifiedTime: meta.modifiedTime,
+            versionToken
+          });
+          if (registry) {
+            await registry.recordCanonicalFileId({
+              workspaceId: canonicalWorkspaceId,
+              uid: memberUid,
+              relativePath: cleanPath,
+              fileId: meta.id,
+              parentFolderId: parentId
+            }).catch(() => void 0);
+          }
         }
-        return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
+        return { versionToken, modifiedAt: meta.modifiedTime };
       },
       async deleteFile(relPath) {
-        const { file } = await lookup(relPath, false);
+        const { cleanPath, file } = await lookup(relPath, false);
+        fileMetaCache.delete(cleanPath);
         if (!file) return;
         await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}`,
@@ -26731,15 +26792,15 @@ ${content}\r
         );
       },
       async uploadBinaryStream(upload) {
-        const { dirParts, targetFileName, cleanRelativePath } = parseSafeRelativePath(
+        const { targetFileName, cleanRelativePath } = parseSafeRelativePath(
           upload.relativePath,
           upload.relativePath
         );
-        const parentId = await resolveDirId(dirParts, true);
+        const existing = await lookup(cleanRelativePath, true);
+        const parentId = existing.parentId;
         if (!parentId) {
           throw new Error("Unable to resolve canonical Google Drive upload folder.");
         }
-        const existing = await lookup(cleanRelativePath, true);
         const initUrl = existing.file ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.file.id)}?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime` : "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime";
         const initResp = await fetchImpl(initUrl, {
           method: existing.file ? "PATCH" : "POST",
@@ -26788,8 +26849,14 @@ ${content}\r
         if (!meta.id && !existing.file?.id) {
           throw new Error("Google Drive did not return a file identifier for the uploaded attachment.");
         }
+        const externalIdResolved = meta.id || existing.file.id;
+        fileMetaCache.set(cleanRelativePath, {
+          parentId,
+          id: externalIdResolved,
+          modifiedTime: meta.modifiedTime
+        });
         return {
-          externalId: meta.id || existing.file.id,
+          externalId: externalIdResolved,
           relativePath: cleanRelativePath,
           sizeBytes: Number(meta.size) || upload.sizeBytes,
           modifiedAt: meta.modifiedTime || (/* @__PURE__ */ new Date()).toISOString()
@@ -26797,7 +26864,7 @@ ${content}\r
       },
       async downloadBinaryStream({ externalId, relativePath }) {
         let targetId = externalId;
-        if ((!targetId || targetId.startsWith("attachments/")) && relativePath) {
+        if ((!targetId || targetId.startsWith("attachments/") || targetId.startsWith("attachment_")) && relativePath) {
           const found = await lookup(relativePath);
           if (!found.file?.id) {
             throw new ByosTransportError("not_found", "Binary file not found on Google Drive.");
@@ -26833,8 +26900,9 @@ ${content}\r
       },
       async deleteBinaryFile({ externalId, relativePath }) {
         let targetId = externalId;
-        if ((!targetId || targetId.startsWith("attachments/")) && relativePath) {
+        if ((!targetId || targetId.startsWith("attachments/") || targetId.startsWith("attachment_")) && relativePath) {
           const found = await lookup(relativePath);
+          fileMetaCache.delete(found.cleanPath);
           if (!found.file?.id) return;
           targetId = found.file.id;
         }
@@ -26880,20 +26948,64 @@ function filterSnapshotForCallerVisibility(snapshot, caller) {
     return owner === caller.uid || assigned === caller.uid || shared.includes(caller.uid);
   };
   const filterArr = (arr) => (arr || []).filter((item) => isVisible(item)).map((item) => sanitizeNoteFields(item));
+  const visibleCompanies = filterArr(snapshot.companies);
+  const visibleContacts = filterArr(snapshot.contacts);
+  const visibleDeals = filterArr(snapshot.deals);
+  const visibleActivities = filterArr(snapshot.activities);
+  const visibleCampaigns = filterArr(snapshot.campaigns);
+  const visibleQuotes = filterArr(snapshot.quotes);
+  const visibleIdsByKind = {
+    company: new Set(visibleCompanies.map((r) => String(r.id))),
+    contact: new Set(visibleContacts.map((r) => String(r.id))),
+    deal: new Set(visibleDeals.map((r) => String(r.id))),
+    activity: new Set(visibleActivities.map((r) => String(r.id))),
+    quote: new Set(visibleQuotes.map((r) => String(r.id)))
+  };
+  const filteredHistory = Array.isArray(snapshot.crmHistory) ? snapshot.crmHistory.filter((ev) => {
+    if (!ev || typeof ev !== "object") return false;
+    const kind = typeof ev.entityKind === "string" ? ev.entityKind : "";
+    const entityId = typeof ev.entityId === "string" ? ev.entityId : "";
+    const allowedSet = visibleIdsByKind[kind];
+    if (!allowedSet || !entityId) {
+      return false;
+    }
+    return allowedSet.has(entityId);
+  }).map((ev) => sanitizeNoteFields(ev)) : [];
+  const filteredNotifications = Array.isArray(snapshot.teamNotifications) ? snapshot.teamNotifications.filter((n) => {
+    if (!n || typeof n !== "object") return false;
+    const recipient = typeof n.recipientUid === "string" && n.recipientUid.trim() ? n.recipientUid.trim() : typeof n.ownerUid === "string" && n.ownerUid.trim() ? n.ownerUid.trim() : "";
+    return !recipient || recipient === caller.uid;
+  }).map((n) => sanitizeNoteFields(n)) : [];
+  const {
+    teamSettings: _restrictedTeamSettings,
+    outboundWebhooks: _restrictedOutboundWebhooks,
+    ...snapshotWithoutPrivileged
+  } = snapshot;
   return {
-    ...snapshot,
+    ...snapshotWithoutPrivileged,
     ...snapshot.workspace ? {
       workspace: {
-        ...snapshot.workspace,
+        ...sanitizeNoteFields(snapshot.workspace),
         fileLinks: filterVisibleFileLinksForCaller(snapshot, caller)
       }
     } : {},
-    companies: filterArr(snapshot.companies),
-    contacts: filterArr(snapshot.contacts),
-    deals: filterArr(snapshot.deals),
-    activities: filterArr(snapshot.activities),
-    campaigns: filterArr(snapshot.campaigns),
-    quotes: filterArr(snapshot.quotes)
+    companies: visibleCompanies,
+    contacts: visibleContacts,
+    deals: visibleDeals,
+    activities: visibleActivities,
+    campaigns: visibleCampaigns,
+    quotes: visibleQuotes,
+    automations: Array.isArray(snapshot.automations) ? snapshot.automations.map(
+      (a) => sanitizeNoteFields(a)
+    ) : snapshot.automations,
+    teamActivity: Array.isArray(snapshot.teamActivity) ? snapshot.teamActivity.map(
+      (t) => sanitizeNoteFields(t)
+    ) : snapshot.teamActivity,
+    // Audit logs, teamSettings, and outboundWebhooks (containing signing secrets/URLs) are Admin-only
+    auditLogs: [],
+    outboundWebhooks: [],
+    crmHistory: filteredHistory,
+    teamNotifications: filteredNotifications
   };
 }
 function isServerBinaryTransport(transport) {
@@ -29494,6 +29606,28 @@ var POSTGRES_SYNC_MIGRATIONS = [
       `CREATE INDEX IF NOT EXISTS idx_sync_sse_tickets_exp
         ON sync_sse_tickets (expires_at)`
     ]
+  },
+  {
+    version: 2,
+    name: "002_incremental_dirty_age_and_stage",
+    statements: [
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS dirty_since_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS verified_sync_count INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS last_full_snapshot_version INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS last_full_snapshot_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS last_module_checksums_json JSONB NOT NULL DEFAULT '{}'::jsonb`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS current_sync_stage TEXT`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS current_sync_op_id TEXT`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ws_dirty_since
+        ON sync_workspace_state (dirty_since_at, archival_status)`
+    ]
   }
 ];
 async function runPostgresSyncMigrations(executor) {
@@ -29819,6 +29953,7 @@ function resolveDrivePersistenceIdleConfig(env = process.env) {
 
 // src/lib/postgresSyncHub.ts
 var DEFAULT_ARCHIVE_INACTIVITY_MS = DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES * 60 * 1e3;
+var DEFAULT_MAX_DIRTY_AGE_MS = 30 * 60 * 1e3;
 var SYNC_SCHEMA_VERSION = 2;
 function toIsoStringOrNull2(val) {
   if (!val) return null;
@@ -29884,6 +30019,20 @@ function mapWorkspaceStateRow(row) {
     lastVerifiedAt: toIsoStringOrNull2(row.last_verified_at),
     schemaVersion: Number(row.schema_version ?? SYNC_SCHEMA_VERSION),
     lastError: row.last_error ? String(row.last_error) : null,
+    dirtySinceAt: toIsoStringOrNull2(row.dirty_since_at),
+    verifiedSyncCount: Number(row.verified_sync_count ?? 0),
+    lastFullSnapshotVersion: Number(row.last_full_snapshot_version ?? 0),
+    lastFullSnapshotAt: toIsoStringOrNull2(row.last_full_snapshot_at),
+    lastModuleChecksums: (() => {
+      const raw = toJsonObject(row.last_module_checksums_json);
+      const out = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === "string" && v) out[k] = v;
+      }
+      return out;
+    })(),
+    currentSyncStage: row.current_sync_stage ? String(row.current_sync_stage) : null,
+    currentSyncOpId: row.current_sync_op_id ? String(row.current_sync_op_id) : null,
     updatedAt: toIsoStringOrNull2(row.updated_at) || (/* @__PURE__ */ new Date()).toISOString()
   };
 }
@@ -29958,6 +30107,14 @@ function extractOwnerUid(payload, fallbackOwnerUid, actorUid) {
 function createPostgresSyncHub(executor, options = {}) {
   const nowMs = options.nowMs ?? (() => Date.now());
   const archiveInactivityMs = typeof options.archiveInactivityMs === "number" && options.archiveInactivityMs > 0 ? options.archiveInactivityMs : DEFAULT_ARCHIVE_INACTIVITY_MS;
+  const maxDirtyAgeMs = typeof options.maxDirtyAgeMs === "number" && options.maxDirtyAgeMs > 0 ? options.maxDirtyAgeMs : DEFAULT_MAX_DIRTY_AGE_MS;
+  const computeCappedArchiveDueIso = (dirtySinceAt, nowEpoch) => {
+    const idleDueMs = nowEpoch + archiveInactivityMs;
+    const parsedDirtyMs = dirtySinceAt ? Date.parse(dirtySinceAt) : nowEpoch;
+    const effectiveDirtySinceMs = Number.isFinite(parsedDirtyMs) ? Math.min(parsedDirtyMs, nowEpoch) : nowEpoch;
+    const maxDirtyDueMs = effectiveDirtySinceMs + maxDirtyAgeMs;
+    return new Date(Math.min(idleDueMs, maxDirtyDueMs)).toISOString();
+  };
   const ensureWorkspaceStateTx = async (tx, workspaceId, lockForUpdate) => {
     const nowIso2 = new Date(nowMs()).toISOString();
     await tx.query(
@@ -29978,6 +30135,9 @@ function createPostgresSyncHub(executor, options = {}) {
     },
     getInactivityMinutes() {
       return Math.max(1, Math.round(archiveInactivityMs / 6e4));
+    },
+    getMaxDirtyAgeMs() {
+      return maxDirtyAgeMs;
     },
     async getWorkspaceState(workspaceId) {
       return executor.transaction(async (tx) => ensureWorkspaceStateTx(tx, workspaceId, false));
@@ -30167,16 +30327,18 @@ function createPostgresSyncHub(executor, options = {}) {
             nowIso2
           ]
         );
+        const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
         const wsUpdate = await tx.query(
           `UPDATE sync_workspace_state
            SET next_seq_no = $2,
                last_accepted_seq_no = $3,
                last_accepted_change_at = $4::timestamptz,
+               dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
                archive_due_at = $5::timestamptz,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
-          [input.workspaceId, seqNo + 1, seqNo, nowIso2, archiveDueIso]
+          [input.workspaceId, seqNo + 1, seqNo, nowIso2, cappedArchiveDueIso]
         );
         return {
           status: "accepted",
@@ -30355,16 +30517,18 @@ function createPostgresSyncHub(executor, options = {}) {
             nowIso2
           ]
         );
+        const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
         const wsUpdate = await tx.query(
           `UPDATE sync_workspace_state
            SET next_seq_no = $2,
                last_accepted_seq_no = $3,
                last_accepted_change_at = $4::timestamptz,
+               dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
                archive_due_at = $5::timestamptz,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
-          [params.workspaceId, seqNo + 1, seqNo, nowIso2, archiveDueIso]
+          [params.workspaceId, seqNo + 1, seqNo, nowIso2, cappedArchiveDueIso]
         );
         return {
           conflict: mapConflictRow(confUpdate.rows[0]),
@@ -30412,6 +30576,15 @@ function createPostgresSyncHub(executor, options = {}) {
       );
       return res.rows.map(mapConflictRow);
     },
+    async getConflictById(workspaceId, conflictId) {
+      const res = await executor.query(
+        `SELECT * FROM sync_conflicts
+         WHERE workspace_id = $1 AND conflict_id = $2
+         LIMIT 1`,
+        [workspaceId, conflictId]
+      );
+      return res.rows[0] ? mapConflictRow(res.rows[0]) : null;
+    },
     async getWorkspaceStatusSummary(workspaceId) {
       const state = await this.getWorkspaceState(workspaceId);
       const [opsCountRes, recsCountRes, confCountRes] = await Promise.all([
@@ -30438,20 +30611,25 @@ function createPostgresSyncHub(executor, options = {}) {
         pendingTemporaryRecordsCount: Number(recsCountRes.rows[0]?.cnt ?? 0),
         openConflictCount: Number(confCountRes.rows[0]?.cnt ?? 0),
         inactivityThresholdMs: archiveInactivityMs,
+        maxDirtyAgeMs,
         drivePersistenceIdleMinutes: Math.max(1, Math.round(archiveInactivityMs / 6e4)),
         msUntilArchival
       };
     },
     async listWorkspacesDueForArchival(limit = 25) {
-      const nowIso2 = new Date(nowMs()).toISOString();
+      const nowEpoch = nowMs();
+      const nowIso2 = new Date(nowEpoch).toISOString();
+      const dirtyCutoffIso = new Date(nowEpoch - maxDirtyAgeMs).toISOString();
       const res = await executor.query(
         `SELECT workspace_id FROM sync_workspace_state
-         WHERE archive_due_at IS NOT NULL
-           AND archive_due_at <= $1::timestamptz
-           AND archival_status NOT IN ('archiving', 'verifying')
-         ORDER BY archive_due_at ASC
-         LIMIT $2`,
-        [nowIso2, Math.max(1, Math.min(100, limit))]
+         WHERE (
+           (archive_due_at IS NOT NULL AND archive_due_at <= $1::timestamptz)
+           OR (dirty_since_at IS NOT NULL AND dirty_since_at <= $2::timestamptz)
+         )
+         AND archival_status NOT IN ('archiving', 'verifying')
+         ORDER BY COALESCE(archive_due_at, dirty_since_at) ASC
+         LIMIT $3`,
+        [nowIso2, dirtyCutoffIso, Math.max(1, Math.min(100, limit))]
       );
       return res.rows.map((r) => String(r.workspace_id));
     },
@@ -30464,12 +30642,16 @@ function createPostgresSyncHub(executor, options = {}) {
           return { proceed: false, reason: "already_archiving", state: wsState };
         }
         if (!params.forceManual) {
-          if (!wsState.archiveDueAt) {
-            return { proceed: false, reason: "nothing_to_archive", state: wsState };
-          }
-          const dueMs = Date.parse(wsState.archiveDueAt);
-          if (Number.isFinite(dueMs) && nowEpoch < dueMs) {
-            return { proceed: false, reason: "activity_resumed", state: wsState };
+          const dirtyMs = wsState.dirtySinceAt ? Date.parse(wsState.dirtySinceAt) : NaN;
+          const exceededMaxDirtyAge = Number.isFinite(dirtyMs) && nowEpoch - dirtyMs >= maxDirtyAgeMs;
+          if (!exceededMaxDirtyAge) {
+            if (!wsState.archiveDueAt) {
+              return { proceed: false, reason: "nothing_to_archive", state: wsState };
+            }
+            const dueMs = Date.parse(wsState.archiveDueAt);
+            if (Number.isFinite(dueMs) && nowEpoch < dueMs) {
+              return { proceed: false, reason: "activity_resumed", state: wsState };
+            }
           }
         }
         const watermarkSeq = wsState.lastAcceptedSeqNo;
@@ -30536,6 +30718,8 @@ function createPostgresSyncHub(executor, options = {}) {
            SET archival_status = 'archiving',
                active_archive_id = $2,
                active_archive_watermark = $3,
+               current_sync_stage = 'preparing',
+               current_sync_op_id = $2,
                last_error = NULL,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
@@ -30572,6 +30756,12 @@ function createPostgresSyncHub(executor, options = {}) {
                last_error = $3,
                active_archive_id = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_id END,
                active_archive_watermark = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_watermark END,
+               current_sync_stage = CASE
+                 WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL
+                 WHEN $6::text IS NOT NULL THEN $6::text
+                 ELSE current_sync_stage
+               END,
+               current_sync_op_id = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE current_sync_op_id END,
                archive_due_at = CASE
                  WHEN $5::timestamptz IS NOT NULL AND (archive_due_at IS NULL OR archive_due_at < $5::timestamptz)
                    THEN $5::timestamptz
@@ -30580,7 +30770,14 @@ function createPostgresSyncHub(executor, options = {}) {
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
-          [params.workspaceId, params.archivalStatus, params.errorMessage ?? null, nowIso2, retryDueIso]
+          [
+            params.workspaceId,
+            params.archivalStatus,
+            params.errorMessage ?? null,
+            nowIso2,
+            retryDueIso,
+            params.syncStage ?? null
+          ]
         );
         return mapWorkspaceStateRow(wsRes.rows[0]);
       });
@@ -30633,11 +30830,15 @@ function createPostgresSyncHub(executor, options = {}) {
           [params.workspaceId, params.watermarkSeq]
         );
         const hasNewerWrites = wsState.lastAcceptedSeqNo > params.watermarkSeq;
+        const nextModuleChecksums = params.moduleChecksums ? { ...wsState.lastModuleChecksums, ...params.moduleChecksums } : wsState.lastModuleChecksums;
+        const isFull = Boolean(params.isFullSnapshot);
         const wsUpdate = await tx.query(
           `UPDATE sync_workspace_state
            SET archival_status = 'idle',
                active_archive_id = NULL,
                active_archive_watermark = NULL,
+               current_sync_stage = NULL,
+               current_sync_op_id = NULL,
                last_verified_archive_id = $2,
                last_verified_manifest_version = $3,
                last_verified_seq_watermark = $4,
@@ -30645,8 +30846,13 @@ function createPostgresSyncHub(executor, options = {}) {
                last_verified_drive_path = $6,
                last_verified_manifest_sha256 = $7,
                last_verified_at = $8::timestamptz,
+               verified_sync_count = verified_sync_count + 1,
+               last_full_snapshot_version = CASE WHEN $10 THEN $3 ELSE last_full_snapshot_version END,
+               last_full_snapshot_at = CASE WHEN $10 THEN $8::timestamptz ELSE last_full_snapshot_at END,
+               last_module_checksums_json = $11::jsonb,
                last_error = NULL,
                archive_due_at = CASE WHEN $9 THEN archive_due_at ELSE NULL END,
+               dirty_since_at = CASE WHEN $9 THEN COALESCE(dirty_since_at, $8::timestamptz) ELSE NULL END,
                updated_at = $8::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
@@ -30659,7 +30865,9 @@ function createPostgresSyncHub(executor, options = {}) {
             params.manifestPath,
             params.manifestSha256,
             nowIso2,
-            hasNewerWrites
+            hasNewerWrites,
+            isFull,
+            JSON.stringify(nextModuleChecksums)
           ]
         );
         return {
@@ -30728,34 +30936,208 @@ function createPostgresSyncHub(executor, options = {}) {
           isMaster: Boolean(row.is_master)
         };
       });
+    },
+    async revokeSseTicketsForUser(workspaceId, userUid) {
+      const nowIso2 = new Date(nowMs()).toISOString();
+      const res = await executor.query(
+        `UPDATE sync_sse_tickets
+         SET consumed_at = $3::timestamptz
+         WHERE workspace_id = $1
+           AND user_uid = $2
+           AND consumed_at IS NULL`,
+        [workspaceId, userUid, nowIso2]
+      );
+      return res.rowCount;
     }
   };
 }
 
 // src/lib/syncSseBroker.ts
 var PRIVATE_NOTE_FIELDS = ["privateWorkspaceNotes", "internalOwnerOnlyNotes"];
-function sanitizeOperationPayloadForCaller(op, caller) {
-  if (caller.isMaster || caller.role === "master_admin" || caller.role === "company_admin") {
-    return op;
-  }
-  const payload = { ...op.payload };
+var STAFF_ASSIGNED_RESTRICTED_MODULES = /* @__PURE__ */ new Set([
+  "companies",
+  "contacts",
+  "deals",
+  "activities",
+  "campaigns",
+  "quotes"
+]);
+var STAFF_PRIVILEGED_ADMIN_ONLY_MODULES = /* @__PURE__ */ new Set([
+  "auditLogs",
+  "customRoles",
+  "teamSettings",
+  "outboundWebhooks"
+]);
+var HISTORY_ALLOWED_ENTITY_KINDS = /* @__PURE__ */ new Set([
+  "company",
+  "contact",
+  "deal",
+  "activity",
+  "quote"
+]);
+var MODULE_TO_ENTITY_KIND = {
+  companies: "company",
+  contacts: "contact",
+  deals: "deal",
+  activities: "activity",
+  quotes: "quote"
+};
+function createEmptyVisibleRecordIdsByKind() {
+  return {
+    company: /* @__PURE__ */ new Set(),
+    contact: /* @__PURE__ */ new Set(),
+    deal: /* @__PURE__ */ new Set(),
+    activity: /* @__PURE__ */ new Set(),
+    quote: /* @__PURE__ */ new Set()
+  };
+}
+function isCallerAdmin2(caller) {
+  return Boolean(
+    caller.isMaster || caller.role === "master_admin" || caller.role === "company_admin"
+  );
+}
+function stripPrivateNoteFields(obj) {
+  if (!obj || typeof obj !== "object") return {};
+  const copy = { ...obj };
   for (const field of PRIVATE_NOTE_FIELDS) {
-    if (field in payload) {
-      delete payload[field];
+    if (field in copy) {
+      delete copy[field];
     }
   }
-  if (caller.staffVisibilityMode === "assigned" && ["companies", "contacts", "deals", "activities", "quotes"].includes(op.module)) {
-    const ownerId = typeof payload.ownerId === "string" ? payload.ownerId : "";
-    const assignedToUid = typeof payload.assignedToUid === "string" ? payload.assignedToUid : "";
-    const sharedWithUids = Array.isArray(payload.sharedWithUids) ? payload.sharedWithUids.map(String) : [];
-    const canSee = ownerId === caller.uid || assignedToUid === caller.uid || sharedWithUids.includes(caller.uid);
-    if (!canSee) {
+  return copy;
+}
+function getNotificationRecipientUid(data) {
+  if (typeof data.recipientUid === "string" && data.recipientUid.trim()) {
+    return data.recipientUid.trim();
+  }
+  if (typeof data.ownerUid === "string" && data.ownerUid.trim()) {
+    return data.ownerUid.trim();
+  }
+  return "";
+}
+function isRecordDataAccessibleToCaller(moduleName, data, caller, fallbackOwnerUid) {
+  if (isCallerAdmin2(caller)) return true;
+  if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(moduleName)) {
+    return false;
+  }
+  if (moduleName === "teamNotifications") {
+    const recipient = getNotificationRecipientUid(data);
+    return !recipient || recipient === caller.uid;
+  }
+  if (moduleName === "crmHistory") {
+    const entityKind = typeof data.entityKind === "string" ? data.entityKind : "";
+    const entityId = typeof data.entityId === "string" ? data.entityId : "";
+    if (!HISTORY_ALLOWED_ENTITY_KINDS.has(entityKind) || !entityId) {
+      return false;
+    }
+    if (caller.staffVisibilityMode === "assigned") {
+      const allowedSet = caller.visibleRecordIdsByKind?.[entityKind];
+      if (!allowedSet || !allowedSet.has(entityId)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (caller.staffVisibilityMode === "assigned" && STAFF_ASSIGNED_RESTRICTED_MODULES.has(moduleName)) {
+    const ownerId = typeof data.ownerId === "string" && data.ownerId.trim() ? data.ownerId.trim() : typeof fallbackOwnerUid === "string" && fallbackOwnerUid.trim() ? fallbackOwnerUid.trim() : "";
+    const assignedToUid = typeof data.assignedToUid === "string" ? data.assignedToUid.trim() : "";
+    const sharedWithUids = Array.isArray(data.sharedWithUids) ? data.sharedWithUids.map(String) : [];
+    return ownerId === caller.uid || assignedToUid === caller.uid || sharedWithUids.includes(caller.uid);
+  }
+  return true;
+}
+function sanitizeConflictForCaller(conflict, caller, existingRecord) {
+  if (isCallerAdmin2(caller)) {
+    return conflict;
+  }
+  if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(conflict.module)) {
+    return null;
+  }
+  const remoteData = conflict.remoteData && typeof conflict.remoteData === "object" ? conflict.remoteData : {};
+  const localData = conflict.localData && typeof conflict.localData === "object" ? conflict.localData : {};
+  const baseData = conflict.baseData && typeof conflict.baseData === "object" ? conflict.baseData : {};
+  const hasExistingData = Boolean(
+    existingRecord?.data && Object.keys(existingRecord.data).length > 0
+  );
+  const hasRemoteData = Object.keys(remoteData).length > 0;
+  const hasBaseData = Object.keys(baseData).length > 0;
+  const hasLocalData = Object.keys(localData).length > 0;
+  const existingRecordOwner = typeof existingRecord?.data?.ownerId === "string" && existingRecord.data.ownerId.trim() ? existingRecord.data.ownerId.trim() : typeof existingRecord?.ownerUid === "string" && existingRecord.ownerUid.trim() ? existingRecord.ownerUid.trim() : null;
+  if (hasExistingData) {
+    if (!isRecordDataAccessibleToCaller(
+      conflict.module,
+      existingRecord.data,
+      caller,
+      existingRecord?.ownerUid ?? null
+    )) {
       return null;
     }
   }
+  if (hasRemoteData) {
+    if (!isRecordDataAccessibleToCaller(
+      conflict.module,
+      remoteData,
+      caller,
+      existingRecordOwner || conflict.remoteActorUid || null
+    )) {
+      return null;
+    }
+  }
+  if (hasBaseData) {
+    if (!isRecordDataAccessibleToCaller(
+      conflict.module,
+      baseData,
+      caller,
+      existingRecordOwner
+    )) {
+      return null;
+    }
+  }
+  if (hasLocalData) {
+    if (!isRecordDataAccessibleToCaller(
+      conflict.module,
+      localData,
+      caller,
+      existingRecordOwner || conflict.localActorUid || null
+    )) {
+      return null;
+    }
+  }
+  if (!hasExistingData && !hasRemoteData && !hasBaseData && !hasLocalData && (STAFF_ASSIGNED_RESTRICTED_MODULES.has(conflict.module) || conflict.module === "crmHistory" || conflict.module === "teamNotifications")) {
+    return null;
+  }
+  const sanitizedResolutionData = conflict.resolutionData ? (() => {
+    const cleaned = stripPrivateNoteFields(conflict.resolutionData);
+    if (cleaned.data && typeof cleaned.data === "object" && !Array.isArray(cleaned.data)) {
+      cleaned.data = stripPrivateNoteFields(cleaned.data);
+    }
+    return cleaned;
+  })() : null;
+  return {
+    ...conflict,
+    baseData: stripPrivateNoteFields(baseData),
+    localData: stripPrivateNoteFields(localData),
+    remoteData: stripPrivateNoteFields(remoteData),
+    resolutionData: sanitizedResolutionData,
+    conflictingFields: Array.isArray(conflict.conflictingFields) ? conflict.conflictingFields.filter(
+      (f) => !PRIVATE_NOTE_FIELDS.includes(f)
+    ) : conflict.conflictingFields
+  };
+}
+function sanitizeOperationPayloadForCaller(op, caller) {
+  if (isCallerAdmin2(caller)) {
+    return op;
+  }
+  if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(op.module)) {
+    return null;
+  }
+  const rawPayload = op.payload && typeof op.payload === "object" ? op.payload : {};
+  if (!isRecordDataAccessibleToCaller(op.module, rawPayload, caller, op.actorUid || null)) {
+    return null;
+  }
   return {
     ...op,
-    payload
+    payload: stripPrivateNoteFields(rawPayload)
   };
 }
 function formatSseFrame(params) {
@@ -30783,6 +31165,45 @@ function createSyncSseBroker(options = {}) {
         clientsByWorkspace.delete(client.workspaceId);
       }
     }
+  };
+  const updateClientVisibilityForOp = (client, op, staffVisibilityMode) => {
+    const prevMode = client.caller.staffVisibilityMode;
+    const payloadVisMode = op.module === "workspace" && (op.payload?.staffVisibilityMode === "assigned" || op.payload?.staffVisibilityMode === "all") ? op.payload.staffVisibilityMode : void 0;
+    const nextMode = payloadVisMode ?? staffVisibilityMode ?? prevMode;
+    if (nextMode) {
+      client.caller.staffVisibilityMode = nextMode;
+    }
+    const isAdmin = isCallerAdmin2(client.caller);
+    if (isAdmin) {
+      return client.caller;
+    }
+    if (prevMode !== "assigned" && nextMode === "assigned") {
+      client.caller.visibleRecordIdsByKind = createEmptyVisibleRecordIdsByKind();
+    }
+    const kind = MODULE_TO_ENTITY_KIND[op.module];
+    if (kind) {
+      if (!client.caller.visibleRecordIdsByKind) {
+        client.caller.visibleRecordIdsByKind = createEmptyVisibleRecordIdsByKind();
+      }
+      if (!client.caller.visibleRecordIdsByKind[kind]) {
+        client.caller.visibleRecordIdsByKind[kind] = /* @__PURE__ */ new Set();
+      }
+      const rawPayload = op.payload && typeof op.payload === "object" ? op.payload : {};
+      const isHardDeleted = op.opType === "delete" || rawPayload.isDeleted === true;
+      if (isHardDeleted) {
+        client.caller.visibleRecordIdsByKind[kind].delete(op.recordId);
+      } else if (isRecordDataAccessibleToCaller(
+        op.module,
+        rawPayload,
+        client.caller,
+        op.actorUid || null
+      )) {
+        client.caller.visibleRecordIdsByKind[kind].add(op.recordId);
+      } else {
+        client.caller.visibleRecordIdsByKind[kind].delete(op.recordId);
+      }
+    }
+    return client.caller;
   };
   const safeWrite = (client, chunk) => {
     if (closed || client.res.writableEnded || client.res.destroyed) {
@@ -30865,6 +31286,16 @@ function createSyncSseBroker(options = {}) {
       params.req.on("aborted", onClose);
       return onClose;
     },
+    refreshWorkspaceClientVisibility(workspaceId, staffVisibilityMode, resolveVisibleIds) {
+      const set = clientsByWorkspace.get(workspaceId);
+      if (!set || set.size === 0) return;
+      for (const client of Array.from(set)) {
+        client.caller.staffVisibilityMode = staffVisibilityMode;
+        if (!isCallerAdmin2(client.caller)) {
+          client.caller.visibleRecordIdsByKind = resolveVisibleIds(client.caller);
+        }
+      }
+    },
     publishOperation(op, staffVisibilityMode) {
       const set = clientsByWorkspace.get(op.workspaceId);
       if (!set || set.size === 0) return 0;
@@ -30874,7 +31305,7 @@ function createSyncSseBroker(options = {}) {
           continue;
         }
         client.lastDeliveredSeq = op.seqNo;
-        const callerCtx = staffVisibilityMode ? { ...client.caller, staffVisibilityMode } : client.caller;
+        const callerCtx = updateClientVisibilityForOp(client, op, staffVisibilityMode);
         const visible = sanitizeOperationPayloadForCaller(op, callerCtx);
         if (!visible) continue;
         if (safeWrite(
@@ -30890,32 +31321,51 @@ function createSyncSseBroker(options = {}) {
       }
       return delivered;
     },
-    publishConflict(conflict) {
+    publishConflict(conflict, staffVisibilityMode, existingRecord) {
       const set = clientsByWorkspace.get(conflict.workspaceId);
       if (!set) return;
       for (const client of Array.from(set)) {
-        const isAdmin = client.caller.isMaster || client.caller.role === "master_admin" || client.caller.role === "company_admin";
-        if (!isAdmin && client.caller.uid !== conflict.localActorUid && client.caller.uid !== conflict.remoteActorUid) {
+        const callerCtx = staffVisibilityMode ? { ...client.caller, staffVisibilityMode } : client.caller;
+        const visibleConflict = sanitizeConflictForCaller(
+          conflict,
+          callerCtx,
+          existingRecord ?? null
+        );
+        if (!visibleConflict) {
+          continue;
+        }
+        const isAdmin = isCallerAdmin2(callerCtx);
+        if (!isAdmin && callerCtx.staffVisibilityMode === "assigned" && client.caller.uid !== conflict.localActorUid && client.caller.uid !== conflict.remoteActorUid && !STAFF_ASSIGNED_RESTRICTED_MODULES.has(conflict.module)) {
           continue;
         }
         safeWrite(
           client,
           formatSseFrame({
             event: "sync.conflict",
-            data: conflict
+            data: visibleConflict
           })
         );
       }
     },
-    publishConflictResolved(conflict, op) {
+    publishConflictResolved(conflict, op, staffVisibilityMode, existingRecord) {
       const set = clientsByWorkspace.get(conflict.workspaceId);
       if (!set) return;
       for (const client of Array.from(set)) {
+        const callerCtx = staffVisibilityMode ? { ...client.caller, staffVisibilityMode } : client.caller;
+        const visibleConflict = sanitizeConflictForCaller(
+          conflict,
+          callerCtx,
+          existingRecord ?? null
+        );
+        const visibleOp = sanitizeOperationPayloadForCaller(op, callerCtx);
+        if (!visibleConflict || !visibleOp) {
+          continue;
+        }
         safeWrite(
           client,
           formatSseFrame({
             event: "sync.conflict_resolved",
-            data: { conflict, seqNo: op.seqNo }
+            data: { conflict: visibleConflict, seqNo: visibleOp.seqNo }
           })
         );
       }
@@ -30932,6 +31382,90 @@ function createSyncSseBroker(options = {}) {
           })
         );
       }
+    },
+    disconnectUser(workspaceId, userUid, reason = "access_revoked") {
+      const set = clientsByWorkspace.get(workspaceId);
+      if (!set || set.size === 0) return 0;
+      let disconnected = 0;
+      for (const client of Array.from(set)) {
+        if (client.caller.uid !== userUid) continue;
+        removeClient(client);
+        if (!client.res.writableEnded && !client.res.destroyed) {
+          try {
+            client.res.write(
+              formatSseFrame({
+                event: "sync.session_invalidated",
+                data: { workspaceId, reason }
+              })
+            );
+          } catch {
+          }
+          try {
+            client.res.end();
+          } catch {
+          }
+        }
+        disconnected += 1;
+      }
+      return disconnected;
+    },
+    disconnectWorkspaceNonAdmins(workspaceId, reason = "permissions_changed") {
+      const set = clientsByWorkspace.get(workspaceId);
+      if (!set || set.size === 0) return 0;
+      let disconnected = 0;
+      for (const client of Array.from(set)) {
+        if (isCallerAdmin2(client.caller)) continue;
+        removeClient(client);
+        if (!client.res.writableEnded && !client.res.destroyed) {
+          try {
+            client.res.write(
+              formatSseFrame({
+                event: "sync.session_invalidated",
+                data: { workspaceId, reason }
+              })
+            );
+          } catch {
+          }
+          try {
+            client.res.end();
+          } catch {
+          }
+        }
+        disconnected += 1;
+      }
+      return disconnected;
+    },
+    disconnectWorkspaceAll(workspaceId, reason = "workspace_removed") {
+      const set = clientsByWorkspace.get(workspaceId);
+      if (!set || set.size === 0) return 0;
+      let disconnected = 0;
+      for (const client of Array.from(set)) {
+        removeClient(client);
+        if (!client.res.writableEnded && !client.res.destroyed) {
+          try {
+            client.res.write(
+              formatSseFrame({
+                event: "sync.session_invalidated",
+                data: { workspaceId, reason }
+              })
+            );
+          } catch {
+          }
+          try {
+            client.res.end();
+          } catch {
+          }
+        }
+        disconnected += 1;
+      }
+      return disconnected;
+    },
+    disconnectUserEverywhere(userUid, reason = "access_revoked") {
+      let total = 0;
+      for (const workspaceId of Array.from(clientsByWorkspace.keys())) {
+        total += this.disconnectUser(workspaceId, userUid, reason);
+      }
+      return total;
     },
     getConnectedCount(workspaceId) {
       if (workspaceId) {
@@ -31038,14 +31572,55 @@ var SyncTimingRecorder = class {
 };
 var globalSyncTimingRecorder = new SyncTimingRecorder();
 
+// src/lib/boundedConcurrency.ts
+async function runWithBoundedConcurrency(items, concurrency, worker) {
+  const limit = Math.max(1, Math.min(Math.floor(concurrency) || 1, Math.max(1, items.length)));
+  const outcomes = new Array(items.length);
+  let nextIndex = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+  const runWorker = async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= items.length) return;
+      inFlight += 1;
+      if (inFlight > peakInFlight) peakInFlight = inFlight;
+      try {
+        const value = await worker(items[idx], idx);
+        outcomes[idx] = { index: idx, ok: true, value };
+        succeededCount += 1;
+      } catch (error) {
+        outcomes[idx] = { index: idx, ok: false, error };
+        failedCount += 1;
+      } finally {
+        inFlight -= 1;
+      }
+    }
+  };
+  if (items.length > 0) {
+    await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  }
+  return {
+    outcomes,
+    succeededCount,
+    failedCount,
+    peakInFlight
+  };
+}
+
 // src/lib/cloudArchiveEngine.ts
+var DEFAULT_UPLOAD_CONCURRENCY = 4;
+var FULL_SNAPSHOT_CADENCE = 10;
 var ARCHIVE_MODULES = [
   ...PARTITIONED_COLLECTIONS,
   "customRoles"
 ];
-var ARCHIVE_MANIFEST_PATH = "archive/manifest.json";
-var ARCHIVE_SCHEMA_PATH = "archive/metadata/schema-version.json";
-var ARCHIVE_CHECKSUMS_PATH = "archive/metadata/checksums.json";
+var ARCHIVE_MANIFEST_PATH = "crm_manifest.json";
+var ARCHIVE_SCHEMA_PATH = "crm_schema_version.json";
+var ARCHIVE_CHECKSUMS_PATH = "crm_checksums.json";
+var LEGACY_ARCHIVE_MANIFEST_PATH = "archive/manifest.json";
 function sha256Buffer(buf) {
   return crypto24.createHash("sha256").update(buf).digest("hex");
 }
@@ -31083,19 +31658,106 @@ function createEmptyWorkspaceSnapshot(workspaceId, nowIso2) {
     crmHistory: []
   };
 }
-function upsertRecordInArray(arr, recordId, nextData, isDeleted) {
-  const idx = arr.findIndex((item) => String(item?.id || "") === recordId);
+function upsertRecordInArray(arr, recordId, nextData, isDeleted, idField = "id") {
+  const idx = arr.findIndex(
+    (item) => String(item?.[idField] ?? item?.id ?? "") === recordId
+  );
   if (isDeleted) {
     if (idx === -1) return arr;
     return arr.filter((_, i) => i !== idx);
   }
-  const merged = { ...nextData, id: nextData.id ?? recordId };
+  const merged = {
+    ...nextData,
+    [idField]: nextData[idField] ?? recordId,
+    id: nextData.id ?? recordId
+  };
+  const clearedDeletedAt = !("deletedAt" in nextData) || nextData.deletedAt === null;
+  if (merged.deletedAt === null) {
+    delete merged.deletedAt;
+  }
   if (idx === -1) {
     return [...arr, merged];
   }
   const copy = [...arr];
-  copy[idx] = { ...copy[idx], ...merged };
+  const prev = { ...copy[idx] };
+  if (clearedDeletedAt) {
+    delete prev.deletedAt;
+  }
+  copy[idx] = { ...prev, ...merged };
   return copy;
+}
+var PRIVATE_RECORD_NOTE_FIELDS = ["privateWorkspaceNotes", "internalOwnerOnlyNotes"];
+var HISTORY_ALLOWED_ENTITY_KINDS2 = /* @__PURE__ */ new Set([
+  "company",
+  "contact",
+  "deal",
+  "activity",
+  "quote"
+]);
+function buildVisibleRecordIdsByKind(snapshot) {
+  return {
+    company: new Set((snapshot.companies || []).map((r) => String(r.id))),
+    contact: new Set((snapshot.contacts || []).map((r) => String(r.id))),
+    deal: new Set((snapshot.deals || []).map((r) => String(r.id))),
+    activity: new Set((snapshot.activities || []).map((r) => String(r.id))),
+    quote: new Set((snapshot.quotes || []).map((r) => String(r.id)))
+  };
+}
+function filterSyncRecordsForCallerVisibility(records, caller, staffVisibilityMode, visibleFileLinkIds, visibleRecordIdsByKind) {
+  if (caller.isMaster || caller.role === "master_admin" || caller.role === "company_admin") {
+    return records;
+  }
+  const out = [];
+  for (const rec of records) {
+    if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(rec.module)) {
+      continue;
+    }
+    const data = rec.data && typeof rec.data === "object" ? { ...rec.data } : {};
+    if (STAFF_ASSIGNED_RESTRICTED_MODULES.has(rec.module) && staffVisibilityMode === "assigned") {
+      const ownerId = typeof data.ownerId === "string" ? data.ownerId : typeof rec.ownerUid === "string" ? rec.ownerUid : "";
+      const assignedToUid = typeof data.assignedToUid === "string" ? data.assignedToUid : "";
+      const sharedWithUids = Array.isArray(data.sharedWithUids) ? data.sharedWithUids.map(String) : [];
+      const canSee = ownerId === caller.uid || assignedToUid === caller.uid || sharedWithUids.includes(caller.uid);
+      if (!canSee) {
+        continue;
+      }
+    }
+    if (rec.module === "crmHistory") {
+      const entityKind = typeof data.entityKind === "string" ? data.entityKind : "";
+      const entityId = typeof data.entityId === "string" ? data.entityId : "";
+      if (!HISTORY_ALLOWED_ENTITY_KINDS2.has(entityKind) || !entityId) {
+        continue;
+      }
+      if (staffVisibilityMode === "assigned") {
+        const allowedSet = visibleRecordIdsByKind?.[entityKind];
+        if (!allowedSet || !allowedSet.has(entityId)) {
+          continue;
+        }
+      }
+    }
+    if (rec.module === "teamNotifications") {
+      const recipient = typeof data.recipientUid === "string" && data.recipientUid.trim() ? data.recipientUid.trim() : typeof data.ownerUid === "string" && data.ownerUid.trim() ? data.ownerUid.trim() : "";
+      if (recipient && recipient !== caller.uid) {
+        continue;
+      }
+    }
+    for (const field of PRIVATE_RECORD_NOTE_FIELDS) {
+      if (field in data) {
+        delete data[field];
+      }
+    }
+    if (rec.module === "workspace" && Array.isArray(data.fileLinks) && visibleFileLinkIds) {
+      data.fileLinks = data.fileLinks.filter((link) => {
+        const lid = link && typeof link === "object" ? String(link.id || "") : "";
+        return lid ? visibleFileLinkIds.has(lid) : false;
+      });
+    }
+    out.push({
+      ...rec,
+      data
+    });
+  }
+  return out;
 }
 function applySyncRecordsOntoSnapshot(params) {
   const snap = params.baselineSnapshot ? structuredClone(params.baselineSnapshot) : createEmptyWorkspaceSnapshot(params.workspaceId, params.nowIso);
@@ -31164,7 +31826,8 @@ function applySyncRecordsOntoSnapshot(params) {
         existingArr,
         rec.recordId,
         rec.data,
-        rec.isDeleted
+        rec.isDeleted,
+        col === "crmHistory" ? "eventKey" : "id"
       );
     }
   }
@@ -31242,16 +31905,30 @@ function classifyCloudArchiveError(err) {
 function createCloudArchiveEngine(options) {
   const nowMs = options.nowMs ?? (() => Date.now());
   const pollIntervalMs = Math.max(1e3, options.pollIntervalMs ?? 6e4);
+  const uploadConcurrency = Math.max(
+    1,
+    Math.min(DEFAULT_UPLOAD_CONCURRENCY, Math.floor(options.uploadConcurrency ?? DEFAULT_UPLOAD_CONCURRENCY))
+  );
+  const fullSnapshotCadence = Math.max(
+    1,
+    Math.floor(options.fullSnapshotCadence ?? FULL_SNAPSHOT_CADENCE)
+  );
   let pollerTimer = null;
   let runningCycle = false;
+  const inFlightManualSyncs = /* @__PURE__ */ new Map();
   const readVerifiedCloudManifest = async (transport, workspaceId) => {
-    const manifestRead = await transport.readFile(ARCHIVE_MANIFEST_PATH);
+    let manifestRead = await transport.readFile(ARCHIVE_MANIFEST_PATH);
+    let sourceLabel = ARCHIVE_MANIFEST_PATH;
+    if (!manifestRead) {
+      manifestRead = await transport.readFile(LEGACY_ARCHIVE_MANIFEST_PATH);
+      sourceLabel = LEGACY_ARCHIVE_MANIFEST_PATH;
+    }
     if (!manifestRead) return null;
     let parsed;
     try {
       parsed = JSON.parse(manifestRead.content);
     } catch {
-      throw new ByosTransportError("corrupted", "Cloud archive manifest.json is corrupted JSON.");
+      throw new ByosTransportError("corrupted", `Cloud archive ${sourceLabel} is corrupted JSON.`);
     }
     if (!parsed || parsed.workspaceId !== workspaceId || parsed.schemaVersion !== 2) {
       throw new ByosTransportError(
@@ -31309,7 +31986,8 @@ function createCloudArchiveEngine(options) {
     }
     return options.executor.withAdvisoryLock(`sync_archive:${workspaceId}`, fn);
   };
-  const executeWorkspaceArchival = async (workspaceId, forceManual) => {
+  const executeWorkspaceArchival = async (workspaceId, forceManual, opts) => {
+    const startedMs = nowMs();
     const lockRes = await runWithArchiveLock(workspaceId, async () => {
       const conn = await options.cloudBroker.resolveActiveCloudConnection(workspaceId);
       if (!conn || conn.provider !== "google-drive") {
@@ -31334,6 +32012,9 @@ function createCloudArchiveEngine(options) {
       options.sseBroker?.publishArchivalStatus(attempt.state);
       const { archiveId, manifestVersion, watermarkSeq } = attempt;
       const nowIso2 = new Date(nowMs()).toISOString();
+      const uploadedFiles = [];
+      const skippedUnchangedFiles = [];
+      const failedFiles = [];
       try {
         let baselineSnapshot = null;
         let baselineCustomRoles = [];
@@ -31357,6 +32038,14 @@ function createCloudArchiveEngine(options) {
             baselineSnapshot = legacyPartitioned.snapshot;
           }
         }
+        const priorModuleChecksums = {
+          ...attempt.state.lastModuleChecksums || {}
+        };
+        const isPeriodicFullSync = attempt.state.verifiedSyncCount === 0 || attempt.state.verifiedSyncCount % fullSnapshotCadence === 0;
+        const isFullSnapshot = Boolean(
+          opts?.forceFullSnapshot || !existingArchiveManifest || isPeriodicFullSync || Object.keys(priorModuleChecksums).length === 0
+        );
+        const syncMode = isFullSnapshot ? "full" : "incremental";
         const pgRecords = await options.syncHub.listAllTemporaryRecordsUpToWatermark(
           workspaceId,
           watermarkSeq
@@ -31372,88 +32061,116 @@ function createCloudArchiveEngine(options) {
           nowIso: nowIso2
         });
         const versionTag = String(manifestVersion).padStart(3, "0");
-        const snapshotPath = `archive/snapshots/snapshot-v${versionTag}.json.gz`;
-        const fullArchiveDoc = {
-          schemaVersion: 2,
-          archiveId,
-          workspaceId,
-          manifestVersion,
-          watermarkSeq,
-          createdAt: nowIso2,
-          snapshot: merged.snapshot,
-          customRoles: merged.customRoles,
-          tombstones: merged.tombstones
-        };
-        const fullJson = JSON.stringify(fullArchiveDoc);
-        const fullGz = new Uint8Array(gzipSync(Buffer.from(fullJson, "utf8")));
+        const snapshotPath = `crm_snapshot_v${versionTag}.json.gz`;
         const artifactsToUploadAndVerify = [];
         const checksumEntries = {};
-        artifactsToUploadAndVerify.push({
-          path: snapshotPath,
-          rawString: fullJson,
-          gzBytes: fullGz,
-          contentType: "application/gzip",
-          recordCount: 1,
-          isBinary: true
-        });
-        checksumEntries[snapshotPath] = {
-          path: snapshotPath,
-          gzipSha256: sha256Buffer(fullGz),
-          uncompressedSha256: sha256Buffer(Buffer.from(fullJson, "utf8")),
-          compressedBytes: fullGz.byteLength,
-          uncompressedBytes: Buffer.byteLength(fullJson, "utf8"),
-          recordCount: 1
-        };
+        const nextModuleChecksums = { ...priorModuleChecksums };
         const modulePaths = {};
         const moduleCounts = {};
         let totalActiveRecords = 0;
+        let changedModuleCount = 0;
         for (const col of PARTITIONED_COLLECTIONS) {
           const items = merged.snapshot[col] || [];
           moduleCounts[col] = items.length;
           totalActiveRecords += items.length;
-          const modPath = `archive/modules/${col}.jsonl.gz`;
+          const modPath = `${col}_data.jsonl.gz`;
           modulePaths[col] = modPath;
           const jsonl = items.map((item) => JSON.stringify(item)).join("\n");
           const gz = new Uint8Array(gzipSync(Buffer.from(jsonl, "utf8")));
-          artifactsToUploadAndVerify.push({
-            path: modPath,
-            rawString: jsonl,
-            gzBytes: gz,
-            contentType: "application/gzip",
-            recordCount: items.length,
-            isBinary: true
-          });
+          const gzSha = sha256Buffer(gz);
+          const rawSha = sha256Buffer(Buffer.from(jsonl, "utf8"));
           checksumEntries[modPath] = {
             path: modPath,
-            gzipSha256: sha256Buffer(gz),
-            uncompressedSha256: sha256Buffer(Buffer.from(jsonl, "utf8")),
+            gzipSha256: gzSha,
+            uncompressedSha256: rawSha,
             compressedBytes: gz.byteLength,
             uncompressedBytes: Buffer.byteLength(jsonl, "utf8"),
             recordCount: items.length
           };
+          const unchanged = !isFullSnapshot && priorModuleChecksums[modPath] === gzSha;
+          if (unchanged) {
+            skippedUnchangedFiles.push(modPath);
+          } else {
+            changedModuleCount += 1;
+            nextModuleChecksums[modPath] = gzSha;
+            artifactsToUploadAndVerify.push({
+              path: modPath,
+              rawString: jsonl,
+              gzBytes: gz,
+              contentType: "application/gzip",
+              recordCount: items.length,
+              isBinary: true
+            });
+          }
         }
         moduleCounts.customRoles = merged.customRoles.length;
         totalActiveRecords += merged.customRoles.length;
-        const rolesPath = "archive/modules/customRoles.jsonl.gz";
+        const rolesPath = "customRoles_data.jsonl.gz";
         modulePaths.customRoles = rolesPath;
         const rolesJsonl = merged.customRoles.map((r) => JSON.stringify(r)).join("\n");
         const rolesGz = new Uint8Array(gzipSync(Buffer.from(rolesJsonl, "utf8")));
-        artifactsToUploadAndVerify.push({
-          path: rolesPath,
-          rawString: rolesJsonl,
-          gzBytes: rolesGz,
-          contentType: "application/gzip",
-          recordCount: merged.customRoles.length,
-          isBinary: true
-        });
+        const rolesGzSha = sha256Buffer(rolesGz);
         checksumEntries[rolesPath] = {
           path: rolesPath,
-          gzipSha256: sha256Buffer(rolesGz),
+          gzipSha256: rolesGzSha,
           uncompressedSha256: sha256Buffer(Buffer.from(rolesJsonl, "utf8")),
           compressedBytes: rolesGz.byteLength,
           uncompressedBytes: Buffer.byteLength(rolesJsonl, "utf8"),
           recordCount: merged.customRoles.length
         };
+        if (!isFullSnapshot && priorModuleChecksums[rolesPath] === rolesGzSha) {
+          skippedUnchangedFiles.push(rolesPath);
+        } else {
+          changedModuleCount += 1;
+          nextModuleChecksums[rolesPath] = rolesGzSha;
+          artifactsToUploadAndVerify.push({
+            path: rolesPath,
+            rawString: rolesJsonl,
+            gzBytes: rolesGz,
+            contentType: "application/gzip",
+            recordCount: merged.customRoles.length,
+            isBinary: true
+          });
+        }
+        let effectiveSnapshotPath = snapshotPath;
+        let effectiveSnapshotSha256 = "";
+        const shouldUploadSnapshot = isFullSnapshot || changedModuleCount > 0 || pgRecords.length > 0 || !existingArchiveManifest;
+        if (shouldUploadSnapshot) {
+          const fullArchiveDoc = {
+            schemaVersion: 2,
+            archiveId,
+            workspaceId,
+            manifestVersion,
+            watermarkSeq,
+            createdAt: nowIso2,
+            snapshot: merged.snapshot,
+            customRoles: merged.customRoles,
+            tombstones: merged.tombstones
+          };
+          const fullJson = JSON.stringify(fullArchiveDoc);
+          const fullGz = new Uint8Array(gzipSync(Buffer.from(fullJson, "utf8")));
+          effectiveSnapshotSha256 = sha256Buffer(fullGz);
+          artifactsToUploadAndVerify.unshift({
+            path: snapshotPath,
+            rawString: fullJson,
+            gzBytes: fullGz,
+            contentType: "application/gzip",
+            recordCount: 1,
+            isBinary: true
+          });
+          checksumEntries[snapshotPath] = {
+            path: snapshotPath,
+            gzipSha256: effectiveSnapshotSha256,
+            uncompressedSha256: sha256Buffer(Buffer.from(fullJson, "utf8")),
+            compressedBytes: fullGz.byteLength,
+            uncompressedBytes: Buffer.byteLength(fullJson, "utf8"),
+            recordCount: 1
+          };
+        } else {
+          effectiveSnapshotPath = existingArchiveManifest.snapshotPath;
+          effectiveSnapshotSha256 = existingArchiveManifest.snapshotSha256;
+          skippedUnchangedFiles.push(effectiveSnapshotPath);
+        }
         const schemaDoc = JSON.stringify({
           schemaVersion: SYNC_SCHEMA_VERSION,
           app: "Veylo CRM",
@@ -31485,93 +32202,137 @@ function createCloudArchiveEngine(options) {
           recordCount: Object.keys(checksumEntries).length,
           isBinary: false
         });
-        for (const art of artifactsToUploadAndVerify) {
-          if (art.isBinary && art.gzBytes) {
-            await options.cloudBroker.uploadBinaryBuffer(
-              conn.transport,
-              art.path,
-              art.gzBytes,
-              art.contentType
-            );
-          } else {
-            await conn.transport.writeFileConditional(art.path, art.rawString);
+        const uploadingState = await options.syncHub.setArchivalStage({
+          workspaceId,
+          archiveId,
+          archivalStatus: "archiving",
+          archiveStatus: "building",
+          syncStage: "uploading"
+        });
+        options.sseBroker?.publishArchivalStatus(uploadingState);
+        const uploadBatch = await runWithBoundedConcurrency(
+          artifactsToUploadAndVerify,
+          uploadConcurrency,
+          async (art) => {
+            if (art.isBinary && art.gzBytes) {
+              await options.cloudBroker.uploadBinaryBuffer(
+                conn.transport,
+                art.path,
+                art.gzBytes,
+                art.contentType
+              );
+            } else {
+              await conn.transport.writeFileConditional(art.path, art.rawString);
+            }
+            return art.path;
           }
+        );
+        for (let i = 0; i < uploadBatch.outcomes.length; i++) {
+          const outcome = uploadBatch.outcomes[i];
+          const art = artifactsToUploadAndVerify[i];
+          if (outcome.ok) {
+            uploadedFiles.push(art.path);
+          } else {
+            const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+            failedFiles.push({ path: art.path, error: msg });
+          }
+        }
+        if (uploadBatch.failedCount > 0) {
+          const firstErr = uploadBatch.outcomes.find((o) => !o.ok)?.error;
+          throw firstErr ?? new Error(`Failed to upload ${uploadBatch.failedCount} Drive file(s).`);
         }
         const verifyingState = await options.syncHub.setArchivalStage({
           workspaceId,
           archiveId,
           archivalStatus: "verifying",
-          archiveStatus: "verifying"
+          archiveStatus: "verifying",
+          syncStage: "verifying"
         });
         options.sseBroker?.publishArchivalStatus(verifyingState);
-        for (const art of artifactsToUploadAndVerify) {
-          if (art.isBinary && art.gzBytes) {
-            const readBackGz = await options.cloudBroker.downloadBinaryBuffer(
-              conn.transport,
-              art.path
-            );
-            if (!readBackGz) {
-              throw new ByosTransportError(
-                "corrupted",
-                `Read-back verification failed: missing ${art.path} on ${conn.provider}.`
+        const verifyBatch = await runWithBoundedConcurrency(
+          artifactsToUploadAndVerify,
+          uploadConcurrency,
+          async (art) => {
+            if (art.isBinary && art.gzBytes) {
+              const readBackGz = await options.cloudBroker.downloadBinaryBuffer(
+                conn.transport,
+                art.path
               );
-            }
-            const expectedEntry = checksumEntries[art.path];
-            const actualGzHash = sha256Buffer(readBackGz);
-            if (actualGzHash !== expectedEntry.gzipSha256) {
-              throw new ByosTransportError(
-                "corrupted",
-                `Read-back gzip checksum mismatch for ${art.path}.`
-              );
-            }
-            let gunzipped;
-            try {
-              gunzipped = gunzipSync(readBackGz);
-            } catch {
-              throw new ByosTransportError(
-                "corrupted",
-                `Read-back decompression failed for ${art.path}.`
-              );
-            }
-            if (sha256Buffer(gunzipped) !== expectedEntry.uncompressedSha256) {
-              throw new ByosTransportError(
-                "corrupted",
-                `Read-back uncompressed SHA-256 mismatch for ${art.path}.`
-              );
-            }
-            const text = gunzipped.toString("utf8");
-            if (art.path === snapshotPath) {
-              const parsedSnap = JSON.parse(text);
-              if (parsedSnap.workspaceId !== workspaceId || parsedSnap.archiveId !== archiveId || parsedSnap.schemaVersion !== 2) {
+              if (!readBackGz) {
                 throw new ByosTransportError(
                   "corrupted",
-                  "Read-back snapshot failed schema/workspace validation."
+                  `Read-back verification failed: missing ${art.path} on ${conn.provider}.`
                 );
               }
-            } else if (art.path.endsWith(".jsonl.gz")) {
-              const lines = text ? text.split("\n").filter(Boolean) : [];
-              if (lines.length !== art.recordCount) {
+              const expectedEntry = checksumEntries[art.path];
+              const actualGzHash = sha256Buffer(readBackGz);
+              if (actualGzHash !== expectedEntry.gzipSha256) {
                 throw new ByosTransportError(
                   "corrupted",
-                  `Read-back line count mismatch for ${art.path} (expected ${art.recordCount}, got ${lines.length}).`
+                  `Read-back gzip checksum mismatch for ${art.path}.`
+                );
+              }
+              let gunzipped;
+              try {
+                gunzipped = gunzipSync(readBackGz);
+              } catch {
+                throw new ByosTransportError(
+                  "corrupted",
+                  `Read-back decompression failed for ${art.path}.`
+                );
+              }
+              if (sha256Buffer(gunzipped) !== expectedEntry.uncompressedSha256) {
+                throw new ByosTransportError(
+                  "corrupted",
+                  `Read-back uncompressed SHA-256 mismatch for ${art.path}.`
+                );
+              }
+              const text = gunzipped.toString("utf8");
+              if (art.path === effectiveSnapshotPath) {
+                const parsedSnap = JSON.parse(text);
+                if (parsedSnap.workspaceId !== workspaceId || parsedSnap.archiveId !== archiveId || parsedSnap.schemaVersion !== 2) {
+                  throw new ByosTransportError(
+                    "corrupted",
+                    "Read-back snapshot failed schema/workspace validation."
+                  );
+                }
+              } else if (art.path.endsWith(".jsonl.gz")) {
+                const lines = text ? text.split("\n").filter(Boolean) : [];
+                if (lines.length !== art.recordCount) {
+                  throw new ByosTransportError(
+                    "corrupted",
+                    `Read-back line count mismatch for ${art.path} (expected ${art.recordCount}, got ${lines.length}).`
+                  );
+                }
+              }
+            } else {
+              const readBackJson = await conn.transport.readFile(art.path);
+              if (!readBackJson) {
+                throw new ByosTransportError(
+                  "corrupted",
+                  `Read-back verification failed: missing ${art.path}.`
+                );
+              }
+              if (sha256Buffer(Buffer.from(readBackJson.content, "utf8")) !== sha256Buffer(Buffer.from(art.rawString, "utf8"))) {
+                throw new ByosTransportError(
+                  "corrupted",
+                  `Read-back metadata checksum mismatch for ${art.path}.`
                 );
               }
             }
-          } else {
-            const readBackJson = await conn.transport.readFile(art.path);
-            if (!readBackJson) {
-              throw new ByosTransportError(
-                "corrupted",
-                `Read-back verification failed: missing ${art.path}.`
-              );
-            }
-            if (sha256Buffer(Buffer.from(readBackJson.content, "utf8")) !== sha256Buffer(Buffer.from(art.rawString, "utf8"))) {
-              throw new ByosTransportError(
-                "corrupted",
-                `Read-back metadata checksum mismatch for ${art.path}.`
-              );
+            return art.path;
+          }
+        );
+        if (verifyBatch.failedCount > 0) {
+          for (let i = 0; i < verifyBatch.outcomes.length; i++) {
+            const outcome = verifyBatch.outcomes[i];
+            if (!outcome.ok) {
+              const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+              failedFiles.push({ path: artifactsToUploadAndVerify[i].path, error: msg });
             }
           }
+          const firstErr = verifyBatch.outcomes.find((o) => !o.ok)?.error;
+          throw firstErr ?? new Error(`Read-back verification failed for ${verifyBatch.failedCount} file(s).`);
         }
         const verifiedIso = new Date(nowMs()).toISOString();
         const manifestWithoutChecksum = {
@@ -31582,7 +32343,7 @@ function createCloudArchiveEngine(options) {
           provider: conn.provider,
           manifestVersion,
           watermarkSeq,
-          snapshotPath,
+          snapshotPath: effectiveSnapshotPath,
           checksumsPath: ARCHIVE_CHECKSUMS_PATH,
           schemaPath: ARCHIVE_SCHEMA_PATH,
           modulePaths,
@@ -31592,7 +32353,7 @@ function createCloudArchiveEngine(options) {
             modules: moduleCounts,
             attachmentRefs: Array.isArray(merged.snapshot.workspace?.fileLinks) ? merged.snapshot.workspace.fileLinks.length : 0
           },
-          snapshotSha256: checksumEntries[snapshotPath].gzipSha256,
+          snapshotSha256: effectiveSnapshotSha256,
           checksumsSha256: sha256Buffer(Buffer.from(checksumsDoc, "utf8")),
           createdAt: nowIso2,
           verifiedAt: verifiedIso
@@ -31604,6 +32365,7 @@ function createCloudArchiveEngine(options) {
         };
         const finalManifestJson = JSON.stringify(finalManifest);
         await conn.transport.writeFileConditional(ARCHIVE_MANIFEST_PATH, finalManifestJson);
+        uploadedFiles.push(ARCHIVE_MANIFEST_PATH);
         const manifestReadBack = await readVerifiedCloudManifest(conn.transport, workspaceId);
         if (!manifestReadBack || manifestReadBack.archiveId !== archiveId || manifestReadBack.manifestChecksum !== manifestChecksum || manifestReadBack.watermarkSeq !== watermarkSeq) {
           throw new ByosTransportError(
@@ -31611,7 +32373,9 @@ function createCloudArchiveEngine(options) {
             "Manifest read-back confirmation failed after publish."
           );
         }
-        const driveFiles = artifactsToUploadAndVerify.map((a) => a.path).concat(ARCHIVE_MANIFEST_PATH);
+        const driveFiles = Array.from(
+          new Set(artifactsToUploadAndVerify.map((a) => a.path).concat(ARCHIVE_MANIFEST_PATH))
+        );
         const checksumMapForPg = {};
         for (const [p, entry] of Object.entries(checksumEntries)) {
           checksumMapForPg[p] = entry.gzipSha256;
@@ -31628,14 +32392,17 @@ function createCloudArchiveEngine(options) {
           driveFiles,
           opCount,
           recordCount: totalActiveRecords,
-          tombstoneCount: merged.tombstones.length
+          tombstoneCount: merged.tombstones.length,
+          isFullSnapshot,
+          moduleChecksums: nextModuleChecksums
         });
         options.sseBroker?.publishArchivalStatus(cleaned.workspaceState);
+        const durationMs = Math.max(0, nowMs() - startedMs);
         globalSyncTimingRecorder.record({
           requestId: archiveId,
           workspaceId,
           stage: "first_drive_persistence",
-          durationMs: Math.max(0, nowMs() - Date.parse(nowIso2)),
+          durationMs,
           outcome: "ok",
           errorCode: null
         });
@@ -31647,7 +32414,15 @@ function createCloudArchiveEngine(options) {
           watermarkSeq,
           deletedOpsCount: cleaned.deletedOpsCount,
           deletedRecordsCount: cleaned.deletedRecordsCount,
-          verifiedAt: verifiedIso
+          verifiedAt: verifiedIso,
+          syncMode,
+          concurrencyUsed: uploadConcurrency,
+          uploadedFiles,
+          skippedUnchangedFiles,
+          failedFiles: [],
+          peakInFlightUploads: uploadBatch.peakInFlight,
+          peakInFlightVerifies: verifyBatch.peakInFlight,
+          durationMs
         };
       } catch (err) {
         const classified = classifyCloudArchiveError(err);
@@ -31664,6 +32439,10 @@ function createCloudArchiveEngine(options) {
           archived: false,
           reason: classified.code,
           archiveId,
+          uploadedFiles,
+          skippedUnchangedFiles,
+          failedFiles: failedFiles.length > 0 ? failedFiles : [{ path: ARCHIVE_MANIFEST_PATH, error: classified.message }],
+          durationMs: Math.max(0, nowMs() - startedMs),
           errorCode: classified.code,
           errorMessage: classified.message
         };
@@ -31678,8 +32457,17 @@ function createCloudArchiveEngine(options) {
     return lockRes.result;
   };
   return {
-    async archiveWorkspaceNow(workspaceId) {
-      return executeWorkspaceArchival(workspaceId, true);
+    async archiveWorkspaceNow(workspaceId, opts) {
+      const existing = inFlightManualSyncs.get(workspaceId);
+      if (existing) {
+        const shared = await existing;
+        return { ...shared, joinedInFlight: true };
+      }
+      const run = executeWorkspaceArchival(workspaceId, true, opts).finally(() => {
+        inFlightManualSyncs.delete(workspaceId);
+      });
+      inFlightManualSyncs.set(workspaceId, run);
+      return run;
     },
     async runDueArchivalCycle() {
       if (runningCycle) return [];
@@ -31725,13 +32513,50 @@ function createCloudArchiveEngine(options) {
         );
         const ops = await options.syncHub.listOperationsSince(params.workspaceId, afterSeq, 2e3);
         const recs = await options.syncHub.listRecordsSince(params.workspaceId, afterSeq);
+        const allWsRecs = await options.syncHub.listRecordsSince(params.workspaceId, 0);
+        const wsHead = allWsRecs.filter((r) => r.module === "workspace" && !r.isDeleted).reduce(
+          (acc, cur) => !acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc,
+          null
+        );
+        const incStaffVisibilityMode = wsHead?.data?.staffVisibilityMode === "assigned" ? "assigned" : "all";
+        const incSnapshotForLinks = applySyncRecordsOntoSnapshot({
+          workspaceId: params.workspaceId,
+          baselineSnapshot: null,
+          records: allWsRecs,
+          nowIso: new Date(nowMs()).toISOString()
+        }).snapshot;
+        const incFilteredSnap = filterSnapshotForCallerVisibility(
+          incSnapshotForLinks,
+          params.caller
+        );
+        const incVisibleRecordIdsByKind = buildVisibleRecordIdsByKind(incFilteredSnap);
         const callerRoleCtx = {
           workspaceId: params.workspaceId,
           uid: params.caller.uid,
           role: params.caller.role,
-          isMaster: Boolean(params.caller.isMaster)
+          isMaster: Boolean(params.caller.isMaster),
+          staffVisibilityMode: incStaffVisibilityMode,
+          visibleRecordIdsByKind: incVisibleRecordIdsByKind
         };
         const visibleOps2 = ops.map((op) => sanitizeOperationPayloadForCaller(op, callerRoleCtx)).filter((op) => op !== null);
+        const incVisibleFileLinkIds = new Set(
+          (incFilteredSnap.workspace?.fileLinks || []).map((l) => String(l.id))
+        );
+        const visiblePendingRecords2 = filterSyncRecordsForCallerVisibility(
+          recs,
+          params.caller,
+          incStaffVisibilityMode,
+          incVisibleFileLinkIds,
+          incVisibleRecordIdsByKind
+        );
+        const incRecordMap = new Map(allWsRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        const visibleIncConflicts = openConflicts.map(
+          (c) => sanitizeConflictForCaller(
+            c,
+            callerRoleCtx,
+            incRecordMap.get(`${c.module}::${c.recordId}`) ?? null
+          )
+        ).filter((c) => c !== null);
         return {
           mode: "incremental_delta",
           workspaceId: params.workspaceId,
@@ -31741,8 +32566,8 @@ function createCloudArchiveEngine(options) {
           customRoles: [],
           tombstones: [],
           pendingOperations: visibleOps2,
-          pendingRecords: recs,
-          openConflicts,
+          pendingRecords: visiblePendingRecords2,
+          openConflicts: visibleIncConflicts,
           cloudError: null
         };
       }
@@ -31827,27 +32652,56 @@ function createCloudArchiveEngine(options) {
         merged.snapshot,
         params.caller
       );
-      const staffVisibilityMode = merged.snapshot.workspace?.staffVisibilityMode || "all";
+      const staffVisibilityMode = merged.snapshot.workspace?.staffVisibilityMode === "assigned" ? "assigned" : "all";
+      const visibleRecordIdsByKind = buildVisibleRecordIdsByKind(filteredSnapshot);
       const visibleOps = pendingOperations.map(
         (op) => sanitizeOperationPayloadForCaller(op, {
           workspaceId: params.workspaceId,
           uid: params.caller.uid,
           role: params.caller.role,
           isMaster: Boolean(params.caller.isMaster),
-          staffVisibilityMode
+          staffVisibilityMode,
+          visibleRecordIdsByKind
         })
       ).filter((op) => op !== null);
+      const visibleFileLinkIds = new Set(
+        (filteredSnapshot.workspace?.fileLinks || []).map((l) => String(l.id))
+      );
+      const visiblePendingRecords = filterSyncRecordsForCallerVisibility(
+        pendingRecords.filter((r) => r.lastSeqNo >= watermarkFloor || !baseSnap),
+        params.caller,
+        staffVisibilityMode,
+        visibleFileLinkIds,
+        visibleRecordIdsByKind
+      );
+      const fullCallerCtx = {
+        workspaceId: params.workspaceId,
+        uid: params.caller.uid,
+        role: params.caller.role,
+        isMaster: Boolean(params.caller.isMaster),
+        staffVisibilityMode,
+        visibleRecordIdsByKind
+      };
+      const fullRecordMap = new Map(pendingRecords.map((r) => [`${r.module}::${r.recordId}`, r]));
+      const visibleFullConflicts = openConflicts.map(
+        (c) => sanitizeConflictForCaller(
+          c,
+          fullCallerCtx,
+          fullRecordMap.get(`${c.module}::${c.recordId}`) ?? null
+        )
+      ).filter((c) => c !== null);
+      const callerIsAdmin = Boolean(params.caller.isMaster) || params.caller.role === "master_admin" || params.caller.role === "company_admin";
       return {
         mode: "full_reconcile",
         workspaceId: params.workspaceId,
         state,
         manifest,
         snapshot: filteredSnapshot,
-        customRoles: merged.customRoles,
+        customRoles: callerIsAdmin ? merged.customRoles : [],
         tombstones: merged.tombstones,
         pendingOperations: visibleOps,
-        pendingRecords: pendingRecords.filter((r) => r.lastSeqNo >= watermarkFloor || !baseSnap),
-        openConflicts,
+        pendingRecords: visiblePendingRecords,
+        openConflicts: visibleFullConflicts,
         cloudError
       };
     }
@@ -31888,6 +32742,9 @@ var commitOperationBodySchema = z3.object({
   baseSnapshot: z3.record(z3.string(), z3.unknown()).optional(),
   clientCreatedAt: z3.string().trim().max(64).optional(),
   schemaVersion: z3.number().int().min(1).max(10).optional()
+}).strict();
+var commitBatchBodySchema = z3.object({
+  operations: z3.array(commitOperationBodySchema).min(1).max(100)
 }).strict();
 var resolveConflictBodySchema = z3.object({
   strategy: z3.enum(["keep_local", "keep_remote", "custom_merge", "restore_deleted"]),
@@ -31932,6 +32789,180 @@ function handleSyncRouteError(res, err, fallbackMsg) {
 function createSyncApiRouter(deps) {
   const router = express3.Router({ mergeParams: true });
   const inFlightRestores = /* @__PURE__ */ new Map();
+  const resolveStaffVisibilityMode = async (workspaceId, allRecs) => {
+    const wsHead = allRecs.filter((r) => r.module === "workspace" && !r.isDeleted).reduce(
+      (acc, cur) => !acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc,
+      null
+    );
+    if (wsHead?.data?.staffVisibilityMode === "assigned") return "assigned";
+    if (wsHead?.data?.staffVisibilityMode === "all") return "all";
+    if (deps.getWorkspaceStaffVisibilityMode) {
+      return deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all");
+    }
+    return "all";
+  };
+  const buildVisibleIdsByKindFromRecords = (allRecs, caller, staffVisibilityMode) => {
+    const out = {
+      company: /* @__PURE__ */ new Set(),
+      contact: /* @__PURE__ */ new Set(),
+      deal: /* @__PURE__ */ new Set(),
+      activity: /* @__PURE__ */ new Set(),
+      quote: /* @__PURE__ */ new Set()
+    };
+    const moduleToKind = {
+      companies: "company",
+      contacts: "contact",
+      deals: "deal",
+      activities: "activity",
+      quotes: "quote"
+    };
+    const ctx = { ...caller, staffVisibilityMode };
+    for (const rec of allRecs) {
+      if (rec.isDeleted) continue;
+      const kind = moduleToKind[rec.module];
+      if (!kind) continue;
+      if (isRecordDataAccessibleToCaller(rec.module, rec.data, ctx, rec.ownerUid)) {
+        out[kind].add(rec.recordId);
+      }
+    }
+    return out;
+  };
+  const checkOperationWriteAuthorization = (params) => {
+    const { op, auth: auth2, isAdmin, perms, staffVisibilityMode, existingRec, visibleRecordIdsByKind } = params;
+    if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(op.module) && !isAdmin) {
+      if (op.module === "customRoles") {
+        return { status: 403, error: "Forbidden: only Company Admins may modify custom roles." };
+      }
+      if (op.module === "teamSettings") {
+        return { status: 403, error: "Forbidden: only Company Admins may modify team settings." };
+      }
+      if (op.module === "outboundWebhooks") {
+        return { status: 403, error: "Forbidden: only Company Admins may modify outbound webhooks." };
+      }
+      return { status: 403, error: "Forbidden: only Company Admins may modify audit logs." };
+    }
+    if (op.module === "contacts" && op.opType === "create") {
+      const stage = typeof op.payload.lifecycleStage === "string" ? op.payload.lifecycleStage.trim().toLowerCase() : "";
+      if (stage === "" || stage === "lead") {
+        assertCustomRolePermission(perms, "create_leads");
+      } else {
+        assertCustomRolePermission(perms, "create_contacts");
+      }
+    } else if (op.module === "companies" && op.opType === "create") {
+      assertCustomRolePermission(perms, "create_companies");
+    } else if (op.module === "deals") {
+      assertCustomRolePermission(perms, "manage_deals");
+    } else if (op.module === "workspace" && (Array.isArray(op.payload.pipelines) || Array.isArray(op.payload.customStages))) {
+      assertCustomRolePermission(perms, "manage_sales_pipeline");
+    }
+    if (op.module === "teamNotifications" && !isAdmin) {
+      const incomingRecipient = getNotificationRecipientUid(op.payload);
+      if (op.opType === "create") {
+        if (!incomingRecipient || incomingRecipient !== auth2.caller.uid) {
+          return {
+            status: 403,
+            error: "Forbidden: non-admin members must specify themselves as the notification recipient."
+          };
+        }
+      } else {
+        if (incomingRecipient && incomingRecipient !== auth2.caller.uid) {
+          return {
+            status: 403,
+            error: "Forbidden: you cannot modify notifications for another user."
+          };
+        }
+        if (existingRec && !existingRec.isDeleted) {
+          const existingRecipient = getNotificationRecipientUid(existingRec.data);
+          if (!existingRecipient || existingRecipient !== auth2.caller.uid) {
+            return {
+              status: 403,
+              error: "Forbidden: you can only modify your own notifications."
+            };
+          }
+        } else if (!incomingRecipient) {
+          return {
+            status: 403,
+            error: "Forbidden: notification recipient is required."
+          };
+        }
+      }
+    }
+    const callerVisCtx = {
+      uid: auth2.caller.uid,
+      role: auth2.teamCaller.role,
+      isMaster: auth2.teamCaller.isMaster,
+      staffVisibilityMode,
+      visibleRecordIdsByKind
+    };
+    if (!isAdmin && STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module) && staffVisibilityMode === "assigned") {
+      if (existingRec) {
+        if (!isRecordDataAccessibleToCaller(
+          op.module,
+          existingRec.data,
+          callerVisCtx,
+          existingRec.ownerUid
+        )) {
+          return {
+            status: 403,
+            error: "Forbidden: you do not have access to modify this assigned record."
+          };
+        }
+      }
+    }
+    if (!isAdmin && op.module === "crmHistory") {
+      if (!isRecordDataAccessibleToCaller(op.module, op.payload, callerVisCtx, auth2.caller.uid)) {
+        return {
+          status: 403,
+          error: "Forbidden: you cannot write history events for inaccessible or privileged entities."
+        };
+      }
+    }
+    if (!isAdmin && STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module) && existingRec) {
+      const collabs = Array.isArray(existingRec.data?.collaborators) ? existingRec.data.collaborators : [];
+      const selfCollab = collabs.find((c) => c?.uid === auth2.caller.uid);
+      const existingOwner = typeof existingRec.data?.ownerId === "string" && existingRec.data.ownerId.trim() || typeof existingRec.ownerUid === "string" && existingRec.ownerUid.trim() || "";
+      const isOwner = Boolean(existingOwner && existingOwner === auth2.caller.uid);
+      if (!isOwner && selfCollab?.permission === "view" && (op.opType === "create" || op.opType === "update" || op.opType === "delete" || op.opType === "restore" || op.opType === "settings_update")) {
+        return {
+          status: 403,
+          error: "Forbidden: you have view-only access to this record."
+        };
+      }
+      const isDeleteOrTrash = op.opType === "delete" || Boolean(op.payload.deletedAt) && !existingRec.data?.deletedAt && (op.changedFields?.includes("deletedAt") || op.opType === "update");
+      if (staffVisibilityMode === "assigned" && isDeleteOrTrash && !isOwner) {
+        return {
+          status: 403,
+          error: "Forbidden: only the record owner or a Company Admin may delete this record."
+        };
+      }
+    }
+    const activeExisting = existingRec && !existingRec.isDeleted ? existingRec : null;
+    const ownershipExisting = op.opType === "restore" ? existingRec : activeExisting;
+    if ((op.module === "contacts" || op.module === "companies" || op.module === "deals") && (op.opType === "update" || op.opType === "restore") && (op.changedFields?.includes("ownerId") || typeof op.payload.ownerId === "string")) {
+      assertSyncOwnershipChangePermission({
+        module: op.module,
+        opType: op.opType,
+        existingRecord: ownershipExisting ? ownershipExisting.data : null,
+        incomingPayload: op.payload,
+        effectivePermissions: perms
+      });
+    }
+    if (op.module === "deals" && (op.opType === "update" || op.opType === "delete" && !activeExisting?.data.deletedAt) && activeExisting) {
+      const prevStatus = String(activeExisting.data.status || "");
+      const nextStatus = op.opType === "delete" ? prevStatus : String(op.payload.status || prevStatus);
+      if (isClosedDealStatus(prevStatus) && isClosedDealStatus(nextStatus) && !canReopenDeal({ uid: auth2.caller.uid, isCompanyAdmin: isAdmin }, {
+        ownerId: String(activeExisting.data.ownerId || ""),
+        status: prevStatus
+      })) {
+        return {
+          status: 403,
+          code: "DEAL_LOCKED",
+          error: "Closed deal is locked. Only the deal owner or Company Admin may reopen it."
+        };
+      }
+    }
+    return null;
+  };
   const getReadySyncDeps = (res) => {
     if (!deps.syncHub || !deps.sseBroker || !deps.archiveEngine) {
       res.status(503).json({
@@ -31963,12 +32994,46 @@ function createSyncApiRouter(deps) {
         ready.syncHub.getWorkspaceStatusSummary(workspaceId),
         ready.syncHub.listOpenConflicts(workspaceId)
       ]);
+      const isAdmin = isCallerAdmin2({
+        role: auth2.teamCaller.role,
+        isMaster: auth2.teamCaller.isMaster
+      });
+      let visibleConflicts = conflicts;
+      if (!isAdmin && conflicts.length > 0) {
+        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        const visibleIdsByKind = buildVisibleIdsByKindFromRecords(
+          allRecs,
+          {
+            uid: auth2.caller.uid,
+            role: auth2.teamCaller.role,
+            isMaster: auth2.teamCaller.isMaster
+          },
+          visMode
+        );
+        const recMap = new Map(allRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        const callerCtx = {
+          uid: auth2.caller.uid,
+          role: auth2.teamCaller.role,
+          isMaster: auth2.teamCaller.isMaster,
+          staffVisibilityMode: visMode,
+          visibleRecordIdsByKind: visibleIdsByKind
+        };
+        visibleConflicts = conflicts.map(
+          (c) => sanitizeConflictForCaller(
+            c,
+            callerCtx,
+            recMap.get(`${c.module}::${c.recordId}`) ?? null
+          )
+        ).filter((c) => c !== null);
+      }
       res.json({
         ok: true,
         postgresAvailable: true,
         ...summary,
+        openConflictCount: isAdmin ? summary.openConflictCount : visibleConflicts.length,
         drivePersistenceIdleMinutes: summary.drivePersistenceIdleMinutes ?? Math.max(1, Math.round(summary.inactivityThresholdMs / 6e4)),
-        openConflicts: conflicts
+        openConflicts: visibleConflicts
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Unable to read workspace sync status.");
@@ -32039,55 +33104,34 @@ function createSyncApiRouter(deps) {
     const isAdmin = auth2.teamCaller.isMaster || auth2.teamCaller.role === "company_admin";
     try {
       const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
-      if (op.module === "customRoles" && !isAdmin) {
-        res.status(403).json({ error: "Forbidden: only Company Admins may modify custom roles." });
-        return;
-      }
-      if (op.module === "teamSettings" && !isAdmin) {
-        res.status(403).json({ error: "Forbidden: only Company Admins may modify team settings." });
-        return;
-      }
-      if (op.module === "contacts" && op.opType === "create") {
-        const stage = typeof op.payload.lifecycleStage === "string" ? op.payload.lifecycleStage.trim().toLowerCase() : "";
-        if (stage === "" || stage === "lead") {
-          assertCustomRolePermission(perms, "create_leads");
-        } else {
-          assertCustomRolePermission(perms, "create_contacts");
-        }
-      } else if (op.module === "companies" && op.opType === "create") {
-        assertCustomRolePermission(perms, "create_companies");
-      } else if (op.module === "deals") {
-        assertCustomRolePermission(perms, "manage_deals");
-      } else if (op.module === "workspace" && (Array.isArray(op.payload.pipelines) || Array.isArray(op.payload.customStages))) {
-        assertCustomRolePermission(perms, "manage_sales_pipeline");
-      }
-      const needsExistingLookup = op.module === "deals" && op.opType === "update" || (op.module === "contacts" || op.module === "companies" || op.module === "deals") && (op.opType === "update" || op.opType === "restore") && (op.changedFields?.includes("ownerId") || typeof op.payload.ownerId === "string");
-      if (needsExistingLookup) {
-        const existingRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
-        const existingRec = existingRecs.find(
-          (r) => r.module === op.module && r.recordId === op.recordId && !r.isDeleted
-        );
-        assertSyncOwnershipChangePermission({
-          module: op.module,
-          opType: op.opType,
-          existingRecord: existingRec ? existingRec.data : null,
-          incomingPayload: op.payload,
-          effectivePermissions: perms
+      const needsRecordLookup = !isAdmin && (op.module === "teamNotifications" || op.module === "crmHistory" || STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module)) || op.module === "deals" && op.opType === "update" || (op.module === "contacts" || op.module === "companies" || op.module === "deals") && (op.opType === "update" || op.opType === "restore") && (op.changedFields?.includes("ownerId") || typeof op.payload.ownerId === "string");
+      const allRecs = needsRecordLookup ? await ready.syncHub.listRecordsSince(workspaceId, 0) : [];
+      const visMode = needsRecordLookup ? await resolveStaffVisibilityMode(workspaceId, allRecs) : deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : "all";
+      const existingRec = allRecs.find((r) => r.module === op.module && r.recordId === op.recordId) ?? null;
+      const visibleRecordIdsByKind = !isAdmin && op.module === "crmHistory" ? buildVisibleIdsByKindFromRecords(
+        allRecs,
+        {
+          uid: auth2.caller.uid,
+          role: auth2.teamCaller.role,
+          isMaster: auth2.teamCaller.isMaster
+        },
+        visMode
+      ) : void 0;
+      const authDenial = checkOperationWriteAuthorization({
+        op,
+        auth: auth2,
+        isAdmin,
+        perms,
+        staffVisibilityMode: visMode,
+        existingRec,
+        visibleRecordIdsByKind
+      });
+      if (authDenial) {
+        res.status(authDenial.status).json({
+          ...authDenial.code ? { code: authDenial.code } : {},
+          error: authDenial.error
         });
-        if (op.module === "deals" && op.opType === "update" && existingRec) {
-          const prevStatus = String(existingRec.data.status || "");
-          const nextStatus = String(op.payload.status || prevStatus);
-          if (isClosedDealStatus(prevStatus) && isClosedDealStatus(nextStatus) && !canReopenDeal({ uid: auth2.caller.uid, isCompanyAdmin: isAdmin }, {
-            ownerId: String(existingRec.data.ownerId || ""),
-            status: prevStatus
-          })) {
-            res.status(403).json({
-              code: "DEAL_LOCKED",
-              error: "Closed deal is locked. Only the deal owner or Company Admin may reopen it."
-            });
-            return;
-          }
-        }
+        return;
       }
       const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
       const saveReqId = globalSyncTimingRecorder.newRequestId();
@@ -32117,20 +33161,49 @@ function createSyncApiRouter(deps) {
         errorCode: result.status === "conflict" ? "SYNC_CONFLICT" : null
       });
       if (result.status === "conflict") {
-        ready.sseBroker.publishConflict(result.conflict);
+        const conflictExistingRec = existingRec ?? (result.currentRecord ? {
+          ownerUid: result.currentRecord.ownerUid,
+          data: result.currentRecord.data
+        } : null);
+        ready.sseBroker.publishConflict(result.conflict, visMode, conflictExistingRec);
+        const sanitizedConflict = isAdmin ? result.conflict : sanitizeConflictForCaller(
+          result.conflict,
+          {
+            uid: auth2.caller.uid,
+            role: auth2.teamCaller.role,
+            isMaster: auth2.teamCaller.isMaster,
+            staffVisibilityMode: visMode,
+            visibleRecordIdsByKind
+          },
+          conflictExistingRec
+        );
+        const sanitizedCurrentRecord = isAdmin ? result.currentRecord : sanitizedConflict && result.currentRecord ? {
+          ...result.currentRecord,
+          data: stripPrivateNoteFields(result.currentRecord.data)
+        } : null;
         res.status(409).json({
           ok: false,
           status: "conflict",
-          conflict: result.conflict,
-          currentRecord: result.currentRecord,
+          conflict: sanitizedConflict,
+          currentRecord: sanitizedCurrentRecord,
           state: result.workspaceState
         });
         return;
       }
       if (result.status === "accepted") {
         const sseStarted = Date.now();
-        const visMode = deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : void 0;
-        ready.sseBroker.publishOperation(result.operation, visMode);
+        if (op.module === "workspace" && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
+          const latestRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+          const nextVisMode = await resolveStaffVisibilityMode(workspaceId, latestRecs);
+          ready.sseBroker.refreshWorkspaceClientVisibility(
+            workspaceId,
+            nextVisMode,
+            (caller) => buildVisibleIdsByKindFromRecords(latestRecs, caller, nextVisMode)
+          );
+          ready.sseBroker.publishOperation(result.operation, nextVisMode);
+        } else {
+          ready.sseBroker.publishOperation(result.operation, visMode);
+        }
         globalSyncTimingRecorder.record({
           requestId: saveReqId,
           workspaceId,
@@ -32140,16 +33213,271 @@ function createSyncApiRouter(deps) {
           errorCode: null
         });
       }
+      const sanitizedOperation = isAdmin ? result.operation : {
+        ...result.operation,
+        payload: stripPrivateNoteFields(result.operation.payload)
+      };
+      const sanitizedRecord = isAdmin ? result.record : result.record ? {
+        ...result.record,
+        data: stripPrivateNoteFields(result.record.data)
+      } : result.record;
       res.status(200).json({
         ok: true,
         status: result.status,
-        operation: result.operation,
-        record: result.record,
+        operation: sanitizedOperation,
+        record: sanitizedRecord,
         state: result.workspaceState,
         autoMergedFields: result.status === "accepted" ? result.autoMergedFields : []
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Failed to synchronize CRM operation.");
+    }
+  });
+  router.post("/api/workspaces/:workspaceId/sync/operations/batch", async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: deps.enforcePaidPass
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    const parsed = commitBatchBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || "Invalid batch sync operations payload."
+      });
+      return;
+    }
+    const isAdmin = auth2.teamCaller.isMaster || auth2.teamCaller.role === "company_admin";
+    const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
+    try {
+      const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
+      const existingRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+      const existingByKey = /* @__PURE__ */ new Map();
+      for (const rec of existingRecs) {
+        existingByKey.set(`${rec.module}::${rec.recordId}`, rec);
+      }
+      const batchVisMode = await resolveStaffVisibilityMode(workspaceId, existingRecs);
+      const batchVisibleIdsByKind = !isAdmin ? buildVisibleIdsByKindFromRecords(
+        existingRecs,
+        {
+          uid: auth2.caller.uid,
+          role: auth2.teamCaller.role,
+          isMaster: auth2.teamCaller.isMaster
+        },
+        batchVisMode
+      ) : void 0;
+      let latestState = null;
+      const results = [];
+      let acceptedCount = 0;
+      let duplicateCount = 0;
+      let conflictCount = 0;
+      let rejectedCount = 0;
+      let activeBatchVisMode = batchVisMode;
+      const moduleToKindMap = {
+        companies: "company",
+        contacts: "contact",
+        deals: "deal",
+        activities: "activity",
+        quotes: "quote"
+      };
+      for (const op of parsed.data.operations) {
+        const idemKey = op.idempotencyKey || op.operationId;
+        try {
+          const existingRec = existingByKey.get(`${op.module}::${op.recordId}`) ?? null;
+          const authDenial = checkOperationWriteAuthorization({
+            op,
+            auth: auth2,
+            isAdmin,
+            perms,
+            staffVisibilityMode: activeBatchVisMode,
+            existingRec,
+            visibleRecordIdsByKind: batchVisibleIdsByKind
+          });
+          if (authDenial) {
+            rejectedCount += 1;
+            results.push({
+              operationId: op.operationId,
+              idempotencyKey: idemKey,
+              module: op.module,
+              recordId: op.recordId,
+              ok: false,
+              status: "rejected",
+              httpStatus: authDenial.status,
+              ...authDenial.code ? { code: authDenial.code } : {},
+              error: authDenial.error
+            });
+            continue;
+          }
+          const commitRes = await ready.syncHub.commitOperation({
+            workspaceId,
+            operationId: op.operationId,
+            idempotencyKey: op.idempotencyKey,
+            actorUid: auth2.caller.uid,
+            actorName,
+            module: op.module,
+            recordId: op.recordId,
+            opType: op.opType,
+            baseRevision: op.baseRevision,
+            payload: op.payload,
+            changedFields: op.changedFields,
+            baseSnapshot: op.baseSnapshot,
+            clientCreatedAt: op.clientCreatedAt,
+            schemaVersion: op.schemaVersion
+          });
+          latestState = commitRes.workspaceState;
+          if (commitRes.status === "conflict") {
+            conflictCount += 1;
+            const conflictExistingRec = existingRec ?? (commitRes.currentRecord ? {
+              ownerUid: commitRes.currentRecord.ownerUid,
+              data: commitRes.currentRecord.data
+            } : null);
+            ready.sseBroker.publishConflict(
+              commitRes.conflict,
+              activeBatchVisMode,
+              conflictExistingRec
+            );
+            const sanitizedConflict = isAdmin ? commitRes.conflict : sanitizeConflictForCaller(
+              commitRes.conflict,
+              {
+                uid: auth2.caller.uid,
+                role: auth2.teamCaller.role,
+                isMaster: auth2.teamCaller.isMaster,
+                staffVisibilityMode: activeBatchVisMode,
+                visibleRecordIdsByKind: batchVisibleIdsByKind
+              },
+              conflictExistingRec
+            );
+            const sanitizedCurrentRecord = isAdmin ? commitRes.currentRecord : sanitizedConflict && commitRes.currentRecord ? {
+              ...commitRes.currentRecord,
+              data: stripPrivateNoteFields(commitRes.currentRecord.data)
+            } : null;
+            results.push({
+              operationId: op.operationId,
+              idempotencyKey: idemKey,
+              module: op.module,
+              recordId: op.recordId,
+              ok: false,
+              status: "conflict",
+              httpStatus: 409,
+              conflict: sanitizedConflict,
+              currentRecord: sanitizedCurrentRecord
+            });
+            continue;
+          }
+          if (commitRes.record) {
+            existingByKey.set(`${op.module}::${op.recordId}`, commitRes.record);
+            if (commitRes.record.module === "workspace" && !commitRes.record.isDeleted) {
+              if (commitRes.record.data?.staffVisibilityMode === "assigned") {
+                activeBatchVisMode = "assigned";
+              } else if (commitRes.record.data?.staffVisibilityMode === "all") {
+                activeBatchVisMode = "all";
+              }
+            }
+            if (!isAdmin && batchVisibleIdsByKind) {
+              const kind = moduleToKindMap[commitRes.record.module];
+              if (kind) {
+                if (!commitRes.record.isDeleted && isRecordDataAccessibleToCaller(
+                  commitRes.record.module,
+                  commitRes.record.data,
+                  {
+                    uid: auth2.caller.uid,
+                    role: auth2.teamCaller.role,
+                    isMaster: auth2.teamCaller.isMaster,
+                    staffVisibilityMode: activeBatchVisMode
+                  },
+                  commitRes.record.ownerUid
+                )) {
+                  batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
+                } else {
+                  batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
+                }
+              }
+            }
+          }
+          if (commitRes.status === "accepted") {
+            acceptedCount += 1;
+            if (commitRes.operation.module === "workspace" && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
+              const currentRecs = Array.from(existingByKey.values());
+              ready.sseBroker.refreshWorkspaceClientVisibility(
+                workspaceId,
+                activeBatchVisMode,
+                (caller) => buildVisibleIdsByKindFromRecords(currentRecs, caller, activeBatchVisMode)
+              );
+            }
+            ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
+          } else {
+            duplicateCount += 1;
+          }
+          const sanitizedBatchOp = isAdmin ? commitRes.operation : {
+            ...commitRes.operation,
+            payload: stripPrivateNoteFields(commitRes.operation.payload)
+          };
+          const sanitizedBatchRec = isAdmin ? commitRes.record : commitRes.record ? {
+            ...commitRes.record,
+            data: stripPrivateNoteFields(commitRes.record.data)
+          } : commitRes.record;
+          results.push({
+            operationId: op.operationId,
+            idempotencyKey: idemKey,
+            module: op.module,
+            recordId: op.recordId,
+            ok: true,
+            status: commitRes.status,
+            httpStatus: 200,
+            operation: sanitizedBatchOp,
+            record: sanitizedBatchRec,
+            autoMergedFields: commitRes.status === "accepted" ? commitRes.autoMergedFields : []
+          });
+        } catch (opErr) {
+          if (opErr instanceof CustomRolePermissionError) {
+            rejectedCount += 1;
+            results.push({
+              operationId: op.operationId,
+              idempotencyKey: idemKey,
+              module: op.module,
+              recordId: op.recordId,
+              ok: false,
+              status: "rejected",
+              httpStatus: opErr.status,
+              code: opErr.code,
+              error: opErr.message
+            });
+            continue;
+          }
+          if (opErr instanceof PostgresUnavailableError) {
+            throw opErr;
+          }
+          rejectedCount += 1;
+          results.push({
+            operationId: op.operationId,
+            idempotencyKey: idemKey,
+            module: op.module,
+            recordId: op.recordId,
+            ok: false,
+            status: "error",
+            httpStatus: 500,
+            error: opErr instanceof Error ? opErr.message : "Failed to commit operation."
+          });
+        }
+      }
+      const allConfirmed = conflictCount === 0 && rejectedCount === 0;
+      res.status(200).json({
+        ok: allConfirmed,
+        allConfirmed,
+        acceptedCount,
+        duplicateCount,
+        conflictCount,
+        rejectedCount,
+        results,
+        state: latestState
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Failed to synchronize CRM batch operations.");
     }
   });
   router.get("/api/workspaces/:workspaceId/sync/restore", async (req, res) => {
@@ -32246,6 +33574,72 @@ function createSyncApiRouter(deps) {
         return;
       }
       try {
+        const conflict = await ready.syncHub.getConflictById(workspaceId, conflictId);
+        if (!conflict) {
+          res.status(404).json({ error: "Conflict record not found." });
+          return;
+        }
+        const isAdmin = isCallerAdmin2({
+          role: auth2.teamCaller.role,
+          isMaster: auth2.teamCaller.isMaster
+        });
+        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        const existingRec = allRecs.find((r) => r.module === conflict.module && r.recordId === conflict.recordId) ?? null;
+        const visibleIdsByKind = !isAdmin ? buildVisibleIdsByKindFromRecords(
+          allRecs,
+          {
+            uid: auth2.caller.uid,
+            role: auth2.teamCaller.role,
+            isMaster: auth2.teamCaller.isMaster
+          },
+          visMode
+        ) : void 0;
+        const callerVisCtx = {
+          uid: auth2.caller.uid,
+          role: auth2.teamCaller.role,
+          isMaster: auth2.teamCaller.isMaster,
+          staffVisibilityMode: visMode,
+          visibleRecordIdsByKind: visibleIdsByKind
+        };
+        if (!isAdmin) {
+          if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(conflict.module)) {
+            res.status(403).json({
+              error: "Forbidden: only Company Admins may resolve conflicts for privileged records."
+            });
+            return;
+          }
+          const accessibleConflict = sanitizeConflictForCaller(conflict, callerVisCtx, existingRec);
+          if (!accessibleConflict) {
+            res.status(403).json({
+              error: "Forbidden: you do not have permission to resolve this conflict."
+            });
+            return;
+          }
+          const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
+          const mergedPayload = parsed.data.strategy === "custom_merge" || parsed.data.strategy === "restore_deleted" ? { ...existingRec?.data ?? conflict.remoteData, ...parsed.data.mergedData || {} } : { ...existingRec?.data ?? conflict.remoteData, ...conflict.localData };
+          const resolveDenial = checkOperationWriteAuthorization({
+            op: {
+              module: conflict.module,
+              opType: parsed.data.strategy === "restore_deleted" ? "restore" : "update",
+              recordId: conflict.recordId,
+              payload: mergedPayload
+            },
+            auth: auth2,
+            isAdmin,
+            perms,
+            staffVisibilityMode: visMode,
+            existingRec,
+            visibleRecordIdsByKind: visibleIdsByKind
+          });
+          if (resolveDenial) {
+            res.status(resolveDenial.status).json({
+              ...resolveDenial.code ? { code: resolveDenial.code } : {},
+              error: resolveDenial.error
+            });
+            return;
+          }
+        }
         const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
         const resolved = await ready.syncHub.resolveConflict({
           workspaceId,
@@ -32259,12 +33653,36 @@ function createSyncApiRouter(deps) {
           res.status(404).json({ error: "Conflict record not found." });
           return;
         }
-        const visMode = deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : void 0;
-        ready.sseBroker.publishOperation(resolved.operation, visMode);
-        ready.sseBroker.publishConflictResolved(resolved.conflict, resolved.operation);
+        const nextResolvedVisMode = resolved.record.module === "workspace" ? resolved.record.data?.staffVisibilityMode === "assigned" ? "assigned" : resolved.record.data?.staffVisibilityMode === "all" ? "all" : visMode : visMode;
+        if (resolved.record.module === "workspace" && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
+          const updatedRecs = allRecs.map(
+            (r) => r.module === resolved.record.module && r.recordId === resolved.record.recordId ? resolved.record : r
+          );
+          ready.sseBroker.refreshWorkspaceClientVisibility(
+            workspaceId,
+            nextResolvedVisMode,
+            (caller) => buildVisibleIdsByKindFromRecords(updatedRecs, caller, nextResolvedVisMode)
+          );
+        }
+        ready.sseBroker.publishOperation(resolved.operation, nextResolvedVisMode);
+        ready.sseBroker.publishConflictResolved(
+          resolved.conflict,
+          resolved.operation,
+          nextResolvedVisMode,
+          existingRec ?? { ownerUid: resolved.record.ownerUid, data: resolved.record.data }
+        );
         res.json({
           ok: true,
-          ...resolved
+          ...resolved,
+          conflict: isAdmin ? resolved.conflict : sanitizeConflictForCaller(resolved.conflict, callerVisCtx, resolved.record),
+          operation: isAdmin ? resolved.operation : {
+            ...resolved.operation,
+            payload: stripPrivateNoteFields(resolved.operation.payload)
+          },
+          record: isAdmin ? resolved.record : {
+            ...resolved.record,
+            data: stripPrivateNoteFields(resolved.record.data)
+          }
         });
       } catch (err) {
         handleSyncRouteError(res, err, "Failed to resolve synchronization conflict.");
@@ -32318,26 +33736,63 @@ function createSyncApiRouter(deps) {
         res.status(401).json({ error: "Invalid, expired, or already used SSE ticket." });
         return;
       }
+      if (deps.verifyStreamTicketUser) {
+        const stillAuthorized = await deps.verifyStreamTicketUser(workspaceId, verified.userUid);
+        if (!stillAuthorized) {
+          res.status(403).json({ error: "Forbidden: workspace access has been suspended or revoked." });
+          return;
+        }
+      }
       const rawCursor = (typeof req.headers["last-event-id"] === "string" ? req.headers["last-event-id"] : "") || (typeof req.query.cursor === "string" ? req.query.cursor : "");
       const cursorSeq = rawCursor.trim() !== "" && Number.isFinite(Number(rawCursor)) ? Math.max(0, Math.floor(Number(rawCursor))) : 0;
-      const [summary, replayOps] = await Promise.all([
+      const [summary, replayOps, allWsRecs, openConflicts] = await Promise.all([
         ready.syncHub.getWorkspaceStatusSummary(workspaceId),
-        ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500)
+        ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500),
+        ready.syncHub.listRecordsSince(workspaceId, 0),
+        ready.syncHub.listOpenConflicts(workspaceId)
       ]);
-      const visMode = deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : void 0;
+      const visMode = await resolveStaffVisibilityMode(workspaceId, allWsRecs);
+      const isStreamAdmin = isCallerAdmin2({
+        role: verified.role,
+        isMaster: verified.isMaster
+      });
+      const visibleRecordIdsByKind = !isStreamAdmin ? buildVisibleIdsByKindFromRecords(
+        allWsRecs,
+        {
+          uid: verified.userUid,
+          role: verified.role,
+          isMaster: verified.isMaster
+        },
+        visMode
+      ) : void 0;
+      const streamCallerCtx = {
+        workspaceId,
+        uid: verified.userUid,
+        role: verified.role,
+        isMaster: verified.isMaster,
+        staffVisibilityMode: visMode,
+        visibleRecordIdsByKind
+      };
+      let filteredOpenConflictCount = summary.openConflictCount;
+      if (!isStreamAdmin) {
+        const recMap = new Map(allWsRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        filteredOpenConflictCount = openConflicts.filter(
+          (c) => Boolean(
+            sanitizeConflictForCaller(
+              c,
+              streamCallerCtx,
+              recMap.get(`${c.module}::${c.recordId}`) ?? null
+            )
+          )
+        ).length;
+      }
       ready.sseBroker.attachStream({
         req,
         res,
-        caller: {
-          workspaceId,
-          uid: verified.userUid,
-          role: verified.role,
-          isMaster: verified.isMaster,
-          staffVisibilityMode: visMode
-        },
+        caller: streamCallerCtx,
         replayOperations: replayOps,
         state: summary.state,
-        openConflictCount: summary.openConflictCount
+        openConflictCount: filteredOpenConflictCount
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Failed to establish real-time sync stream.");
@@ -32357,7 +33812,11 @@ function createSyncApiRouter(deps) {
     const ready = getReadySyncDeps(res);
     if (!ready) return;
     try {
-      const result = await ready.archiveEngine.archiveWorkspaceNow(workspaceId);
+      const forceFullSnapshot = Boolean(req.body?.forceFullSnapshot);
+      const result = await ready.archiveEngine.archiveWorkspaceNow(
+        workspaceId,
+        forceFullSnapshot ? { forceFullSnapshot: true } : void 0
+      );
       if (!result.archived && result.errorCode === "auth_expired") {
         res.status(401).json({ ok: false, ...result });
         return;
@@ -41997,6 +43456,12 @@ View details in Veylo CRM.`,
       await teamHubService.hydrateWorkspace(workspaceId);
       const member = teamHubService.updateMember(workspaceId, auth2.teamCaller, memberUid, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      if (member.status === "suspended" || member.status === "revoked") {
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, "access_revoked");
+        await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => void 0);
+      } else if (parsed.data.customRoleId !== void 0 || parsed.data.status !== void 0) {
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, "permissions_changed");
+      }
       res.json({ ok: true, member, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, "Unable to update team member.");
@@ -42068,6 +43533,8 @@ View details in Veylo CRM.`,
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, "access_revoked");
+        await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => void 0);
         res.json({
           ok: true,
           member: syncedMember,
@@ -42210,6 +43677,8 @@ View details in Veylo CRM.`,
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        syncSseBroker?.disconnectUser(workspaceId, memberUid, "access_revoked");
+        await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => void 0);
         res.json({
           ok: true,
           member: syncedMember,
@@ -42275,6 +43744,7 @@ View details in Veylo CRM.`,
       await teamHubService.hydrateWorkspace(workspaceId);
       const role = teamHubService.createOrUpdateCustomRole(workspaceId, auth2.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      syncSseBroker?.disconnectWorkspaceNonAdmins(workspaceId, "permissions_changed");
       res.status(201).json({ ok: true, role, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, "Unable to save custom role.");
@@ -42296,6 +43766,7 @@ View details in Veylo CRM.`,
       await teamHubService.hydrateWorkspace(workspaceId);
       const out = teamHubService.deleteCustomRole(workspaceId, auth2.teamCaller, roleId);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      syncSseBroker?.disconnectWorkspaceNonAdmins(workspaceId, "permissions_changed");
       res.json({ ok: true, ...out, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, "Unable to delete custom role.");
@@ -42852,6 +44323,8 @@ View details in Veylo CRM.`,
             callerUid: caller.uid,
             deleteAuthAccount
           });
+          syncSseBroker?.disconnectUser(wsId, caller.uid, "access_revoked");
+          await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => void 0);
           res.json({ ok: true, scope: "self", ...result, deletedWorkspace: false });
           return;
         }
@@ -42880,6 +44353,8 @@ View details in Veylo CRM.`,
         await adminDb2.collection("user_memberships").doc(caller.uid).delete().catch(() => void 0);
         await feedbackService.deleteReportsForDeletion({ userId: caller.uid }).catch(() => void 0);
         await getFirebaseAdminAuth().revokeRefreshTokens(caller.uid).catch(() => void 0);
+        syncSseBroker?.disconnectUser(wsId, caller.uid, "access_revoked");
+        await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => void 0);
         let deletedAuthAccount2 = false;
         if (deleteAuthAccount) {
           try {
@@ -42911,6 +44386,7 @@ View details in Veylo CRM.`,
           callerUid: caller.uid,
           deleteAuthAccount
         });
+        syncSseBroker?.disconnectWorkspaceAll(wsId, "workspace_removed");
         res.json({ ok: true, ...result });
         return;
       }
@@ -43023,6 +44499,7 @@ View details in Veylo CRM.`,
       await googleCalendarBookingStore.purgeWorkspace(wsId).catch(() => void 0);
       await feedbackService.deleteReportsForDeletion({ userId: caller.uid, workspaceId: wsId }).catch(() => void 0);
       teamHubService.removeWorkspaceState(wsId);
+      syncSseBroker?.disconnectWorkspaceAll(wsId, "workspace_removed");
       await adminDb.collection("byos_google_tokens").doc(`${wsId}__${caller.uid}`).delete().catch(() => void 0);
       await adminDb.collection("byos_google_tokens").doc(`${wsId}_${caller.uid}`).delete().catch(() => void 0);
       let deletedAuthAccount = false;
@@ -43068,6 +44545,7 @@ View details in Veylo CRM.`,
         });
         return;
       }
+      syncSseBroker?.disconnectUserEverywhere(caller.uid, "access_revoked");
       const revokedAtIso = (/* @__PURE__ */ new Date()).toISOString();
       res.status(200).json({
         ok: true,
@@ -43188,15 +44666,39 @@ View details in Veylo CRM.`,
         return teamHubService.getEffectivePermissions(workspaceId, teamCaller);
       },
       getWorkspaceStaffVisibilityMode: async (workspaceId) => {
+        if (!syncHub) return "all";
         try {
-          const snapRes = await serverByosBroker.readBrokeredSnapshot({
-            workspaceId,
-            caller: { uid: "system", role: "company_admin", isMaster: true }
-          });
-          return snapRes.snapshot?.workspace?.staffVisibilityMode === "assigned" ? "assigned" : "all";
+          const recs = await syncHub.listRecordsSince(workspaceId, 0);
+          const wsRecs = recs.filter((r) => r.module === "workspace" && !r.isDeleted);
+          const latest = wsRecs.reduce(
+            (acc, cur) => !acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc,
+            null
+          );
+          return latest?.data?.staffVisibilityMode === "assigned" ? "assigned" : "all";
         } catch {
           return "all";
         }
+      },
+      verifyStreamTicketUser: async (workspaceId, userUid) => {
+        let liveStatus = teamHubService.getMemberLiveStatus(workspaceId, userUid);
+        if (liveStatus === null) {
+          await teamHubService.hydrateWorkspace(workspaceId).catch(() => void 0);
+          liveStatus = teamHubService.getMemberLiveStatus(workspaceId, userUid);
+        }
+        if (liveStatus === "suspended" || liveStatus === "revoked") {
+          return false;
+        }
+        if (handoverPersistenceStore.isConfigured()) {
+          try {
+            const persistedMember = await handoverPersistenceStore.getMember(workspaceId, userUid);
+            if (persistedMember && (persistedMember.status === "suspended" || persistedMember.status === "revoked")) {
+              teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
+              return false;
+            }
+          } catch {
+          }
+        }
+        return true;
       }
     })
   );

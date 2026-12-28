@@ -1,13 +1,23 @@
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type {
+  Activity,
   Company,
   Contact,
   CurrencyCode,
+  Deal,
+  PipelineStageConfig,
   Quote,
+  TeamMember,
 } from '../types/crm';
 import { convertToBaseCurrency } from '../utils/currency';
 import { formatCurrency, formatShortDate, todayISO } from '../utils/formatters';
+import {
+  computeLeadSourceRows,
+  computeMonthlyRevenueSeries,
+  computeRepLeaderboard,
+  computeStageConversionFunnel,
+} from '../utils/reportsAnalytics';
 
 export interface GeneratedPdfResult {
   doc: jsPDF;
@@ -407,4 +417,206 @@ export async function downloadQuoteOrInvoicePdf(params: {
   result.doc.save(result.filename);
   return result;
 }
+
+export type ExecutiveReportType = 'executive' | 'pipeline' | 'winloss' | 'sources' | 'team';
+
+export async function buildExecutiveReportPdf(params: {
+  reportType: ExecutiveReportType;
+  workspaceName: string;
+  currency: CurrencyCode;
+  deals: Deal[];
+  stages: PipelineStageConfig[];
+  contacts: Contact[];
+  activities: Activity[];
+  teamMembers: TeamMember[];
+}): Promise<GeneratedPdfResult> {
+  const { reportType, workspaceName, currency, deals, stages, contacts, activities, teamMembers } =
+    params;
+  const doc = await createUnicodePdfDocument('portrait');
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const titleMap: Record<ExecutiveReportType, string> = {
+    executive: 'Executive CRM Report',
+    pipeline: 'Pipeline Funnel Report',
+    winloss: 'Win / Loss Report',
+    sources: 'Lead Source Performance Report',
+    team: 'Team Leaderboard Report',
+  };
+  const reportTitle = titleMap[reportType] || 'Executive CRM Report';
+
+  doc.setFillColor(15, 23, 42);
+  doc.rect(0, 0, pageWidth, 30, 'F');
+  doc.setTextColor(96, 165, 250);
+  doc.setFont('DejaVuSans', 'bold');
+  doc.setFontSize(9);
+  doc.text('ANALYTICS REPORT', 14, 11);
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(15);
+  doc.text(reportTitle, 14, 20);
+  doc.setFont('DejaVuSans', 'normal');
+  doc.setFontSize(8.5);
+  doc.setTextColor(203, 213, 225);
+  doc.text(
+    `${workspaceName || 'Veylo CRM'} · Currency: ${currency} · ${formatShortDate(todayISO())}`,
+    14,
+    26
+  );
+
+  let y = 38;
+  const liveDeals = deals.filter((d) => !d.deletedAt);
+  const wonDeals = liveDeals.filter((d) => d.status === 'Won');
+  const lostDeals = liveDeals.filter((d) => d.status === 'Lost');
+  const openDeals = liveDeals.filter((d) => d.status === 'Open');
+  const wonRevenue = wonDeals.reduce(
+    (sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount,
+    0
+  );
+  const openPipeline = openDeals.reduce(
+    (sum, d) => sum + convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount,
+    0
+  );
+  const winRate =
+    wonDeals.length + lostDeals.length > 0
+      ? Math.round((wonDeals.length / (wonDeals.length + lostDeals.length)) * 100)
+      : 0;
+
+  autoTable(doc, {
+    startY: y,
+    head: [['Active Contacts', 'Activities', 'Won Revenue', 'Open Pipeline', 'Win Rate']],
+    body: [
+      [
+        String(contacts.filter((c) => !c.deletedAt).length),
+        String(activities.filter((a) => !a.deletedAt).length),
+        formatCurrency(wonRevenue, currency),
+        formatCurrency(openPipeline, currency),
+        `${winRate}%`,
+      ],
+    ],
+    margin: { left: 14, right: 14 },
+    styles: { font: 'DejaVuSans', fontSize: 9, cellPadding: 3 },
+    headStyles: { font: 'DejaVuSans', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [51, 65, 85] },
+  });
+  y = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 18) + 8;
+
+  if (reportType === 'executive' || reportType === 'pipeline') {
+    const funnel = computeStageConversionFunnel(liveDeals, stages, currency);
+    autoTable(doc, {
+      startY: y,
+      head: [['Stage', 'Deals', 'Total Value', 'Weighted Value', 'Avg Deal']],
+      body: funnel.map((r) => [
+        r.stage,
+        String(r.count),
+        formatCurrency(r.total, currency),
+        formatCurrency(r.weighted, currency),
+        formatCurrency(r.avg, currency),
+      ]),
+      margin: { left: 14, right: 14 },
+      styles: { font: 'DejaVuSans', fontSize: 8.5, cellPadding: 2.8 },
+      headStyles: { font: 'DejaVuSans', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [51, 65, 85] },
+    });
+    y = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 20) + 8;
+  }
+
+  if (reportType === 'executive') {
+    const monthly = computeMonthlyRevenueSeries(liveDeals, currency, new Date(), 6, stages);
+    autoTable(doc, {
+      startY: y,
+      head: [['Month', 'Won Deals', 'Won Revenue', 'Open Deals', 'Weighted Forecast']],
+      body: monthly.map((m) => [
+        m.label,
+        String(m.wonCount),
+        formatCurrency(m.wonRevenue, currency),
+        String(m.openCount),
+        formatCurrency(m.weightedForecast, currency),
+      ]),
+      margin: { left: 14, right: 14 },
+      styles: { font: 'DejaVuSans', fontSize: 8.5, cellPadding: 2.8 },
+      headStyles: { font: 'DejaVuSans', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [51, 65, 85] },
+    });
+    y = ((doc as jsPDF & { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 20) + 8;
+  }
+
+  if (reportType === 'winloss') {
+    const closed = liveDeals.filter((d) => d.status !== 'Open');
+    autoTable(doc, {
+      startY: y,
+      head: [['Deal Title', 'Company', 'Status', `Value (${currency})`, 'Lost Reason']],
+      body:
+        closed.length > 0
+          ? closed.map((d) => [
+              d.title,
+              d.companyName || '—',
+              d.status,
+              formatCurrency(
+                convertToBaseCurrency(d.value, d.currencyCode, d.exchangeRateSnapshot, currency).baseAmount,
+                currency
+              ),
+              d.lostReason || '—',
+            ])
+          : [['No closed deals available.', '—', '—', '—', '—']],
+      margin: { left: 14, right: 14 },
+      styles: { font: 'DejaVuSans', fontSize: 8.5, cellPadding: 2.8 },
+      headStyles: { font: 'DejaVuSans', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [51, 65, 85] },
+    });
+  } else if (reportType === 'sources') {
+    const rows = computeLeadSourceRows(contacts, liveDeals, currency, stages);
+    autoTable(doc, {
+      startY: y,
+      head: [['Source', 'Contacts', 'Deals', 'Open Value', 'Won Value', 'Avg Score']],
+      body:
+        rows.length > 0
+          ? rows.map((r) => [
+              r.source,
+              String(r.contacts),
+              String(r.deals),
+              formatCurrency(r.openVal, currency),
+              formatCurrency(r.wonVal, currency),
+              String(r.avgScore),
+            ])
+          : [['No source data available.', '0', '0', '—', '—', '0']],
+      margin: { left: 14, right: 14 },
+      styles: { font: 'DejaVuSans', fontSize: 8.5, cellPadding: 2.8 },
+      headStyles: { font: 'DejaVuSans', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [51, 65, 85] },
+    });
+  } else if (reportType === 'team') {
+    const rows = computeRepLeaderboard(liveDeals, teamMembers, currency, stages);
+    autoTable(doc, {
+      startY: y,
+      head: [['Rep', 'Role', 'Won', 'Win Rate', 'Avg Deal', 'Won Revenue']],
+      body:
+        rows.length > 0
+          ? rows.map((r) => [
+              r.repName,
+              r.role,
+              String(r.wonCount),
+              `${r.winRate}%`,
+              formatCurrency(r.avgDealSize, currency),
+              formatCurrency(r.wonRevenue, currency),
+            ])
+          : [['No team records available.', '—', '0', '0%', '—', '—']],
+      margin: { left: 14, right: 14 },
+      styles: { font: 'DejaVuSans', fontSize: 8.5, cellPadding: 2.8 },
+      headStyles: { font: 'DejaVuSans', fontStyle: 'bold', fillColor: [241, 245, 249], textColor: [51, 65, 85] },
+    });
+  }
+
+  const filename = `${sanitizePdfFilenameSegment(workspaceName || 'Veylo_CRM', 'Veylo_CRM')}_${reportType}_${todayISO()}.pdf`;
+  addPageFooters(doc, `${workspaceName || 'Veylo CRM'} · ${reportTitle} · Generated ${formatShortDate(todayISO())}`);
+  return finalizePdfResult(doc, filename);
+}
+
+export async function downloadExecutiveReportPdf(params: {
+  reportType: ExecutiveReportType;
+  workspaceName: string;
+  currency: CurrencyCode;
+  deals: Deal[];
+  stages: PipelineStageConfig[];
+  contacts: Contact[];
+  activities: Activity[];
+  teamMembers: TeamMember[];
+}): Promise<GeneratedPdfResult> {
+  const result = await buildExecutiveReportPdf(params);
+  result.doc.save(result.filename);
+  return result;
+}
+
 

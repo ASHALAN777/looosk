@@ -394,7 +394,7 @@ export interface SyncConflictUiRecord {
 
 export interface WorkspaceSyncUiState {
   detailedState: DetailedSyncState;
-  storageEngine: 'sqlite-opfs' | 'sqlite-memory-idb' | 'indexeddb-fallback';
+  storageEngine: 'postgres-direct' | 'sqlite-opfs' | 'sqlite-memory-idb' | 'indexeddb-fallback';
   pendingOutboxCount: number;
   lastAcceptedSeqNo: number;
   lastVerifiedSeqWatermark: number;
@@ -408,6 +408,8 @@ export interface WorkspaceSyncUiState {
   postgresAvailable: boolean;
   sseConnected: boolean;
   openConflicts: SyncConflictUiRecord[];
+  restoreError?: string | null;
+  pendingMemoryDraftsCount?: number;
 }
 
 export type WorkspacePlanId =
@@ -1363,6 +1365,9 @@ export interface TeamNotificationItem {
   message: string;
   read: boolean;
   createdAt: string;
+  updatedAt?: string;
+  ownerUid?: string;
+  recipientUid?: string;
   entityId?: string;
 }
 
@@ -1534,6 +1539,12 @@ export interface SyncQueueOperation {
     | 'automation'
     | 'bookingLink'
     | 'teamMember'
+    | 'teamSettings'
+    | 'teamActivity'
+    | 'teamNotifications'
+    | 'crmHistory'
+    | 'customRoles'
+    | 'outboundWebhooks'
     | 'auditLog'
     | 'workspace'
     | 'trash'

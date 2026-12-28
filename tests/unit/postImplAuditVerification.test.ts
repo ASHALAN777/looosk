@@ -243,12 +243,17 @@ describe('Post-Implementation Verification Audit — Conflict Resolution, Sync E
     expect(/'auditLogs',\s*'entitlements',\s*'payments'/.test(hookSrc)).toBe(false);
   });
 
-  it('Offline Persistence Audit (VERIFIED RESOLUTION): useCrmData.ts uses partitioned IndexedDB cache & strict BYOS sync without Firestore fallback', () => {
+  it('Online-First Stage 1 Persistence Audit: useCrmData.ts routes directly to PostgreSQL without active IndexedDB/SQLite CRM writes or Firestore fallback', () => {
     const root = process.cwd();
     const hookSrc = fs.readFileSync(path.join(root, 'src/hooks/useCrmData.ts'), 'utf8');
 
-    expect(hookSrc.includes('commitWorkspaceMutationAtomic')).toBe(true);
+    expect(hookSrc.includes('directPostgresMode: true')).toBe(true);
+    expect(hookSrc.includes('commitDirectOperation')).toBe(true);
     expect(hookSrc.includes('attachUnsavedChangesGuard')).toBe(true);
+    // Retired from live online CRM path in Stage 1:
+    expect(hookSrc.includes('commitWorkspaceMutationAtomic')).toBe(false);
+    expect(hookSrc.includes('getSharedSqliteWorkspaceStore')).toBe(false);
+    expect(hookSrc.includes('loadCachedWorkspace')).toBe(false);
     // Strict BYOS: no legacy flushFirestorePendingWrites fallback in useCrmData.ts
     expect(hookSrc.includes('flushFirestorePendingWrites')).toBe(false);
   });

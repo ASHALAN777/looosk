@@ -298,8 +298,8 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
       linkedEntityId: 'qt_100',
     });
 
-    expect(p1).toBe('attachments/quote/qt_100/att_first_01-Signed_Proposal.pdf');
-    expect(p2).toBe('attachments/quote/qt_100/att_second_02-Signed_Proposal.pdf');
+    expect(p1).toBe('attachment_quote_qt_100_att_first_01-Signed_Proposal.pdf');
+    expect(p2).toBe('attachment_quote_qt_100_att_second_02-Signed_Proposal.pdf');
     expect(p1).not.toBe(p2);
   });
 
@@ -338,7 +338,7 @@ describe('BYOS Attachment Policy, Multi-Provider Storage, Recovery & RBAC', () =
     });
 
     expect(link.provider).toBe('local-folder');
-    expect(link.relativePath).toMatch(/^attachments\/deal\/deal_1\/att_/);
+    expect(link.relativePath).toMatch(/^attachment_deal_deal_1_att_/);
     expect(persistedLinks).toHaveLength(1);
 
     // Simulate browser refresh / session reset: clear in-memory handles, rehydrate from IDB handle store

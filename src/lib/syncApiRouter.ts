@@ -12,9 +12,18 @@ import {
   classifyPostgresError,
   PostgresUnavailableError,
 } from './postgresPool.ts';
-import type { PostgresSyncHub } from './postgresSyncHub.ts';
+import type { PostgresSyncHub, SyncConflictItem, SyncRecordHead } from './postgresSyncHub.ts';
 import { redactSecretsForLog } from './sanitization.ts';
-import type { SyncSseBroker } from './syncSseBroker.ts';
+import {
+  getNotificationRecipientUid,
+  isCallerAdmin,
+  isRecordDataAccessibleToCaller,
+  sanitizeConflictForCaller,
+  STAFF_ASSIGNED_RESTRICTED_MODULES,
+  STAFF_PRIVILEGED_ADMIN_ONLY_MODULES,
+  stripPrivateNoteFields,
+  type SyncSseBroker,
+} from './syncSseBroker.ts';
 import { globalSyncTimingRecorder } from './syncTimingTelemetry.ts';
 import { getByosEncryptionKeyDiagnostics } from './googleByosTokens.ts';
 
@@ -56,6 +65,12 @@ const commitOperationBodySchema = z
     baseSnapshot: z.record(z.string(), z.unknown()).optional(),
     clientCreatedAt: z.string().trim().max(64).optional(),
     schemaVersion: z.number().int().min(1).max(10).optional(),
+  })
+  .strict();
+
+const commitBatchBodySchema = z
+  .object({
+    operations: z.array(commitOperationBodySchema).min(1).max(100),
   })
   .strict();
 
@@ -104,6 +119,7 @@ export interface SyncApiRouterDependencies {
     teamCaller: VerifiedSyncCaller['teamCaller']
   ) => Promise<EffectiveCustomRolePermissions>;
   getWorkspaceStaffVisibilityMode?: (workspaceId: string) => Promise<'all' | 'assigned'>;
+  verifyStreamTicketUser?: (workspaceId: string, userUid: string) => Promise<boolean>;
 }
 
 function handleSyncRouteError(res: express.Response, err: unknown, fallbackMsg: string): void {
@@ -148,6 +164,259 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
 
   const inFlightRestores = new Map<string, Promise<unknown>>();
 
+  const resolveStaffVisibilityMode = async (
+    workspaceId: string,
+    allRecs: SyncRecordHead[]
+  ): Promise<'all' | 'assigned'> => {
+    const wsHead = allRecs
+      .filter((r) => r.module === 'workspace' && !r.isDeleted)
+      .reduce<SyncRecordHead | null>(
+        (acc, cur) => (!acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc),
+        null
+      );
+    if (wsHead?.data?.staffVisibilityMode === 'assigned') return 'assigned';
+    if (wsHead?.data?.staffVisibilityMode === 'all') return 'all';
+    if (deps.getWorkspaceStaffVisibilityMode) {
+      return deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const);
+    }
+    return 'all';
+  };
+
+  const buildVisibleIdsByKindFromRecords = (
+    allRecs: SyncRecordHead[],
+    caller: { uid: string; role: string; isMaster?: boolean },
+    staffVisibilityMode: 'all' | 'assigned'
+  ): Record<string, Set<string>> => {
+    const out: Record<string, Set<string>> = {
+      company: new Set(),
+      contact: new Set(),
+      deal: new Set(),
+      activity: new Set(),
+      quote: new Set(),
+    };
+    const moduleToKind: Record<string, string> = {
+      companies: 'company',
+      contacts: 'contact',
+      deals: 'deal',
+      activities: 'activity',
+      quotes: 'quote',
+    };
+    const ctx = { ...caller, staffVisibilityMode };
+    for (const rec of allRecs) {
+      if (rec.isDeleted) continue;
+      const kind = moduleToKind[rec.module];
+      if (!kind) continue;
+      if (isRecordDataAccessibleToCaller(rec.module, rec.data, ctx, rec.ownerUid)) {
+        out[kind]!.add(rec.recordId);
+      }
+    }
+    return out;
+  };
+
+  const checkOperationWriteAuthorization = (params: {
+    op: {
+      module: string;
+      opType: string;
+      recordId: string;
+      payload: Record<string, unknown>;
+      changedFields?: string[];
+    };
+    auth: VerifiedSyncCaller;
+    isAdmin: boolean;
+    perms: EffectiveCustomRolePermissions;
+    staffVisibilityMode: 'all' | 'assigned';
+    existingRec: SyncRecordHead | null;
+    visibleRecordIdsByKind?: Record<string, Set<string>>;
+  }): { status: number; code?: string; error: string } | null => {
+    const { op, auth, isAdmin, perms, staffVisibilityMode, existingRec, visibleRecordIdsByKind } = params;
+
+    if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(op.module) && !isAdmin) {
+      if (op.module === 'customRoles') {
+        return { status: 403, error: 'Forbidden: only Company Admins may modify custom roles.' };
+      }
+      if (op.module === 'teamSettings') {
+        return { status: 403, error: 'Forbidden: only Company Admins may modify team settings.' };
+      }
+      if (op.module === 'outboundWebhooks') {
+        return { status: 403, error: 'Forbidden: only Company Admins may modify outbound webhooks.' };
+      }
+      return { status: 403, error: 'Forbidden: only Company Admins may modify audit logs.' };
+    }
+
+    if (op.module === 'contacts' && op.opType === 'create') {
+      const stage =
+        typeof op.payload.lifecycleStage === 'string'
+          ? op.payload.lifecycleStage.trim().toLowerCase()
+          : '';
+      if (stage === '' || stage === 'lead') {
+        assertCustomRolePermission(perms, 'create_leads');
+      } else {
+        assertCustomRolePermission(perms, 'create_contacts');
+      }
+    } else if (op.module === 'companies' && op.opType === 'create') {
+      assertCustomRolePermission(perms, 'create_companies');
+    } else if (op.module === 'deals') {
+      assertCustomRolePermission(perms, 'manage_deals');
+    } else if (
+      op.module === 'workspace' &&
+      (Array.isArray(op.payload.pipelines) || Array.isArray(op.payload.customStages))
+    ) {
+      assertCustomRolePermission(perms, 'manage_sales_pipeline');
+    }
+
+    // Strict Staff authorization for teamNotifications: empty recipientUid/ownerUid MUST NOT bypass auth
+    if (op.module === 'teamNotifications' && !isAdmin) {
+      const incomingRecipient = getNotificationRecipientUid(op.payload);
+      if (op.opType === 'create') {
+        if (!incomingRecipient || incomingRecipient !== auth.caller.uid) {
+          return {
+            status: 403,
+            error:
+              'Forbidden: non-admin members must specify themselves as the notification recipient.',
+          };
+        }
+      } else {
+        if (incomingRecipient && incomingRecipient !== auth.caller.uid) {
+          return {
+            status: 403,
+            error: 'Forbidden: you cannot modify notifications for another user.',
+          };
+        }
+        if (existingRec && !existingRec.isDeleted) {
+          const existingRecipient = getNotificationRecipientUid(existingRec.data);
+          if (!existingRecipient || existingRecipient !== auth.caller.uid) {
+            return {
+              status: 403,
+              error: 'Forbidden: you can only modify your own notifications.',
+            };
+          }
+        } else if (!incomingRecipient) {
+          return {
+            status: 403,
+            error: 'Forbidden: notification recipient is required.',
+          };
+        }
+      }
+    }
+
+    const callerVisCtx = {
+      uid: auth.caller.uid,
+      role: auth.teamCaller.role,
+      isMaster: auth.teamCaller.isMaster,
+      staffVisibilityMode,
+      visibleRecordIdsByKind,
+    };
+
+    // Enforce assigned-record ownership on existing records even when ownerId is unchanged
+    if (!isAdmin && STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module) && staffVisibilityMode === 'assigned') {
+      if (existingRec) {
+        if (
+          !isRecordDataAccessibleToCaller(
+            op.module,
+            existingRec.data,
+            callerVisCtx,
+            existingRec.ownerUid
+          )
+        ) {
+          return {
+            status: 403,
+            error: 'Forbidden: you do not have access to modify this assigned record.',
+          };
+        }
+      }
+    }
+
+    // Enforce crmHistory visibility on non-admin writes
+    if (!isAdmin && op.module === 'crmHistory') {
+      if (!isRecordDataAccessibleToCaller(op.module, op.payload, callerVisCtx, auth.caller.uid)) {
+        return {
+          status: 403,
+          error: 'Forbidden: you cannot write history events for inaccessible or privileged entities.',
+        };
+      }
+    }
+
+    // Enforce collaborator view-only & assigned-mode owner-only delete authorization across active and trashed records
+    if (!isAdmin && STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module) && existingRec) {
+      const collabs = Array.isArray(existingRec.data?.collaborators)
+        ? (existingRec.data.collaborators as Array<{ uid?: string; permission?: string }>)
+        : [];
+      const selfCollab = collabs.find((c) => c?.uid === auth.caller.uid);
+      const existingOwner =
+        (typeof existingRec.data?.ownerId === 'string' && existingRec.data.ownerId.trim()) ||
+        (typeof existingRec.ownerUid === 'string' && existingRec.ownerUid.trim()) ||
+        '';
+      const isOwner = Boolean(existingOwner && existingOwner === auth.caller.uid);
+      if (
+        !isOwner &&
+        selfCollab?.permission === 'view' &&
+        (op.opType === 'create' ||
+          op.opType === 'update' ||
+          op.opType === 'delete' ||
+          op.opType === 'restore' ||
+          op.opType === 'settings_update')
+      ) {
+        return {
+          status: 403,
+          error: 'Forbidden: you have view-only access to this record.',
+        };
+      }
+      const isDeleteOrTrash =
+        op.opType === 'delete' ||
+        (Boolean(op.payload.deletedAt) &&
+          !existingRec.data?.deletedAt &&
+          (op.changedFields?.includes('deletedAt') || op.opType === 'update'));
+      if (staffVisibilityMode === 'assigned' && isDeleteOrTrash && !isOwner) {
+        return {
+          status: 403,
+          error: 'Forbidden: only the record owner or a Company Admin may delete this record.',
+        };
+      }
+    }
+
+    const activeExisting = existingRec && !existingRec.isDeleted ? existingRec : null;
+    const ownershipExisting = op.opType === 'restore' ? existingRec : activeExisting;
+    if (
+      (op.module === 'contacts' || op.module === 'companies' || op.module === 'deals') &&
+      (op.opType === 'update' || op.opType === 'restore') &&
+      (op.changedFields?.includes('ownerId') || typeof op.payload.ownerId === 'string')
+    ) {
+      assertSyncOwnershipChangePermission({
+        module: op.module,
+        opType: op.opType,
+        existingRecord: ownershipExisting ? ownershipExisting.data : null,
+        incomingPayload: op.payload,
+        effectivePermissions: perms,
+      });
+    }
+
+    // Closed Deal Lock enforcement if modifying or hard-deleting an untrashed closed deal in PostgreSQL
+    if (
+      op.module === 'deals' &&
+      (op.opType === 'update' || (op.opType === 'delete' && !activeExisting?.data.deletedAt)) &&
+      activeExisting
+    ) {
+      const prevStatus = String(activeExisting.data.status || '');
+      const nextStatus = op.opType === 'delete' ? prevStatus : String(op.payload.status || prevStatus);
+      if (
+        isClosedDealStatus(prevStatus) &&
+        isClosedDealStatus(nextStatus) &&
+        !canReopenDeal({ uid: auth.caller.uid, isCompanyAdmin: isAdmin }, {
+          ownerId: String(activeExisting.data.ownerId || ''),
+          status: prevStatus as 'Open' | 'Won' | 'Lost',
+        })
+      ) {
+        return {
+          status: 403,
+          code: 'DEAL_LOCKED',
+          error: 'Closed deal is locked. Only the deal owner or Company Admin may reopen it.',
+        };
+      }
+    }
+
+    return null;
+  };
+
   const getReadySyncDeps = (
     res: express.Response
   ): {
@@ -190,14 +459,50 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         ready.syncHub.getWorkspaceStatusSummary(workspaceId),
         ready.syncHub.listOpenConflicts(workspaceId),
       ]);
+      const isAdmin = isCallerAdmin({
+        role: auth.teamCaller.role,
+        isMaster: auth.teamCaller.isMaster,
+      });
+      let visibleConflicts: SyncConflictItem[] = conflicts;
+      if (!isAdmin && conflicts.length > 0) {
+        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        const visibleIdsByKind = buildVisibleIdsByKindFromRecords(
+          allRecs,
+          {
+            uid: auth.caller.uid,
+            role: auth.teamCaller.role,
+            isMaster: auth.teamCaller.isMaster,
+          },
+          visMode
+        );
+        const recMap = new Map(allRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        const callerCtx = {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+          staffVisibilityMode: visMode,
+          visibleRecordIdsByKind: visibleIdsByKind,
+        };
+        visibleConflicts = conflicts
+          .map((c) =>
+            sanitizeConflictForCaller(
+              c,
+              callerCtx,
+              recMap.get(`${c.module}::${c.recordId}`) ?? null
+            )
+          )
+          .filter((c): c is SyncConflictItem => c !== null);
+      }
       res.json({
         ok: true,
         postgresAvailable: true,
         ...summary,
+        openConflictCount: isAdmin ? summary.openConflictCount : visibleConflicts.length,
         drivePersistenceIdleMinutes:
           summary.drivePersistenceIdleMinutes ??
           Math.max(1, Math.round(summary.inactivityThresholdMs / 60_000)),
-        openConflicts: conflicts,
+        openConflicts: visibleConflicts,
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to read workspace sync status.');
@@ -279,77 +584,56 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       auth.teamCaller.isMaster || auth.teamCaller.role === 'company_admin';
 
     try {
-      // Custom Role & RBAC enforcement
+      // Custom Role, RBAC, assigned-record ownership, and notification authorization
       const perms = await deps.getEffectivePermissions(workspaceId, auth.teamCaller);
-      if (op.module === 'customRoles' && !isAdmin) {
-        res.status(403).json({ error: 'Forbidden: only Company Admins may modify custom roles.' });
-        return;
-      }
-      if (op.module === 'teamSettings' && !isAdmin) {
-        res.status(403).json({ error: 'Forbidden: only Company Admins may modify team settings.' });
-        return;
-      }
-      if (op.module === 'contacts' && op.opType === 'create') {
-        const stage =
-          typeof op.payload.lifecycleStage === 'string'
-            ? op.payload.lifecycleStage.trim().toLowerCase()
-            : '';
-        if (stage === '' || stage === 'lead') {
-          assertCustomRolePermission(perms, 'create_leads');
-        } else {
-          assertCustomRolePermission(perms, 'create_contacts');
-        }
-      } else if (op.module === 'companies' && op.opType === 'create') {
-        assertCustomRolePermission(perms, 'create_companies');
-      } else if (op.module === 'deals') {
-        assertCustomRolePermission(perms, 'manage_deals');
-      } else if (
-        op.module === 'workspace' &&
-        (Array.isArray(op.payload.pipelines) || Array.isArray(op.payload.customStages))
-      ) {
-        assertCustomRolePermission(perms, 'manage_sales_pipeline');
-      }
-
-      // Look up existing record when checking ownerId transfers/assignments or closed-deal locks
-      const needsExistingLookup =
+      const needsRecordLookup =
+        (!isAdmin &&
+          (op.module === 'teamNotifications' ||
+            op.module === 'crmHistory' ||
+            STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module))) ||
         (op.module === 'deals' && op.opType === 'update') ||
         ((op.module === 'contacts' || op.module === 'companies' || op.module === 'deals') &&
           (op.opType === 'update' || op.opType === 'restore') &&
           (op.changedFields?.includes('ownerId') || typeof op.payload.ownerId === 'string'));
 
-      if (needsExistingLookup) {
-        const existingRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
-        const existingRec = existingRecs.find(
-          (r) => r.module === op.module && r.recordId === op.recordId && !r.isDeleted
-        );
+      const allRecs = needsRecordLookup
+        ? await ready.syncHub.listRecordsSince(workspaceId, 0)
+        : [];
+      const visMode = needsRecordLookup
+        ? await resolveStaffVisibilityMode(workspaceId, allRecs)
+        : deps.getWorkspaceStaffVisibilityMode
+          ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const)
+          : 'all';
+      const existingRec =
+        allRecs.find((r) => r.module === op.module && r.recordId === op.recordId) ?? null;
+      const visibleRecordIdsByKind =
+        !isAdmin && op.module === 'crmHistory'
+          ? buildVisibleIdsByKindFromRecords(
+              allRecs,
+              {
+                uid: auth.caller.uid,
+                role: auth.teamCaller.role,
+                isMaster: auth.teamCaller.isMaster,
+              },
+              visMode
+            )
+          : undefined;
 
-        assertSyncOwnershipChangePermission({
-          module: op.module,
-          opType: op.opType,
-          existingRecord: existingRec ? existingRec.data : null,
-          incomingPayload: op.payload,
-          effectivePermissions: perms,
+      const authDenial = checkOperationWriteAuthorization({
+        op,
+        auth,
+        isAdmin,
+        perms,
+        staffVisibilityMode: visMode,
+        existingRec,
+        visibleRecordIdsByKind,
+      });
+      if (authDenial) {
+        res.status(authDenial.status).json({
+          ...(authDenial.code ? { code: authDenial.code } : {}),
+          error: authDenial.error,
         });
-
-        // Closed Deal Lock enforcement if modifying a closed deal in PostgreSQL
-        if (op.module === 'deals' && op.opType === 'update' && existingRec) {
-          const prevStatus = String(existingRec.data.status || '');
-          const nextStatus = String(op.payload.status || prevStatus);
-          if (
-            isClosedDealStatus(prevStatus) &&
-            isClosedDealStatus(nextStatus) &&
-            !canReopenDeal({ uid: auth.caller.uid, isCompanyAdmin: isAdmin }, {
-              ownerId: String(existingRec.data.ownerId || ''),
-              status: prevStatus as 'Open' | 'Won' | 'Lost',
-            })
-          ) {
-            res.status(403).json({
-              code: 'DEAL_LOCKED',
-              error: 'Closed deal is locked. Only the deal owner or Company Admin may reopen it.',
-            });
-            return;
-          }
-        }
+        return;
       }
 
       const actorName =
@@ -383,12 +667,41 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       });
 
       if (result.status === 'conflict') {
-        ready.sseBroker.publishConflict(result.conflict);
+        const conflictExistingRec =
+          existingRec ??
+          (result.currentRecord
+            ? {
+                ownerUid: result.currentRecord.ownerUid,
+                data: result.currentRecord.data,
+              }
+            : null);
+        ready.sseBroker.publishConflict(result.conflict, visMode, conflictExistingRec);
+        const sanitizedConflict = isAdmin
+          ? result.conflict
+          : sanitizeConflictForCaller(
+              result.conflict,
+              {
+                uid: auth.caller.uid,
+                role: auth.teamCaller.role,
+                isMaster: auth.teamCaller.isMaster,
+                staffVisibilityMode: visMode,
+                visibleRecordIdsByKind,
+              },
+              conflictExistingRec
+            );
+        const sanitizedCurrentRecord = isAdmin
+          ? result.currentRecord
+          : sanitizedConflict && result.currentRecord
+            ? {
+                ...result.currentRecord,
+                data: stripPrivateNoteFields(result.currentRecord.data),
+              }
+            : null;
         res.status(409).json({
           ok: false,
           status: 'conflict',
-          conflict: result.conflict,
-          currentRecord: result.currentRecord,
+          conflict: sanitizedConflict,
+          currentRecord: sanitizedCurrentRecord,
           state: result.workspaceState,
         });
         return;
@@ -396,10 +709,16 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
 
       if (result.status === 'accepted') {
         const sseStarted = Date.now();
-        const visMode = deps.getWorkspaceStaffVisibilityMode
-          ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const)
-          : undefined;
-        ready.sseBroker.publishOperation(result.operation, visMode);
+        if (op.module === 'workspace' && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
+          const latestRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+          const nextVisMode = await resolveStaffVisibilityMode(workspaceId, latestRecs);
+          ready.sseBroker.refreshWorkspaceClientVisibility(workspaceId, nextVisMode, (caller) =>
+            buildVisibleIdsByKindFromRecords(latestRecs, caller, nextVisMode)
+          );
+          ready.sseBroker.publishOperation(result.operation, nextVisMode);
+        } else {
+          ready.sseBroker.publishOperation(result.operation, visMode);
+        }
         globalSyncTimingRecorder.record({
           requestId: saveReqId,
           workspaceId,
@@ -410,16 +729,335 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         });
       }
 
+      const sanitizedOperation = isAdmin
+        ? result.operation
+        : {
+            ...result.operation,
+            payload: stripPrivateNoteFields(result.operation.payload),
+          };
+      const sanitizedRecord = isAdmin
+        ? result.record
+        : result.record
+          ? {
+              ...result.record,
+              data: stripPrivateNoteFields(result.record.data),
+            }
+          : result.record;
+
       res.status(200).json({
         ok: true,
         status: result.status,
-        operation: result.operation,
-        record: result.record,
+        operation: sanitizedOperation,
+        record: sanitizedRecord,
         state: result.workspaceState,
         autoMergedFields: result.status === 'accepted' ? result.autoMergedFields : [],
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Failed to synchronize CRM operation.');
+    }
+  });
+
+  // 2b. Commit Bounded Batch of Operations into PostgreSQL + SSE Broadcast
+  // Reuses the exact same auth, RBAC, ownership, closed-deal, idempotency, and conflict rules per operation.
+  router.post('/api/workspaces/:workspaceId/sync/operations/batch', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: deps.enforcePaidPass,
+    });
+    if (!auth) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+
+    const parsed = commitBatchBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid batch sync operations payload.',
+      });
+      return;
+    }
+
+    const isAdmin =
+      auth.teamCaller.isMaster || auth.teamCaller.role === 'company_admin';
+    const actorName =
+      auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || auth.caller.uid;
+
+    try {
+      const perms = await deps.getEffectivePermissions(workspaceId, auth.teamCaller);
+      const existingRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+      const existingByKey = new Map<string, (typeof existingRecs)[number]>();
+      for (const rec of existingRecs) {
+        existingByKey.set(`${rec.module}::${rec.recordId}`, rec);
+      }
+      const batchVisMode = await resolveStaffVisibilityMode(workspaceId, existingRecs);
+      const batchVisibleIdsByKind = !isAdmin
+        ? buildVisibleIdsByKindFromRecords(
+            existingRecs,
+            {
+              uid: auth.caller.uid,
+              role: auth.teamCaller.role,
+              isMaster: auth.teamCaller.isMaster,
+            },
+            batchVisMode
+          )
+        : undefined;
+      let latestState: Awaited<ReturnType<PostgresSyncHub['getWorkspaceStatusSummary']>>['state'] | null = null;
+      const results: Array<{
+        operationId: string;
+        idempotencyKey: string;
+        module: string;
+        recordId: string;
+        ok: boolean;
+        status: 'accepted' | 'duplicate' | 'conflict' | 'rejected' | 'error';
+        httpStatus: number;
+        operation?: unknown;
+        record?: unknown;
+        conflict?: unknown;
+        currentRecord?: unknown;
+        autoMergedFields?: string[];
+        error?: string;
+        code?: string;
+      }> = [];
+
+      let acceptedCount = 0;
+      let duplicateCount = 0;
+      let conflictCount = 0;
+      let rejectedCount = 0;
+
+      let activeBatchVisMode = batchVisMode;
+      const moduleToKindMap: Record<string, string> = {
+        companies: 'company',
+        contacts: 'contact',
+        deals: 'deal',
+        activities: 'activity',
+        quotes: 'quote',
+      };
+
+      for (const op of parsed.data.operations) {
+        const idemKey = op.idempotencyKey || op.operationId;
+        try {
+          const existingRec = existingByKey.get(`${op.module}::${op.recordId}`) ?? null;
+          const authDenial = checkOperationWriteAuthorization({
+            op,
+            auth,
+            isAdmin,
+            perms,
+            staffVisibilityMode: activeBatchVisMode,
+            existingRec,
+            visibleRecordIdsByKind: batchVisibleIdsByKind,
+          });
+          if (authDenial) {
+            rejectedCount += 1;
+            results.push({
+              operationId: op.operationId,
+              idempotencyKey: idemKey,
+              module: op.module,
+              recordId: op.recordId,
+              ok: false,
+              status: 'rejected',
+              httpStatus: authDenial.status,
+              ...(authDenial.code ? { code: authDenial.code } : {}),
+              error: authDenial.error,
+            });
+            continue;
+          }
+
+          const commitRes = await ready.syncHub.commitOperation({
+            workspaceId,
+            operationId: op.operationId,
+            idempotencyKey: op.idempotencyKey,
+            actorUid: auth.caller.uid,
+            actorName,
+            module: op.module,
+            recordId: op.recordId,
+            opType: op.opType,
+            baseRevision: op.baseRevision,
+            payload: op.payload,
+            changedFields: op.changedFields,
+            baseSnapshot: op.baseSnapshot,
+            clientCreatedAt: op.clientCreatedAt,
+            schemaVersion: op.schemaVersion,
+          });
+          latestState = commitRes.workspaceState;
+
+          if (commitRes.status === 'conflict') {
+            conflictCount += 1;
+            const conflictExistingRec =
+              existingRec ??
+              (commitRes.currentRecord
+                ? {
+                    ownerUid: commitRes.currentRecord.ownerUid,
+                    data: commitRes.currentRecord.data,
+                  }
+                : null);
+            ready.sseBroker.publishConflict(
+              commitRes.conflict,
+              activeBatchVisMode,
+              conflictExistingRec
+            );
+            const sanitizedConflict = isAdmin
+              ? commitRes.conflict
+              : sanitizeConflictForCaller(
+                  commitRes.conflict,
+                  {
+                    uid: auth.caller.uid,
+                    role: auth.teamCaller.role,
+                    isMaster: auth.teamCaller.isMaster,
+                    staffVisibilityMode: activeBatchVisMode,
+                    visibleRecordIdsByKind: batchVisibleIdsByKind,
+                  },
+                  conflictExistingRec
+                );
+            const sanitizedCurrentRecord = isAdmin
+              ? commitRes.currentRecord
+              : sanitizedConflict && commitRes.currentRecord
+                ? {
+                    ...commitRes.currentRecord,
+                    data: stripPrivateNoteFields(commitRes.currentRecord.data),
+                  }
+                : null;
+            results.push({
+              operationId: op.operationId,
+              idempotencyKey: idemKey,
+              module: op.module,
+              recordId: op.recordId,
+              ok: false,
+              status: 'conflict',
+              httpStatus: 409,
+              conflict: sanitizedConflict,
+              currentRecord: sanitizedCurrentRecord,
+            });
+            continue;
+          }
+
+          if (commitRes.record) {
+            existingByKey.set(`${op.module}::${op.recordId}`, commitRes.record);
+            if (commitRes.record.module === 'workspace' && !commitRes.record.isDeleted) {
+              if (commitRes.record.data?.staffVisibilityMode === 'assigned') {
+                activeBatchVisMode = 'assigned';
+              } else if (commitRes.record.data?.staffVisibilityMode === 'all') {
+                activeBatchVisMode = 'all';
+              }
+            }
+            if (!isAdmin && batchVisibleIdsByKind) {
+              const kind = moduleToKindMap[commitRes.record.module];
+              if (kind) {
+                if (
+                  !commitRes.record.isDeleted &&
+                  isRecordDataAccessibleToCaller(
+                    commitRes.record.module,
+                    commitRes.record.data,
+                    {
+                      uid: auth.caller.uid,
+                      role: auth.teamCaller.role,
+                      isMaster: auth.teamCaller.isMaster,
+                      staffVisibilityMode: activeBatchVisMode,
+                    },
+                    commitRes.record.ownerUid
+                  )
+                ) {
+                  batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
+                } else {
+                  batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
+                }
+              }
+            }
+          }
+
+          if (commitRes.status === 'accepted') {
+            acceptedCount += 1;
+            if (
+              commitRes.operation.module === 'workspace' &&
+              ready.sseBroker.getConnectedCount(workspaceId) > 0
+            ) {
+              const currentRecs = Array.from(existingByKey.values());
+              ready.sseBroker.refreshWorkspaceClientVisibility(
+                workspaceId,
+                activeBatchVisMode,
+                (caller) => buildVisibleIdsByKindFromRecords(currentRecs, caller, activeBatchVisMode)
+              );
+            }
+            ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
+          } else {
+            duplicateCount += 1;
+          }
+
+          const sanitizedBatchOp = isAdmin
+            ? commitRes.operation
+            : {
+                ...commitRes.operation,
+                payload: stripPrivateNoteFields(commitRes.operation.payload),
+              };
+          const sanitizedBatchRec = isAdmin
+            ? commitRes.record
+            : commitRes.record
+              ? {
+                  ...commitRes.record,
+                  data: stripPrivateNoteFields(commitRes.record.data),
+                }
+              : commitRes.record;
+
+          results.push({
+            operationId: op.operationId,
+            idempotencyKey: idemKey,
+            module: op.module,
+            recordId: op.recordId,
+            ok: true,
+            status: commitRes.status,
+            httpStatus: 200,
+            operation: sanitizedBatchOp,
+            record: sanitizedBatchRec,
+            autoMergedFields: commitRes.status === 'accepted' ? commitRes.autoMergedFields : [],
+          });
+        } catch (opErr) {
+          if (opErr instanceof CustomRolePermissionError) {
+            rejectedCount += 1;
+            results.push({
+              operationId: op.operationId,
+              idempotencyKey: idemKey,
+              module: op.module,
+              recordId: op.recordId,
+              ok: false,
+              status: 'rejected',
+              httpStatus: opErr.status,
+              code: opErr.code,
+              error: opErr.message,
+            });
+            continue;
+          }
+          if (opErr instanceof PostgresUnavailableError) {
+            throw opErr;
+          }
+          rejectedCount += 1;
+          results.push({
+            operationId: op.operationId,
+            idempotencyKey: idemKey,
+            module: op.module,
+            recordId: op.recordId,
+            ok: false,
+            status: 'error',
+            httpStatus: 500,
+            error: opErr instanceof Error ? opErr.message : 'Failed to commit operation.',
+          });
+        }
+      }
+
+      const allConfirmed = conflictCount === 0 && rejectedCount === 0;
+      res.status(200).json({
+        ok: allConfirmed,
+        allConfirmed,
+        acceptedCount,
+        duplicateCount,
+        conflictCount,
+        rejectedCount,
+        results,
+        state: latestState,
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, 'Failed to synchronize CRM batch operations.');
     }
   });
 
@@ -541,6 +1179,84 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       }
 
       try {
+        const conflict = await ready.syncHub.getConflictById(workspaceId, conflictId);
+        if (!conflict) {
+          res.status(404).json({ error: 'Conflict record not found.' });
+          return;
+        }
+        const isAdmin = isCallerAdmin({
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+        });
+        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        const existingRec =
+          allRecs.find((r) => r.module === conflict.module && r.recordId === conflict.recordId) ??
+          null;
+        const visibleIdsByKind = !isAdmin
+          ? buildVisibleIdsByKindFromRecords(
+              allRecs,
+              {
+                uid: auth.caller.uid,
+                role: auth.teamCaller.role,
+                isMaster: auth.teamCaller.isMaster,
+              },
+              visMode
+            )
+          : undefined;
+        const callerVisCtx = {
+          uid: auth.caller.uid,
+          role: auth.teamCaller.role,
+          isMaster: auth.teamCaller.isMaster,
+          staffVisibilityMode: visMode,
+          visibleRecordIdsByKind: visibleIdsByKind,
+        };
+
+        if (!isAdmin) {
+          if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(conflict.module)) {
+            res.status(403).json({
+              error: 'Forbidden: only Company Admins may resolve conflicts for privileged records.',
+            });
+            return;
+          }
+          const accessibleConflict = sanitizeConflictForCaller(conflict, callerVisCtx, existingRec);
+          if (!accessibleConflict) {
+            res.status(403).json({
+              error: 'Forbidden: you do not have permission to resolve this conflict.',
+            });
+            return;
+          }
+          const perms = await deps.getEffectivePermissions(workspaceId, auth.teamCaller);
+          const mergedPayload =
+            parsed.data.strategy === 'custom_merge' || parsed.data.strategy === 'restore_deleted'
+              ? { ...(existingRec?.data ?? conflict.remoteData), ...(parsed.data.mergedData || {}) }
+              : { ...(existingRec?.data ?? conflict.remoteData), ...conflict.localData };
+          const resolveDenial = checkOperationWriteAuthorization({
+            op: {
+              module: conflict.module,
+              opType:
+                parsed.data.strategy === 'restore_deleted'
+                  ? 'restore'
+                  : 'update',
+              recordId: conflict.recordId,
+              payload: mergedPayload,
+            },
+            auth,
+            isAdmin,
+            perms,
+            staffVisibilityMode: visMode,
+            existingRec,
+            visibleRecordIdsByKind: visibleIdsByKind,
+          });
+          if (resolveDenial) {
+            res.status(resolveDenial.status).json({
+              ...(resolveDenial.code ? { code: resolveDenial.code } : {}),
+              error: resolveDenial.error,
+            });
+            return;
+          }
+        }
+
         const actorName =
           auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || auth.caller.uid;
         const resolved = await ready.syncHub.resolveConflict({
@@ -556,15 +1272,55 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           return;
         }
 
-        const visMode = deps.getWorkspaceStaffVisibilityMode
-          ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const)
-          : undefined;
-        ready.sseBroker.publishOperation(resolved.operation, visMode);
-        ready.sseBroker.publishConflictResolved(resolved.conflict, resolved.operation);
+        const nextResolvedVisMode =
+          resolved.record.module === 'workspace'
+            ? resolved.record.data?.staffVisibilityMode === 'assigned'
+              ? 'assigned'
+              : resolved.record.data?.staffVisibilityMode === 'all'
+                ? 'all'
+                : visMode
+            : visMode;
+        if (
+          resolved.record.module === 'workspace' &&
+          ready.sseBroker.getConnectedCount(workspaceId) > 0
+        ) {
+          const updatedRecs = allRecs.map((r) =>
+            r.module === resolved.record.module && r.recordId === resolved.record.recordId
+              ? resolved.record
+              : r
+          );
+          ready.sseBroker.refreshWorkspaceClientVisibility(
+            workspaceId,
+            nextResolvedVisMode,
+            (caller) => buildVisibleIdsByKindFromRecords(updatedRecs, caller, nextResolvedVisMode)
+          );
+        }
+        ready.sseBroker.publishOperation(resolved.operation, nextResolvedVisMode);
+        ready.sseBroker.publishConflictResolved(
+          resolved.conflict,
+          resolved.operation,
+          nextResolvedVisMode,
+          existingRec ?? { ownerUid: resolved.record.ownerUid, data: resolved.record.data }
+        );
 
         res.json({
           ok: true,
           ...resolved,
+          conflict: isAdmin
+            ? resolved.conflict
+            : sanitizeConflictForCaller(resolved.conflict, callerVisCtx, resolved.record),
+          operation: isAdmin
+            ? resolved.operation
+            : {
+                ...resolved.operation,
+                payload: stripPrivateNoteFields(resolved.operation.payload),
+              },
+          record: isAdmin
+            ? resolved.record
+            : {
+                ...resolved.record,
+                data: stripPrivateNoteFields(resolved.record.data),
+              },
         });
       } catch (err) {
         handleSyncRouteError(res, err, 'Failed to resolve synchronization conflict.');
@@ -625,6 +1381,13 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         res.status(401).json({ error: 'Invalid, expired, or already used SSE ticket.' });
         return;
       }
+      if (deps.verifyStreamTicketUser) {
+        const stillAuthorized = await deps.verifyStreamTicketUser(workspaceId, verified.userUid);
+        if (!stillAuthorized) {
+          res.status(403).json({ error: 'Forbidden: workspace access has been suspended or revoked.' });
+          return;
+        }
+      }
 
       const rawCursor =
         (typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'] : '') ||
@@ -634,28 +1397,59 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           ? Math.max(0, Math.floor(Number(rawCursor)))
           : 0;
 
-      const [summary, replayOps] = await Promise.all([
+      const [summary, replayOps, allWsRecs, openConflicts] = await Promise.all([
         ready.syncHub.getWorkspaceStatusSummary(workspaceId),
         ready.syncHub.listOperationsSince(workspaceId, cursorSeq, 500),
+        ready.syncHub.listRecordsSince(workspaceId, 0),
+        ready.syncHub.listOpenConflicts(workspaceId),
       ]);
 
-      const visMode = deps.getWorkspaceStaffVisibilityMode
-        ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => 'all' as const)
+      const visMode = await resolveStaffVisibilityMode(workspaceId, allWsRecs);
+      const isStreamAdmin = isCallerAdmin({
+        role: verified.role,
+        isMaster: verified.isMaster,
+      });
+      const visibleRecordIdsByKind = !isStreamAdmin
+        ? buildVisibleIdsByKindFromRecords(
+            allWsRecs,
+            {
+              uid: verified.userUid,
+              role: verified.role,
+              isMaster: verified.isMaster,
+            },
+            visMode
+          )
         : undefined;
+
+      const streamCallerCtx = {
+        workspaceId,
+        uid: verified.userUid,
+        role: verified.role,
+        isMaster: verified.isMaster,
+        staffVisibilityMode: visMode,
+        visibleRecordIdsByKind,
+      };
+      let filteredOpenConflictCount = summary.openConflictCount;
+      if (!isStreamAdmin) {
+        const recMap = new Map(allWsRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        filteredOpenConflictCount = openConflicts.filter((c) =>
+          Boolean(
+            sanitizeConflictForCaller(
+              c,
+              streamCallerCtx,
+              recMap.get(`${c.module}::${c.recordId}`) ?? null
+            )
+          )
+        ).length;
+      }
 
       ready.sseBroker.attachStream({
         req,
         res,
-        caller: {
-          workspaceId,
-          uid: verified.userUid,
-          role: verified.role,
-          isMaster: verified.isMaster,
-          staffVisibilityMode: visMode,
-        },
+        caller: streamCallerCtx,
         replayOperations: replayOps,
         state: summary.state,
-        openConflictCount: summary.openConflictCount,
+        openConflictCount: filteredOpenConflictCount,
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Failed to establish real-time sync stream.');
@@ -678,7 +1472,11 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     if (!ready) return;
 
     try {
-      const result = await ready.archiveEngine.archiveWorkspaceNow(workspaceId);
+      const forceFullSnapshot = Boolean((req.body as { forceFullSnapshot?: unknown } | undefined)?.forceFullSnapshot);
+      const result = await ready.archiveEngine.archiveWorkspaceNow(
+        workspaceId,
+        forceFullSnapshot ? { forceFullSnapshot: true } : undefined
+      );
       if (!result.archived && result.errorCode === 'auth_expired') {
         res.status(401).json({ ok: false, ...result });
         return;

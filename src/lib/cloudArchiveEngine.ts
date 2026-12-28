@@ -27,10 +27,17 @@ import {
   type CloudByosProviderId,
 } from './serverByosBroker.ts';
 import {
+  sanitizeConflictForCaller,
   sanitizeOperationPayloadForCaller,
+  STAFF_ASSIGNED_RESTRICTED_MODULES,
+  STAFF_PRIVILEGED_ADMIN_ONLY_MODULES,
   type SyncSseBroker,
 } from './syncSseBroker.ts';
 import { globalSyncTimingRecorder } from './syncTimingTelemetry.ts';
+import { runWithBoundedConcurrency } from './boundedConcurrency.ts';
+
+export const DEFAULT_UPLOAD_CONCURRENCY = 4;
+export const FULL_SNAPSHOT_CADENCE = 10;
 
 export const ARCHIVE_MODULES: readonly string[] = [
   ...PARTITIONED_COLLECTIONS,
@@ -124,6 +131,15 @@ export interface CloudArchiveResult {
   deletedOpsCount?: number;
   deletedRecordsCount?: number;
   verifiedAt?: string;
+  syncMode?: 'full' | 'incremental';
+  concurrencyUsed?: number;
+  uploadedFiles?: string[];
+  skippedUnchangedFiles?: string[];
+  failedFiles?: Array<{ path: string; error: string }>;
+  peakInFlightUploads?: number;
+  peakInFlightVerifies?: number;
+  joinedInFlight?: boolean;
+  durationMs?: number;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -142,9 +158,13 @@ export interface RestoreWorkspaceResult {
   cloudError: { code: string; message: string } | null;
 }
 
-const ARCHIVE_MANIFEST_PATH = 'archive/manifest.json';
-const ARCHIVE_SCHEMA_PATH = 'archive/metadata/schema-version.json';
-const ARCHIVE_CHECKSUMS_PATH = 'archive/metadata/checksums.json';
+// Canonical flat two-level filenames stored directly inside <ADMIN_UID> / <STAFF_UID>.
+// NO nested archive/, snapshots/, modules/, or metadata/ subfolders are ever created.
+export const ARCHIVE_MANIFEST_PATH = 'crm_manifest.json';
+export const ARCHIVE_SCHEMA_PATH = 'crm_schema_version.json';
+export const ARCHIVE_CHECKSUMS_PATH = 'crm_checksums.json';
+// Strictly read-only fallback path for legacy nested archives during discovery/recovery.
+export const LEGACY_ARCHIVE_MANIFEST_PATH = 'archive/manifest.json';
 
 function sha256Buffer(buf: Uint8Array | Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -189,20 +209,150 @@ function upsertRecordInArray(
   arr: Array<Record<string, unknown>>,
   recordId: string,
   nextData: Record<string, unknown>,
-  isDeleted: boolean
+  isDeleted: boolean,
+  idField = 'id'
 ): Array<Record<string, unknown>> {
-  const idx = arr.findIndex((item) => String(item?.id || '') === recordId);
+  const idx = arr.findIndex(
+    (item) => String(item?.[idField] ?? item?.id ?? '') === recordId
+  );
   if (isDeleted) {
     if (idx === -1) return arr;
     return arr.filter((_, i) => i !== idx);
   }
-  const merged = { ...nextData, id: nextData.id ?? recordId };
+  const merged: Record<string, unknown> = {
+    ...nextData,
+    [idField]: nextData[idField] ?? recordId,
+    id: nextData.id ?? recordId,
+  };
+  const clearedDeletedAt = !('deletedAt' in nextData) || nextData.deletedAt === null;
+  if (merged.deletedAt === null) {
+    delete merged.deletedAt;
+  }
   if (idx === -1) {
     return [...arr, merged];
   }
   const copy = [...arr];
-  copy[idx] = { ...copy[idx], ...merged };
+  const prev = { ...copy[idx] };
+  if (clearedDeletedAt) {
+    delete prev.deletedAt;
+  }
+  copy[idx] = { ...prev, ...merged };
   return copy;
+}
+
+const PRIVATE_RECORD_NOTE_FIELDS = ['privateWorkspaceNotes', 'internalOwnerOnlyNotes'] as const;
+
+const HISTORY_ALLOWED_ENTITY_KINDS = new Set([
+  'company',
+  'contact',
+  'deal',
+  'activity',
+  'quote',
+]);
+
+function buildVisibleRecordIdsByKind(
+  snapshot: WorkspaceBackupSnapshot
+): Record<string, Set<string>> {
+  return {
+    company: new Set((snapshot.companies || []).map((r) => String(r.id))),
+    contact: new Set((snapshot.contacts || []).map((r) => String(r.id))),
+    deal: new Set((snapshot.deals || []).map((r) => String(r.id))),
+    activity: new Set((snapshot.activities || []).map((r) => String(r.id))),
+    quote: new Set((snapshot.quotes || []).map((r) => String(r.id))),
+  };
+}
+
+export function filterSyncRecordsForCallerVisibility(
+  records: SyncRecordHead[],
+  caller: { uid: string; role: string; isMaster?: boolean },
+  staffVisibilityMode: 'all' | 'assigned',
+  visibleFileLinkIds?: Set<string>,
+  visibleRecordIdsByKind?: Record<string, Set<string>>
+): SyncRecordHead[] {
+  if (
+    caller.isMaster ||
+    caller.role === 'master_admin' ||
+    caller.role === 'company_admin'
+  ) {
+    return records;
+  }
+
+  const out: SyncRecordHead[] = [];
+  for (const rec of records) {
+    // Privileged admin-only modules (auditLogs, customRoles, teamSettings) are denied in raw deltas for Staff
+    if (STAFF_PRIVILEGED_ADMIN_ONLY_MODULES.has(rec.module)) {
+      continue;
+    }
+
+    const data = rec.data && typeof rec.data === 'object' ? { ...rec.data } : {};
+
+    if (STAFF_ASSIGNED_RESTRICTED_MODULES.has(rec.module) && staffVisibilityMode === 'assigned') {
+      const ownerId =
+        typeof data.ownerId === 'string'
+          ? data.ownerId
+          : typeof rec.ownerUid === 'string'
+            ? rec.ownerUid
+            : '';
+      const assignedToUid = typeof data.assignedToUid === 'string' ? data.assignedToUid : '';
+      const sharedWithUids = Array.isArray(data.sharedWithUids)
+        ? data.sharedWithUids.map(String)
+        : [];
+      const canSee =
+        ownerId === caller.uid ||
+        assignedToUid === caller.uid ||
+        sharedWithUids.includes(caller.uid);
+      if (!canSee) {
+        continue;
+      }
+    }
+
+    // Fail-closed filtering for crmHistory on Staff callers
+    if (rec.module === 'crmHistory') {
+      const entityKind = typeof data.entityKind === 'string' ? data.entityKind : '';
+      const entityId = typeof data.entityId === 'string' ? data.entityId : '';
+      if (!HISTORY_ALLOWED_ENTITY_KINDS.has(entityKind) || !entityId) {
+        continue;
+      }
+      if (staffVisibilityMode === 'assigned') {
+        const allowedSet = visibleRecordIdsByKind?.[entityKind];
+        if (!allowedSet || !allowedSet.has(entityId)) {
+          continue;
+        }
+      }
+    }
+
+    // Hide notifications addressed to a different user
+    if (rec.module === 'teamNotifications') {
+      const recipient =
+        typeof data.recipientUid === 'string' && data.recipientUid.trim()
+          ? data.recipientUid.trim()
+          : typeof data.ownerUid === 'string' && data.ownerUid.trim()
+            ? data.ownerUid.trim()
+            : '';
+      if (recipient && recipient !== caller.uid) {
+        continue;
+      }
+    }
+
+    for (const field of PRIVATE_RECORD_NOTE_FIELDS) {
+      if (field in data) {
+        delete data[field];
+      }
+    }
+
+    if (rec.module === 'workspace' && Array.isArray(data.fileLinks) && visibleFileLinkIds) {
+      data.fileLinks = data.fileLinks.filter((link) => {
+        const lid = link && typeof link === 'object' ? String((link as Record<string, unknown>).id || '') : '';
+        return lid ? visibleFileLinkIds.has(lid) : false;
+      });
+    }
+
+    out.push({
+      ...rec,
+      data,
+    });
+  }
+  return out;
 }
 
 export function applySyncRecordsOntoSnapshot(params: {
@@ -296,7 +446,8 @@ export function applySyncRecordsOntoSnapshot(params: {
         existingArr,
         rec.recordId,
         rec.data,
-        rec.isDeleted
+        rec.isDeleted,
+        col === 'crmHistory' ? 'eventKey' : 'id'
       );
     }
   }
@@ -386,6 +537,8 @@ export interface CloudArchiveEngineOptions {
   sseBroker?: SyncSseBroker;
   nowMs?: () => number;
   pollIntervalMs?: number;
+  uploadConcurrency?: number;
+  fullSnapshotCadence?: number;
   redisLock?: {
     withLock<T>(key: string, fn: () => Promise<T>, ttlMs?: number): Promise<{ acquired: boolean; result?: T }>;
   };
@@ -394,20 +547,35 @@ export interface CloudArchiveEngineOptions {
 export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
   const nowMs = options.nowMs ?? (() => Date.now());
   const pollIntervalMs = Math.max(1_000, options.pollIntervalMs ?? 60_000);
+  const uploadConcurrency = Math.max(
+    1,
+    Math.min(DEFAULT_UPLOAD_CONCURRENCY, Math.floor(options.uploadConcurrency ?? DEFAULT_UPLOAD_CONCURRENCY))
+  );
+  const fullSnapshotCadence = Math.max(
+    1,
+    Math.floor(options.fullSnapshotCadence ?? FULL_SNAPSHOT_CADENCE)
+  );
   let pollerTimer: ReturnType<typeof setInterval> | null = null;
   let runningCycle = false;
+  const inFlightManualSyncs = new Map<string, Promise<CloudArchiveResult>>();
 
   const readVerifiedCloudManifest = async (
     transport: ByosFileTransport,
     workspaceId: string
   ): Promise<CloudArchiveManifest | null> => {
-    const manifestRead = await transport.readFile(ARCHIVE_MANIFEST_PATH);
+    let manifestRead = await transport.readFile(ARCHIVE_MANIFEST_PATH);
+    let sourceLabel = ARCHIVE_MANIFEST_PATH;
+    // Read-only fallback to pre-existing legacy nested manifest (never moved/renamed/deleted).
+    if (!manifestRead) {
+      manifestRead = await transport.readFile(LEGACY_ARCHIVE_MANIFEST_PATH);
+      sourceLabel = LEGACY_ARCHIVE_MANIFEST_PATH;
+    }
     if (!manifestRead) return null;
     let parsed: CloudArchiveManifest;
     try {
       parsed = JSON.parse(manifestRead.content) as CloudArchiveManifest;
     } catch {
-      throw new ByosTransportError('corrupted', 'Cloud archive manifest.json is corrupted JSON.');
+      throw new ByosTransportError('corrupted', `Cloud archive ${sourceLabel} is corrupted JSON.`);
     }
     if (!parsed || parsed.workspaceId !== workspaceId || parsed.schemaVersion !== 2) {
       throw new ByosTransportError(
@@ -481,8 +649,10 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
 
   const executeWorkspaceArchival = async (
     workspaceId: string,
-    forceManual: boolean
+    forceManual: boolean,
+    opts?: { forceFullSnapshot?: boolean }
   ): Promise<CloudArchiveResult> => {
+    const startedMs = nowMs();
     const lockRes = await runWithArchiveLock(workspaceId, async () => {
       const conn = await options.cloudBroker.resolveActiveCloudConnection(workspaceId);
       if (!conn || conn.provider !== 'google-drive') {
@@ -511,9 +681,12 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
 
       const { archiveId, manifestVersion, watermarkSeq } = attempt;
       const nowIso = new Date(nowMs()).toISOString();
+      const uploadedFiles: string[] = [];
+      const skippedUnchangedFiles: string[] = [];
+      const failedFiles: Array<{ path: string; error: string }> = [];
 
       try {
-        // 1. Load baseline from existing verified cloud archive OR existing legacy partitioned workspace
+        // 1. Load baseline from existing verified cloud archive (flat or legacy read-only) OR partitioned workspace
         let baselineSnapshot: WorkspaceBackupSnapshot | null = null;
         let baselineCustomRoles: CompanyCustomRole[] = [];
         let baselineTombstones: CompleteWorkspaceArchiveDocument['tombstones'] = [];
@@ -529,7 +702,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           baselineCustomRoles = prevDoc.customRoles || [];
           baselineTombstones = prevDoc.tombstones || [];
         } else {
-          // Safe initial migration bridge from partitioned v2 BYOS workspace if present
+          // Safe initial read-only migration bridge from partitioned v2 BYOS workspace if present
           const legacyPartitioned = await loadPartitionedWorkspace(
             conn.transport,
             workspaceId
@@ -538,6 +711,22 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
             baselineSnapshot = legacyPartitioned.snapshot;
           }
         }
+
+        // Determine full vs incremental cycle: full on first sync, every 10th verified sync,
+        // missing baseline checksums, or explicit forceFullSnapshot.
+        const priorModuleChecksums: Record<string, string> = {
+          ...(attempt.state.lastModuleChecksums || {}),
+        };
+        const isPeriodicFullSync =
+          attempt.state.verifiedSyncCount === 0 ||
+          attempt.state.verifiedSyncCount % fullSnapshotCadence === 0;
+        const isFullSnapshot = Boolean(
+          opts?.forceFullSnapshot ||
+            !existingArchiveManifest ||
+            isPeriodicFullSync ||
+            Object.keys(priorModuleChecksums).length === 0
+        );
+        const syncMode: 'full' | 'incremental' = isFullSnapshot ? 'full' : 'incremental';
 
         // 2. Apply all PostgreSQL temporary records up to watermarkSeq onto baseline
         const pgRecords = await options.syncHub.listAllTemporaryRecordsUpToWatermark(
@@ -556,23 +745,9 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           nowIso,
         });
 
-        // 3. Build COMPLETE canonical compressed artifacts
+        // 3. Build flat deterministic artifacts (ZERO nested subfolders beneath UID folder)
         const versionTag = String(manifestVersion).padStart(3, '0');
-        const snapshotPath = `archive/snapshots/snapshot-v${versionTag}.json.gz`;
-
-        const fullArchiveDoc: CompleteWorkspaceArchiveDocument = {
-          schemaVersion: 2,
-          archiveId,
-          workspaceId,
-          manifestVersion,
-          watermarkSeq,
-          createdAt: nowIso,
-          snapshot: merged.snapshot,
-          customRoles: merged.customRoles,
-          tombstones: merged.tombstones,
-        };
-        const fullJson = JSON.stringify(fullArchiveDoc);
-        const fullGz = new Uint8Array(gzipSync(Buffer.from(fullJson, 'utf8')));
+        const snapshotPath = `crm_snapshot_v${versionTag}.json.gz`;
 
         const artifactsToUploadAndVerify: Array<{
           path: string;
@@ -584,79 +759,126 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         }> = [];
 
         const checksumEntries: Record<string, ArchiveFileChecksumEntry> = {};
-
-        artifactsToUploadAndVerify.push({
-          path: snapshotPath,
-          rawString: fullJson,
-          gzBytes: fullGz,
-          contentType: 'application/gzip',
-          recordCount: 1,
-          isBinary: true,
-        });
-        checksumEntries[snapshotPath] = {
-          path: snapshotPath,
-          gzipSha256: sha256Buffer(fullGz),
-          uncompressedSha256: sha256Buffer(Buffer.from(fullJson, 'utf8')),
-          compressedBytes: fullGz.byteLength,
-          uncompressedBytes: Buffer.byteLength(fullJson, 'utf8'),
-          recordCount: 1,
-        };
-
+        const nextModuleChecksums: Record<string, string> = { ...priorModuleChecksums };
         const modulePaths: Record<string, string> = {};
         const moduleCounts: Record<string, number> = {};
         let totalActiveRecords = 0;
+        let changedModuleCount = 0;
 
         for (const col of PARTITIONED_COLLECTIONS) {
           const items = ((merged.snapshot[col] as unknown as Array<Record<string, unknown>>) || []);
           moduleCounts[col] = items.length;
           totalActiveRecords += items.length;
-          const modPath = `archive/modules/${col}.jsonl.gz`;
+          const modPath = `${col}_data.jsonl.gz`;
           modulePaths[col] = modPath;
           const jsonl = items.map((item) => JSON.stringify(item)).join('\n');
           const gz = new Uint8Array(gzipSync(Buffer.from(jsonl, 'utf8')));
-          artifactsToUploadAndVerify.push({
-            path: modPath,
-            rawString: jsonl,
-            gzBytes: gz,
-            contentType: 'application/gzip',
-            recordCount: items.length,
-            isBinary: true,
-          });
+          const gzSha = sha256Buffer(gz);
+          const rawSha = sha256Buffer(Buffer.from(jsonl, 'utf8'));
           checksumEntries[modPath] = {
             path: modPath,
-            gzipSha256: sha256Buffer(gz),
-            uncompressedSha256: sha256Buffer(Buffer.from(jsonl, 'utf8')),
+            gzipSha256: gzSha,
+            uncompressedSha256: rawSha,
             compressedBytes: gz.byteLength,
             uncompressedBytes: Buffer.byteLength(jsonl, 'utf8'),
             recordCount: items.length,
           };
+          const unchanged =
+            !isFullSnapshot && priorModuleChecksums[modPath] === gzSha;
+          if (unchanged) {
+            skippedUnchangedFiles.push(modPath);
+          } else {
+            changedModuleCount += 1;
+            nextModuleChecksums[modPath] = gzSha;
+            artifactsToUploadAndVerify.push({
+              path: modPath,
+              rawString: jsonl,
+              gzBytes: gz,
+              contentType: 'application/gzip',
+              recordCount: items.length,
+              isBinary: true,
+            });
+          }
         }
 
-        // Custom Roles JSONL
+        // Custom Roles JSONL (flat filename)
         moduleCounts.customRoles = merged.customRoles.length;
         totalActiveRecords += merged.customRoles.length;
-        const rolesPath = 'archive/modules/customRoles.jsonl.gz';
+        const rolesPath = 'customRoles_data.jsonl.gz';
         modulePaths.customRoles = rolesPath;
         const rolesJsonl = merged.customRoles.map((r) => JSON.stringify(r)).join('\n');
         const rolesGz = new Uint8Array(gzipSync(Buffer.from(rolesJsonl, 'utf8')));
-        artifactsToUploadAndVerify.push({
-          path: rolesPath,
-          rawString: rolesJsonl,
-          gzBytes: rolesGz,
-          contentType: 'application/gzip',
-          recordCount: merged.customRoles.length,
-          isBinary: true,
-        });
+        const rolesGzSha = sha256Buffer(rolesGz);
         checksumEntries[rolesPath] = {
           path: rolesPath,
-          gzipSha256: sha256Buffer(rolesGz),
+          gzipSha256: rolesGzSha,
           uncompressedSha256: sha256Buffer(Buffer.from(rolesJsonl, 'utf8')),
           compressedBytes: rolesGz.byteLength,
           uncompressedBytes: Buffer.byteLength(rolesJsonl, 'utf8'),
           recordCount: merged.customRoles.length,
         };
+        if (!isFullSnapshot && priorModuleChecksums[rolesPath] === rolesGzSha) {
+          skippedUnchangedFiles.push(rolesPath);
+        } else {
+          changedModuleCount += 1;
+          nextModuleChecksums[rolesPath] = rolesGzSha;
+          artifactsToUploadAndVerify.push({
+            path: rolesPath,
+            rawString: rolesJsonl,
+            gzBytes: rolesGz,
+            contentType: 'application/gzip',
+            recordCount: merged.customRoles.length,
+            isBinary: true,
+          });
+        }
 
-        // Schema Version metadata
+        // Decide whether to write a new snapshot file or reuse existing verified baseline
+        let effectiveSnapshotPath = snapshotPath;
+        let effectiveSnapshotSha256 = '';
+        const shouldUploadSnapshot =
+          isFullSnapshot ||
+          changedModuleCount > 0 ||
+          pgRecords.length > 0 ||
+          !existingArchiveManifest;
+
+        if (shouldUploadSnapshot) {
+          const fullArchiveDoc: CompleteWorkspaceArchiveDocument = {
+            schemaVersion: 2,
+            archiveId,
+            workspaceId,
+            manifestVersion,
+            watermarkSeq,
+            createdAt: nowIso,
+            snapshot: merged.snapshot,
+            customRoles: merged.customRoles,
+            tombstones: merged.tombstones,
+          };
+          const fullJson = JSON.stringify(fullArchiveDoc);
+          const fullGz = new Uint8Array(gzipSync(Buffer.from(fullJson, 'utf8')));
+          effectiveSnapshotSha256 = sha256Buffer(fullGz);
+          artifactsToUploadAndVerify.unshift({
+            path: snapshotPath,
+            rawString: fullJson,
+            gzBytes: fullGz,
+            contentType: 'application/gzip',
+            recordCount: 1,
+            isBinary: true,
+          });
+          checksumEntries[snapshotPath] = {
+            path: snapshotPath,
+            gzipSha256: effectiveSnapshotSha256,
+            uncompressedSha256: sha256Buffer(Buffer.from(fullJson, 'utf8')),
+            compressedBytes: fullGz.byteLength,
+            uncompressedBytes: Buffer.byteLength(fullJson, 'utf8'),
+            recordCount: 1,
+          };
+        } else {
+          effectiveSnapshotPath = existingArchiveManifest!.snapshotPath;
+          effectiveSnapshotSha256 = existingArchiveManifest!.snapshotSha256;
+          skippedUnchangedFiles.push(effectiveSnapshotPath);
+        }
+
+        // Schema Version metadata (flat filename; skip if full=false and unchanged)
         const schemaDoc = JSON.stringify({
           schemaVersion: SYNC_SCHEMA_VERSION,
           app: 'Veylo CRM',
@@ -673,7 +895,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           isBinary: false,
         });
 
-        // Checksums metadata
+        // Checksums metadata (flat filename)
         const checksumsDocObj: ArchiveChecksumsFile = {
           schemaVersion: 2,
           archiveId,
@@ -691,107 +913,155 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           isBinary: false,
         });
 
-        // 4. Upload all data + metadata artifacts
-        for (const art of artifactsToUploadAndVerify) {
-          if (art.isBinary && art.gzBytes) {
-            await options.cloudBroker.uploadBinaryBuffer(
-              conn.transport,
-              art.path,
-              art.gzBytes,
-              art.contentType
-            );
+        // 4. Upload eligible artifacts with bounded concurrency (max 4 workers)
+        const uploadingState = await options.syncHub.setArchivalStage({
+          workspaceId,
+          archiveId,
+          archivalStatus: 'archiving',
+          archiveStatus: 'building',
+          syncStage: 'uploading',
+        });
+        options.sseBroker?.publishArchivalStatus(uploadingState);
+
+        const uploadBatch = await runWithBoundedConcurrency(
+          artifactsToUploadAndVerify,
+          uploadConcurrency,
+          async (art) => {
+            if (art.isBinary && art.gzBytes) {
+              await options.cloudBroker.uploadBinaryBuffer(
+                conn.transport,
+                art.path,
+                art.gzBytes,
+                art.contentType
+              );
+            } else {
+              await conn.transport.writeFileConditional(art.path, art.rawString);
+            }
+            return art.path;
+          }
+        );
+
+        for (let i = 0; i < uploadBatch.outcomes.length; i++) {
+          const outcome = uploadBatch.outcomes[i]!;
+          const art = artifactsToUploadAndVerify[i]!;
+          if (outcome.ok) {
+            uploadedFiles.push(art.path);
           } else {
-            await conn.transport.writeFileConditional(art.path, art.rawString);
+            const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+            failedFiles.push({ path: art.path, error: msg });
           }
         }
 
-        // 5. Transition PostgreSQL state to VERIFYING and read-back EVERY uploaded file
+        if (uploadBatch.failedCount > 0) {
+          const firstErr = uploadBatch.outcomes.find((o) => !o.ok)?.error;
+          throw firstErr ?? new Error(`Failed to upload ${uploadBatch.failedCount} Drive file(s).`);
+        }
+
+        // 5. Transition PostgreSQL state to VERIFYING and read-back EVERY uploaded artifact (bounded max 4)
         const verifyingState = await options.syncHub.setArchivalStage({
           workspaceId,
           archiveId,
           archivalStatus: 'verifying',
           archiveStatus: 'verifying',
+          syncStage: 'verifying',
         });
         options.sseBroker?.publishArchivalStatus(verifyingState);
 
-        for (const art of artifactsToUploadAndVerify) {
-          if (art.isBinary && art.gzBytes) {
-            const readBackGz = await options.cloudBroker.downloadBinaryBuffer(
-              conn.transport,
-              art.path
-            );
-            if (!readBackGz) {
-              throw new ByosTransportError(
-                'corrupted',
-                `Read-back verification failed: missing ${art.path} on ${conn.provider}.`
+        const verifyBatch = await runWithBoundedConcurrency(
+          artifactsToUploadAndVerify,
+          uploadConcurrency,
+          async (art) => {
+            if (art.isBinary && art.gzBytes) {
+              const readBackGz = await options.cloudBroker.downloadBinaryBuffer(
+                conn.transport,
+                art.path
               );
-            }
-            const expectedEntry = checksumEntries[art.path]!;
-            const actualGzHash = sha256Buffer(readBackGz);
-            if (actualGzHash !== expectedEntry.gzipSha256) {
-              throw new ByosTransportError(
-                'corrupted',
-                `Read-back gzip checksum mismatch for ${art.path}.`
-              );
-            }
-            let gunzipped: Buffer;
-            try {
-              gunzipped = gunzipSync(readBackGz);
-            } catch {
-              throw new ByosTransportError(
-                'corrupted',
-                `Read-back decompression failed for ${art.path}.`
-              );
-            }
-            if (sha256Buffer(gunzipped) !== expectedEntry.uncompressedSha256) {
-              throw new ByosTransportError(
-                'corrupted',
-                `Read-back uncompressed SHA-256 mismatch for ${art.path}.`
-              );
-            }
-            const text = gunzipped.toString('utf8');
-            if (art.path === snapshotPath) {
-              const parsedSnap = JSON.parse(text) as CompleteWorkspaceArchiveDocument;
+              if (!readBackGz) {
+                throw new ByosTransportError(
+                  'corrupted',
+                  `Read-back verification failed: missing ${art.path} on ${conn.provider}.`
+                );
+              }
+              const expectedEntry = checksumEntries[art.path]!;
+              const actualGzHash = sha256Buffer(readBackGz);
+              if (actualGzHash !== expectedEntry.gzipSha256) {
+                throw new ByosTransportError(
+                  'corrupted',
+                  `Read-back gzip checksum mismatch for ${art.path}.`
+                );
+              }
+              let gunzipped: Buffer;
+              try {
+                gunzipped = gunzipSync(readBackGz);
+              } catch {
+                throw new ByosTransportError(
+                  'corrupted',
+                  `Read-back decompression failed for ${art.path}.`
+                );
+              }
+              if (sha256Buffer(gunzipped) !== expectedEntry.uncompressedSha256) {
+                throw new ByosTransportError(
+                  'corrupted',
+                  `Read-back uncompressed SHA-256 mismatch for ${art.path}.`
+                );
+              }
+              const text = gunzipped.toString('utf8');
+              if (art.path === effectiveSnapshotPath) {
+                const parsedSnap = JSON.parse(text) as CompleteWorkspaceArchiveDocument;
+                if (
+                  parsedSnap.workspaceId !== workspaceId ||
+                  parsedSnap.archiveId !== archiveId ||
+                  parsedSnap.schemaVersion !== 2
+                ) {
+                  throw new ByosTransportError(
+                    'corrupted',
+                    'Read-back snapshot failed schema/workspace validation.'
+                  );
+                }
+              } else if (art.path.endsWith('.jsonl.gz')) {
+                const lines = text ? text.split('\n').filter(Boolean) : [];
+                if (lines.length !== art.recordCount) {
+                  throw new ByosTransportError(
+                    'corrupted',
+                    `Read-back line count mismatch for ${art.path} (expected ${art.recordCount}, got ${lines.length}).`
+                  );
+                }
+              }
+            } else {
+              const readBackJson = await conn.transport.readFile(art.path);
+              if (!readBackJson) {
+                throw new ByosTransportError(
+                  'corrupted',
+                  `Read-back verification failed: missing ${art.path}.`
+                );
+              }
               if (
-                parsedSnap.workspaceId !== workspaceId ||
-                parsedSnap.archiveId !== archiveId ||
-                parsedSnap.schemaVersion !== 2
+                sha256Buffer(Buffer.from(readBackJson.content, 'utf8')) !==
+                sha256Buffer(Buffer.from(art.rawString, 'utf8'))
               ) {
                 throw new ByosTransportError(
                   'corrupted',
-                  'Read-back snapshot failed schema/workspace validation.'
-                );
-              }
-            } else if (art.path.endsWith('.jsonl.gz')) {
-              const lines = text ? text.split('\n').filter(Boolean) : [];
-              if (lines.length !== art.recordCount) {
-                throw new ByosTransportError(
-                  'corrupted',
-                  `Read-back line count mismatch for ${art.path} (expected ${art.recordCount}, got ${lines.length}).`
+                  `Read-back metadata checksum mismatch for ${art.path}.`
                 );
               }
             }
-          } else {
-            const readBackJson = await conn.transport.readFile(art.path);
-            if (!readBackJson) {
-              throw new ByosTransportError(
-                'corrupted',
-                `Read-back verification failed: missing ${art.path}.`
-              );
-            }
-            if (
-              sha256Buffer(Buffer.from(readBackJson.content, 'utf8')) !==
-              sha256Buffer(Buffer.from(art.rawString, 'utf8'))
-            ) {
-              throw new ByosTransportError(
-                'corrupted',
-                `Read-back metadata checksum mismatch for ${art.path}.`
-              );
+            return art.path;
+          }
+        );
+
+        if (verifyBatch.failedCount > 0) {
+          for (let i = 0; i < verifyBatch.outcomes.length; i++) {
+            const outcome = verifyBatch.outcomes[i]!;
+            if (!outcome.ok) {
+              const msg = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+              failedFiles.push({ path: artifactsToUploadAndVerify[i]!.path, error: msg });
             }
           }
+          const firstErr = verifyBatch.outcomes.find((o) => !o.ok)?.error;
+          throw firstErr ?? new Error(`Read-back verification failed for ${verifyBatch.failedCount} file(s).`);
         }
 
-        // 6. Publish manifest.json ONLY AFTER full artifact read-back passes, then read-back manifest.json
+        // 6. Publish flat crm_manifest.json ONLY AFTER full artifact read-back passes, then verify manifest
         const verifiedIso = new Date(nowMs()).toISOString();
         const manifestWithoutChecksum = {
           schemaVersion: 2 as const,
@@ -801,7 +1071,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           provider: conn.provider,
           manifestVersion,
           watermarkSeq,
-          snapshotPath,
+          snapshotPath: effectiveSnapshotPath,
           checksumsPath: ARCHIVE_CHECKSUMS_PATH,
           schemaPath: ARCHIVE_SCHEMA_PATH,
           modulePaths,
@@ -813,7 +1083,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
               ? merged.snapshot.workspace.fileLinks.length
               : 0,
           },
-          snapshotSha256: checksumEntries[snapshotPath]!.gzipSha256,
+          snapshotSha256: effectiveSnapshotSha256,
           checksumsSha256: sha256Buffer(Buffer.from(checksumsDoc, 'utf8')),
           createdAt: nowIso,
           verifiedAt: verifiedIso,
@@ -826,6 +1096,7 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         const finalManifestJson = JSON.stringify(finalManifest);
 
         await conn.transport.writeFileConditional(ARCHIVE_MANIFEST_PATH, finalManifestJson);
+        uploadedFiles.push(ARCHIVE_MANIFEST_PATH);
         const manifestReadBack = await readVerifiedCloudManifest(conn.transport, workspaceId);
         if (
           !manifestReadBack ||
@@ -840,7 +1111,9 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         }
 
         // 7. ONLY AFTER manifest read-back confirmation -> clean temporary PostgreSQL rows <= W
-        const driveFiles = artifactsToUploadAndVerify.map((a) => a.path).concat(ARCHIVE_MANIFEST_PATH);
+        const driveFiles = Array.from(
+          new Set(artifactsToUploadAndVerify.map((a) => a.path).concat(ARCHIVE_MANIFEST_PATH))
+        );
         const checksumMapForPg: Record<string, string> = {};
         for (const [p, entry] of Object.entries(checksumEntries)) {
           checksumMapForPg[p] = entry.gzipSha256;
@@ -858,14 +1131,17 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           opCount,
           recordCount: totalActiveRecords,
           tombstoneCount: merged.tombstones.length,
+          isFullSnapshot,
+          moduleChecksums: nextModuleChecksums,
         });
         options.sseBroker?.publishArchivalStatus(cleaned.workspaceState);
 
+        const durationMs = Math.max(0, nowMs() - startedMs);
         globalSyncTimingRecorder.record({
           requestId: archiveId,
           workspaceId,
           stage: 'first_drive_persistence',
-          durationMs: Math.max(0, nowMs() - Date.parse(nowIso)),
+          durationMs,
           outcome: 'ok',
           errorCode: null,
         });
@@ -878,6 +1154,14 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           deletedOpsCount: cleaned.deletedOpsCount,
           deletedRecordsCount: cleaned.deletedRecordsCount,
           verifiedAt: verifiedIso,
+          syncMode,
+          concurrencyUsed: uploadConcurrency,
+          uploadedFiles,
+          skippedUnchangedFiles,
+          failedFiles: [],
+          peakInFlightUploads: uploadBatch.peakInFlight,
+          peakInFlightVerifies: verifyBatch.peakInFlight,
+          durationMs,
         } satisfies CloudArchiveResult;
       } catch (err) {
         const classified = classifyCloudArchiveError(err);
@@ -894,6 +1178,10 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           archived: false,
           reason: classified.code,
           archiveId,
+          uploadedFiles,
+          skippedUnchangedFiles,
+          failedFiles: failedFiles.length > 0 ? failedFiles : [{ path: ARCHIVE_MANIFEST_PATH, error: classified.message }],
+          durationMs: Math.max(0, nowMs() - startedMs),
           errorCode: classified.code,
           errorMessage: classified.message,
         } satisfies CloudArchiveResult;
@@ -910,8 +1198,20 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
   };
 
   return {
-    async archiveWorkspaceNow(workspaceId: string): Promise<CloudArchiveResult> {
-      return executeWorkspaceArchival(workspaceId, true);
+    async archiveWorkspaceNow(
+      workspaceId: string,
+      opts?: { forceFullSnapshot?: boolean }
+    ): Promise<CloudArchiveResult> {
+      const existing = inFlightManualSyncs.get(workspaceId);
+      if (existing) {
+        const shared = await existing;
+        return { ...shared, joinedInFlight: true };
+      }
+      const run = executeWorkspaceArchival(workspaceId, true, opts).finally(() => {
+        inFlightManualSyncs.delete(workspaceId);
+      });
+      inFlightManualSyncs.set(workspaceId, run);
+      return run;
     },
 
     async runDueArchivalCycle(): Promise<Array<{ workspaceId: string; result: CloudArchiveResult }>> {
@@ -979,15 +1279,58 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         );
         const ops = await options.syncHub.listOperationsSince(params.workspaceId, afterSeq, 2000);
         const recs = await options.syncHub.listRecordsSince(params.workspaceId, afterSeq);
+        const allWsRecs = await options.syncHub.listRecordsSince(params.workspaceId, 0);
+        const wsHead = allWsRecs
+          .filter((r) => r.module === 'workspace' && !r.isDeleted)
+          .reduce<SyncRecordHead | null>(
+            (acc, cur) => (!acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc),
+            null
+          );
+        const incStaffVisibilityMode: 'all' | 'assigned' =
+          wsHead?.data?.staffVisibilityMode === 'assigned' ? 'assigned' : 'all';
+        const incSnapshotForLinks = applySyncRecordsOntoSnapshot({
+          workspaceId: params.workspaceId,
+          baselineSnapshot: null,
+          records: allWsRecs,
+          nowIso: new Date(nowMs()).toISOString(),
+        }).snapshot;
+        const incFilteredSnap = filterSnapshotForCallerVisibility(
+          incSnapshotForLinks,
+          params.caller
+        );
+        const incVisibleRecordIdsByKind = buildVisibleRecordIdsByKind(incFilteredSnap);
         const callerRoleCtx = {
           workspaceId: params.workspaceId,
           uid: params.caller.uid,
           role: params.caller.role,
           isMaster: Boolean(params.caller.isMaster),
+          staffVisibilityMode: incStaffVisibilityMode,
+          visibleRecordIdsByKind: incVisibleRecordIdsByKind,
         };
         const visibleOps = ops
           .map((op) => sanitizeOperationPayloadForCaller(op, callerRoleCtx))
           .filter((op): op is SyncOperationRecord => op !== null);
+        const incVisibleFileLinkIds = new Set(
+          (incFilteredSnap.workspace?.fileLinks || []).map((l) => String(l.id))
+        );
+        const visiblePendingRecords = filterSyncRecordsForCallerVisibility(
+          recs,
+          params.caller,
+          incStaffVisibilityMode,
+          incVisibleFileLinkIds,
+          incVisibleRecordIdsByKind
+        );
+
+        const incRecordMap = new Map(allWsRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        const visibleIncConflicts = openConflicts
+          .map((c) =>
+            sanitizeConflictForCaller(
+              c,
+              callerRoleCtx,
+              incRecordMap.get(`${c.module}::${c.recordId}`) ?? null
+            )
+          )
+          .filter((c): c is SyncConflictItem => c !== null);
 
         return {
           mode: 'incremental_delta',
@@ -998,8 +1341,8 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
           customRoles: [],
           tombstones: [],
           pendingOperations: visibleOps,
-          pendingRecords: recs,
-          openConflicts,
+          pendingRecords: visiblePendingRecords,
+          openConflicts: visibleIncConflicts,
           cloudError: null,
         };
       }
@@ -1089,7 +1432,9 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         merged.snapshot,
         params.caller
       );
-      const staffVisibilityMode = merged.snapshot.workspace?.staffVisibilityMode || 'all';
+      const staffVisibilityMode: 'all' | 'assigned' =
+        merged.snapshot.workspace?.staffVisibilityMode === 'assigned' ? 'assigned' : 'all';
+      const visibleRecordIdsByKind = buildVisibleRecordIdsByKind(filteredSnapshot);
       const visibleOps = pendingOperations
         .map((op) =>
           sanitizeOperationPayloadForCaller(op, {
@@ -1098,9 +1443,44 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
             role: params.caller.role,
             isMaster: Boolean(params.caller.isMaster),
             staffVisibilityMode,
+            visibleRecordIdsByKind,
           })
         )
         .filter((op): op is SyncOperationRecord => op !== null);
+      const visibleFileLinkIds = new Set(
+        (filteredSnapshot.workspace?.fileLinks || []).map((l) => String(l.id))
+      );
+      const visiblePendingRecords = filterSyncRecordsForCallerVisibility(
+        pendingRecords.filter((r) => r.lastSeqNo >= watermarkFloor || !baseSnap),
+        params.caller,
+        staffVisibilityMode,
+        visibleFileLinkIds,
+        visibleRecordIdsByKind
+      );
+
+      const fullCallerCtx = {
+        workspaceId: params.workspaceId,
+        uid: params.caller.uid,
+        role: params.caller.role,
+        isMaster: Boolean(params.caller.isMaster),
+        staffVisibilityMode,
+        visibleRecordIdsByKind,
+      };
+      const fullRecordMap = new Map(pendingRecords.map((r) => [`${r.module}::${r.recordId}`, r]));
+      const visibleFullConflicts = openConflicts
+        .map((c) =>
+          sanitizeConflictForCaller(
+            c,
+            fullCallerCtx,
+            fullRecordMap.get(`${c.module}::${c.recordId}`) ?? null
+          )
+        )
+        .filter((c): c is SyncConflictItem => c !== null);
+
+      const callerIsAdmin =
+        Boolean(params.caller.isMaster) ||
+        params.caller.role === 'master_admin' ||
+        params.caller.role === 'company_admin';
 
       return {
         mode: 'full_reconcile',
@@ -1108,11 +1488,11 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         state,
         manifest,
         snapshot: filteredSnapshot,
-        customRoles: merged.customRoles,
+        customRoles: callerIsAdmin ? merged.customRoles : [],
         tombstones: merged.tombstones,
         pendingOperations: visibleOps,
-        pendingRecords: pendingRecords.filter((r) => r.lastSeqNo >= watermarkFloor || !baseSnap),
-        openConflicts,
+        pendingRecords: visiblePendingRecords,
+        openConflicts: visibleFullConflicts,
         cloudError,
       };
     },

@@ -510,6 +510,18 @@ export function createFullServerCloudByosTransport(params: {
       dirParts: string[],
       createIfMissing = true
     ): Promise<string | null> => {
+      const normalizedParts = dirParts.filter(Boolean);
+      // Pre-flight strict two-level guard: reject nested folder creation BEFORE making any Drive calls.
+      if (
+        hierarchyMode === 'two_level' &&
+        createIfMissing &&
+        normalizedParts.length > 1
+      ) {
+        throw new ByosTransportError(
+          'conflict',
+          `DRIVE_FOLDER_REPAIR_REQUIRED: Creating nested folder "${normalizedParts.join('/')}" violates the strict two-level Veylo CRM Google Drive hierarchy.`
+        );
+      }
       let cur = await findOrCreateFolder(DRIVE_FOLDER_NAME, undefined, 'root', createIfMissing);
       if (!cur) return null;
       // Only legacy three-level mode uses an intermediate ws_<workspaceId> folder.
@@ -519,8 +531,7 @@ export function createFullServerCloudByosTransport(params: {
         if (!cur) return null;
       }
       const pathAcc: string[] = [];
-      for (const part of dirParts) {
-        if (!part) continue;
+      for (const part of normalizedParts) {
         pathAcc.push(part);
         const relKey = pathAcc.join('/');
         const isMemberRoot =
@@ -535,11 +546,24 @@ export function createFullServerCloudByosTransport(params: {
             : pathAcc.length === 1 && (part.startsWith('user_') || isMemberRoot)
               ? `member:${memberUid}`
               : `sub:${relKey}`;
+        // Strict two-level hierarchy guard: NEVER create nested subfolders beneath <ADMIN_UID> / <STAFF_UID>.
+        // Read-only lookups (createIfMissing === false) remain allowed solely for legacy recovery inventory.
+        if (hierarchyMode === 'two_level' && nodeKey.startsWith('sub:') && createIfMissing) {
+          throw new ByosTransportError(
+            'conflict',
+            `DRIVE_FOLDER_REPAIR_REQUIRED: Creating nested folder "${relKey}" violates the strict two-level Veylo CRM Google Drive hierarchy.`
+          );
+        }
         cur = await findOrCreateFolder(folderLabel, cur, nodeKey, createIfMissing);
         if (!cur) return null;
       }
       return cur;
     };
+
+    const fileMetaCache = new Map<
+      string,
+      { parentId: string; id: string; modifiedTime?: string; versionToken?: string }
+    >();
 
     const parseRel = (relPath: string) => {
       const clean = relPath.replace(/^\/+/, '');
@@ -554,6 +578,20 @@ export function createFullServerCloudByosTransport(params: {
 
     const lookup = async (relPath: string, createIfMissing = false) => {
       const { dirParts, fileName, cleanPath, memberUid } = parseRel(relPath);
+      const cachedMeta = fileMetaCache.get(cleanPath);
+      if (cachedMeta) {
+        return {
+          parentId: cachedMeta.parentId,
+          fileName,
+          cleanPath,
+          memberUid,
+          file: {
+            id: cachedMeta.id,
+            modifiedTime: cachedMeta.modifiedTime,
+            versionToken: cachedMeta.versionToken,
+          },
+        };
+      }
       const parentId = await resolveDirId(dirParts, createIfMissing);
       if (!parentId) {
         return { parentId: null, fileName, cleanPath, memberUid, file: null };
@@ -584,6 +622,13 @@ export function createFullServerCloudByosTransport(params: {
               headRevisionId?: string;
             };
             if (meta.id && !meta.trashed) {
+              const versionToken = meta.headRevisionId || meta.version || meta.modifiedTime;
+              fileMetaCache.set(cleanPath, {
+                parentId,
+                id: meta.id,
+                modifiedTime: meta.modifiedTime,
+                versionToken,
+              });
               return {
                 parentId,
                 fileName,
@@ -592,7 +637,7 @@ export function createFullServerCloudByosTransport(params: {
                 file: {
                   id: meta.id,
                   modifiedTime: meta.modifiedTime,
-                  versionToken: meta.headRevisionId || meta.version || meta.modifiedTime,
+                  versionToken,
                 },
               };
             }
@@ -612,16 +657,25 @@ export function createFullServerCloudByosTransport(params: {
         files?: Array<{ id?: string; modifiedTime?: string; version?: string; headRevisionId?: string }>;
       };
       const f = json.files?.[0];
-      if (f?.id && registry) {
-        await registry
-          .recordCanonicalFileId({
-            workspaceId: canonicalWorkspaceId,
-            uid: memberUid,
-            relativePath: cleanPath,
-            fileId: f.id,
-            parentFolderId: parentId,
-          })
-          .catch(() => undefined);
+      if (f?.id) {
+        const versionToken = f.headRevisionId || f.version || f.modifiedTime;
+        fileMetaCache.set(cleanPath, {
+          parentId,
+          id: f.id,
+          modifiedTime: f.modifiedTime,
+          versionToken,
+        });
+        if (registry) {
+          await registry
+            .recordCanonicalFileId({
+              workspaceId: canonicalWorkspaceId,
+              uid: memberUid,
+              relativePath: cleanPath,
+              fileId: f.id,
+              parentFolderId: parentId,
+            })
+            .catch(() => undefined);
+        }
       }
       return {
         parentId,
@@ -710,18 +764,26 @@ export function createFullServerCloudByosTransport(params: {
           if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
           if (!resp.ok) throw new Error(`Google Drive update failed (${resp.status}).`);
           const meta = (await resp.json()) as { id?: string; modifiedTime?: string; version?: string; headRevisionId?: string };
+          const resolvedId = meta.id || file.id;
+          const versionToken = meta.headRevisionId || meta.version || meta.modifiedTime;
+          fileMetaCache.set(cleanPath, {
+            parentId,
+            id: resolvedId,
+            modifiedTime: meta.modifiedTime,
+            versionToken,
+          });
           if (registry) {
             await registry
               .recordCanonicalFileId({
                 workspaceId: canonicalWorkspaceId,
                 uid: memberUid,
                 relativePath: cleanPath,
-                fileId: meta.id || file.id,
+                fileId: resolvedId,
                 parentFolderId: parentId,
               })
               .catch(() => undefined);
           }
-          return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
+          return { versionToken, modifiedAt: meta.modifiedTime };
         }
         const boundary = 'veylo_srv_boundary_8x2';
         const metadata = JSON.stringify({ name: fileName, parents: [parentId], mimeType: 'application/json' });
@@ -742,21 +804,31 @@ export function createFullServerCloudByosTransport(params: {
         if (resp.status === 401) throw new ByosTransportError('auth_expired', 'Owner Google Drive session expired.');
         if (!resp.ok) throw new Error(`Google Drive create failed (${resp.status}).`);
         const meta = (await resp.json()) as { id?: string; modifiedTime?: string; version?: string; headRevisionId?: string };
-        if (meta.id && registry) {
-          await registry
-            .recordCanonicalFileId({
-              workspaceId: canonicalWorkspaceId,
-              uid: memberUid,
-              relativePath: cleanPath,
-              fileId: meta.id,
-              parentFolderId: parentId,
-            })
-            .catch(() => undefined);
+        const versionToken = meta.headRevisionId || meta.version || meta.modifiedTime;
+        if (meta.id) {
+          fileMetaCache.set(cleanPath, {
+            parentId,
+            id: meta.id,
+            modifiedTime: meta.modifiedTime,
+            versionToken,
+          });
+          if (registry) {
+            await registry
+              .recordCanonicalFileId({
+                workspaceId: canonicalWorkspaceId,
+                uid: memberUid,
+                relativePath: cleanPath,
+                fileId: meta.id,
+                parentFolderId: parentId,
+              })
+              .catch(() => undefined);
+          }
         }
-        return { versionToken: meta.headRevisionId || meta.version || meta.modifiedTime, modifiedAt: meta.modifiedTime };
+        return { versionToken, modifiedAt: meta.modifiedTime };
       },
       async deleteFile(relPath): Promise<void> {
-        const { file } = await lookup(relPath, false);
+        const { cleanPath, file } = await lookup(relPath, false);
+        fileMetaCache.delete(cleanPath);
         if (!file) return;
         await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}`,
@@ -764,15 +836,15 @@ export function createFullServerCloudByosTransport(params: {
         );
       },
       async uploadBinaryStream(upload): Promise<ServerBinaryUploadResult> {
-        const { dirParts, targetFileName, cleanRelativePath } = parseSafeRelativePath(
+        const { targetFileName, cleanRelativePath } = parseSafeRelativePath(
           upload.relativePath,
           upload.relativePath
         );
-        const parentId = await resolveDirId(dirParts, true);
+        const existing = await lookup(cleanRelativePath, true);
+        const parentId = existing.parentId;
         if (!parentId) {
           throw new Error('Unable to resolve canonical Google Drive upload folder.');
         }
-        const existing = await lookup(cleanRelativePath, true);
         const initUrl = existing.file
           ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing.file.id)}?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime`
           : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime';
@@ -825,8 +897,14 @@ export function createFullServerCloudByosTransport(params: {
         if (!meta.id && !existing.file?.id) {
           throw new Error('Google Drive did not return a file identifier for the uploaded attachment.');
         }
+        const externalIdResolved = meta.id || existing.file!.id;
+        fileMetaCache.set(cleanRelativePath, {
+          parentId,
+          id: externalIdResolved,
+          modifiedTime: meta.modifiedTime,
+        });
         return {
-          externalId: meta.id || existing.file!.id,
+          externalId: externalIdResolved,
           relativePath: cleanRelativePath,
           sizeBytes: Number(meta.size) || upload.sizeBytes,
           modifiedAt: meta.modifiedTime || new Date().toISOString(),
@@ -834,7 +912,7 @@ export function createFullServerCloudByosTransport(params: {
       },
       async downloadBinaryStream({ externalId, relativePath }): Promise<ServerBinaryDownloadResult> {
         let targetId = externalId;
-        if ((!targetId || targetId.startsWith('attachments/')) && relativePath) {
+        if ((!targetId || targetId.startsWith('attachments/') || targetId.startsWith('attachment_')) && relativePath) {
           const found = await lookup(relativePath);
           if (!found.file?.id) {
             throw new ByosTransportError('not_found', 'Binary file not found on Google Drive.');
@@ -870,8 +948,9 @@ export function createFullServerCloudByosTransport(params: {
       },
       async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
         let targetId = externalId;
-        if ((!targetId || targetId.startsWith('attachments/')) && relativePath) {
+        if ((!targetId || targetId.startsWith('attachments/') || targetId.startsWith('attachment_')) && relativePath) {
           const found = await lookup(relativePath);
+          fileMetaCache.delete(found.cleanPath);
           if (!found.file?.id) return;
           targetId = found.file.id;
         }
@@ -926,22 +1005,89 @@ export function filterSnapshotForCallerVisibility(
       .filter((item) => isVisible(item as unknown as Record<string, unknown>))
       .map((item) => sanitizeNoteFields(item as unknown as Record<string, unknown>) as T);
 
+  const visibleCompanies = filterArr(snapshot.companies);
+  const visibleContacts = filterArr(snapshot.contacts);
+  const visibleDeals = filterArr(snapshot.deals);
+  const visibleActivities = filterArr(snapshot.activities);
+  const visibleCampaigns = filterArr(snapshot.campaigns);
+  const visibleQuotes = filterArr(snapshot.quotes);
+
+  const visibleIdsByKind: Record<string, Set<string>> = {
+    company: new Set(visibleCompanies.map((r) => String(r.id))),
+    contact: new Set(visibleContacts.map((r) => String(r.id))),
+    deal: new Set(visibleDeals.map((r) => String(r.id))),
+    activity: new Set(visibleActivities.map((r) => String(r.id))),
+    quote: new Set(visibleQuotes.map((r) => String(r.id))),
+  };
+
+  const filteredHistory = Array.isArray(snapshot.crmHistory)
+    ? snapshot.crmHistory
+        .filter((ev) => {
+          if (!ev || typeof ev !== 'object') return false;
+          const kind = typeof ev.entityKind === 'string' ? ev.entityKind : '';
+          const entityId = typeof ev.entityId === 'string' ? ev.entityId : '';
+          const allowedSet = visibleIdsByKind[kind];
+          if (!allowedSet || !entityId) {
+            // Fail-closed for team governance or unassociated history events on Staff callers
+            return false;
+          }
+          return allowedSet.has(entityId);
+        })
+        .map((ev) => sanitizeNoteFields(ev as unknown as Record<string, unknown>) as unknown as typeof ev)
+    : [];
+
+  const filteredNotifications = Array.isArray(snapshot.teamNotifications)
+    ? snapshot.teamNotifications
+        .filter((n) => {
+          if (!n || typeof n !== 'object') return false;
+          const recipient =
+            typeof n.recipientUid === 'string' && n.recipientUid.trim()
+              ? n.recipientUid.trim()
+              : typeof n.ownerUid === 'string' && n.ownerUid.trim()
+                ? n.ownerUid.trim()
+                : '';
+          return !recipient || recipient === caller.uid;
+        })
+        .map((n) => sanitizeNoteFields(n as unknown as Record<string, unknown>) as unknown as typeof n)
+    : [];
+
+  const {
+    teamSettings: _restrictedTeamSettings,
+    outboundWebhooks: _restrictedOutboundWebhooks,
+    ...snapshotWithoutPrivileged
+  } = snapshot;
+
   return {
-    ...snapshot,
+    ...snapshotWithoutPrivileged,
     ...(snapshot.workspace
       ? {
           workspace: {
-            ...snapshot.workspace,
+            ...sanitizeNoteFields(snapshot.workspace as unknown as Record<string, unknown>),
             fileLinks: filterVisibleFileLinksForCaller(snapshot, caller),
-          },
+          } as unknown as typeof snapshot.workspace,
         }
       : {}),
-    companies: filterArr(snapshot.companies),
-    contacts: filterArr(snapshot.contacts),
-    deals: filterArr(snapshot.deals),
-    activities: filterArr(snapshot.activities),
-    campaigns: filterArr(snapshot.campaigns),
-    quotes: filterArr(snapshot.quotes),
+    companies: visibleCompanies,
+    contacts: visibleContacts,
+    deals: visibleDeals,
+    activities: visibleActivities,
+    campaigns: visibleCampaigns,
+    quotes: visibleQuotes,
+    automations: Array.isArray(snapshot.automations)
+      ? snapshot.automations.map(
+          (a) => sanitizeNoteFields(a as unknown as Record<string, unknown>) as unknown as typeof a
+        )
+      : snapshot.automations,
+    teamActivity: Array.isArray(snapshot.teamActivity)
+      ? snapshot.teamActivity.map(
+          (t) => sanitizeNoteFields(t as unknown as Record<string, unknown>) as unknown as typeof t
+        )
+      : snapshot.teamActivity,
+    // Audit logs, teamSettings, and outboundWebhooks (containing signing secrets/URLs) are Admin-only
+    auditLogs: [],
+    outboundWebhooks: [],
+    crmHistory: filteredHistory,
+    teamNotifications: filteredNotifications,
   };
 }
 

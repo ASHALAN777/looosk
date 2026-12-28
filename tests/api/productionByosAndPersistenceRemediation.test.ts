@@ -60,8 +60,23 @@ function createPgliteExecutor(db: PGlite): PostgresExecutor {
         idleCount: 1,
         waitingCount: 0,
         lastError: null,
-        lastErrorAt: null,
-        lastLatencyMs: 1,
+        lastHealthCheckAt: null,
+        configSummary: {
+          configured: true,
+          host: 'pglite-memory',
+          port: null,
+          database: 'memory',
+          sanitizedUrl: 'pglite://memory',
+          pool: {
+            minConnections: 1,
+            maxConnections: 1,
+            idleTimeoutMs: 30_000,
+            connectionTimeoutMs: 5_000,
+            statementTimeoutMs: 15_000,
+            queryTimeoutMs: 15_000,
+            sslMode: 'disable' as const,
+          },
+        },
       };
     },
     async drain() {

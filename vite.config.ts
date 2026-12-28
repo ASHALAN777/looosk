@@ -1,11 +1,41 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
+
+function stripInternalArtifactsFromDistPlugin(): Plugin {
+  return {
+    name: 'strip-internal-artifacts-from-dist',
+    closeBundle() {
+      const distDir = path.resolve(import.meta.dirname, 'dist');
+      if (!fs.existsSync(distDir)) return;
+      const aistudioOutDir = path.join(distDir, 'assets', 'aistudio');
+      if (fs.existsSync(aistudioOutDir)) {
+        fs.rmSync(aistudioOutDir, { recursive: true, force: true });
+      }
+      const pruneWalk = (dir: string) => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (/aistudio/i.test(entry.name)) {
+              fs.rmSync(full, { recursive: true, force: true });
+            } else {
+              pruneWalk(full);
+            }
+          } else if (/aistudio/i.test(entry.name) || entry.name.endsWith('.md')) {
+            fs.rmSync(full, { force: true });
+          }
+        }
+      };
+      pruneWalk(distDir);
+    },
+  };
+}
 
 export default defineConfig(() => {
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), stripInternalArtifactsFromDistPlugin()],
     optimizeDeps: {
       exclude: ['@sqlite.org/sqlite-wasm'],
     },

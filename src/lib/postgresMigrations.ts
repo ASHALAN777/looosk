@@ -146,6 +146,28 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
         ON sync_sse_tickets (expires_at)`,
     ],
   },
+  {
+    version: 2,
+    name: '002_incremental_dirty_age_and_stage',
+    statements: [
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS dirty_since_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS verified_sync_count INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS last_full_snapshot_version INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS last_full_snapshot_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS last_module_checksums_json JSONB NOT NULL DEFAULT '{}'::jsonb`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS current_sync_stage TEXT`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS current_sync_op_id TEXT`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ws_dirty_since
+        ON sync_workspace_state (dirty_since_at, archival_status)`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(

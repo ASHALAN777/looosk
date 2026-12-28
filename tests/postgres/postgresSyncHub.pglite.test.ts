@@ -259,6 +259,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     const syncHub = createPostgresSyncHub(executor, {
       nowMs: () => fakeNowMs,
       archiveInactivityMs: fourHoursMs,
+      maxDirtyAgeMs: fourHoursMs * 2,
     });
     expect(DEFAULT_ARCHIVE_INACTIVITY_MS).toBe(180_000);
 
@@ -369,8 +370,8 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     expect(due[0]?.result.watermarkSeq).toBe(4);
     expect(due[0]?.result.deletedOpsCount).toBe(4);
 
-    // Verify complete gzipped snapshot + manifest in cloud store
-    const manifestRaw = files.get('archive/manifest.json');
+    // Verify complete gzipped snapshot + manifest in flat two-level cloud store
+    const manifestRaw = files.get('crm_manifest.json');
     expect(manifestRaw).toBeTruthy();
     const manifest = JSON.parse(Buffer.from(manifestRaw!).toString('utf8'));
     expect(manifest.watermarkSeq).toBe(4);
@@ -446,7 +447,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
 
     const { cloudBroker, files } = createMemoryCloudBroker({
       provider: 'google-drive',
-      corruptPathOnRead: 'archive/snapshots/snapshot-v001.json.gz',
+      corruptPathOnRead: 'crm_snapshot_v001.json.gz',
     });
     const archiveEngine = createCloudArchiveEngine({
       executor,
@@ -460,7 +461,7 @@ describe('PostgreSQL Sync Hub + 4-Hour Archival Engine (Real PGlite PostgreSQL)'
     expect(res.errorCode).toBe('corrupted');
 
     // Manifest was NOT published and temporary PG rows remain completely intact!
-    expect(files.get('archive/manifest.json')).toBeUndefined();
+    expect(files.get('crm_manifest.json')).toBeUndefined();
     const summary = await syncHub.getWorkspaceStatusSummary('ws_corrupt');
     expect(summary.pendingTemporaryOpsCount).toBe(1);
     expect(summary.pendingTemporaryRecordsCount).toBe(1);

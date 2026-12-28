@@ -102,7 +102,7 @@ export function createOnlineSaveCoordinator<TPayload = Record<string, unknown>>(
     options.cancelTimer ?? ((handle) => clearTimeout(handle));
   const isBrowserOnline =
     options.isBrowserOnline ??
-    (() => (typeof navigator === 'undefined' ? true : navigator.onLine));
+    (() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
 
   const pendingDrafts = new Map<string, PendingMemoryDraft<TPayload>>();
   let connectionStatus: OnlineConnectionStatus = isBrowserOnline() ? 'online' : 'offline';
@@ -345,6 +345,46 @@ export function createOnlineSaveCoordinator<TPayload = Record<string, unknown>>(
     emit();
   };
 
+  const retainPendingDraft = (input: {
+    entityType: string;
+    operation: 'create' | 'update' | 'delete';
+    recordId: string;
+    payload: TPayload;
+    idempotencyKey: string;
+    draftId?: string;
+    error: string;
+    markUnavailable?: boolean;
+  }): PendingMemoryDraft<TPayload> => {
+    const draftId = input.draftId || `${input.entityType}:${input.recordId}:${input.idempotencyKey}`;
+    const existing = pendingDrafts.get(draftId);
+    const draft: PendingMemoryDraft<TPayload> = existing
+      ? {
+          ...existing,
+          payload: input.payload,
+          lastError: input.error,
+          attempts: existing.attempts + 1,
+        }
+      : {
+          draftId,
+          idempotencyKey: input.idempotencyKey,
+          entityType: input.entityType,
+          operation: input.operation,
+          recordId: input.recordId,
+          payload: input.payload,
+          createdAtIso: new Date().toISOString(),
+          lastError: input.error,
+          attempts: 1,
+        };
+    pendingDrafts.set(draftId, draft);
+    lastError = input.error;
+    if (input.markUnavailable) {
+      connectionStatus = isBrowserOnline() ? 'postgres_unavailable' : 'offline';
+      scheduleConnectivityRecheck();
+    }
+    emit();
+    return draft;
+  };
+
   const dispose = () => {
     clearRecheckTimer();
   };
@@ -352,6 +392,7 @@ export function createOnlineSaveCoordinator<TPayload = Record<string, unknown>>(
   return {
     getSnapshot,
     saveOperation,
+    retainPendingDraft,
     recheckConnection,
     retryPendingDraftsExplicitly,
     discardPendingDraft,

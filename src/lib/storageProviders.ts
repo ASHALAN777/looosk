@@ -750,7 +750,7 @@ export function createGoogleDriveStorageProvider(
     ): Promise<Blob> {
       return withDriveTokenRetry(async (token) => {
         let targetId = externalId;
-        if ((!targetId || targetId.startsWith('attachments/')) && options?.relativePath) {
+        if ((!targetId || targetId.startsWith('attachments/') || targetId.startsWith('attachment_')) && options?.relativePath) {
           const { dirParts, targetFileName } = parseSafeRelativePath('file', options.relativePath);
           const folderId = await resolveNestedDriveFolder(token, dirParts, false);
           if (folderId) {
@@ -782,7 +782,7 @@ export function createGoogleDriveStorageProvider(
       }
       await withDriveTokenRetry(async (token) => {
         let targetId = externalId;
-        if ((!targetId || targetId.startsWith('attachments/')) && options?.relativePath) {
+        if ((!targetId || targetId.startsWith('attachments/') || targetId.startsWith('attachment_')) && options?.relativePath) {
           const { dirParts, targetFileName } = parseSafeRelativePath('file', options.relativePath);
           const folderId = await resolveNestedDriveFolder(token, dirParts, false);
           if (!folderId) return;

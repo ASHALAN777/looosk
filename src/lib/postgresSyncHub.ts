@@ -8,6 +8,7 @@ import {
 import { DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES } from './drivePersistenceConfig.ts';
 
 export const DEFAULT_ARCHIVE_INACTIVITY_MS = DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES * 60 * 1000;
+export const DEFAULT_MAX_DIRTY_AGE_MS = 30 * 60 * 1000;
 export const SYNC_SCHEMA_VERSION = 2;
 
 export type ArchivalStatus =
@@ -35,6 +36,13 @@ export interface WorkspaceSyncStateRow {
   lastVerifiedAt: string | null;
   schemaVersion: number;
   lastError: string | null;
+  dirtySinceAt: string | null;
+  verifiedSyncCount: number;
+  lastFullSnapshotVersion: number;
+  lastFullSnapshotAt: string | null;
+  lastModuleChecksums: Record<string, string>;
+  currentSyncStage: string | null;
+  currentSyncOpId: string | null;
   updatedAt: string;
 }
 
@@ -139,6 +147,7 @@ export interface WorkspaceSyncStatusSummary {
   pendingTemporaryRecordsCount: number;
   openConflictCount: number;
   inactivityThresholdMs: number;
+  maxDirtyAgeMs?: number;
   drivePersistenceIdleMinutes?: number;
   msUntilArchival: number | null;
 }
@@ -159,6 +168,7 @@ export interface VerifiedSseTicket {
 export interface PostgresSyncHubOptions {
   nowMs?: () => number;
   archiveInactivityMs?: number;
+  maxDirtyAgeMs?: number;
 }
 
 function toIsoStringOrNull(val: unknown): string | null {
@@ -238,6 +248,20 @@ function mapWorkspaceStateRow(row: Record<string, unknown>): WorkspaceSyncStateR
     lastVerifiedAt: toIsoStringOrNull(row.last_verified_at),
     schemaVersion: Number(row.schema_version ?? SYNC_SCHEMA_VERSION),
     lastError: row.last_error ? String(row.last_error) : null,
+    dirtySinceAt: toIsoStringOrNull(row.dirty_since_at),
+    verifiedSyncCount: Number(row.verified_sync_count ?? 0),
+    lastFullSnapshotVersion: Number(row.last_full_snapshot_version ?? 0),
+    lastFullSnapshotAt: toIsoStringOrNull(row.last_full_snapshot_at),
+    lastModuleChecksums: (() => {
+      const raw = toJsonObject(row.last_module_checksums_json);
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === 'string' && v) out[k] = v;
+      }
+      return out;
+    })(),
+    currentSyncStage: row.current_sync_stage ? String(row.current_sync_stage) : null,
+    currentSyncOpId: row.current_sync_op_id ? String(row.current_sync_op_id) : null,
     updatedAt: toIsoStringOrNull(row.updated_at) || new Date().toISOString(),
   };
 }
@@ -327,6 +351,20 @@ export function createPostgresSyncHub(
     typeof options.archiveInactivityMs === 'number' && options.archiveInactivityMs > 0
       ? options.archiveInactivityMs
       : DEFAULT_ARCHIVE_INACTIVITY_MS;
+  const maxDirtyAgeMs =
+    typeof options.maxDirtyAgeMs === 'number' && options.maxDirtyAgeMs > 0
+      ? options.maxDirtyAgeMs
+      : DEFAULT_MAX_DIRTY_AGE_MS;
+
+  const computeCappedArchiveDueIso = (dirtySinceAt: string | null, nowEpoch: number): string => {
+    const idleDueMs = nowEpoch + archiveInactivityMs;
+    const parsedDirtyMs = dirtySinceAt ? Date.parse(dirtySinceAt) : nowEpoch;
+    const effectiveDirtySinceMs = Number.isFinite(parsedDirtyMs)
+      ? Math.min(parsedDirtyMs, nowEpoch)
+      : nowEpoch;
+    const maxDirtyDueMs = effectiveDirtySinceMs + maxDirtyAgeMs;
+    return new Date(Math.min(idleDueMs, maxDirtyDueMs)).toISOString();
+  };
 
   const ensureWorkspaceStateTx = async (
     tx: PostgresQueryable,
@@ -354,6 +392,10 @@ export function createPostgresSyncHub(
 
     getInactivityMinutes(): number {
       return Math.max(1, Math.round(archiveInactivityMs / 60_000));
+    },
+
+    getMaxDirtyAgeMs(): number {
+      return maxDirtyAgeMs;
     },
 
     async getWorkspaceState(workspaceId: string): Promise<WorkspaceSyncStateRow> {
@@ -573,16 +615,18 @@ export function createPostgresSyncHub(
           ]
         );
 
+        const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
         const wsUpdate = await tx.query<Record<string, unknown>>(
           `UPDATE sync_workspace_state
            SET next_seq_no = $2,
                last_accepted_seq_no = $3,
                last_accepted_change_at = $4::timestamptz,
+               dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
                archive_due_at = $5::timestamptz,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
-          [input.workspaceId, seqNo + 1, seqNo, nowIso, archiveDueIso]
+          [input.workspaceId, seqNo + 1, seqNo, nowIso, cappedArchiveDueIso]
         );
 
         return {
@@ -785,16 +829,18 @@ export function createPostgresSyncHub(
           ]
         );
 
+        const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
         const wsUpdate = await tx.query<Record<string, unknown>>(
           `UPDATE sync_workspace_state
            SET next_seq_no = $2,
                last_accepted_seq_no = $3,
                last_accepted_change_at = $4::timestamptz,
+               dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
                archive_due_at = $5::timestamptz,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
-          [params.workspaceId, seqNo + 1, seqNo, nowIso, archiveDueIso]
+          [params.workspaceId, seqNo + 1, seqNo, nowIso, cappedArchiveDueIso]
         );
 
         return {
@@ -858,6 +904,19 @@ export function createPostgresSyncHub(
       return res.rows.map(mapConflictRow);
     },
 
+    async getConflictById(
+      workspaceId: string,
+      conflictId: string
+    ): Promise<SyncConflictItem | null> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_conflicts
+         WHERE workspace_id = $1 AND conflict_id = $2
+         LIMIT 1`,
+        [workspaceId, conflictId]
+      );
+      return res.rows[0] ? mapConflictRow(res.rows[0]) : null;
+    },
+
     async getWorkspaceStatusSummary(workspaceId: string): Promise<WorkspaceSyncStatusSummary> {
       const state = await this.getWorkspaceState(workspaceId);
       const [opsCountRes, recsCountRes, confCountRes] = await Promise.all([
@@ -886,21 +945,26 @@ export function createPostgresSyncHub(
         pendingTemporaryRecordsCount: Number(recsCountRes.rows[0]?.cnt ?? 0),
         openConflictCount: Number(confCountRes.rows[0]?.cnt ?? 0),
         inactivityThresholdMs: archiveInactivityMs,
+        maxDirtyAgeMs,
         drivePersistenceIdleMinutes: Math.max(1, Math.round(archiveInactivityMs / 60_000)),
         msUntilArchival,
       };
     },
 
     async listWorkspacesDueForArchival(limit = 25): Promise<string[]> {
-      const nowIso = new Date(nowMs()).toISOString();
+      const nowEpoch = nowMs();
+      const nowIso = new Date(nowEpoch).toISOString();
+      const dirtyCutoffIso = new Date(nowEpoch - maxDirtyAgeMs).toISOString();
       const res = await executor.query<{ workspace_id: string }>(
         `SELECT workspace_id FROM sync_workspace_state
-         WHERE archive_due_at IS NOT NULL
-           AND archive_due_at <= $1::timestamptz
-           AND archival_status NOT IN ('archiving', 'verifying')
-         ORDER BY archive_due_at ASC
-         LIMIT $2`,
-        [nowIso, Math.max(1, Math.min(100, limit))]
+         WHERE (
+           (archive_due_at IS NOT NULL AND archive_due_at <= $1::timestamptz)
+           OR (dirty_since_at IS NOT NULL AND dirty_since_at <= $2::timestamptz)
+         )
+         AND archival_status NOT IN ('archiving', 'verifying')
+         ORDER BY COALESCE(archive_due_at, dirty_since_at) ASC
+         LIMIT $3`,
+        [nowIso, dirtyCutoffIso, Math.max(1, Math.min(100, limit))]
       );
       return res.rows.map((r) => String(r.workspace_id));
     },
@@ -932,12 +996,17 @@ export function createPostgresSyncHub(
           return { proceed: false, reason: 'already_archiving', state: wsState };
         }
         if (!params.forceManual) {
-          if (!wsState.archiveDueAt) {
-            return { proceed: false, reason: 'nothing_to_archive', state: wsState };
-          }
-          const dueMs = Date.parse(wsState.archiveDueAt);
-          if (Number.isFinite(dueMs) && nowEpoch < dueMs) {
-            return { proceed: false, reason: 'activity_resumed', state: wsState };
+          const dirtyMs = wsState.dirtySinceAt ? Date.parse(wsState.dirtySinceAt) : NaN;
+          const exceededMaxDirtyAge =
+            Number.isFinite(dirtyMs) && nowEpoch - dirtyMs >= maxDirtyAgeMs;
+          if (!exceededMaxDirtyAge) {
+            if (!wsState.archiveDueAt) {
+              return { proceed: false, reason: 'nothing_to_archive', state: wsState };
+            }
+            const dueMs = Date.parse(wsState.archiveDueAt);
+            if (Number.isFinite(dueMs) && nowEpoch < dueMs) {
+              return { proceed: false, reason: 'activity_resumed', state: wsState };
+            }
           }
         }
 
@@ -1011,6 +1080,8 @@ export function createPostgresSyncHub(
            SET archival_status = 'archiving',
                active_archive_id = $2,
                active_archive_watermark = $3,
+               current_sync_stage = 'preparing',
+               current_sync_op_id = $2,
                last_error = NULL,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
@@ -1033,6 +1104,7 @@ export function createPostgresSyncHub(
       archiveId: string;
       archivalStatus: ArchivalStatus;
       archiveStatus?: 'building' | 'uploaded' | 'verifying' | 'failed';
+      syncStage?: string | null;
       errorMessage?: string | null;
       retryDelayMs?: number;
     }): Promise<WorkspaceSyncStateRow> {
@@ -1060,6 +1132,12 @@ export function createPostgresSyncHub(
                last_error = $3,
                active_archive_id = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_id END,
                active_archive_watermark = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE active_archive_watermark END,
+               current_sync_stage = CASE
+                 WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL
+                 WHEN $6::text IS NOT NULL THEN $6::text
+                 ELSE current_sync_stage
+               END,
+               current_sync_op_id = CASE WHEN $2 IN ('error', 'auth_expired', 'idle') THEN NULL ELSE current_sync_op_id END,
                archive_due_at = CASE
                  WHEN $5::timestamptz IS NOT NULL AND (archive_due_at IS NULL OR archive_due_at < $5::timestamptz)
                    THEN $5::timestamptz
@@ -1068,7 +1146,14 @@ export function createPostgresSyncHub(
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
-          [params.workspaceId, params.archivalStatus, params.errorMessage ?? null, nowIso, retryDueIso]
+          [
+            params.workspaceId,
+            params.archivalStatus,
+            params.errorMessage ?? null,
+            nowIso,
+            retryDueIso,
+            params.syncStage ?? null,
+          ]
         );
         return mapWorkspaceStateRow(wsRes.rows[0]!);
       });
@@ -1087,6 +1172,8 @@ export function createPostgresSyncHub(
       opCount: number;
       recordCount: number;
       tombstoneCount: number;
+      isFullSnapshot?: boolean;
+      moduleChecksums?: Record<string, string>;
     }): Promise<{
       deletedOpsCount: number;
       deletedRecordsCount: number;
@@ -1145,14 +1232,20 @@ export function createPostgresSyncHub(
           [params.workspaceId, params.watermarkSeq]
         );
 
-        // Preserve archive_due_at if new writes arrived while archival was running
+        // Preserve archive_due_at and dirty_since_at if new writes arrived while archival was running
         const hasNewerWrites = wsState.lastAcceptedSeqNo > params.watermarkSeq;
+        const nextModuleChecksums = params.moduleChecksums
+          ? { ...wsState.lastModuleChecksums, ...params.moduleChecksums }
+          : wsState.lastModuleChecksums;
+        const isFull = Boolean(params.isFullSnapshot);
 
         const wsUpdate = await tx.query<Record<string, unknown>>(
           `UPDATE sync_workspace_state
            SET archival_status = 'idle',
                active_archive_id = NULL,
                active_archive_watermark = NULL,
+               current_sync_stage = NULL,
+               current_sync_op_id = NULL,
                last_verified_archive_id = $2,
                last_verified_manifest_version = $3,
                last_verified_seq_watermark = $4,
@@ -1160,8 +1253,13 @@ export function createPostgresSyncHub(
                last_verified_drive_path = $6,
                last_verified_manifest_sha256 = $7,
                last_verified_at = $8::timestamptz,
+               verified_sync_count = verified_sync_count + 1,
+               last_full_snapshot_version = CASE WHEN $10 THEN $3 ELSE last_full_snapshot_version END,
+               last_full_snapshot_at = CASE WHEN $10 THEN $8::timestamptz ELSE last_full_snapshot_at END,
+               last_module_checksums_json = $11::jsonb,
                last_error = NULL,
                archive_due_at = CASE WHEN $9 THEN archive_due_at ELSE NULL END,
+               dirty_since_at = CASE WHEN $9 THEN COALESCE(dirty_since_at, $8::timestamptz) ELSE NULL END,
                updated_at = $8::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
@@ -1175,6 +1273,8 @@ export function createPostgresSyncHub(
             params.manifestSha256,
             nowIso,
             hasNewerWrites,
+            isFull,
+            JSON.stringify(nextModuleChecksums),
           ]
         );
 
@@ -1264,6 +1364,19 @@ export function createPostgresSyncHub(
           isMaster: Boolean(row.is_master),
         };
       });
+    },
+
+    async revokeSseTicketsForUser(workspaceId: string, userUid: string): Promise<number> {
+      const nowIso = new Date(nowMs()).toISOString();
+      const res = await executor.query(
+        `UPDATE sync_sse_tickets
+         SET consumed_at = $3::timestamptz
+         WHERE workspace_id = $1
+           AND user_uid = $2
+           AND consumed_at IS NULL`,
+        [workspaceId, userUid, nowIso]
+      );
+      return res.rowCount;
     },
   };
 }
