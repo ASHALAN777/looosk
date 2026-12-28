@@ -155,6 +155,7 @@ export function redactSecretsForLog(input: unknown): string {
   return raw
     .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, 'Bearer [REDACTED]')
     .replace(/-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g, '[REDACTED_CERTIFICATE]')
     .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_GOOGLE_KEY]')
     .replace(/ya29\.[0-9A-Za-z._-]+/g, '[REDACTED_OAUTH_TOKEN]')
     .replace(/sk-[0-9A-Za-z_-]{16,}/g, '[REDACTED_API_KEY]')

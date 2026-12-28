@@ -6,7 +6,7 @@ import { rateLimit, ipKeyGenerator } from "express-rate-limit";
 import { z as z4 } from "zod";
 import { FieldValue as FieldValue6 } from "firebase-admin/firestore";
 import nodemailer from "nodemailer";
-import crypto25 from "node:crypto";
+import crypto26 from "node:crypto";
 import fs11 from "node:fs/promises";
 import net4 from "node:net";
 import dns3 from "node:dns/promises";
@@ -2396,7 +2396,7 @@ function redactSecretsForLog(input) {
       return String(input);
     }
   })();
-  return raw.replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]").replace(/-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]").replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_GOOGLE_KEY]").replace(/ya29\.[0-9A-Za-z._-]+/g, "[REDACTED_OAUTH_TOKEN]").replace(/sk-[0-9A-Za-z_-]{16,}/g, "[REDACTED_API_KEY]").replace(/dodo_[0-9A-Za-z_-]{12,}/g, "[REDACTED_DODO_KEY]").replace(/whsec_[0-9A-Za-z_+/=-]{12,}/g, "[REDACTED_WEBHOOK_SECRET]").replace(/GOCSPX-[0-9A-Za-z_-]{12,}/g, "[REDACTED_OAUTH_SECRET]").replace(/ghp_[0-9A-Za-z]{20,}/g, "[REDACTED_GITHUB_TOKEN]").replace(/"(password|appPassword|pass|token|secret|apiKey|geminiApiKey|accessToken|x-byok-api-key|byokApiKey)"\s*:\s*"[^"]*"/gi, '"$1":"[REDACTED]"');
+  return raw.replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]").replace(/-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]").replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g, "[REDACTED_CERTIFICATE]").replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_GOOGLE_KEY]").replace(/ya29\.[0-9A-Za-z._-]+/g, "[REDACTED_OAUTH_TOKEN]").replace(/sk-[0-9A-Za-z_-]{16,}/g, "[REDACTED_API_KEY]").replace(/dodo_[0-9A-Za-z_-]{12,}/g, "[REDACTED_DODO_KEY]").replace(/whsec_[0-9A-Za-z_+/=-]{12,}/g, "[REDACTED_WEBHOOK_SECRET]").replace(/GOCSPX-[0-9A-Za-z_-]{12,}/g, "[REDACTED_OAUTH_SECRET]").replace(/ghp_[0-9A-Za-z]{20,}/g, "[REDACTED_GITHUB_TOKEN]").replace(/"(password|appPassword|pass|token|secret|apiKey|geminiApiKey|accessToken|x-byok-api-key|byokApiKey)"\s*:\s*"[^"]*"/gi, '"$1":"[REDACTED]"');
 }
 function sanitizeAiPayload(payload, maxStringLen = 8e3) {
   if (typeof payload === "string") {
@@ -28974,6 +28974,7 @@ function assertCustomRoleSnapshotPermissions(params) {
 }
 
 // src/lib/postgresConfig.ts
+import crypto21 from "node:crypto";
 var PostgresConfigurationError = class extends Error {
   constructor(message) {
     super(message);
@@ -29004,6 +29005,57 @@ function isLocalOrPrivatePostgresHost(hostname) {
   }
   return false;
 }
+function isSupabasePostgresHost(hostname) {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host) return false;
+  return host === "supabase.com" || host.endsWith(".supabase.com") || host === "supabase.co" || host.endsWith(".supabase.co");
+}
+var PEM_CERT_BLOCK_RE = /-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----/g;
+function stripWrappingQuotes(raw) {
+  let trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+function decodeAndValidateSupabaseCaCert(rawBase64) {
+  const unwrapped = stripWrappingQuotes(rawBase64 ?? "");
+  if (!unwrapped) {
+    throw new PostgresConfigurationError(
+      "Missing SUPABASE_CA_CERT_BASE64 environment variable. Provide the Base64-encoded Supabase CA PEM certificate."
+    );
+  }
+  const compact = unwrapped.replace(/\s+/g, "");
+  if (compact.length === 0 || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new PostgresConfigurationError(
+      "Invalid SUPABASE_CA_CERT_BASE64: value is not valid Base64."
+    );
+  }
+  const ca = Buffer.from(compact, "base64").toString("utf8").trim();
+  if (!ca) {
+    throw new PostgresConfigurationError(
+      "Invalid SUPABASE_CA_CERT_BASE64: decoded certificate is empty."
+    );
+  }
+  const beginCount = (ca.match(/-----BEGIN CERTIFICATE-----/g) ?? []).length;
+  const endCount = (ca.match(/-----END CERTIFICATE-----/g) ?? []).length;
+  const blocks = ca.match(PEM_CERT_BLOCK_RE) ?? [];
+  if (beginCount === 0 || beginCount !== endCount || blocks.length !== beginCount) {
+    throw new PostgresConfigurationError(
+      "Invalid SUPABASE_CA_CERT_BASE64: decoded value must contain valid PEM CERTIFICATE block(s)."
+    );
+  }
+  for (const block of blocks) {
+    try {
+      new crypto21.X509Certificate(block);
+    } catch {
+      throw new PostgresConfigurationError(
+        "Invalid SUPABASE_CA_CERT_BASE64: decoded PEM certificate failed X.509 validation."
+      );
+    }
+  }
+  return ca;
+}
 function parseSslMode(raw, parsedUrl) {
   const fromQuery = parsedUrl?.searchParams.get("sslmode")?.trim().toLowerCase();
   const candidate = (raw?.trim().toLowerCase() || fromQuery || "").trim();
@@ -29019,8 +29071,17 @@ function parseSslMode(raw, parsedUrl) {
 function stripSslModeFromConnectionString(rawUrl) {
   try {
     const parsed = new URL(rawUrl.trim());
-    parsed.searchParams.delete("sslmode");
-    parsed.searchParams.delete("uselibpqcompat");
+    for (const key of [
+      "sslmode",
+      "uselibpqcompat",
+      "ssl",
+      "sslcert",
+      "sslkey",
+      "sslrootcert",
+      "sslpassword"
+    ]) {
+      parsed.searchParams.delete(key);
+    }
     return parsed.toString();
   } catch {
     return rawUrl.trim();
@@ -29179,7 +29240,7 @@ function loadPostgresConfigFromEnv(env = process.env) {
     500,
     12e4
   );
-  return parseDatabaseUrl(
+  const parsed = parseDatabaseUrl(
     env.DATABASE_URL,
     {
       minConnections,
@@ -29191,6 +29252,28 @@ function loadPostgresConfigFromEnv(env = process.env) {
     },
     env.PG_SSL_MODE
   );
+  if (!parsed.configured) {
+    return parsed;
+  }
+  const rawSupabaseCa = env.SUPABASE_CA_CERT_BASE64;
+  const hasSupabaseCa = Boolean(rawSupabaseCa && stripWrappingQuotes(rawSupabaseCa).length > 0);
+  if (hasSupabaseCa) {
+    const ca = decodeAndValidateSupabaseCaCert(rawSupabaseCa);
+    return {
+      ...parsed,
+      sslCaCert: ca,
+      pool: {
+        ...parsed.pool,
+        sslMode: "verify-full"
+      }
+    };
+  }
+  if (isSupabasePostgresHost(parsed.host)) {
+    throw new PostgresConfigurationError(
+      "Missing SUPABASE_CA_CERT_BASE64 environment variable required for verified TLS connections to Supabase PostgreSQL."
+    );
+  }
+  return parsed;
 }
 function getSanitizedPostgresSummary(config) {
   return {
@@ -29199,12 +29282,13 @@ function getSanitizedPostgresSummary(config) {
     port: config.configured ? config.port : null,
     database: config.configured ? config.database : null,
     sanitizedUrl: config.configured ? config.sanitizedUrl : null,
+    sslCaConfigured: Boolean(config.sslCaCert),
     pool: { ...config.pool }
   };
 }
 
 // src/lib/postgresPool.ts
-import crypto21 from "node:crypto";
+import crypto22 from "node:crypto";
 import pg from "pg";
 var { Pool } = pg;
 var PostgresUnavailableError = class extends Error {
@@ -29216,13 +29300,24 @@ var PostgresUnavailableError = class extends Error {
   }
 };
 function hashAdvisoryLockKey(lockKey) {
-  const digest = crypto21.createHash("sha256").update(lockKey).digest();
+  const digest = crypto22.createHash("sha256").update(lockKey).digest();
   return {
     keyHigh: digest.readInt32BE(0),
     keyLow: digest.readInt32BE(4)
   };
 }
 function buildSslOption(config) {
+  if (config.sslCaCert) {
+    return {
+      ca: config.sslCaCert,
+      rejectUnauthorized: true
+    };
+  }
+  if (isSupabasePostgresHost(config.host)) {
+    throw new PostgresConfigurationError(
+      "Missing SUPABASE_CA_CERT_BASE64 environment variable required for verified TLS connections to Supabase PostgreSQL."
+    );
+  }
   if (config.pool.sslMode === "disable") return false;
   if (config.pool.sslMode === "no-verify") return { rejectUnauthorized: false };
   return { rejectUnauthorized: true };
@@ -29242,7 +29337,7 @@ function classifyPostgresError(err) {
   ].includes(errCode) || lower.includes("self-signed certificate") || lower.includes("unable to verify the first certificate") || lower.includes("server does not support ssl") || lower.includes("ssl/tls required") || lower.includes("ssl connection is required") || lower.includes("no pg_hba.conf entry") && lower.includes("ssl")) {
     return {
       code: "POSTGRES_SSL_ERROR",
-      message: `PostgreSQL TLS/SSL handshake failed (${safeMsg}). Check sslmode in DATABASE_URL (use ?sslmode=verify-full with trusted CA or ?sslmode=no-verify / PG_SSL_MODE=no-verify if required by your provider).`
+      message: `PostgreSQL TLS/SSL handshake failed (${safeMsg}). Verify SUPABASE_CA_CERT_BASE64 contains the valid Base64-encoded CA PEM certificate for your database host.`
     };
   }
   if (["42P01", "42703"].includes(errCode)) {
@@ -29718,7 +29813,7 @@ async function getPostgresMigrationStatus(executor) {
 }
 
 // src/lib/postgresSyncHub.ts
-import crypto22 from "node:crypto";
+import crypto23 from "node:crypto";
 
 // src/lib/syncConflictEngine.ts
 var RELATIONSHIP_FIELDS = /* @__PURE__ */ new Set([
@@ -30193,7 +30288,7 @@ function createPostgresSyncHub(executor, options = {}) {
           lastActorUid: existingRec?.ownerUid ?? void 0
         });
         if (detection.hasConflict && existingRec) {
-          const conflictId = `conf_${crypto22.randomBytes(10).toString("hex")}`;
+          const conflictId = `conf_${crypto23.randomBytes(10).toString("hex")}`;
           const existingOpenRes = await tx.query(
             `SELECT * FROM sync_conflicts
              WHERE workspace_id = $1 AND module = $2 AND record_id = $3
@@ -30693,7 +30788,7 @@ function createPostgresSyncHub(executor, options = {}) {
             [archiveId, params.provider, nowIso2]
           );
         } else {
-          archiveId = `arch_v${manifestVersion}_${watermarkSeq}_${crypto22.randomBytes(6).toString("hex")}`;
+          archiveId = `arch_v${manifestVersion}_${watermarkSeq}_${crypto23.randomBytes(6).toString("hex")}`;
           await tx.query(
             `INSERT INTO sync_archives (
                archive_id, workspace_id, provider, manifest_version, watermark_seq,
@@ -30890,8 +30985,8 @@ function createPostgresSyncHub(executor, options = {}) {
       );
     },
     async issueSseTicket(params) {
-      const ticket = `vsse_${crypto22.randomBytes(24).toString("base64url")}`;
-      const ticketHash = crypto22.createHash("sha256").update(ticket).digest("hex");
+      const ticket = `vsse_${crypto23.randomBytes(24).toString("base64url")}`;
+      const ticketHash = crypto23.createHash("sha256").update(ticket).digest("hex");
       const nowEpoch = nowMs();
       const nowIso2 = new Date(nowEpoch).toISOString();
       const ttl = Math.max(1e4, Math.min(3e5, params.ttlMs ?? 6e4));
@@ -30914,7 +31009,7 @@ function createPostgresSyncHub(executor, options = {}) {
     async consumeSseTicket(params) {
       const raw = params.ticket.trim();
       if (!raw) return null;
-      const ticketHash = crypto22.createHash("sha256").update(raw).digest("hex");
+      const ticketHash = crypto23.createHash("sha256").update(raw).digest("hex");
       const nowIso2 = new Date(nowMs()).toISOString();
       return executor.transaction(async (tx) => {
         const res = await tx.query(
@@ -31495,11 +31590,11 @@ function createSyncSseBroker(options = {}) {
 }
 
 // src/lib/cloudArchiveEngine.ts
-import crypto24 from "node:crypto";
+import crypto25 from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 // src/lib/syncTimingTelemetry.ts
-import crypto23 from "node:crypto";
+import crypto24 from "node:crypto";
 var MAX_RECENT_EVENTS = 250;
 var SyncTimingRecorder = class {
   constructor(options) {
@@ -31508,7 +31603,7 @@ var SyncTimingRecorder = class {
     this.nowMs = options?.nowMs ?? (() => Date.now());
   }
   newRequestId() {
-    return crypto23.randomBytes(6).toString("hex");
+    return crypto24.randomBytes(6).toString("hex");
   }
   record(event) {
     const safeEvent = {
@@ -31622,7 +31717,7 @@ var ARCHIVE_SCHEMA_PATH = "crm_schema_version.json";
 var ARCHIVE_CHECKSUMS_PATH = "crm_checksums.json";
 var LEGACY_ARCHIVE_MANIFEST_PATH = "archive/manifest.json";
 function sha256Buffer(buf) {
-  return crypto24.createHash("sha256").update(buf).digest("hex");
+  return crypto25.createHash("sha256").update(buf).digest("hex");
 }
 function createEmptyWorkspaceSnapshot(workspaceId, nowIso2) {
   return {
@@ -34242,7 +34337,7 @@ function signMasterSessionToken(uid, role, secret, twoFactorVerified = true) {
       exp
     })
   ).toString("base64url");
-  const sig = crypto25.createHmac("sha256", secret).update(payload).digest("base64url");
+  const sig = crypto26.createHmac("sha256", secret).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 function verifyMasterSessionToken(token, secret) {
@@ -34251,10 +34346,10 @@ function verifyMasterSessionToken(token, secret) {
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
-  const expectedSig = crypto25.createHmac("sha256", secret).update(payload).digest("base64url");
+  const expectedSig = crypto26.createHmac("sha256", secret).update(payload).digest("base64url");
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto25.timingSafeEqual(sigBuf, expectedBuf)) {
+  if (sigBuf.length !== expectedBuf.length || !crypto26.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -34275,9 +34370,9 @@ function verifyMasterSessionToken(token, secret) {
   }
 }
 function constantTimeSecretEquals(a, b) {
-  const hashA = crypto25.createHash("sha256").update(a).digest();
-  const hashB = crypto25.createHash("sha256").update(b).digest();
-  return crypto25.timingSafeEqual(hashA, hashB);
+  const hashA = crypto26.createHash("sha256").update(a).digest();
+  const hashB = crypto26.createHash("sha256").update(b).digest();
+  return crypto26.timingSafeEqual(hashA, hashB);
 }
 async function createApp(options = {}) {
   const app2 = express4();
@@ -34513,7 +34608,7 @@ async function createApp(options = {}) {
     const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (bearer && bearer.length >= 24) {
-      return `tok:${crypto25.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
+      return `tok:${crypto26.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
     }
     const rawIp = req.ip || req.socket.remoteAddress || "unknown";
     return `ip:${ipKeyGenerator(rawIp)}`;
@@ -34901,6 +34996,7 @@ async function createApp(options = {}) {
       port: stats.configSummary.port,
       database: stats.configSummary.database,
       sslMode: stats.configSummary.pool.sslMode,
+      sslCaConfigured: Boolean(stats.configSummary.sslCaConfigured),
       pool: {
         minConnections: stats.configSummary.pool.minConnections,
         maxConnections: stats.configSummary.pool.maxConnections,
@@ -35234,7 +35330,7 @@ async function createApp(options = {}) {
   const syncSseBroker = postgresExecutor ? options.syncSseBroker ?? createSyncSseBroker() : null;
   const archiveRedisLock = redisPool.isConfigured() ? {
     async withLock(key, fn, ttlMs = 12e4) {
-      const token = crypto25.randomBytes(16).toString("hex");
+      const token = crypto26.randomBytes(16).toString("hex");
       const [setRes] = await redisPool.executePipeline([["SET", key, token, "PX", String(ttlMs), "NX"]]).catch(() => [null]);
       if (setRes !== "OK") {
         return { acquired: false };
@@ -35907,10 +36003,10 @@ async function createApp(options = {}) {
       return;
     }
     const rawIdemHeader = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"].trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) : "";
-    const randSuffix = `${Date.now().toString(36)}_${crypto25.randomBytes(5).toString("hex")}`;
+    const randSuffix = `${Date.now().toString(36)}_${crypto26.randomBytes(5).toString("hex")}`;
     const jobId = rawIdemHeader ? `aijob_${rawIdemHeader}` : `aijob_${randSuffix}`;
     const reservationId = rawIdemHeader ? `airesv_${rawIdemHeader}` : `airesv_${randSuffix}`;
-    const payloadSha256 = crypto25.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
+    const payloadSha256 = crypto26.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
     if (rawIdemHeader) {
       try {
         const existingRes = await aiCreditStore.getReservation(ctx.workspaceId, reservationId);
@@ -36906,7 +37002,7 @@ async function createApp(options = {}) {
   });
   const rawSessionSecretEnv = (options.masterSessionSecret ?? process.env.MASTER_SESSION_SECRET ?? "").trim();
   const hasConfiguredSessionSecret = Boolean(rawSessionSecretEnv);
-  const masterSessionSecret = rawSessionSecretEnv || crypto25.randomBytes(32).toString("hex");
+  const masterSessionSecret = rawSessionSecretEnv || crypto26.randomBytes(32).toString("hex");
   const configuredTotpSecret = (options.masterTotpSecret ?? process.env.MASTER_TOTP_SECRET ?? "").trim();
   const bootstrapTotpSecret = configuredTotpSecret ? "" : generateBase32Secret(20);
   const totpReplayGuard = new TotpReplayGuard({ ttlMs: 9e4, redisPool });
@@ -37534,7 +37630,7 @@ async function createApp(options = {}) {
       res.status(400).json({ error: "Name, email, and message are required." });
       return;
     }
-    const ticketId = `INQ-${crypto25.randomBytes(4).toString("hex").toUpperCase()}`;
+    const ticketId = `INQ-${crypto26.randomBytes(4).toString("hex").toUpperCase()}`;
     const formattedDescription = [
       `[${ticketId}] Public Inquiry (${cleanTopic})`,
       `From: ${cleanName} <${cleanEmail}>${cleanCompany ? ` \xB7 Company: ${cleanCompany}` : ""}`,
@@ -37542,7 +37638,7 @@ async function createApp(options = {}) {
     ].join("\n");
     try {
       const saved = await feedbackService.submitReport({
-        userId: `public:${crypto25.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
+        userId: `public:${crypto26.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
         userEmail: cleanEmail,
         userDisplayName: cleanName,
         workspaceId: "public-contact-enquiries",
@@ -38494,7 +38590,7 @@ async function createApp(options = {}) {
     }
     const session = res.locals.masterSession;
     const targetUid = parsed.data.targetUid || workspaceId;
-    const refId = `gift_${workspaceId}_${Date.now()}_${crypto25.randomBytes(3).toString("hex")}`;
+    const refId = `gift_${workspaceId}_${Date.now()}_${crypto26.randomBytes(3).toString("hex")}`;
     try {
       const result = await aiCreditStore.grantPurchasedCredits({
         workspaceId,
@@ -39073,9 +39169,9 @@ async function createApp(options = {}) {
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto25.randomBytes(24).toString("hex");
-    const codeVerifier = crypto25.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto25.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto26.randomBytes(24).toString("hex");
+    const codeVerifier = crypto26.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleByosStates.set(state, {
       uid,
       workspaceId,
@@ -39788,9 +39884,9 @@ async function createApp(options = {}) {
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
     const requestedSenderId = typeof req.query.senderId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim()) ? req.query.senderId.trim() : void 0;
     const requestedLabel = typeof req.query.label === "string" ? sanitizeExternalText(req.query.label, 120) : void 0;
-    const state = crypto25.randomBytes(24).toString("hex");
-    const codeVerifier = crypto25.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto25.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto26.randomBytes(24).toString("hex");
+    const codeVerifier = crypto26.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGmailSenderStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -40213,7 +40309,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto25.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto26.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 0,
         lastError: reason,
@@ -40236,7 +40332,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto25.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto26.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 1,
         lastError: errMsg,
@@ -40338,11 +40434,11 @@ ${bodyLines.join("\n")}`,
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto25.randomBytes(24).toString("hex");
-    const rawNonce = crypto25.randomBytes(24).toString("hex");
-    const nonceHash = crypto25.createHash("sha256").update(rawNonce).digest("hex");
-    const codeVerifier = crypto25.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto25.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto26.randomBytes(24).toString("hex");
+    const rawNonce = crypto26.randomBytes(24).toString("hex");
+    const nonceHash = crypto26.createHash("sha256").update(rawNonce).digest("hex");
+    const codeVerifier = crypto26.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleCalendarStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -40412,7 +40508,7 @@ ${bodyLines.join("\n")}`,
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[GCAL_NONCE_COOKIE];
     if (cookieNonce) {
-      const actualHash = crypto25.createHash("sha256").update(cookieNonce).digest("hex");
+      const actualHash = crypto26.createHash("sha256").update(cookieNonce).digest("hex");
       if (actualHash !== pending.nonceHash) {
         res.status(403).type("text/html").send(
           renderOAuthCallbackHtml(
@@ -40651,7 +40747,7 @@ ${bodyLines.join("\n")}`,
     }
     const tokenData = await googleCalendarTokenStore.getToken({ workspaceId: ctx.workspaceId, uid: ctx.caller.uid }).catch(() => null);
     const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
-    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto25.randomBytes(4).toString("hex")}`;
+    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto26.randomBytes(4).toString("hex")}`;
     const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, id);
     const rawTz = typeof body.timezone === "string" ? body.timezone.trim() : "UTC";
     const timezone = isValidIanaTimezone(rawTz) ? rawTz : "UTC";
@@ -40663,7 +40759,7 @@ ${bodyLines.join("\n")}`,
       id,
       workspaceId: ctx.workspaceId,
       workspaceName: sanitizeExternalText(String(body.workspaceName || ""), 120) || void 0,
-      publicToken: existing?.publicToken || `bk_${crypto25.randomBytes(12).toString("base64url")}`,
+      publicToken: existing?.publicToken || `bk_${crypto26.randomBytes(12).toString("base64url")}`,
       slug: sanitizeExternalText(String(body.slug || ""), 80).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `meet-${Date.now().toString(36)}`,
       title,
       description: sanitizeExternalText(String(body.description || ""), 500),
@@ -40758,7 +40854,7 @@ ${bodyLines.join("\n")}`,
     }
     const saved = await googleCalendarBookingStore.upsertBookingLink({
       ...existing,
-      publicToken: `bk_${crypto25.randomBytes(12).toString("base64url")}`,
+      publicToken: `bk_${crypto26.randomBytes(12).toString("base64url")}`,
       updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
     });
     const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, "");
@@ -41183,7 +41279,7 @@ ${bodyLines.join("\n")}`,
             "Sorry \u2014 that time slot was just booked or became unavailable. Please select another time."
           );
         }
-        const rawManageToken = `mgt_${crypto25.randomBytes(20).toString("base64url")}`;
+        const rawManageToken = `mgt_${crypto26.randomBytes(20).toString("base64url")}`;
         const manageUrl = `${baseUrl}/booking/manage/${encodeURIComponent(rawManageToken)}`;
         const eventSummary = `${link.title} \xB7 ${guestName}`;
         const eventDescription = [
@@ -41206,7 +41302,7 @@ ${bodyLines.join("\n")}`,
             effectiveEnableMeet = false;
           }
         }
-        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto25.randomBytes(12).toString("hex")}` : void 0;
+        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto26.randomBytes(12).toString("hex")}` : void 0;
         const eventResult = await createGoogleCalendarEventWithMeet({
           accessToken,
           calendarId: targetCalendarId,
@@ -41233,7 +41329,7 @@ ${bodyLines.join("\n")}`,
           }
         }
         const bookingRecord = {
-          id: `gbook_${Date.now().toString(36)}_${crypto25.randomBytes(4).toString("hex")}`,
+          id: `gbook_${Date.now().toString(36)}_${crypto26.randomBytes(4).toString("hex")}`,
           workspaceId: link.workspaceId,
           bookingLinkId: link.id,
           bookingLinkTitle: link.title,

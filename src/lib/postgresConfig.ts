@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 export type PostgresSslMode = 'disable' | 'require' | 'verify-full' | 'no-verify';
 
 export interface PostgresPoolSettings {
@@ -18,6 +20,7 @@ export interface ParsedPostgresConfig {
   database: string;
   user: string;
   sanitizedUrl: string;
+  sslCaCert?: string;
   pool: PostgresPoolSettings;
 }
 
@@ -27,6 +30,7 @@ export interface SanitizedPostgresConfigSummary {
   port: number | null;
   database: string | null;
   sanitizedUrl: string | null;
+  sslCaConfigured?: boolean;
   pool: PostgresPoolSettings;
 }
 
@@ -78,6 +82,83 @@ export function isLocalOrPrivatePostgresHost(hostname: string): boolean {
   return false;
 }
 
+export function isSupabasePostgresHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  return (
+    host === 'supabase.com' ||
+    host.endsWith('.supabase.com') ||
+    host === 'supabase.co' ||
+    host.endsWith('.supabase.co')
+  );
+}
+
+const PEM_CERT_BLOCK_RE = /-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----/g;
+
+function stripWrappingQuotes(raw: string): string {
+  let trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Decodes SUPABASE_CA_CERT_BASE64 into UTF-8 PEM and validates every certificate
+ * block via Node's X509Certificate parser without ever echoing secrets on failure.
+ */
+export function decodeAndValidateSupabaseCaCert(rawBase64: string | undefined): string {
+  const unwrapped = stripWrappingQuotes(rawBase64 ?? '');
+  if (!unwrapped) {
+    throw new PostgresConfigurationError(
+      'Missing SUPABASE_CA_CERT_BASE64 environment variable. Provide the Base64-encoded Supabase CA PEM certificate.'
+    );
+  }
+
+  const compact = unwrapped.replace(/\s+/g, '');
+  if (
+    compact.length === 0 ||
+    compact.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)
+  ) {
+    throw new PostgresConfigurationError(
+      'Invalid SUPABASE_CA_CERT_BASE64: value is not valid Base64.'
+    );
+  }
+
+  const ca = Buffer.from(compact, 'base64').toString('utf8').trim();
+  if (!ca) {
+    throw new PostgresConfigurationError(
+      'Invalid SUPABASE_CA_CERT_BASE64: decoded certificate is empty.'
+    );
+  }
+
+  const beginCount = (ca.match(/-----BEGIN CERTIFICATE-----/g) ?? []).length;
+  const endCount = (ca.match(/-----END CERTIFICATE-----/g) ?? []).length;
+  const blocks = ca.match(PEM_CERT_BLOCK_RE) ?? [];
+
+  if (beginCount === 0 || beginCount !== endCount || blocks.length !== beginCount) {
+    throw new PostgresConfigurationError(
+      'Invalid SUPABASE_CA_CERT_BASE64: decoded value must contain valid PEM CERTIFICATE block(s).'
+    );
+  }
+
+  for (const block of blocks) {
+    try {
+      new crypto.X509Certificate(block);
+    } catch {
+      throw new PostgresConfigurationError(
+        'Invalid SUPABASE_CA_CERT_BASE64: decoded PEM certificate failed X.509 validation.'
+      );
+    }
+  }
+
+  return ca;
+}
+
 function parseSslMode(raw: string | undefined, parsedUrl: URL | null): PostgresSslMode {
   const fromQuery = parsedUrl?.searchParams.get('sslmode')?.trim().toLowerCase();
   const candidate = (raw?.trim().toLowerCase() || fromQuery || '').trim();
@@ -94,8 +175,17 @@ function parseSslMode(raw: string | undefined, parsedUrl: URL | null): PostgresS
 export function stripSslModeFromConnectionString(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl.trim());
-    parsed.searchParams.delete('sslmode');
-    parsed.searchParams.delete('uselibpqcompat');
+    for (const key of [
+      'sslmode',
+      'uselibpqcompat',
+      'ssl',
+      'sslcert',
+      'sslkey',
+      'sslrootcert',
+      'sslpassword',
+    ]) {
+      parsed.searchParams.delete(key);
+    }
     return parsed.toString();
   } catch {
     return rawUrl.trim();
@@ -282,7 +372,7 @@ export function loadPostgresConfigFromEnv(
     120_000
   );
 
-  return parseDatabaseUrl(
+  const parsed = parseDatabaseUrl(
     env.DATABASE_URL,
     {
       minConnections,
@@ -294,6 +384,33 @@ export function loadPostgresConfigFromEnv(
     },
     env.PG_SSL_MODE
   );
+
+  if (!parsed.configured) {
+    return parsed;
+  }
+
+  const rawSupabaseCa = env.SUPABASE_CA_CERT_BASE64;
+  const hasSupabaseCa = Boolean(rawSupabaseCa && stripWrappingQuotes(rawSupabaseCa).length > 0);
+
+  if (hasSupabaseCa) {
+    const ca = decodeAndValidateSupabaseCaCert(rawSupabaseCa);
+    return {
+      ...parsed,
+      sslCaCert: ca,
+      pool: {
+        ...parsed.pool,
+        sslMode: 'verify-full',
+      },
+    };
+  }
+
+  if (isSupabasePostgresHost(parsed.host)) {
+    throw new PostgresConfigurationError(
+      'Missing SUPABASE_CA_CERT_BASE64 environment variable required for verified TLS connections to Supabase PostgreSQL.'
+    );
+  }
+
+  return parsed;
 }
 
 export function getSanitizedPostgresSummary(
@@ -305,6 +422,7 @@ export function getSanitizedPostgresSummary(
     port: config.configured ? config.port : null,
     database: config.configured ? config.database : null,
     sanitizedUrl: config.configured ? config.sanitizedUrl : null,
+    sslCaConfigured: Boolean(config.sslCaCert),
     pool: { ...config.pool },
   };
 }

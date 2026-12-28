@@ -3,6 +3,8 @@ import pg from 'pg';
 import type { ParsedPostgresConfig, SanitizedPostgresConfigSummary } from './postgresConfig.ts';
 import {
   getSanitizedPostgresSummary,
+  isSupabasePostgresHost,
+  PostgresConfigurationError,
   stripSslModeFromConnectionString,
 } from './postgresConfig.ts';
 import { redactSecretsForLog } from './sanitization.ts';
@@ -75,9 +77,20 @@ export function hashAdvisoryLockKey(lockKey: string): { keyHigh: number; keyLow:
   };
 }
 
-function buildSslOption(
+export function buildSslOption(
   config: ParsedPostgresConfig
-): false | { rejectUnauthorized: boolean } {
+): false | { rejectUnauthorized: boolean; ca?: string } {
+  if (config.sslCaCert) {
+    return {
+      ca: config.sslCaCert,
+      rejectUnauthorized: true,
+    };
+  }
+  if (isSupabasePostgresHost(config.host)) {
+    throw new PostgresConfigurationError(
+      'Missing SUPABASE_CA_CERT_BASE64 environment variable required for verified TLS connections to Supabase PostgreSQL.'
+    );
+  }
   if (config.pool.sslMode === 'disable') return false;
   if (config.pool.sslMode === 'no-verify') return { rejectUnauthorized: false };
   return { rejectUnauthorized: true };
@@ -112,7 +125,7 @@ export function classifyPostgresError(err: unknown): {
   ) {
     return {
       code: 'POSTGRES_SSL_ERROR',
-      message: `PostgreSQL TLS/SSL handshake failed (${safeMsg}). Check sslmode in DATABASE_URL (use ?sslmode=verify-full with trusted CA or ?sslmode=no-verify / PG_SSL_MODE=no-verify if required by your provider).`,
+      message: `PostgreSQL TLS/SSL handshake failed (${safeMsg}). Verify SUPABASE_CA_CERT_BASE64 contains the valid Base64-encoded CA PEM certificate for your database host.`,
     };
   }
 

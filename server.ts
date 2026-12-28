@@ -1902,6 +1902,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       port: stats.configSummary.port,
       database: stats.configSummary.database,
       sslMode: stats.configSummary.pool.sslMode,
+      sslCaConfigured: Boolean(stats.configSummary.sslCaConfigured),
       pool: {
         minConnections: stats.configSummary.pool.minConnections,
         maxConnections: stats.configSummary.pool.maxConnections,
