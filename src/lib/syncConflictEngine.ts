@@ -62,6 +62,14 @@ const SYSTEM_IGNORED_DIFF_FIELDS = new Set([
   'lastSyncedAt',
 ]);
 
+function normalizeFieldForConflictCompare(field: string, value: unknown): unknown {
+  if (field === 'leadScoreBreakdown' && value && typeof value === 'object' && !Array.isArray(value)) {
+    const { evaluatedAtIso: _ignored, ...rest } = value as Record<string, unknown>;
+    return rest;
+  }
+  return value;
+}
+
 export function stableValueEquals(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (a === null || b === null || typeof a !== typeof b) return false;
@@ -78,19 +86,30 @@ export function stableValueEquals(a: unknown, b: unknown): boolean {
   return keysA.every((k, i) => k === keysB[i] && stableValueEquals(objA[k], objB[k]));
 }
 
+function fieldValueEquals(field: string, a: unknown, b: unknown): boolean {
+  return stableValueEquals(
+    normalizeFieldForConflictCompare(field, a),
+    normalizeFieldForConflictCompare(field, b)
+  );
+}
+
 export function computeChangedFields(
   base: Record<string, unknown> | undefined | null,
   incoming: Record<string, unknown>,
   explicitChangedFields?: readonly string[]
 ): string[] {
   if (explicitChangedFields && explicitChangedFields.length > 0) {
-    return Array.from(
+    const filtered = Array.from(
       new Set(
         explicitChangedFields.filter(
           (f) => typeof f === 'string' && f.trim().length > 0 && !SYSTEM_IGNORED_DIFF_FIELDS.has(f)
         )
       )
     );
+    if (base) {
+      return filtered.filter((key) => !fieldValueEquals(key, base[key], incoming[key]));
+    }
+    return filtered;
   }
   if (!base) {
     return Object.keys(incoming).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k));
@@ -99,7 +118,7 @@ export function computeChangedFields(
   const diff: string[] = [];
   for (const key of keys) {
     if (SYSTEM_IGNORED_DIFF_FIELDS.has(key)) continue;
-    if (!stableValueEquals(base[key], incoming[key])) {
+    if (!fieldValueEquals(key, base[key], incoming[key])) {
       diff.push(key);
     }
   }
@@ -182,10 +201,20 @@ export function detectAndMergeSyncConflict(
       ...input.incomingData,
     };
     const nextFieldRevs: Record<string, number> = { ...input.fieldRevisions };
-    const fieldsToBump =
+    const candidateFields =
       changed.length > 0
         ? changed
-        : Object.keys(input.incomingData).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k));
+        : input.currentRevision === 0
+          ? Object.keys(input.incomingData).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k))
+          : [];
+    // When updating an existing record, ONLY bump field revisions for fields whose values
+    // actually changed relative to currentData so untouched fields cannot trigger false conflicts.
+    const fieldsToBump =
+      input.currentRevision === 0
+        ? candidateFields
+        : candidateFields.filter(
+            (field) => !fieldValueEquals(field, input.incomingData[field], input.currentData[field])
+          );
     for (const field of fieldsToBump) {
       nextFieldRevs[field] = nextRevision;
     }
@@ -213,7 +242,7 @@ export function detectAndMergeSyncConflict(
     const incomingVal = input.incomingData[field];
     const remoteVal = input.currentData[field];
 
-    if (stableValueEquals(incomingVal, remoteVal)) {
+    if (fieldValueEquals(field, incomingVal, remoteVal)) {
       // Both sides arrived at the identical value -> converge cleanly without conflict
       continue;
     }
@@ -225,6 +254,26 @@ export function detectAndMergeSyncConflict(
       nextFieldRevs[field] = nextRevision;
       autoMergedFields.push(field);
     }
+  }
+
+  const DERIVED_CONTACT_FIELDS = new Set(['leadScore', 'leadScoreBreakdown']);
+  const nonDerivedConflicting = conflictingFields.filter((f) => !DERIVED_CONTACT_FIELDS.has(f));
+  const hasNonDerivedEdit = changed.some((f) => !DERIVED_CONTACT_FIELDS.has(f));
+
+  if (
+    conflictingFields.length > 0 &&
+    input.module === 'contacts' &&
+    hasNonDerivedEdit &&
+    nonDerivedConflicting.length === 0
+  ) {
+    // Disjoint user edits (e.g. phone vs notes) caused derived leadScore/leadScoreBreakdown
+    // to differ on each side. Never raise a false conflict when every user-edited field merged cleanly.
+    for (const df of conflictingFields) {
+      merged[df] = input.incomingData[df];
+      nextFieldRevs[df] = nextRevision;
+      autoMergedFields.push(df);
+    }
+    conflictingFields.length = 0;
   }
 
   if (conflictingFields.length > 0) {

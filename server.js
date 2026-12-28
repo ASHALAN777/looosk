@@ -6,7 +6,7 @@ import { rateLimit, ipKeyGenerator } from "express-rate-limit";
 import { z as z4 } from "zod";
 import { FieldValue as FieldValue6 } from "firebase-admin/firestore";
 import nodemailer from "nodemailer";
-import crypto26 from "node:crypto";
+import crypto27 from "node:crypto";
 import fs11 from "node:fs/promises";
 import net4 from "node:net";
 import dns3 from "node:dns/promises";
@@ -2558,6 +2558,34 @@ function normalizeCustomRolePermissions(raw) {
 }
 
 // src/utils/csvImportSchema.ts
+function normalizeCompanyNameKey(value) {
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+function normalizeContactEmail(value) {
+  return value.trim().toLowerCase();
+}
+function extractPhoneMatchKey(value) {
+  const digits = value.replace(/\D/g, "");
+  return digits.length >= 8 ? digits.slice(-8) : "";
+}
+function isPlaceholderContactEmail(email) {
+  const norm = normalizeContactEmail(email);
+  return !norm || norm === "pending@example.com" || norm === "unknown@example.com" || norm === "lead@example.com" || norm === "contact@example.com";
+}
+var BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+function isValidCsvEmail(value) {
+  const norm = normalizeContactEmail(value);
+  if (!norm) return true;
+  if (norm.length > 254) return false;
+  return BASIC_EMAIL_REGEX.test(norm);
+}
+function isValidCsvPhone(value) {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (!/^[+\d()\s.\-#extEXT/]+$/.test(trimmed)) return false;
+  const digits = trimmed.replace(/\D/g, "");
+  return digits.length >= 7 && digits.length <= 15;
+}
 function getSchemaCustomFields(entity, workspaceCustomFields) {
   const byId = /* @__PURE__ */ new Map();
   for (const field of DEFAULT_CUSTOM_FIELDS) {
@@ -2623,7 +2651,7 @@ function validateContactCsvImport(headers, rows, mappings, workspaceCustomFields
   const schemaFieldMap = new Map(schemaFields.map((f) => [f.id, f]));
   if (headers.length === 0) {
     issues.push({ code: "EMPTY_CSV", message: "Upload or paste CSV data with a header row." });
-    return { isValid: false, issues, parsedRows: [] };
+    return { isValid: false, hasSchemaErrors: true, issues, parsedRows: [] };
   }
   const seenTargets = /* @__PURE__ */ new Set();
   headers.forEach((header, idx) => {
@@ -2694,9 +2722,17 @@ function validateContactCsvImport(headers, rows, mappings, workspaceCustomFields
       } else if (field === "lastName") {
         lastName = sanitizeExternalText(val, 80);
       } else if (field === "email") {
-        email = sanitizeExternalText(val.toLowerCase(), 200);
+        const cleanedEmail = sanitizeExternalText(val.toLowerCase(), 200);
+        if (cleanedEmail && !isValidCsvEmail(cleanedEmail)) {
+          rowErrors.push(`Invalid email address "${val}"`);
+        }
+        email = cleanedEmail;
       } else if (field === "phone") {
-        phone = normalizePhoneDisplay(sanitizeExternalText(val, 40));
+        const rawPhone = sanitizeExternalText(val, 40);
+        if (rawPhone && !isValidCsvPhone(rawPhone)) {
+          rowErrors.push(`Invalid phone number "${val}"`);
+        }
+        phone = normalizePhoneDisplay(rawPhone);
       } else if (field === "companyName") {
         companyName = sanitizeExternalText(val, 160);
       } else if (field === "jobTitle") {
@@ -2717,6 +2753,9 @@ function validateContactCsvImport(headers, rows, mappings, workspaceCustomFields
         notes = sanitizeExternalText(val, 2e3);
       }
     });
+    if (!firstName && !lastName && !email && !phone) {
+      rowErrors.push("Row must include at least a name, email, or phone number.");
+    }
     if (rowErrors.length > 0) {
       issues.push({
         code: "INVALID_FIELD_VALUE",
@@ -2730,7 +2769,7 @@ function validateContactCsvImport(headers, rows, mappings, workspaceCustomFields
       lastName: lastName || "Lead",
       email: email || "lead@example.com",
       phone,
-      companyName,
+      companyName: companyName.trim().replace(/\s+/g, " "),
       jobTitle,
       source,
       lifecycleStage,
@@ -2739,8 +2778,10 @@ function validateContactCsvImport(headers, rows, mappings, workspaceCustomFields
       rowErrors
     };
   });
+  const hasSchemaErrors = issues.some((i) => i.code !== "INVALID_FIELD_VALUE");
   return {
     isValid: issues.length === 0 && parsedRows.length > 0,
+    hasSchemaErrors,
     issues,
     parsedRows
   };
@@ -15576,12 +15617,14 @@ var TeamHubService = class {
   constructor(options = {}) {
     this.workspaces = /* @__PURE__ */ new Map();
     this.hydratedWorkspaces = /* @__PURE__ */ new Set();
+    this.hydrationInFlight = /* @__PURE__ */ new Map();
     this.spool = options.spool ?? defaultEncryptedSpool;
     this.byosPersistence = options.byosPersistence;
   }
   reset() {
     this.workspaces.clear();
     this.hydratedWorkspaces.clear();
+    this.hydrationInFlight.clear();
   }
   getMemberLiveStatus(workspaceId, uid) {
     return this.workspaces.get(workspaceId)?.members.get(uid)?.status ?? null;
@@ -15759,84 +15802,101 @@ var TeamHubService = class {
         provider: opts.storageProvider === "local-folder" ? "local-folder" : "none"
       };
     }
+    const persistence = this.byosPersistence;
     if (!opts.force && this.hydratedWorkspaces.has(workspaceId)) {
-      return this.byosPersistence.getPersistenceMode(workspaceId, opts.storageProvider);
+      return persistence.getPersistenceMode(workspaceId, opts.storageProvider);
     }
-    const loaded = await this.byosPersistence.loadTeamHubBundle(workspaceId).catch(() => ({
-      mode: opts.storageProvider === "local-folder" ? "single_device_local_only" : "byos_disconnected",
-      provider: null,
-      bundle: null,
-      teamSettings: null
-    }));
-    if (loaded.bundle) {
-      for (const role of loaded.bundle.customRoles || []) {
-        if (role?.id && !state.customRoles.has(role.id)) {
-          const normalized = normalizeCustomRolePermissions(role.permissions);
-          state.customRoles.set(role.id, {
-            ...role,
-            permissions: normalized.permissions,
-            ...normalized.removedLegacyPermissions.length > 0 ? { removedLegacyPermissions: normalized.removedLegacyPermissions } : {}
-          });
+    const existingInFlight = this.hydrationInFlight.get(workspaceId);
+    if (!opts.force && existingInFlight) {
+      return existingInFlight;
+    }
+    const runHydration = (async () => {
+      const loaded = await persistence.loadTeamHubBundle(workspaceId).catch(() => ({
+        mode: opts.storageProvider === "local-folder" ? "single_device_local_only" : "byos_disconnected",
+        provider: null,
+        bundle: null,
+        teamSettings: null
+      }));
+      if (loaded.bundle) {
+        for (const role of loaded.bundle.customRoles || []) {
+          if (role?.id && !state.customRoles.has(role.id)) {
+            const normalized = normalizeCustomRolePermissions(role.permissions);
+            state.customRoles.set(role.id, {
+              ...role,
+              permissions: normalized.permissions,
+              ...normalized.removedLegacyPermissions.length > 0 ? { removedLegacyPermissions: normalized.removedLegacyPermissions } : {}
+            });
+          }
+        }
+        for (const [uid, roleId] of Object.entries(loaded.bundle.memberCustomRoleAssignments || {})) {
+          const m = state.members.get(uid);
+          if (m && m.customRoleId === void 0) {
+            m.customRoleId = roleId ?? null;
+          }
+        }
+        for (const asg of loaded.bundle.leadAssignments || []) {
+          if (asg?.id && !state.assignments.has(asg.id)) {
+            state.assignments.set(asg.id, asg);
+          }
+        }
+        for (const att of loaded.bundle.attestations || []) {
+          if (att?.uid && !state.attestations.has(att.uid)) {
+            state.attestations.set(att.uid, att);
+          }
+        }
+        for (const shr of loaded.bundle.completedShareHistory || []) {
+          if (shr?.id && !state.shares.has(shr.id)) {
+            state.shares.set(shr.id, shr);
+          }
+        }
+        for (const shr of loaded.bundle.pendingShares || []) {
+          if (shr?.id && !state.shares.has(shr.id)) {
+            state.shares.set(shr.id, shr);
+          }
+        }
+        for (const txf of loaded.bundle.completedTransferHistory || []) {
+          if (txf?.id && !state.transfers.has(txf.id)) {
+            state.transfers.set(txf.id, txf);
+          }
+        }
+        for (const txf of loaded.bundle.pendingTransfers || []) {
+          if (txf?.id && !state.transfers.has(txf.id)) {
+            state.transfers.set(txf.id, txf);
+          }
+        }
+        if (typeof loaded.bundle.roundRobinCursor === "number" && state.roundRobinCursor === 0) {
+          state.roundRobinCursor = loaded.bundle.roundRobinCursor;
+        }
+        if (Array.isArray(loaded.bundle.teamNotifications) && state.teamNotifications.length === 0) {
+          state.teamNotifications = loaded.bundle.teamNotifications;
         }
       }
-      for (const [uid, roleId] of Object.entries(loaded.bundle.memberCustomRoleAssignments || {})) {
-        const m = state.members.get(uid);
-        if (m && m.customRoleId === void 0) {
-          m.customRoleId = roleId ?? null;
-        }
+      if (loaded.teamSettings) {
+        state.teamSettings = {
+          ...state.teamSettings,
+          ...loaded.teamSettings
+        };
+        state.roundRobinEnabled = Boolean(loaded.teamSettings.roundRobinEnabled);
       }
-      for (const asg of loaded.bundle.leadAssignments || []) {
-        if (asg?.id && !state.assignments.has(asg.id)) {
-          state.assignments.set(asg.id, asg);
-        }
+      if (loaded.mode === "cloud_byos_server_brokered") {
+        this.hydratedWorkspaces.add(workspaceId);
+        return {
+          mode: loaded.mode,
+          provider: loaded.provider ?? "none"
+        };
       }
-      for (const att of loaded.bundle.attestations || []) {
-        if (att?.uid && !state.attestations.has(att.uid)) {
-          state.attestations.set(att.uid, att);
-        }
-      }
-      for (const shr of loaded.bundle.completedShareHistory || []) {
-        if (shr?.id && !state.shares.has(shr.id)) {
-          state.shares.set(shr.id, shr);
-        }
-      }
-      for (const shr of loaded.bundle.pendingShares || []) {
-        if (shr?.id && !state.shares.has(shr.id)) {
-          state.shares.set(shr.id, shr);
-        }
-      }
-      for (const txf of loaded.bundle.completedTransferHistory || []) {
-        if (txf?.id && !state.transfers.has(txf.id)) {
-          state.transfers.set(txf.id, txf);
-        }
-      }
-      for (const txf of loaded.bundle.pendingTransfers || []) {
-        if (txf?.id && !state.transfers.has(txf.id)) {
-          state.transfers.set(txf.id, txf);
-        }
-      }
-      if (typeof loaded.bundle.roundRobinCursor === "number" && state.roundRobinCursor === 0) {
-        state.roundRobinCursor = loaded.bundle.roundRobinCursor;
-      }
-      if (Array.isArray(loaded.bundle.teamNotifications) && state.teamNotifications.length === 0) {
-        state.teamNotifications = loaded.bundle.teamNotifications;
+      return persistence.getPersistenceMode(workspaceId, opts.storageProvider);
+    })();
+    if (!opts.force) {
+      this.hydrationInFlight.set(workspaceId, runHydration);
+    }
+    try {
+      return await runHydration;
+    } finally {
+      if (this.hydrationInFlight.get(workspaceId) === runHydration) {
+        this.hydrationInFlight.delete(workspaceId);
       }
     }
-    if (loaded.teamSettings) {
-      state.teamSettings = {
-        ...state.teamSettings,
-        ...loaded.teamSettings
-      };
-      state.roundRobinEnabled = Boolean(loaded.teamSettings.roundRobinEnabled);
-    }
-    if (loaded.mode === "cloud_byos_server_brokered") {
-      this.hydratedWorkspaces.add(workspaceId);
-      return {
-        mode: loaded.mode,
-        provider: loaded.provider ?? "none"
-      };
-    }
-    return this.byosPersistence.getPersistenceMode(workspaceId, opts.storageProvider);
   }
   async persistWorkspace(workspaceId) {
     if (!this.byosPersistence) {
@@ -29843,6 +29903,13 @@ var SYSTEM_IGNORED_DIFF_FIELDS = /* @__PURE__ */ new Set([
   "createdAt",
   "lastSyncedAt"
 ]);
+function normalizeFieldForConflictCompare(field, value) {
+  if (field === "leadScoreBreakdown" && value && typeof value === "object" && !Array.isArray(value)) {
+    const { evaluatedAtIso: _ignored, ...rest } = value;
+    return rest;
+  }
+  return value;
+}
 function stableValueEquals(a, b) {
   if (Object.is(a, b)) return true;
   if (a === null || b === null || typeof a !== typeof b) return false;
@@ -29858,15 +29925,25 @@ function stableValueEquals(a, b) {
   if (keysA.length !== keysB.length) return false;
   return keysA.every((k, i) => k === keysB[i] && stableValueEquals(objA[k], objB[k]));
 }
+function fieldValueEquals(field, a, b) {
+  return stableValueEquals(
+    normalizeFieldForConflictCompare(field, a),
+    normalizeFieldForConflictCompare(field, b)
+  );
+}
 function computeChangedFields(base, incoming, explicitChangedFields) {
   if (explicitChangedFields && explicitChangedFields.length > 0) {
-    return Array.from(
+    const filtered = Array.from(
       new Set(
         explicitChangedFields.filter(
           (f) => typeof f === "string" && f.trim().length > 0 && !SYSTEM_IGNORED_DIFF_FIELDS.has(f)
         )
       )
     );
+    if (base) {
+      return filtered.filter((key) => !fieldValueEquals(key, base[key], incoming[key]));
+    }
+    return filtered;
   }
   if (!base) {
     return Object.keys(incoming).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k));
@@ -29875,7 +29952,7 @@ function computeChangedFields(base, incoming, explicitChangedFields) {
   const diff = [];
   for (const key of keys) {
     if (SYSTEM_IGNORED_DIFF_FIELDS.has(key)) continue;
-    if (!stableValueEquals(base[key], incoming[key])) {
+    if (!fieldValueEquals(key, base[key], incoming[key])) {
       diff.push(key);
     }
   }
@@ -29939,7 +30016,10 @@ function detectAndMergeSyncConflict(input) {
       ...input.incomingData
     };
     const nextFieldRevs2 = { ...input.fieldRevisions };
-    const fieldsToBump = changed.length > 0 ? changed : Object.keys(input.incomingData).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k));
+    const candidateFields = changed.length > 0 ? changed : input.currentRevision === 0 ? Object.keys(input.incomingData).filter((k) => !SYSTEM_IGNORED_DIFF_FIELDS.has(k)) : [];
+    const fieldsToBump = input.currentRevision === 0 ? candidateFields : candidateFields.filter(
+      (field) => !fieldValueEquals(field, input.incomingData[field], input.currentData[field])
+    );
     for (const field of fieldsToBump) {
       nextFieldRevs2[field] = nextRevision;
     }
@@ -29962,7 +30042,7 @@ function detectAndMergeSyncConflict(input) {
     const fieldRev = Number(input.fieldRevisions[field] || 0);
     const incomingVal = input.incomingData[field];
     const remoteVal = input.currentData[field];
-    if (stableValueEquals(incomingVal, remoteVal)) {
+    if (fieldValueEquals(field, incomingVal, remoteVal)) {
       continue;
     }
     if (fieldRev > input.baseRevision) {
@@ -29972,6 +30052,17 @@ function detectAndMergeSyncConflict(input) {
       nextFieldRevs[field] = nextRevision;
       autoMergedFields.push(field);
     }
+  }
+  const DERIVED_CONTACT_FIELDS = /* @__PURE__ */ new Set(["leadScore", "leadScoreBreakdown"]);
+  const nonDerivedConflicting = conflictingFields.filter((f) => !DERIVED_CONTACT_FIELDS.has(f));
+  const hasNonDerivedEdit = changed.some((f) => !DERIVED_CONTACT_FIELDS.has(f));
+  if (conflictingFields.length > 0 && input.module === "contacts" && hasNonDerivedEdit && nonDerivedConflicting.length === 0) {
+    for (const df of conflictingFields) {
+      merged[df] = input.incomingData[df];
+      nextFieldRevs[df] = nextRevision;
+      autoMergedFields.push(df);
+    }
+    conflictingFields.length = 0;
   }
   if (conflictingFields.length > 0) {
     let conflictType = "same_field";
@@ -30444,6 +30535,429 @@ function createPostgresSyncHub(executor, options = {}) {
         };
       });
     },
+    async commitOperationsBatch(inputs) {
+      if (inputs.length === 0) {
+        throw new Error("commitOperationsBatch requires at least one operation.");
+      }
+      const workspaceId = inputs[0].workspaceId;
+      for (const item of inputs) {
+        if (item.workspaceId !== workspaceId) {
+          throw new Error("All operations in a batch must belong to the same workspace.");
+        }
+      }
+      const batchStartedAt = performance.now();
+      const nowEpoch = nowMs();
+      const nowIso2 = new Date(nowEpoch).toISOString();
+      let queryCount = 0;
+      const timings = {
+        stateLockMs: 0,
+        idempotencyLookupMs: 0,
+        existingRecordsLookupMs: 0,
+        opsInsertMs: 0,
+        recordsUpsertMs: 0,
+        conflictsInsertMs: 0,
+        stateUpdateMs: 0,
+        totalMs: 0
+      };
+      return executor.transaction(async (tx) => {
+        const tLock = performance.now();
+        const wsState = await ensureWorkspaceStateTx(tx, workspaceId, true);
+        queryCount += 2;
+        timings.stateLockMs = performance.now() - tLock;
+        const opIds = [];
+        const idemKeys = [];
+        for (const inp of inputs) {
+          opIds.push(inp.operationId);
+          idemKeys.push((inp.idempotencyKey || inp.operationId).trim());
+        }
+        const tIdem = performance.now();
+        const dupRes = await tx.query(
+          `SELECT * FROM sync_operations
+           WHERE workspace_id = $1
+             AND (operation_id = ANY($2::text[]) OR idempotency_key = ANY($3::text[]))`,
+          [workspaceId, Array.from(new Set(opIds)), Array.from(new Set(idemKeys))]
+        );
+        queryCount += 1;
+        timings.idempotencyLookupMs = performance.now() - tIdem;
+        const existingOpByOpId = /* @__PURE__ */ new Map();
+        const existingOpByIdem = /* @__PURE__ */ new Map();
+        const recordKeysToFetch = /* @__PURE__ */ new Map();
+        for (const inp of inputs) {
+          recordKeysToFetch.set(`${inp.module}::${inp.recordId}`, {
+            module: inp.module,
+            recordId: inp.recordId
+          });
+        }
+        for (const row of dupRes.rows) {
+          const op = mapOperationRow(row);
+          existingOpByOpId.set(op.operationId, op);
+          existingOpByIdem.set(op.idempotencyKey, op);
+          recordKeysToFetch.set(`${op.module}::${op.recordId}`, {
+            module: op.module,
+            recordId: op.recordId
+          });
+        }
+        const fetchModules = [];
+        const fetchRecordIds = [];
+        for (const key of recordKeysToFetch.values()) {
+          fetchModules.push(key.module);
+          fetchRecordIds.push(key.recordId);
+        }
+        const existingRecByKey = /* @__PURE__ */ new Map();
+        const tRecLookup = performance.now();
+        if (fetchModules.length > 0) {
+          const existingRecsRes = await tx.query(
+            `SELECT r.*
+             FROM sync_records r
+             INNER JOIN unnest($2::text[], $3::text[]) AS k(module, record_id)
+               ON r.module = k.module AND r.record_id = k.record_id
+             WHERE r.workspace_id = $1
+             FOR UPDATE`,
+            [workspaceId, fetchModules, fetchRecordIds]
+          );
+          queryCount += 1;
+          for (const row of existingRecsRes.rows) {
+            const rec = mapRecordRow(row);
+            existingRecByKey.set(`${rec.module}::${rec.recordId}`, rec);
+          }
+        }
+        timings.existingRecordsLookupMs = performance.now() - tRecLookup;
+        let nextSeqNo = wsState.nextSeqNo;
+        let lastAcceptedSeqNo = wsState.lastAcceptedSeqNo;
+        const resultSlots = new Array(inputs.length).fill(null);
+        const acceptedOpMeta = [];
+        const pendingConflicts = [];
+        for (let i = 0; i < inputs.length; i++) {
+          const inp = inputs[i];
+          const idemKey = (inp.idempotencyKey || inp.operationId).trim();
+          const existingOp = existingOpByOpId.get(inp.operationId) ?? existingOpByIdem.get(idemKey);
+          if (existingOp) {
+            resultSlots[i] = {
+              status: "duplicate",
+              operation: existingOp,
+              record: existingRecByKey.get(`${existingOp.module}::${existingOp.recordId}`) ?? null,
+              workspaceState: wsState
+            };
+            continue;
+          }
+          const recKey = `${inp.module}::${inp.recordId}`;
+          const existingRec = existingRecByKey.get(recKey) ?? null;
+          const detection = detectAndMergeSyncConflict({
+            module: inp.module,
+            recordId: inp.recordId,
+            opType: inp.opType,
+            baseRevision: inp.baseRevision,
+            currentRevision: existingRec?.currentRevision ?? 0,
+            currentIsDeleted: existingRec?.isDeleted ?? false,
+            currentData: existingRec?.data ?? {},
+            fieldRevisions: existingRec?.fieldRevisions ?? {},
+            incomingData: inp.payload,
+            changedFields: inp.changedFields,
+            baseSnapshot: inp.baseSnapshot,
+            lastOperationId: existingRec?.lastOperationId ?? "",
+            lastActorUid: existingRec?.ownerUid ?? void 0
+          });
+          if (detection.hasConflict && existingRec) {
+            pendingConflicts.push({
+              slotIndex: i,
+              conflictId: `conf_${crypto23.randomBytes(10).toString("hex")}`,
+              input: inp,
+              conflictType: detection.conflictType || "same_field",
+              baseData: detection.baseData,
+              localData: detection.localData,
+              remoteData: detection.remoteData,
+              conflictingFields: detection.conflictingFields,
+              existingRec
+            });
+            continue;
+          }
+          const seqNo = nextSeqNo++;
+          lastAcceptedSeqNo = seqNo;
+          const resultingRevision = (existingRec?.currentRevision ?? 0) + 1;
+          const isDeleted = inp.opType === "delete" ? true : inp.opType === "restore" ? false : existingRec?.isDeleted ?? false;
+          const deletedAt = inp.opType === "delete" ? typeof detection.autoMergedData.deletedAt === "string" ? detection.autoMergedData.deletedAt : nowIso2 : inp.opType === "restore" ? null : existingRec?.deletedAt ?? null;
+          const cleanData = {
+            ...detection.autoMergedData,
+            id: detection.autoMergedData.id ?? inp.recordId
+          };
+          if (isDeleted && deletedAt) {
+            cleanData.deletedAt = deletedAt;
+          } else if (inp.opType === "restore") {
+            delete cleanData.deletedAt;
+          }
+          const ownerUid = extractOwnerUid(cleanData, existingRec?.ownerUid ?? null, inp.actorUid);
+          const clientCreatedIso = inp.clientCreatedAt || nowIso2;
+          acceptedOpMeta.push({
+            slotIndex: i,
+            input: inp,
+            seqNo,
+            resultingRevision,
+            ownerUid,
+            cleanData,
+            changedFields: detection.autoMergedFields,
+            updatedFieldRevisions: detection.updatedFieldRevisions,
+            isDeleted,
+            deletedAt,
+            clientCreatedIso,
+            idempotencyKey: idemKey
+          });
+          const syntheticOp = {
+            workspaceId,
+            operationId: inp.operationId,
+            seqNo,
+            actorUid: inp.actorUid,
+            actorName: inp.actorName || "",
+            module: inp.module,
+            recordId: inp.recordId,
+            opType: inp.opType,
+            baseRevision: inp.baseRevision,
+            resultingRevision,
+            payload: cleanData,
+            changedFields: detection.autoMergedFields,
+            schemaVersion: inp.schemaVersion ?? SYNC_SCHEMA_VERSION,
+            clientCreatedAt: clientCreatedIso,
+            serverReceivedAt: nowIso2,
+            idempotencyKey: idemKey,
+            status: "accepted"
+          };
+          existingOpByOpId.set(inp.operationId, syntheticOp);
+          existingOpByIdem.set(idemKey, syntheticOp);
+          existingRecByKey.set(recKey, {
+            workspaceId,
+            module: inp.module,
+            recordId: inp.recordId,
+            currentRevision: resultingRevision,
+            ownerUid,
+            data: cleanData,
+            fieldRevisions: detection.updatedFieldRevisions,
+            isDeleted,
+            deletedAt,
+            lastSeqNo: seqNo,
+            lastOperationId: inp.operationId,
+            updatedAt: nowIso2
+          });
+        }
+        const mappedOpsBySlot = /* @__PURE__ */ new Map();
+        if (acceptedOpMeta.length > 0) {
+          const tOps = performance.now();
+          const opValues = [];
+          const opTuples = [];
+          for (const item of acceptedOpMeta) {
+            const b = opValues.length;
+            opTuples.push(
+              `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}, $${b + 7}, $${b + 8}, $${b + 9}, $${b + 10}, $${b + 11}::jsonb, $${b + 12}::jsonb, $${b + 13}, $${b + 14}::timestamptz, $${b + 15}::timestamptz, $${b + 16}, 'accepted')`
+            );
+            opValues.push(
+              workspaceId,
+              item.input.operationId,
+              item.seqNo,
+              item.input.actorUid,
+              item.input.actorName || "",
+              item.input.module,
+              item.input.recordId,
+              item.input.opType,
+              item.input.baseRevision,
+              item.resultingRevision,
+              JSON.stringify(item.cleanData),
+              JSON.stringify(item.changedFields),
+              item.input.schemaVersion ?? SYNC_SCHEMA_VERSION,
+              item.clientCreatedIso,
+              nowIso2,
+              item.idempotencyKey
+            );
+          }
+          const opInsertRes = await tx.query(
+            `INSERT INTO sync_operations (
+               workspace_id, operation_id, seq_no, actor_uid, actor_name,
+               module, record_id, op_type, base_revision, resulting_revision,
+               payload_json, changed_fields_json, schema_version,
+               client_created_at, server_received_at, idempotency_key, status
+             ) VALUES ${opTuples.join(", ")}
+             RETURNING *`,
+            opValues
+          );
+          queryCount += 1;
+          timings.opsInsertMs = performance.now() - tOps;
+          const byOpId = /* @__PURE__ */ new Map();
+          for (const row of opInsertRes.rows) {
+            const mapped = mapOperationRow(row);
+            byOpId.set(mapped.operationId, mapped);
+          }
+          for (const item of acceptedOpMeta) {
+            const mapped = byOpId.get(item.input.operationId);
+            if (mapped) mappedOpsBySlot.set(item.slotIndex, mapped);
+          }
+          const latestMetaByRecKey = /* @__PURE__ */ new Map();
+          for (const item of acceptedOpMeta) {
+            latestMetaByRecKey.set(`${item.input.module}::${item.input.recordId}`, item);
+          }
+          const tRecUpsert = performance.now();
+          const recValues = [];
+          const recTuples = [];
+          for (const item of latestMetaByRecKey.values()) {
+            const b = recValues.length;
+            recTuples.push(
+              `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}::jsonb, $${b + 7}::jsonb, $${b + 8}, $${b + 9}::timestamptz, $${b + 10}, $${b + 11}, $${b + 12}::timestamptz)`
+            );
+            recValues.push(
+              workspaceId,
+              item.input.module,
+              item.input.recordId,
+              item.resultingRevision,
+              item.ownerUid,
+              JSON.stringify(item.cleanData),
+              JSON.stringify(item.updatedFieldRevisions),
+              item.isDeleted,
+              item.deletedAt,
+              item.seqNo,
+              item.input.operationId,
+              nowIso2
+            );
+          }
+          const recUpsertRes = await tx.query(
+            `INSERT INTO sync_records (
+               workspace_id, module, record_id, current_revision, owner_uid,
+               data_json, field_revisions_json, is_deleted, deleted_at,
+               last_seq_no, last_operation_id, updated_at
+             ) VALUES ${recTuples.join(", ")}
+             ON CONFLICT (workspace_id, module, record_id)
+             DO UPDATE SET
+               current_revision = EXCLUDED.current_revision,
+               owner_uid = EXCLUDED.owner_uid,
+               data_json = EXCLUDED.data_json,
+               field_revisions_json = EXCLUDED.field_revisions_json,
+               is_deleted = EXCLUDED.is_deleted,
+               deleted_at = EXCLUDED.deleted_at,
+               last_seq_no = EXCLUDED.last_seq_no,
+               last_operation_id = EXCLUDED.last_operation_id,
+               updated_at = EXCLUDED.updated_at
+             RETURNING *`,
+            recValues
+          );
+          queryCount += 1;
+          timings.recordsUpsertMs = performance.now() - tRecUpsert;
+          const upsertedByKey = /* @__PURE__ */ new Map();
+          for (const row of recUpsertRes.rows) {
+            const mapped = mapRecordRow(row);
+            upsertedByKey.set(`${mapped.module}::${mapped.recordId}`, mapped);
+          }
+          for (const item of acceptedOpMeta) {
+            const recKey = `${item.input.module}::${item.input.recordId}`;
+            const mappedRec = upsertedByKey.get(recKey)?.lastSeqNo === item.seqNo ? upsertedByKey.get(recKey) : existingRecByKey.get(recKey);
+            resultSlots[item.slotIndex] = {
+              status: "accepted",
+              operation: mappedOpsBySlot.get(item.slotIndex),
+              record: mappedRec,
+              workspaceState: wsState,
+              autoMergedFields: item.changedFields
+            };
+          }
+        }
+        if (pendingConflicts.length > 0) {
+          const tConf = performance.now();
+          const opIdsToCheck = Array.from(new Set(pendingConflicts.map((c) => c.input.operationId)));
+          const existingConfRes = await tx.query(
+            `SELECT * FROM sync_conflicts
+             WHERE workspace_id = $1 AND status = 'open' AND local_op_id = ANY($2::text[])`,
+            [workspaceId, opIdsToCheck]
+          );
+          queryCount += 1;
+          const existingConfByKey = /* @__PURE__ */ new Map();
+          for (const row of existingConfRes.rows) {
+            const mapped = mapConflictRow(row);
+            existingConfByKey.set(`${mapped.module}::${mapped.recordId}::${mapped.localOpId}`, mapped);
+          }
+          const toInsert = pendingConflicts.filter(
+            (c) => !existingConfByKey.has(`${c.input.module}::${c.input.recordId}::${c.input.operationId}`)
+          );
+          const confById = /* @__PURE__ */ new Map();
+          if (toInsert.length > 0) {
+            const cValues = [];
+            const cTuples = [];
+            for (const c of toInsert) {
+              const b = cValues.length;
+              cTuples.push(
+                `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}::jsonb, $${b + 7}::jsonb, $${b + 8}::jsonb, $${b + 9}::jsonb, $${b + 10}, $${b + 11}, $${b + 12}, $${b + 13}, 'open', $${b + 14}::timestamptz)`
+              );
+              cValues.push(
+                c.conflictId,
+                workspaceId,
+                c.input.module,
+                c.input.recordId,
+                c.conflictType,
+                JSON.stringify(c.baseData),
+                JSON.stringify(c.localData),
+                JSON.stringify(c.remoteData),
+                JSON.stringify(c.conflictingFields),
+                c.input.operationId,
+                c.existingRec.lastOperationId || "remote",
+                c.input.actorUid,
+                c.existingRec.ownerUid || "",
+                nowIso2
+              );
+            }
+            const confRes = await tx.query(
+              `INSERT INTO sync_conflicts (
+                 conflict_id, workspace_id, module, record_id, conflict_type,
+                 base_json, local_json, remote_json, conflicting_fields_json,
+                 local_op_id, remote_op_id, local_actor_uid, remote_actor_uid,
+                 status, created_at
+               ) VALUES ${cTuples.join(", ")}
+               RETURNING *`,
+              cValues
+            );
+            queryCount += 1;
+            for (const row of confRes.rows) {
+              const mapped = mapConflictRow(row);
+              confById.set(mapped.conflictId, mapped);
+            }
+          }
+          timings.conflictsInsertMs = performance.now() - tConf;
+          for (const c of pendingConflicts) {
+            const reused = existingConfByKey.get(
+              `${c.input.module}::${c.input.recordId}::${c.input.operationId}`
+            );
+            resultSlots[c.slotIndex] = {
+              status: "conflict",
+              conflict: reused ?? confById.get(c.conflictId),
+              currentRecord: c.existingRec,
+              workspaceState: wsState
+            };
+          }
+        }
+        let finalState = wsState;
+        if (acceptedOpMeta.length > 0) {
+          const tState = performance.now();
+          const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
+          const wsUpdate = await tx.query(
+            `UPDATE sync_workspace_state
+             SET next_seq_no = $2,
+                 last_accepted_seq_no = $3,
+                 last_accepted_change_at = $4::timestamptz,
+                 dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
+                 archive_due_at = $5::timestamptz,
+                 updated_at = $4::timestamptz
+             WHERE workspace_id = $1
+             RETURNING *`,
+            [workspaceId, nextSeqNo, lastAcceptedSeqNo, nowIso2, cappedArchiveDueIso]
+          );
+          queryCount += 1;
+          timings.stateUpdateMs = performance.now() - tState;
+          finalState = mapWorkspaceStateRow(wsUpdate.rows[0]);
+        }
+        const finalResults = resultSlots.map((slot) => ({
+          ...slot,
+          workspaceState: finalState
+        }));
+        timings.totalMs = performance.now() - batchStartedAt;
+        return {
+          results: finalResults,
+          workspaceState: finalState,
+          queryCount,
+          timings
+        };
+      });
+    },
     async resolveConflict(params) {
       const nowEpoch = nowMs();
       const nowIso2 = new Date(nowEpoch).toISOString();
@@ -30653,6 +31167,82 @@ function createPostgresSyncHub(executor, options = {}) {
       );
       return res.rows.map(mapRecordRow);
     },
+    async getRecordByKey(workspaceId, module, recordId) {
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+         LIMIT 1`,
+        [workspaceId, module, recordId]
+      );
+      return res.rows[0] ? mapRecordRow(res.rows[0]) : null;
+    },
+    async getRecordsByKeys(workspaceId, keys) {
+      if (keys.length === 0) return [];
+      const seen = /* @__PURE__ */ new Set();
+      const modules = [];
+      const recordIds = [];
+      for (const k of keys) {
+        const sig = `${k.module}::${k.recordId}`;
+        if (seen.has(sig)) continue;
+        seen.add(sig);
+        modules.push(k.module);
+        recordIds.push(k.recordId);
+      }
+      const res = await executor.query(
+        `SELECT r.*
+         FROM sync_records r
+         INNER JOIN unnest($2::text[], $3::text[]) AS k(module, record_id)
+           ON r.module = k.module AND r.record_id = k.record_id
+         WHERE r.workspace_id = $1`,
+        [workspaceId, modules, recordIds]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+    async getLatestWorkspaceSettingsRecord(workspaceId) {
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1 AND module = 'workspace' AND is_deleted = FALSE
+         ORDER BY last_seq_no DESC
+         LIMIT 1`,
+        [workspaceId]
+      );
+      return res.rows[0] ? mapRecordRow(res.rows[0]) : null;
+    },
+    async findCompaniesByNormalizedNames(workspaceId, normalizedNames) {
+      const unique = Array.from(
+        new Set(normalizedNames.map((n) => n.trim().replace(/\s+/g, " ").toLowerCase()).filter(Boolean))
+      );
+      if (unique.length === 0) return [];
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1
+           AND module = 'companies'
+           AND is_deleted = FALSE
+           AND LOWER(TRIM(regexp_replace(COALESCE(data_json->>'name', ''), '\\s+', ' ', 'g'))) = ANY($2::text[])`,
+        [workspaceId, unique]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+    async findContactsByEmailsAndPhones(workspaceId, normalizedEmails, phoneKeys) {
+      const emails = Array.from(
+        new Set(normalizedEmails.map((e) => e.trim().toLowerCase()).filter(Boolean))
+      );
+      const phones = Array.from(new Set(phoneKeys.map((p) => p.replace(/\D/g, "")).filter((p) => p.length >= 8)));
+      if (emails.length === 0 && phones.length === 0) return [];
+      const res = await executor.query(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1
+           AND module = 'contacts'
+           AND is_deleted = FALSE
+           AND (
+             (array_length($2::text[], 1) IS NOT NULL AND LOWER(TRIM(COALESCE(data_json->>'email', ''))) = ANY($2::text[]))
+             OR
+             (array_length($3::text[], 1) IS NOT NULL AND LENGTH(regexp_replace(COALESCE(data_json->>'phone', ''), '\\D', '', 'g')) >= 8 AND RIGHT(regexp_replace(COALESCE(data_json->>'phone', ''), '\\D', '', 'g'), 8) = ANY($3::text[]))
+           )`,
+        [workspaceId, emails, phones]
+      );
+      return res.rows.map(mapRecordRow);
+    },
     async listAllTemporaryRecordsUpToWatermark(workspaceId, watermarkSeq) {
       const res = await executor.query(
         `SELECT * FROM sync_records
@@ -30681,8 +31271,8 @@ function createPostgresSyncHub(executor, options = {}) {
       return res.rows[0] ? mapConflictRow(res.rows[0]) : null;
     },
     async getWorkspaceStatusSummary(workspaceId) {
-      const state = await this.getWorkspaceState(workspaceId);
-      const [opsCountRes, recsCountRes, confCountRes] = await Promise.all([
+      const [state, opsCountRes, recsCountRes, confCountRes] = await Promise.all([
+        this.getWorkspaceState(workspaceId),
         executor.query(
           "SELECT COUNT(*) AS cnt FROM sync_operations WHERE workspace_id = $1",
           [workspaceId]
@@ -32593,22 +33183,42 @@ function createCloudArchiveEngine(options) {
       }
     },
     async restoreWorkspaceForCaller(params) {
-      const summary = await options.syncHub.getWorkspaceStatusSummary(params.workspaceId);
-      const openConflicts = await options.syncHub.listOpenConflicts(params.workspaceId);
+      const [summary, openConflicts, conn] = await Promise.all([
+        options.syncHub.getWorkspaceStatusSummary(params.workspaceId),
+        options.syncHub.listOpenConflicts(params.workspaceId),
+        options.cloudBroker.resolveActiveCloudConnection(params.workspaceId).catch(() => null)
+      ]);
       const state = summary.state;
       let manifest = null;
       let verifiedDoc = null;
       let cloudError = null;
-      const conn = await options.cloudBroker.resolveActiveCloudConnection(params.workspaceId).catch(() => null);
       const canAttemptIncrementalOnly = !params.forceFullSnapshot && typeof params.localVerifiedWatermark === "number" && params.localVerifiedWatermark >= state.lastVerifiedSeqWatermark && (!state.lastVerifiedManifestSha256 || params.localManifestSha256 === state.lastVerifiedManifestSha256);
       if (canAttemptIncrementalOnly) {
         const afterSeq = Math.max(
           params.localLastSeqNo ?? 0,
           params.localVerifiedWatermark ?? 0
         );
-        const ops = await options.syncHub.listOperationsSince(params.workspaceId, afterSeq, 2e3);
-        const recs = await options.syncHub.listRecordsSince(params.workspaceId, afterSeq);
-        const allWsRecs = await options.syncHub.listRecordsSince(params.workspaceId, 0);
+        const isAdminCaller = Boolean(params.caller.isMaster) || params.caller.role === "company_admin";
+        const [ops, recs, allWsRecs] = await Promise.all([
+          options.syncHub.listOperationsSince(params.workspaceId, afterSeq, 2e3),
+          options.syncHub.listRecordsSince(params.workspaceId, afterSeq),
+          isAdminCaller ? Promise.resolve([]) : options.syncHub.listRecordsSince(params.workspaceId, 0)
+        ]);
+        if (isAdminCaller) {
+          return {
+            mode: "incremental_delta",
+            workspaceId: params.workspaceId,
+            state,
+            manifest: null,
+            snapshot: null,
+            customRoles: [],
+            tombstones: [],
+            pendingOperations: ops,
+            pendingRecords: recs,
+            openConflicts,
+            cloudError: null
+          };
+        }
         const wsHead = allWsRecs.filter((r) => r.module === "workspace" && !r.isDeleted).reduce(
           (acc, cur) => !acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc,
           null
@@ -32804,6 +33414,7 @@ function createCloudArchiveEngine(options) {
 }
 
 // src/lib/syncApiRouter.ts
+import crypto26 from "node:crypto";
 import express3 from "express";
 import { z as z3 } from "zod";
 var ALLOWED_SYNC_MODULES = /* @__PURE__ */ new Set([
@@ -32840,6 +33451,32 @@ var commitOperationBodySchema = z3.object({
 }).strict();
 var commitBatchBodySchema = z3.object({
   operations: z3.array(commitOperationBodySchema).min(1).max(100)
+}).strict();
+var csvContactImportRowSchema = z3.object({
+  rowNumber: z3.number().int().min(1).max(1e5),
+  idempotencyKey: z3.string().trim().min(3).max(160),
+  recordId: z3.string().trim().min(3).max(160).optional(),
+  firstName: z3.string().max(120).default(""),
+  lastName: z3.string().max(120).default(""),
+  email: z3.string().max(260).default(""),
+  phone: z3.string().max(60).default(""),
+  jobTitle: z3.string().max(160).default(""),
+  companyName: z3.string().max(200).default(""),
+  lifecycleStage: z3.enum(["Lead", "MQL", "SQL", "Opportunity", "Customer", "Evangelist"]).default("Lead"),
+  leadStatus: z3.string().max(60).default("New"),
+  leadScore: z3.number().finite().min(0).max(100).optional(),
+  source: z3.string().max(80).default("Inbound Form"),
+  tags: z3.array(z3.string().max(60)).max(20).optional(),
+  notes: z3.string().max(2e3).default(""),
+  lastContactedAt: z3.string().max(40).optional(),
+  customValues: z3.record(z3.string(), z3.string().max(500)).optional()
+}).strict();
+var csvContactsImportBodySchema = z3.object({
+  importId: z3.string().trim().min(3).max(100).regex(/^[a-zA-Z0-9_-]+$/),
+  batchIndex: z3.number().int().min(0).max(1e4).default(0),
+  autoCreateCompanies: z3.boolean().default(true),
+  skipExistingDuplicates: z3.boolean().default(true),
+  rows: z3.array(csvContactImportRowSchema).min(1).max(200)
 }).strict();
 var resolveConflictBodySchema = z3.object({
   strategy: z3.enum(["keep_local", "keep_remote", "custom_merge", "restore_deleted"]),
@@ -32889,6 +33526,15 @@ function createSyncApiRouter(deps) {
       (acc, cur) => !acc || cur.lastSeqNo >= acc.lastSeqNo ? cur : acc,
       null
     );
+    if (wsHead?.data?.staffVisibilityMode === "assigned") return "assigned";
+    if (wsHead?.data?.staffVisibilityMode === "all") return "all";
+    if (deps.getWorkspaceStaffVisibilityMode) {
+      return deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all");
+    }
+    return "all";
+  };
+  const resolveStaffVisibilityModeDirect = async (syncHub, workspaceId) => {
+    const wsHead = await syncHub.getLatestWorkspaceSettingsRecord(workspaceId);
     if (wsHead?.data?.staffVisibilityMode === "assigned") return "assigned";
     if (wsHead?.data?.staffVisibilityMode === "all") return "all";
     if (deps.getWorkspaceStaffVisibilityMode) {
@@ -33095,18 +33741,22 @@ function createSyncApiRouter(deps) {
       });
       let visibleConflicts = conflicts;
       if (!isAdmin && conflicts.length > 0) {
-        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
-        const visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
-        const visibleIdsByKind = buildVisibleIdsByKindFromRecords(
-          allRecs,
+        const directVisMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+        const targetRecs = directVisMode === "assigned" ? await ready.syncHub.listRecordsSince(workspaceId, 0) : await ready.syncHub.getRecordsByKeys(
+          workspaceId,
+          conflicts.map((c) => ({ module: c.module, recordId: c.recordId }))
+        );
+        const visMode = directVisMode === "assigned" ? await resolveStaffVisibilityMode(workspaceId, targetRecs) : directVisMode;
+        const visibleIdsByKind = visMode === "assigned" ? buildVisibleIdsByKindFromRecords(
+          targetRecs,
           {
             uid: auth2.caller.uid,
             role: auth2.teamCaller.role,
             isMaster: auth2.teamCaller.isMaster
           },
           visMode
-        );
-        const recMap = new Map(allRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
+        ) : void 0;
+        const recMap = new Map(targetRecs.map((r) => [`${r.module}::${r.recordId}`, r]));
         const callerCtx = {
           uid: auth2.caller.uid,
           role: auth2.teamCaller.role,
@@ -33199,19 +33849,34 @@ function createSyncApiRouter(deps) {
     const isAdmin = auth2.teamCaller.isMaster || auth2.teamCaller.role === "company_admin";
     try {
       const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
-      const needsRecordLookup = !isAdmin && (op.module === "teamNotifications" || op.module === "crmHistory" || STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module)) || op.module === "deals" && op.opType === "update" || (op.module === "contacts" || op.module === "companies" || op.module === "deals") && (op.opType === "update" || op.opType === "restore") && (op.changedFields?.includes("ownerId") || typeof op.payload.ownerId === "string");
-      const allRecs = needsRecordLookup ? await ready.syncHub.listRecordsSince(workspaceId, 0) : [];
-      const visMode = needsRecordLookup ? await resolveStaffVisibilityMode(workspaceId, allRecs) : deps.getWorkspaceStaffVisibilityMode ? await deps.getWorkspaceStaffVisibilityMode(workspaceId).catch(() => "all") : "all";
-      const existingRec = allRecs.find((r) => r.module === op.module && r.recordId === op.recordId) ?? null;
-      const visibleRecordIdsByKind = !isAdmin && op.module === "crmHistory" ? buildVisibleIdsByKindFromRecords(
-        allRecs,
-        {
-          uid: auth2.caller.uid,
-          role: auth2.teamCaller.role,
-          isMaster: auth2.teamCaller.isMaster
-        },
-        visMode
-      ) : void 0;
+      const needsFullWorkspaceScan = !isAdmin && op.module === "crmHistory";
+      const needsRecordLookup = needsFullWorkspaceScan || !isAdmin && (op.module === "teamNotifications" || STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module)) || op.module === "deals" && op.opType === "update" || (op.module === "contacts" || op.module === "companies" || op.module === "deals") && (op.opType === "update" || op.opType === "restore") && (op.changedFields?.includes("ownerId") || typeof op.payload.ownerId === "string");
+      let visMode;
+      let existingRec = null;
+      let visibleRecordIdsByKind;
+      if (needsFullWorkspaceScan) {
+        const allRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+        visMode = await resolveStaffVisibilityMode(workspaceId, allRecs);
+        existingRec = allRecs.find((r) => r.module === op.module && r.recordId === op.recordId) ?? null;
+        visibleRecordIdsByKind = buildVisibleIdsByKindFromRecords(
+          allRecs,
+          {
+            uid: auth2.caller.uid,
+            role: auth2.teamCaller.role,
+            isMaster: auth2.teamCaller.isMaster
+          },
+          visMode
+        );
+      } else if (needsRecordLookup) {
+        const [directRec, directVisMode] = await Promise.all([
+          ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId),
+          resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId)
+        ]);
+        existingRec = directRec;
+        visMode = directVisMode;
+      } else {
+        visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      }
       const authDenial = checkOperationWriteAuthorization({
         op,
         auth: auth2,
@@ -33351,13 +34016,19 @@ function createSyncApiRouter(deps) {
     const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
     try {
       const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
-      const existingRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
+      const batchTouchesCrmHistoryAsStaff = !isAdmin && parsed.data.operations.some((op) => op.module === "crmHistory");
+      const batchUpdatesWorkspaceWithSse = parsed.data.operations.some((op) => op.module === "workspace") && ready.sseBroker.getConnectedCount(workspaceId) > 0;
+      const needsFullBatchScan = batchTouchesCrmHistoryAsStaff || batchUpdatesWorkspaceWithSse;
+      const existingRecs = needsFullBatchScan ? await ready.syncHub.listRecordsSince(workspaceId, 0) : await ready.syncHub.getRecordsByKeys(
+        workspaceId,
+        parsed.data.operations.map((op) => ({ module: op.module, recordId: op.recordId }))
+      );
       const existingByKey = /* @__PURE__ */ new Map();
       for (const rec of existingRecs) {
         existingByKey.set(`${rec.module}::${rec.recordId}`, rec);
       }
-      const batchVisMode = await resolveStaffVisibilityMode(workspaceId, existingRecs);
-      const batchVisibleIdsByKind = !isAdmin ? buildVisibleIdsByKindFromRecords(
+      const batchVisMode = needsFullBatchScan ? await resolveStaffVisibilityMode(workspaceId, existingRecs) : await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      const batchVisibleIdsByKind = !isAdmin && needsFullBatchScan ? buildVisibleIdsByKindFromRecords(
         existingRecs,
         {
           uid: auth2.caller.uid,
@@ -33380,9 +34051,19 @@ function createSyncApiRouter(deps) {
         activities: "activity",
         quotes: "quote"
       };
-      for (const op of parsed.data.operations) {
-        const idemKey = op.idempotencyKey || op.operationId;
-        try {
+      const batchStartedAt = performance.now();
+      const batchId = `bat_${crypto26.randomBytes(6).toString("hex")}`;
+      const opsList = parsed.data.operations;
+      const containsWorkspaceUpdate = opsList.some((op) => op.module === "workspace");
+      const useSingleTransaction = !containsWorkspaceUpdate && typeof ready.syncHub.commitOperationsBatch === "function";
+      let ssePublishMs = 0;
+      let pgQueryCount = 0;
+      if (useSingleTransaction) {
+        const resultSlots = new Array(opsList.length).fill(null);
+        const authorizedSlots = [];
+        for (let i = 0; i < opsList.length; i++) {
+          const op = opsList[i];
+          const idemKey = op.idempotencyKey || op.operationId;
           const existingRec = existingByKey.get(`${op.module}::${op.recordId}`) ?? null;
           const authDenial = checkOperationWriteAuthorization({
             op,
@@ -33395,7 +34076,7 @@ function createSyncApiRouter(deps) {
           });
           if (authDenial) {
             rejectedCount += 1;
-            results.push({
+            resultSlots[i] = {
               operationId: op.operationId,
               idempotencyKey: idemKey,
               module: op.module,
@@ -33405,131 +34086,305 @@ function createSyncApiRouter(deps) {
               httpStatus: authDenial.status,
               ...authDenial.code ? { code: authDenial.code } : {},
               error: authDenial.error
-            });
+            };
             continue;
           }
-          const commitRes = await ready.syncHub.commitOperation({
-            workspaceId,
-            operationId: op.operationId,
-            idempotencyKey: op.idempotencyKey,
-            actorUid: auth2.caller.uid,
-            actorName,
-            module: op.module,
-            recordId: op.recordId,
-            opType: op.opType,
-            baseRevision: op.baseRevision,
-            payload: op.payload,
-            changedFields: op.changedFields,
-            baseSnapshot: op.baseSnapshot,
-            clientCreatedAt: op.clientCreatedAt,
-            schemaVersion: op.schemaVersion
+          authorizedSlots.push({
+            slotIndex: i,
+            op,
+            idemKey,
+            existingRec,
+            input: {
+              workspaceId,
+              operationId: op.operationId,
+              idempotencyKey: op.idempotencyKey,
+              actorUid: auth2.caller.uid,
+              actorName,
+              module: op.module,
+              recordId: op.recordId,
+              opType: op.opType,
+              baseRevision: op.baseRevision,
+              payload: op.payload,
+              changedFields: op.changedFields,
+              baseSnapshot: op.baseSnapshot,
+              clientCreatedAt: op.clientCreatedAt,
+              schemaVersion: op.schemaVersion
+            }
           });
-          latestState = commitRes.workspaceState;
-          if (commitRes.status === "conflict") {
-            conflictCount += 1;
-            const conflictExistingRec = existingRec ?? (commitRes.currentRecord ? {
-              ownerUid: commitRes.currentRecord.ownerUid,
-              data: commitRes.currentRecord.data
-            } : null);
-            ready.sseBroker.publishConflict(
-              commitRes.conflict,
-              activeBatchVisMode,
-              conflictExistingRec
-            );
-            const sanitizedConflict = isAdmin ? commitRes.conflict : sanitizeConflictForCaller(
-              commitRes.conflict,
-              {
-                uid: auth2.caller.uid,
-                role: auth2.teamCaller.role,
-                isMaster: auth2.teamCaller.isMaster,
-                staffVisibilityMode: activeBatchVisMode,
-                visibleRecordIdsByKind: batchVisibleIdsByKind
-              },
-              conflictExistingRec
-            );
-            const sanitizedCurrentRecord = isAdmin ? commitRes.currentRecord : sanitizedConflict && commitRes.currentRecord ? {
-              ...commitRes.currentRecord,
-              data: stripPrivateNoteFields(commitRes.currentRecord.data)
-            } : null;
+        }
+        if (authorizedSlots.length > 0) {
+          const batchCommit = await ready.syncHub.commitOperationsBatch(
+            authorizedSlots.map((s) => s.input)
+          );
+          latestState = batchCommit.workspaceState;
+          pgQueryCount = batchCommit.queryCount;
+          const tSse = performance.now();
+          for (let j = 0; j < authorizedSlots.length; j++) {
+            const slot = authorizedSlots[j];
+            const commitRes = batchCommit.results[j];
+            if (commitRes.status === "conflict") {
+              conflictCount += 1;
+              const conflictExistingRec = slot.existingRec ?? (commitRes.currentRecord ? {
+                ownerUid: commitRes.currentRecord.ownerUid,
+                data: commitRes.currentRecord.data
+              } : null);
+              ready.sseBroker.publishConflict(
+                commitRes.conflict,
+                activeBatchVisMode,
+                conflictExistingRec
+              );
+              const sanitizedConflict = isAdmin ? commitRes.conflict : sanitizeConflictForCaller(
+                commitRes.conflict,
+                {
+                  uid: auth2.caller.uid,
+                  role: auth2.teamCaller.role,
+                  isMaster: auth2.teamCaller.isMaster,
+                  staffVisibilityMode: activeBatchVisMode,
+                  visibleRecordIdsByKind: batchVisibleIdsByKind
+                },
+                conflictExistingRec
+              );
+              const sanitizedCurrentRecord = isAdmin ? commitRes.currentRecord : sanitizedConflict && commitRes.currentRecord ? {
+                ...commitRes.currentRecord,
+                data: stripPrivateNoteFields(commitRes.currentRecord.data)
+              } : null;
+              resultSlots[slot.slotIndex] = {
+                operationId: slot.op.operationId,
+                idempotencyKey: slot.idemKey,
+                module: slot.op.module,
+                recordId: slot.op.recordId,
+                ok: false,
+                status: "conflict",
+                httpStatus: 409,
+                conflict: sanitizedConflict,
+                currentRecord: sanitizedCurrentRecord
+              };
+              continue;
+            }
+            if (commitRes.record) {
+              existingByKey.set(`${slot.op.module}::${slot.op.recordId}`, commitRes.record);
+              if (!isAdmin && batchVisibleIdsByKind) {
+                const kind = moduleToKindMap[commitRes.record.module];
+                if (kind) {
+                  if (!commitRes.record.isDeleted && isRecordDataAccessibleToCaller(
+                    commitRes.record.module,
+                    commitRes.record.data,
+                    {
+                      uid: auth2.caller.uid,
+                      role: auth2.teamCaller.role,
+                      isMaster: auth2.teamCaller.isMaster,
+                      staffVisibilityMode: activeBatchVisMode
+                    },
+                    commitRes.record.ownerUid
+                  )) {
+                    batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
+                  } else {
+                    batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
+                  }
+                }
+              }
+            }
+            if (commitRes.status === "accepted") {
+              acceptedCount += 1;
+              ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
+            } else {
+              duplicateCount += 1;
+            }
+            const sanitizedBatchOp = isAdmin ? commitRes.operation : {
+              ...commitRes.operation,
+              payload: stripPrivateNoteFields(commitRes.operation.payload)
+            };
+            const sanitizedBatchRec = isAdmin ? commitRes.record : commitRes.record ? {
+              ...commitRes.record,
+              data: stripPrivateNoteFields(commitRes.record.data)
+            } : commitRes.record;
+            resultSlots[slot.slotIndex] = {
+              operationId: slot.op.operationId,
+              idempotencyKey: slot.idemKey,
+              module: slot.op.module,
+              recordId: slot.op.recordId,
+              ok: true,
+              status: commitRes.status,
+              httpStatus: 200,
+              operation: sanitizedBatchOp,
+              record: sanitizedBatchRec,
+              autoMergedFields: commitRes.status === "accepted" ? commitRes.autoMergedFields : []
+            };
+          }
+          ssePublishMs = performance.now() - tSse;
+        }
+        for (const r of resultSlots) {
+          if (r) results.push(r);
+        }
+      } else {
+        for (const op of opsList) {
+          const idemKey = op.idempotencyKey || op.operationId;
+          try {
+            const existingRec = existingByKey.get(`${op.module}::${op.recordId}`) ?? null;
+            const authDenial = checkOperationWriteAuthorization({
+              op,
+              auth: auth2,
+              isAdmin,
+              perms,
+              staffVisibilityMode: activeBatchVisMode,
+              existingRec,
+              visibleRecordIdsByKind: batchVisibleIdsByKind
+            });
+            if (authDenial) {
+              rejectedCount += 1;
+              results.push({
+                operationId: op.operationId,
+                idempotencyKey: idemKey,
+                module: op.module,
+                recordId: op.recordId,
+                ok: false,
+                status: "rejected",
+                httpStatus: authDenial.status,
+                ...authDenial.code ? { code: authDenial.code } : {},
+                error: authDenial.error
+              });
+              continue;
+            }
+            const commitRes = await ready.syncHub.commitOperation({
+              workspaceId,
+              operationId: op.operationId,
+              idempotencyKey: op.idempotencyKey,
+              actorUid: auth2.caller.uid,
+              actorName,
+              module: op.module,
+              recordId: op.recordId,
+              opType: op.opType,
+              baseRevision: op.baseRevision,
+              payload: op.payload,
+              changedFields: op.changedFields,
+              baseSnapshot: op.baseSnapshot,
+              clientCreatedAt: op.clientCreatedAt,
+              schemaVersion: op.schemaVersion
+            });
+            latestState = commitRes.workspaceState;
+            pgQueryCount += 6;
+            if (commitRes.status === "conflict") {
+              conflictCount += 1;
+              const conflictExistingRec = existingRec ?? (commitRes.currentRecord ? {
+                ownerUid: commitRes.currentRecord.ownerUid,
+                data: commitRes.currentRecord.data
+              } : null);
+              ready.sseBroker.publishConflict(
+                commitRes.conflict,
+                activeBatchVisMode,
+                conflictExistingRec
+              );
+              const sanitizedConflict = isAdmin ? commitRes.conflict : sanitizeConflictForCaller(
+                commitRes.conflict,
+                {
+                  uid: auth2.caller.uid,
+                  role: auth2.teamCaller.role,
+                  isMaster: auth2.teamCaller.isMaster,
+                  staffVisibilityMode: activeBatchVisMode,
+                  visibleRecordIdsByKind: batchVisibleIdsByKind
+                },
+                conflictExistingRec
+              );
+              const sanitizedCurrentRecord = isAdmin ? commitRes.currentRecord : sanitizedConflict && commitRes.currentRecord ? {
+                ...commitRes.currentRecord,
+                data: stripPrivateNoteFields(commitRes.currentRecord.data)
+              } : null;
+              results.push({
+                operationId: op.operationId,
+                idempotencyKey: idemKey,
+                module: op.module,
+                recordId: op.recordId,
+                ok: false,
+                status: "conflict",
+                httpStatus: 409,
+                conflict: sanitizedConflict,
+                currentRecord: sanitizedCurrentRecord
+              });
+              continue;
+            }
+            if (commitRes.record) {
+              existingByKey.set(`${op.module}::${op.recordId}`, commitRes.record);
+              if (commitRes.record.module === "workspace" && !commitRes.record.isDeleted) {
+                if (commitRes.record.data?.staffVisibilityMode === "assigned") {
+                  activeBatchVisMode = "assigned";
+                } else if (commitRes.record.data?.staffVisibilityMode === "all") {
+                  activeBatchVisMode = "all";
+                }
+              }
+              if (!isAdmin && batchVisibleIdsByKind) {
+                const kind = moduleToKindMap[commitRes.record.module];
+                if (kind) {
+                  if (!commitRes.record.isDeleted && isRecordDataAccessibleToCaller(
+                    commitRes.record.module,
+                    commitRes.record.data,
+                    {
+                      uid: auth2.caller.uid,
+                      role: auth2.teamCaller.role,
+                      isMaster: auth2.teamCaller.isMaster,
+                      staffVisibilityMode: activeBatchVisMode
+                    },
+                    commitRes.record.ownerUid
+                  )) {
+                    batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
+                  } else {
+                    batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
+                  }
+                }
+              }
+            }
+            if (commitRes.status === "accepted") {
+              acceptedCount += 1;
+              if (commitRes.operation.module === "workspace" && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
+                const currentRecs = Array.from(existingByKey.values());
+                ready.sseBroker.refreshWorkspaceClientVisibility(
+                  workspaceId,
+                  activeBatchVisMode,
+                  (caller) => buildVisibleIdsByKindFromRecords(currentRecs, caller, activeBatchVisMode)
+                );
+              }
+              ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
+            } else {
+              duplicateCount += 1;
+            }
+            const sanitizedBatchOp = isAdmin ? commitRes.operation : {
+              ...commitRes.operation,
+              payload: stripPrivateNoteFields(commitRes.operation.payload)
+            };
+            const sanitizedBatchRec = isAdmin ? commitRes.record : commitRes.record ? {
+              ...commitRes.record,
+              data: stripPrivateNoteFields(commitRes.record.data)
+            } : commitRes.record;
             results.push({
               operationId: op.operationId,
               idempotencyKey: idemKey,
               module: op.module,
               recordId: op.recordId,
-              ok: false,
-              status: "conflict",
-              httpStatus: 409,
-              conflict: sanitizedConflict,
-              currentRecord: sanitizedCurrentRecord
+              ok: true,
+              status: commitRes.status,
+              httpStatus: 200,
+              operation: sanitizedBatchOp,
+              record: sanitizedBatchRec,
+              autoMergedFields: commitRes.status === "accepted" ? commitRes.autoMergedFields : []
             });
-            continue;
-          }
-          if (commitRes.record) {
-            existingByKey.set(`${op.module}::${op.recordId}`, commitRes.record);
-            if (commitRes.record.module === "workspace" && !commitRes.record.isDeleted) {
-              if (commitRes.record.data?.staffVisibilityMode === "assigned") {
-                activeBatchVisMode = "assigned";
-              } else if (commitRes.record.data?.staffVisibilityMode === "all") {
-                activeBatchVisMode = "all";
-              }
+          } catch (opErr) {
+            if (opErr instanceof CustomRolePermissionError) {
+              rejectedCount += 1;
+              results.push({
+                operationId: op.operationId,
+                idempotencyKey: idemKey,
+                module: op.module,
+                recordId: op.recordId,
+                ok: false,
+                status: "rejected",
+                httpStatus: opErr.status,
+                code: opErr.code,
+                error: opErr.message
+              });
+              continue;
             }
-            if (!isAdmin && batchVisibleIdsByKind) {
-              const kind = moduleToKindMap[commitRes.record.module];
-              if (kind) {
-                if (!commitRes.record.isDeleted && isRecordDataAccessibleToCaller(
-                  commitRes.record.module,
-                  commitRes.record.data,
-                  {
-                    uid: auth2.caller.uid,
-                    role: auth2.teamCaller.role,
-                    isMaster: auth2.teamCaller.isMaster,
-                    staffVisibilityMode: activeBatchVisMode
-                  },
-                  commitRes.record.ownerUid
-                )) {
-                  batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
-                } else {
-                  batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
-                }
-              }
+            if (opErr instanceof PostgresUnavailableError) {
+              throw opErr;
             }
-          }
-          if (commitRes.status === "accepted") {
-            acceptedCount += 1;
-            if (commitRes.operation.module === "workspace" && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
-              const currentRecs = Array.from(existingByKey.values());
-              ready.sseBroker.refreshWorkspaceClientVisibility(
-                workspaceId,
-                activeBatchVisMode,
-                (caller) => buildVisibleIdsByKindFromRecords(currentRecs, caller, activeBatchVisMode)
-              );
-            }
-            ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
-          } else {
-            duplicateCount += 1;
-          }
-          const sanitizedBatchOp = isAdmin ? commitRes.operation : {
-            ...commitRes.operation,
-            payload: stripPrivateNoteFields(commitRes.operation.payload)
-          };
-          const sanitizedBatchRec = isAdmin ? commitRes.record : commitRes.record ? {
-            ...commitRes.record,
-            data: stripPrivateNoteFields(commitRes.record.data)
-          } : commitRes.record;
-          results.push({
-            operationId: op.operationId,
-            idempotencyKey: idemKey,
-            module: op.module,
-            recordId: op.recordId,
-            ok: true,
-            status: commitRes.status,
-            httpStatus: 200,
-            operation: sanitizedBatchOp,
-            record: sanitizedBatchRec,
-            autoMergedFields: commitRes.status === "accepted" ? commitRes.autoMergedFields : []
-          });
-        } catch (opErr) {
-          if (opErr instanceof CustomRolePermissionError) {
             rejectedCount += 1;
             results.push({
               operationId: op.operationId,
@@ -33537,29 +34392,30 @@ function createSyncApiRouter(deps) {
               module: op.module,
               recordId: op.recordId,
               ok: false,
-              status: "rejected",
-              httpStatus: opErr.status,
-              code: opErr.code,
-              error: opErr.message
+              status: "error",
+              httpStatus: 500,
+              error: opErr instanceof Error ? opErr.message : "Failed to commit operation."
             });
-            continue;
           }
-          if (opErr instanceof PostgresUnavailableError) {
-            throw opErr;
-          }
-          rejectedCount += 1;
-          results.push({
-            operationId: op.operationId,
-            idempotencyKey: idemKey,
-            module: op.module,
-            recordId: op.recordId,
-            ok: false,
-            status: "error",
-            httpStatus: 500,
-            error: opErr instanceof Error ? opErr.message : "Failed to commit operation."
-          });
         }
       }
+      const totalBatchMs = Number((performance.now() - batchStartedAt).toFixed(2));
+      console.info(
+        JSON.stringify({
+          event: "sync_batch_completed",
+          batchId,
+          workspaceId,
+          mode: useSingleTransaction ? "single_tx_bulk" : "sequential_tx",
+          opCount: opsList.length,
+          acceptedCount,
+          duplicateCount,
+          conflictCount,
+          rejectedCount,
+          pgQueryCount,
+          ssePublishMs: Number(ssePublishMs.toFixed(2)),
+          totalServerMs: totalBatchMs
+        })
+      );
       const allConfirmed = conflictCount === 0 && rejectedCount === 0;
       res.status(200).json({
         ok: allConfirmed,
@@ -33568,11 +34424,493 @@ function createSyncApiRouter(deps) {
         duplicateCount,
         conflictCount,
         rejectedCount,
+        queryCount: pgQueryCount,
         results,
         state: latestState
       });
     } catch (err) {
       handleSyncRouteError(res, err, "Failed to synchronize CRM batch operations.");
+    }
+  });
+  router.post("/api/workspaces/:workspaceId/sync/imports/contacts", async (req, res) => {
+    const startedAt = performance.now();
+    const workspaceId = String(req.params.workspaceId || "").trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: "Invalid workspaceId format." });
+      return;
+    }
+    const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: deps.enforcePaidPass
+    });
+    if (!auth2) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+    const parsed = csvContactsImportBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || "Invalid CSV contact import payload."
+      });
+      return;
+    }
+    const { importId, batchIndex, autoCreateCompanies, skipExistingDuplicates, rows } = parsed.data;
+    const isAdmin = auth2.teamCaller.isMaster || auth2.teamCaller.role === "company_admin";
+    const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
+    const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
+    const todayDate = nowIso2.slice(0, 10);
+    let companyLookupMs = 0;
+    let companyCreateMs = 0;
+    let contactLookupMs = 0;
+    let contactWriteMs = 0;
+    let auditLogMs = 0;
+    let ssePublishMs = 0;
+    let queryCount = 0;
+    try {
+      const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
+      const visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      queryCount += 1;
+      const hasPerm = (perm) => {
+        if (isAdmin) return true;
+        try {
+          assertCustomRolePermission(perms, perm);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const canCreateLead = hasPerm("create_leads");
+      const canCreateContact = hasPerm("create_contacts");
+      const canCreateCompany = hasPerm("create_companies");
+      const rowOutcomes = /* @__PURE__ */ new Map();
+      const validRows = [];
+      for (const row of rows) {
+        const cleanEmail = normalizeContactEmail(row.email);
+        const cleanPhone = row.phone.trim();
+        const cleanFirst = row.firstName.trim();
+        const cleanLast = row.lastName.trim();
+        const hasRealEmail = Boolean(cleanEmail) && !isPlaceholderContactEmail(cleanEmail);
+        if (hasRealEmail && !isValidCsvEmail(cleanEmail)) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: "validation_rejected",
+            error: `Invalid email address "${row.email.trim()}".`
+          });
+          continue;
+        }
+        if (cleanPhone && !isValidCsvPhone(cleanPhone)) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: "validation_rejected",
+            error: `Invalid phone number "${cleanPhone}".`
+          });
+          continue;
+        }
+        if (!cleanFirst && !cleanLast && !hasRealEmail && !cleanPhone) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: "validation_rejected",
+            error: "Row must include at least a name, email, or phone number."
+          });
+          continue;
+        }
+        const isLeadRow = row.lifecycleStage.trim().toLowerCase() === "lead";
+        if (isLeadRow && !canCreateLead || !isLeadRow && !canCreateContact) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: "permission_denied",
+            code: "PERMISSION_DENIED",
+            error: isLeadRow ? "Your role does not allow creating leads." : "Your role does not allow creating contacts."
+          });
+          continue;
+        }
+        validRows.push(row);
+      }
+      const companyIdByNorm = /* @__PURE__ */ new Map();
+      const companyDisplayByNorm = /* @__PURE__ */ new Map();
+      const companyPhoneByNorm = /* @__PURE__ */ new Map();
+      for (const row of validRows) {
+        const displayName = row.companyName.trim().replace(/\s+/g, " ");
+        const normKey = normalizeCompanyNameKey(displayName);
+        if (!normKey) continue;
+        if (!companyDisplayByNorm.has(normKey)) {
+          companyDisplayByNorm.set(normKey, displayName);
+          companyPhoneByNorm.set(normKey, row.phone.trim() ? normalizePhoneDisplay(row.phone) : "");
+        }
+      }
+      const uniqueNormCompanyNames = Array.from(companyDisplayByNorm.keys());
+      const createdCompanies = [];
+      let companyPermissionDenied = false;
+      if (uniqueNormCompanyNames.length > 0) {
+        const tCoLookup = performance.now();
+        const existingCompanies = await ready.syncHub.findCompaniesByNormalizedNames(
+          workspaceId,
+          uniqueNormCompanyNames
+        );
+        queryCount += 1;
+        companyLookupMs = performance.now() - tCoLookup;
+        for (const co of existingCompanies) {
+          const nameVal = typeof co.data.name === "string" ? co.data.name : "";
+          const normKey = normalizeCompanyNameKey(nameVal);
+          if (!normKey || companyIdByNorm.has(normKey)) continue;
+          if (!isAdmin && visMode === "assigned" && !isRecordDataAccessibleToCaller(
+            "companies",
+            co.data,
+            {
+              uid: auth2.caller.uid,
+              role: auth2.teamCaller.role,
+              isMaster: auth2.teamCaller.isMaster,
+              staffVisibilityMode: visMode
+            },
+            co.ownerUid
+          )) {
+            companyIdByNorm.set(normKey, co.recordId);
+            continue;
+          }
+          companyIdByNorm.set(normKey, co.recordId);
+        }
+        if (autoCreateCompanies) {
+          const missingNorms = uniqueNormCompanyNames.filter((k) => !companyIdByNorm.has(k));
+          if (missingNorms.length > 0) {
+            if (!canCreateCompany) {
+              companyPermissionDenied = true;
+            } else {
+              const companyOps = missingNorms.map((normKey) => {
+                const displayName = companyDisplayByNorm.get(normKey);
+                const hash = crypto26.createHash("sha256").update(`${workspaceId}:company:${normKey}`).digest("hex");
+                const recordId = `cmp_imp_${hash.slice(0, 16)}`;
+                const idemKey = `imp_co_${hash.slice(0, 24)}`;
+                return {
+                  workspaceId,
+                  operationId: idemKey,
+                  idempotencyKey: idemKey,
+                  actorUid: auth2.caller.uid,
+                  actorName,
+                  module: "companies",
+                  recordId,
+                  opType: "create",
+                  baseRevision: 0,
+                  payload: {
+                    id: recordId,
+                    ownerId: auth2.caller.uid,
+                    ownerName: actorName,
+                    name: displayName,
+                    domain: "",
+                    industry: "General",
+                    size: "1-10",
+                    annualRevenue: 0,
+                    phone: companyPhoneByNorm.get(normKey) || "",
+                    city: "",
+                    country: "",
+                    accountType: "Prospect",
+                    notes: "Auto-created from CSV contact import.",
+                    customValues: {},
+                    createdAt: nowIso2,
+                    updatedAt: nowIso2
+                  },
+                  clientCreatedAt: nowIso2
+                };
+              });
+              const tCoCreate = performance.now();
+              const coBatchRes = await ready.syncHub.commitOperationsBatch(companyOps);
+              queryCount += coBatchRes.queryCount;
+              companyCreateMs = performance.now() - tCoCreate;
+              const tCoSse = performance.now();
+              for (const resItem of coBatchRes.results) {
+                if (resItem.status === "accepted") {
+                  const normKey = normalizeCompanyNameKey(
+                    String(resItem.record.data.name || "")
+                  );
+                  if (normKey) companyIdByNorm.set(normKey, resItem.record.recordId);
+                  createdCompanies.push(resItem.record);
+                  ready.sseBroker.publishOperation(resItem.operation, visMode);
+                } else if (resItem.status === "duplicate" && resItem.record) {
+                  const normKey = normalizeCompanyNameKey(
+                    String(resItem.record.data.name || "")
+                  );
+                  if (normKey) companyIdByNorm.set(normKey, resItem.record.recordId);
+                  createdCompanies.push(resItem.record);
+                }
+              }
+              ssePublishMs += performance.now() - tCoSse;
+            }
+          }
+        }
+      }
+      const emailsToCheck = [];
+      const phonesToCheck = [];
+      for (const row of validRows) {
+        const normEmail = normalizeContactEmail(row.email);
+        if (!isPlaceholderContactEmail(normEmail)) emailsToCheck.push(normEmail);
+        const pk = extractPhoneMatchKey(row.phone);
+        if (pk) phonesToCheck.push(pk);
+      }
+      const existingEmailSet = /* @__PURE__ */ new Set();
+      const existingPhoneSet = /* @__PURE__ */ new Set();
+      const existingIdemToRecord = /* @__PURE__ */ new Map();
+      if (skipExistingDuplicates && (emailsToCheck.length > 0 || phonesToCheck.length > 0)) {
+        const tCtLookup = performance.now();
+        const existingContacts = await ready.syncHub.findContactsByEmailsAndPhones(
+          workspaceId,
+          emailsToCheck,
+          phonesToCheck
+        );
+        queryCount += 1;
+        contactLookupMs = performance.now() - tCtLookup;
+        for (const c of existingContacts) {
+          const emailVal = typeof c.data.email === "string" ? normalizeContactEmail(c.data.email) : "";
+          if (!isPlaceholderContactEmail(emailVal)) existingEmailSet.add(emailVal);
+          const phoneVal = typeof c.data.phone === "string" ? extractPhoneMatchKey(c.data.phone) : "";
+          if (phoneVal) existingPhoneSet.add(phoneVal);
+          if (c.lastOperationId) {
+            existingIdemToRecord.set(c.lastOperationId, c.recordId);
+          }
+        }
+      }
+      const seenBatchEmails = /* @__PURE__ */ new Set();
+      const seenBatchPhones = /* @__PURE__ */ new Set();
+      const contactOps = [];
+      const contactMetaByOpId = /* @__PURE__ */ new Map();
+      for (const row of validRows) {
+        const normEmail = normalizeContactEmail(row.email);
+        const hasRealEmail = !isPlaceholderContactEmail(normEmail);
+        const pk = extractPhoneMatchKey(row.phone);
+        const cleanCompanyName = row.companyName.trim().replace(/\s+/g, " ");
+        const companyNorm = normalizeCompanyNameKey(cleanCompanyName);
+        const resolvedCompanyId = companyNorm ? companyIdByNorm.get(companyNorm) || "" : "";
+        if (skipExistingDuplicates) {
+          const matchesBatch = hasRealEmail && seenBatchEmails.has(normEmail) || Boolean(pk) && seenBatchPhones.has(pk);
+          const matchesDb = hasRealEmail && existingEmailSet.has(normEmail) || Boolean(pk) && existingPhoneSet.has(pk);
+          const isExactReplay = existingIdemToRecord.has(row.idempotencyKey);
+          if (!isExactReplay && (matchesBatch || matchesDb)) {
+            rowOutcomes.set(row.rowNumber, {
+              rowNumber: row.rowNumber,
+              idempotencyKey: row.idempotencyKey,
+              outcome: "duplicate_skipped",
+              companyId: resolvedCompanyId || void 0,
+              companyName: cleanCompanyName || void 0,
+              error: matchesBatch ? "Duplicate email or phone within the same CSV batch." : "Matches an existing contact in this workspace."
+            });
+            continue;
+          }
+        }
+        if (hasRealEmail) seenBatchEmails.add(normEmail);
+        if (pk) seenBatchPhones.add(pk);
+        const hash = crypto26.createHash("sha256").update(`${workspaceId}:contact:${row.idempotencyKey}`).digest("hex");
+        const recordId = row.recordId || `cnt_imp_${hash.slice(0, 16)}`;
+        const opId = row.idempotencyKey;
+        const formattedPhone = row.phone.trim() ? normalizePhoneDisplay(row.phone) : "";
+        contactOps.push({
+          workspaceId,
+          operationId: opId,
+          idempotencyKey: row.idempotencyKey,
+          actorUid: auth2.caller.uid,
+          actorName,
+          module: "contacts",
+          recordId,
+          opType: "create",
+          baseRevision: 0,
+          payload: {
+            id: recordId,
+            ownerId: auth2.caller.uid,
+            ownerName: actorName,
+            firstName: row.firstName.trim() || "Imported",
+            lastName: row.lastName.trim() || "Lead",
+            email: normEmail || "lead@example.com",
+            phone: formattedPhone,
+            jobTitle: row.jobTitle.trim(),
+            companyId: resolvedCompanyId,
+            companyName: cleanCompanyName,
+            lifecycleStage: row.lifecycleStage,
+            leadStatus: row.leadStatus || "New",
+            leadScore: typeof row.leadScore === "number" ? Math.round(row.leadScore) : 35,
+            source: row.source || "Inbound Form",
+            tags: (row.tags && row.tags.length > 0 ? row.tags : ["CSV Import"]).slice(0, 20),
+            notes: row.notes.trim(),
+            lastContactedAt: row.lastContactedAt || todayDate,
+            customValues: row.customValues || {},
+            createdAt: nowIso2,
+            updatedAt: nowIso2
+          },
+          clientCreatedAt: nowIso2
+        });
+        contactMetaByOpId.set(opId, {
+          row,
+          companyId: resolvedCompanyId,
+          companyName: cleanCompanyName
+        });
+      }
+      let latestState = null;
+      const importedContacts = [];
+      if (contactOps.length > 0) {
+        const tCtWrite = performance.now();
+        const ctBatchRes = await ready.syncHub.commitOperationsBatch(contactOps);
+        queryCount += ctBatchRes.queryCount;
+        latestState = ctBatchRes.workspaceState;
+        contactWriteMs = performance.now() - tCtWrite;
+        const tCtSse = performance.now();
+        for (let i = 0; i < contactOps.length; i++) {
+          const op = contactOps[i];
+          const meta = contactMetaByOpId.get(op.operationId);
+          const resItem = ctBatchRes.results[i];
+          if (resItem.status === "accepted") {
+            importedContacts.push(resItem.record);
+            ready.sseBroker.publishOperation(resItem.operation, visMode);
+            rowOutcomes.set(meta.row.rowNumber, {
+              rowNumber: meta.row.rowNumber,
+              idempotencyKey: meta.row.idempotencyKey,
+              outcome: "imported",
+              recordId: resItem.record.recordId,
+              companyId: meta.companyId || void 0,
+              companyName: meta.companyName || void 0
+            });
+          } else if (resItem.status === "duplicate") {
+            if (resItem.record) {
+              importedContacts.push(resItem.record);
+            }
+            rowOutcomes.set(meta.row.rowNumber, {
+              rowNumber: meta.row.rowNumber,
+              idempotencyKey: meta.row.idempotencyKey,
+              outcome: "imported",
+              idempotentReplay: true,
+              recordId: resItem.record?.recordId,
+              companyId: meta.companyId || void 0,
+              companyName: meta.companyName || void 0
+            });
+          } else if (resItem.status === "conflict") {
+            ready.sseBroker.publishConflict(resItem.conflict, visMode, resItem.currentRecord);
+            rowOutcomes.set(meta.row.rowNumber, {
+              rowNumber: meta.row.rowNumber,
+              idempotencyKey: meta.row.idempotencyKey,
+              outcome: "conflict",
+              recordId: resItem.currentRecord.recordId,
+              companyId: meta.companyId || void 0,
+              companyName: meta.companyName || void 0,
+              error: "Record conflicted with a newer workspace change."
+            });
+          }
+        }
+        ssePublishMs += performance.now() - tCtSse;
+      }
+      if (importedContacts.length > 0 && isAdmin) {
+        const tAudit = performance.now();
+        try {
+          const auditHash = crypto26.createHash("sha256").update(`${workspaceId}:audit:${importId}:${batchIndex}`).digest("hex").slice(0, 16);
+          const auditId = `aud_imp_${auditHash}`;
+          const auditRes = await ready.syncHub.commitOperation({
+            workspaceId,
+            operationId: auditId,
+            idempotencyKey: auditId,
+            actorUid: auth2.caller.uid,
+            actorName,
+            module: "auditLogs",
+            recordId: auditId,
+            opType: "create",
+            baseRevision: 0,
+            payload: {
+              id: auditId,
+              actorUid: auth2.caller.uid,
+              actorName,
+              action: "BULK_CONTACTS_IMPORTED",
+              entityType: "contact",
+              entityId: importId,
+              entityName: `${importedContacts.length} Contacts CSV Import (Batch ${batchIndex + 1})`,
+              metadata: {
+                importId,
+                batchIndex,
+                contactsImported: importedContacts.length,
+                companiesCreated: createdCompanies.length,
+                source: "CSV Import"
+              },
+              createdAt: nowIso2
+            },
+            clientCreatedAt: nowIso2
+          });
+          queryCount += 6;
+          if (auditRes.status === "accepted") {
+            latestState = auditRes.workspaceState;
+            ready.sseBroker.publishOperation(auditRes.operation, visMode);
+          }
+        } catch {
+        }
+        auditLogMs = performance.now() - tAudit;
+      }
+      const orderedResults = rows.map(
+        (r) => rowOutcomes.get(r.rowNumber) ?? {
+          rowNumber: r.rowNumber,
+          idempotencyKey: r.idempotencyKey,
+          outcome: "database_failure",
+          error: "Row did not produce a confirmed outcome."
+        }
+      );
+      const counts = {
+        total: orderedResults.length,
+        imported: 0,
+        duplicateSkipped: 0,
+        validationRejected: 0,
+        permissionDenied: 0,
+        conflict: 0,
+        databaseFailure: 0,
+        pendingRetry: 0,
+        companiesCreated: createdCompanies.length,
+        companiesReused: Math.max(0, companyIdByNorm.size - createdCompanies.length)
+      };
+      for (const r of orderedResults) {
+        if (r.outcome === "imported") counts.imported += 1;
+        else if (r.outcome === "duplicate_skipped") counts.duplicateSkipped += 1;
+        else if (r.outcome === "validation_rejected") counts.validationRejected += 1;
+        else if (r.outcome === "permission_denied") counts.permissionDenied += 1;
+        else if (r.outcome === "conflict") counts.conflict += 1;
+        else if (r.outcome === "database_failure") counts.databaseFailure += 1;
+        else if (r.outcome === "pending_retry") counts.pendingRetry += 1;
+      }
+      const totalServerMs = Number((performance.now() - startedAt).toFixed(2));
+      const timings = {
+        companyLookupMs: Number(companyLookupMs.toFixed(2)),
+        companyCreateMs: Number(companyCreateMs.toFixed(2)),
+        contactLookupMs: Number(contactLookupMs.toFixed(2)),
+        contactWriteMs: Number(contactWriteMs.toFixed(2)),
+        auditLogMs: Number(auditLogMs.toFixed(2)),
+        ssePublishMs: Number(ssePublishMs.toFixed(2)),
+        totalServerMs
+      };
+      console.info(
+        JSON.stringify({
+          event: "csv_contacts_import_batch",
+          importId,
+          batchIndex,
+          workspaceId,
+          counts,
+          queryCount,
+          timings
+        })
+      );
+      const companyMapping = {};
+      for (const [k, id] of companyIdByNorm.entries()) {
+        companyMapping[k] = id;
+      }
+      res.status(200).json({
+        ok: counts.databaseFailure === 0 && counts.conflict === 0,
+        importId,
+        batchIndex,
+        counts,
+        companyPermissionDenied,
+        companyMapping,
+        createdCompanies: createdCompanies.map((c) => ({
+          ...isAdmin ? c : { ...c, data: stripPrivateNoteFields(c.data) }
+        })),
+        importedContacts: importedContacts.map((c) => ({
+          ...isAdmin ? c : { ...c, data: stripPrivateNoteFields(c.data) }
+        })),
+        results: orderedResults,
+        queryCount,
+        timings,
+        state: latestState
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, "Failed to import CSV contacts batch.");
     }
   });
   router.get("/api/workspaces/:workspaceId/sync/restore", async (req, res) => {
@@ -34337,7 +35675,7 @@ function signMasterSessionToken(uid, role, secret, twoFactorVerified = true) {
       exp
     })
   ).toString("base64url");
-  const sig = crypto26.createHmac("sha256", secret).update(payload).digest("base64url");
+  const sig = crypto27.createHmac("sha256", secret).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
 function verifyMasterSessionToken(token, secret) {
@@ -34346,10 +35684,10 @@ function verifyMasterSessionToken(token, secret) {
   if (parts.length !== 2) return null;
   const [payload, sig] = parts;
   if (!payload || !sig) return null;
-  const expectedSig = crypto26.createHmac("sha256", secret).update(payload).digest("base64url");
+  const expectedSig = crypto27.createHmac("sha256", secret).update(payload).digest("base64url");
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length || !crypto26.timingSafeEqual(sigBuf, expectedBuf)) {
+  if (sigBuf.length !== expectedBuf.length || !crypto27.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -34370,9 +35708,9 @@ function verifyMasterSessionToken(token, secret) {
   }
 }
 function constantTimeSecretEquals(a, b) {
-  const hashA = crypto26.createHash("sha256").update(a).digest();
-  const hashB = crypto26.createHash("sha256").update(b).digest();
-  return crypto26.timingSafeEqual(hashA, hashB);
+  const hashA = crypto27.createHash("sha256").update(a).digest();
+  const hashB = crypto27.createHash("sha256").update(b).digest();
+  return crypto27.timingSafeEqual(hashA, hashB);
 }
 async function createApp(options = {}) {
   const app2 = express4();
@@ -34573,10 +35911,13 @@ async function createApp(options = {}) {
     }
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
     res.setHeader("Pragma", "no-cache");
-    const isReadOrSyncEndpoint = !options.apiRateLimiter && (req.method === "GET" && (req.path === "/health" || req.path === "/ready" || req.path === "/runtime-config" || req.path === "/config/support-widget" || req.path === "/system/announcements" || req.path === "/ai/status" || req.path.startsWith("/ai/jobs/") || req.path === "/fx-rates" || req.path === "/feedback" || req.path.startsWith("/master/")) || req.method === "POST" && req.path === "/billing/sync-entitlements");
+    const isReadOrSyncEndpoint = !options.apiRateLimiter && (req.method === "GET" && (req.path === "/health" || req.path === "/ready" || req.path === "/runtime-config" || req.path === "/config/support-widget" || req.path === "/system/announcements" || req.path === "/ai/status" || req.path.startsWith("/ai/jobs/") || req.path === "/fx-rates" || req.path === "/feedback" || req.path.startsWith("/master/") || /^\/workspaces\/[^/]+\/team\/(?:seats|members|my-permissions|custom-roles|settings|shares|assignments|transfers|performance)$/.test(
+      req.path
+    ) || /^\/workspaces\/[^/]+\/sync\/(?:status|restore|diagnostics)$/.test(req.path) || /^\/workspaces\/[^/]+\/quotes\/[^/]+\/share-status$/.test(req.path)) || req.method === "POST" && req.path === "/billing/sync-entitlements");
     const activeGlobalLimiter = isReadOrSyncEndpoint ? readStatusLimiter : apiLimiter;
     const clientIp = req.ip || req.socket.remoteAddress || "unknown";
-    const apiCheck = await activeGlobalLimiter.check(clientIp);
+    const globalBucketKey = isReadOrSyncEndpoint && typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ") && req.headers.authorization.slice(7).trim().length >= 24 ? `tok:${crypto27.createHash("sha256").update(req.headers.authorization.slice(7).trim()).digest("hex").slice(0, 20)}` : clientIp;
+    const apiCheck = await activeGlobalLimiter.check(globalBucketKey);
     applyRateLimitHeaders(res, apiCheck);
     if (!apiCheck.allowed) {
       res.status(429).json({
@@ -34608,7 +35949,7 @@ async function createApp(options = {}) {
     const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
     if (bearer && bearer.length >= 24) {
-      return `tok:${crypto26.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
+      return `tok:${crypto27.createHash("sha256").update(bearer).digest("hex").slice(0, 20)}`;
     }
     const rawIp = req.ip || req.socket.remoteAddress || "unknown";
     return `ip:${ipKeyGenerator(rawIp)}`;
@@ -34647,6 +35988,27 @@ async function createApp(options = {}) {
     45,
     "Too many authentication or invite requests. Please wait a moment.",
     false
+  );
+  const workspaceReadLimiter = makeLimiter(
+    "workspace-read",
+    6e4,
+    300,
+    "Too many workspace read requests. Please wait a moment.",
+    true
+  );
+  const workspaceDrainLimiter = makeLimiter(
+    "workspace-drain",
+    6e4,
+    60,
+    "Too many queue drain requests. Please wait a moment.",
+    true
+  );
+  const workspaceWriteLimiter = makeLimiter(
+    "workspace-write",
+    6e4,
+    120,
+    "Too many workspace update requests. Please wait a moment.",
+    true
   );
   const billingSyncRouteLimiter = makeLimiter(
     "billing-sync",
@@ -35330,7 +36692,7 @@ async function createApp(options = {}) {
   const syncSseBroker = postgresExecutor ? options.syncSseBroker ?? createSyncSseBroker() : null;
   const archiveRedisLock = redisPool.isConfigured() ? {
     async withLock(key, fn, ttlMs = 12e4) {
-      const token = crypto26.randomBytes(16).toString("hex");
+      const token = crypto27.randomBytes(16).toString("hex");
       const [setRes] = await redisPool.executePipeline([["SET", key, token, "PX", String(ttlMs), "NX"]]).catch(() => [null]);
       if (setRes !== "OK") {
         return { acquired: false };
@@ -36003,10 +37365,10 @@ async function createApp(options = {}) {
       return;
     }
     const rawIdemHeader = typeof req.headers["idempotency-key"] === "string" ? req.headers["idempotency-key"].trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) : "";
-    const randSuffix = `${Date.now().toString(36)}_${crypto26.randomBytes(5).toString("hex")}`;
+    const randSuffix = `${Date.now().toString(36)}_${crypto27.randomBytes(5).toString("hex")}`;
     const jobId = rawIdemHeader ? `aijob_${rawIdemHeader}` : `aijob_${randSuffix}`;
     const reservationId = rawIdemHeader ? `airesv_${rawIdemHeader}` : `airesv_${randSuffix}`;
-    const payloadSha256 = crypto26.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
+    const payloadSha256 = crypto27.createHash("sha256").update(JSON.stringify({ taskType, payloadBody })).digest("hex");
     if (rawIdemHeader) {
       try {
         const existingRes = await aiCreditStore.getReservation(ctx.workspaceId, reservationId);
@@ -37002,7 +38364,7 @@ async function createApp(options = {}) {
   });
   const rawSessionSecretEnv = (options.masterSessionSecret ?? process.env.MASTER_SESSION_SECRET ?? "").trim();
   const hasConfiguredSessionSecret = Boolean(rawSessionSecretEnv);
-  const masterSessionSecret = rawSessionSecretEnv || crypto26.randomBytes(32).toString("hex");
+  const masterSessionSecret = rawSessionSecretEnv || crypto27.randomBytes(32).toString("hex");
   const configuredTotpSecret = (options.masterTotpSecret ?? process.env.MASTER_TOTP_SECRET ?? "").trim();
   const bootstrapTotpSecret = configuredTotpSecret ? "" : generateBase32Secret(20);
   const totpReplayGuard = new TotpReplayGuard({ ttlMs: 9e4, redisPool });
@@ -37630,7 +38992,7 @@ async function createApp(options = {}) {
       res.status(400).json({ error: "Name, email, and message are required." });
       return;
     }
-    const ticketId = `INQ-${crypto26.randomBytes(4).toString("hex").toUpperCase()}`;
+    const ticketId = `INQ-${crypto27.randomBytes(4).toString("hex").toUpperCase()}`;
     const formattedDescription = [
       `[${ticketId}] Public Inquiry (${cleanTopic})`,
       `From: ${cleanName} <${cleanEmail}>${cleanCompany ? ` \xB7 Company: ${cleanCompany}` : ""}`,
@@ -37638,7 +39000,7 @@ async function createApp(options = {}) {
     ].join("\n");
     try {
       const saved = await feedbackService.submitReport({
-        userId: `public:${crypto26.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
+        userId: `public:${crypto27.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 16)}`,
         userEmail: cleanEmail,
         userDisplayName: cleanName,
         workspaceId: "public-contact-enquiries",
@@ -38590,7 +39952,7 @@ async function createApp(options = {}) {
     }
     const session = res.locals.masterSession;
     const targetUid = parsed.data.targetUid || workspaceId;
-    const refId = `gift_${workspaceId}_${Date.now()}_${crypto26.randomBytes(3).toString("hex")}`;
+    const refId = `gift_${workspaceId}_${Date.now()}_${crypto27.randomBytes(3).toString("hex")}`;
     try {
       const result = await aiCreditStore.grantPurchasedCredits({
         workspaceId,
@@ -39169,9 +40531,9 @@ async function createApp(options = {}) {
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto26.randomBytes(24).toString("hex");
-    const codeVerifier = crypto26.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto27.randomBytes(24).toString("hex");
+    const codeVerifier = crypto27.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto27.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleByosStates.set(state, {
       uid,
       workspaceId,
@@ -39884,9 +41246,9 @@ async function createApp(options = {}) {
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
     const requestedSenderId = typeof req.query.senderId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(req.query.senderId.trim()) ? req.query.senderId.trim() : void 0;
     const requestedLabel = typeof req.query.label === "string" ? sanitizeExternalText(req.query.label, 120) : void 0;
-    const state = crypto26.randomBytes(24).toString("hex");
-    const codeVerifier = crypto26.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto27.randomBytes(24).toString("hex");
+    const codeVerifier = crypto27.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto27.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGmailSenderStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -40309,7 +41671,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto26.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto27.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 0,
         lastError: reason,
@@ -40332,7 +41694,7 @@ async function createApp(options = {}) {
         id: `spool_cal_${updatedBooking.id}`,
         workspaceId: params.workspaceId,
         bookingId: updatedBooking.id,
-        payloadSha256: crypto26.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
+        payloadSha256: crypto27.createHash("sha256").update(JSON.stringify(updatedBooking)).digest("hex"),
         createLeadDeal: params.createLeadDeal,
         attempts: 1,
         lastError: errMsg,
@@ -40434,11 +41796,11 @@ ${bodyLines.join("\n")}`,
     }
     const requestedOrigin = typeof req.query.origin === "string" ? req.query.origin.trim().replace(/\/+$/, "") : "";
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl) ? requestedOrigin : new URL(baseUrl).origin;
-    const state = crypto26.randomBytes(24).toString("hex");
-    const rawNonce = crypto26.randomBytes(24).toString("hex");
-    const nonceHash = crypto26.createHash("sha256").update(rawNonce).digest("hex");
-    const codeVerifier = crypto26.randomBytes(32).toString("base64url");
-    const codeChallenge = crypto26.createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = crypto27.randomBytes(24).toString("hex");
+    const rawNonce = crypto27.randomBytes(24).toString("hex");
+    const nonceHash = crypto27.createHash("sha256").update(rawNonce).digest("hex");
+    const codeVerifier = crypto27.randomBytes(32).toString("base64url");
+    const codeChallenge = crypto27.createHash("sha256").update(codeVerifier).digest("base64url");
     pendingGoogleCalendarStates.set(state, {
       uid: ctx.caller.uid,
       workspaceId: ctx.workspaceId,
@@ -40508,7 +41870,7 @@ ${bodyLines.join("\n")}`,
     const cookies = parseCookies(req.headers.cookie);
     const cookieNonce = cookies[GCAL_NONCE_COOKIE];
     if (cookieNonce) {
-      const actualHash = crypto26.createHash("sha256").update(cookieNonce).digest("hex");
+      const actualHash = crypto27.createHash("sha256").update(cookieNonce).digest("hex");
       if (actualHash !== pending.nonceHash) {
         res.status(403).type("text/html").send(
           renderOAuthCallbackHtml(
@@ -40747,7 +42109,7 @@ ${bodyLines.join("\n")}`,
     }
     const tokenData = await googleCalendarTokenStore.getToken({ workspaceId: ctx.workspaceId, uid: ctx.caller.uid }).catch(() => null);
     const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
-    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto26.randomBytes(4).toString("hex")}`;
+    const id = typeof body.id === "string" && /^[a-zA-Z0-9_-]{3,80}$/.test(body.id.trim()) ? body.id.trim() : `glink_${Date.now().toString(36)}_${crypto27.randomBytes(4).toString("hex")}`;
     const existing = await googleCalendarBookingStore.getBookingLinkById(ctx.workspaceId, id);
     const rawTz = typeof body.timezone === "string" ? body.timezone.trim() : "UTC";
     const timezone = isValidIanaTimezone(rawTz) ? rawTz : "UTC";
@@ -40759,7 +42121,7 @@ ${bodyLines.join("\n")}`,
       id,
       workspaceId: ctx.workspaceId,
       workspaceName: sanitizeExternalText(String(body.workspaceName || ""), 120) || void 0,
-      publicToken: existing?.publicToken || `bk_${crypto26.randomBytes(12).toString("base64url")}`,
+      publicToken: existing?.publicToken || `bk_${crypto27.randomBytes(12).toString("base64url")}`,
       slug: sanitizeExternalText(String(body.slug || ""), 80).toLowerCase().replace(/[^a-z0-9-]+/g, "-") || `meet-${Date.now().toString(36)}`,
       title,
       description: sanitizeExternalText(String(body.description || ""), 500),
@@ -40854,7 +42216,7 @@ ${bodyLines.join("\n")}`,
     }
     const saved = await googleCalendarBookingStore.upsertBookingLink({
       ...existing,
-      publicToken: `bk_${crypto26.randomBytes(12).toString("base64url")}`,
+      publicToken: `bk_${crypto27.randomBytes(12).toString("base64url")}`,
       updatedAtIso: (/* @__PURE__ */ new Date()).toISOString()
     });
     const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, "");
@@ -41279,7 +42641,7 @@ ${bodyLines.join("\n")}`,
             "Sorry \u2014 that time slot was just booked or became unavailable. Please select another time."
           );
         }
-        const rawManageToken = `mgt_${crypto26.randomBytes(20).toString("base64url")}`;
+        const rawManageToken = `mgt_${crypto27.randomBytes(20).toString("base64url")}`;
         const manageUrl = `${baseUrl}/booking/manage/${encodeURIComponent(rawManageToken)}`;
         const eventSummary = `${link.title} \xB7 ${guestName}`;
         const eventDescription = [
@@ -41302,7 +42664,7 @@ ${bodyLines.join("\n")}`,
             effectiveEnableMeet = false;
           }
         }
-        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto26.randomBytes(12).toString("hex")}` : void 0;
+        const stableConferenceRequestId = effectiveEnableMeet ? `veylo_meet_${crypto27.randomBytes(12).toString("hex")}` : void 0;
         const eventResult = await createGoogleCalendarEventWithMeet({
           accessToken,
           calendarId: targetCalendarId,
@@ -41329,7 +42691,7 @@ ${bodyLines.join("\n")}`,
           }
         }
         const bookingRecord = {
-          id: `gbook_${Date.now().toString(36)}_${crypto26.randomBytes(4).toString("hex")}`,
+          id: `gbook_${Date.now().toString(36)}_${crypto27.randomBytes(4).toString("hex")}`,
           workspaceId: link.workspaceId,
           bookingLinkId: link.id,
           bookingLinkTitle: link.title,
@@ -42950,7 +44312,7 @@ ${bodyLines.join("\n")}`,
       res.status(500).json({ error: "Unable to save form submission right now." });
     }
   });
-  app2.get("/api/public/leads/:workspaceId/drain", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/public/leads/:workspaceId/drain", workspaceDrainLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -42967,7 +44329,7 @@ ${bodyLines.join("\n")}`,
     });
     res.json({ ok: true, leads: items });
   });
-  app2.post("/api/public/leads/:workspaceId/:leadId/ack", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/public/leads/:workspaceId/:leadId/ack", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const leadId = String(req.params.leadId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(leadId)) {
@@ -42988,7 +44350,7 @@ ${bodyLines.join("\n")}`,
       res.status(500).json({ error: "Unable to acknowledge lead delivery." });
     }
   });
-  app2.post("/api/public/leads/:workspaceId/:leadId/nack", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/public/leads/:workspaceId/:leadId/nack", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const leadId = String(req.params.leadId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(leadId)) {
@@ -43009,7 +44371,7 @@ ${bodyLines.join("\n")}`,
       res.status(500).json({ error: "Unable to record lead retry." });
     }
   });
-  app2.get("/api/public/leads/:workspaceId/dlq", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/public/leads/:workspaceId/dlq", workspaceDrainLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43085,7 +44447,7 @@ ${bodyLines.join("\n")}`,
       res.status(500).json({ error: "Failed to revoke quote share link." });
     }
   });
-  app2.get("/api/workspaces/:workspaceId/quotes/:quoteId/share-status", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/quotes/:quoteId/share-status", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const quoteId = String(req.params.quoteId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !quoteId) {
@@ -43223,7 +44585,7 @@ View details in Veylo CRM.`,
       res.status(500).json({ error: "Failed to process quote response." });
     }
   });
-  app2.get("/api/workspaces/:workspaceId/quotes/pending-sync/drain", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/quotes/pending-sync/drain", workspaceDrainLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspace identifier." });
@@ -43234,7 +44596,7 @@ View details in Veylo CRM.`,
     const pending = await defaultPublicQuoteStore.drainPendingQuoteApprovals(workspaceId);
     res.json({ ok: true, pending });
   });
-  app2.post("/api/workspaces/:workspaceId/quotes/:quoteId/pending-sync/ack", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/quotes/:quoteId/pending-sync/ack", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const quoteId = String(req.params.quoteId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !quoteId) {
@@ -43270,103 +44632,128 @@ View details in Veylo CRM.`,
     console.error("Team Hub API error:", redactSecretsForLog(err));
     res.status(500).json({ error: fallback });
   };
-  const syncTeamHubAuthoritativeBilling = async (workspaceId, idToken) => {
-    try {
-      const db2 = getFirebaseAdminFirestore();
-      const wsRef = db2.collection("workspaces").doc(workspaceId);
-      const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
-        wsRef.get(),
-        wsRef.collection("members").get(),
-        wsRef.collection("inviteCodes").get(),
-        wsRef.collection("entitlements").get()
-      ]);
-      if (!wsSnap.exists) return;
-      const wsData = wsSnap.data() || {};
-      const ownerId = String(wsData.ownerId || workspaceId);
-      const nowMs = Date.now();
-      let activeStaffCount = 0;
-      let suspendedMembersCount = 0;
-      for (const mDoc of membersSnap.docs) {
-        const m = mDoc.data() || {};
-        if (mDoc.id === ownerId || m.uid === ownerId) continue;
-        if (m.status === "active") activeStaffCount += 1;
-        else if (m.status === "suspended") suspendedMembersCount += 1;
-      }
-      let pendingInvitesCount = 0;
-      for (const iDoc of invitesSnap.docs) {
-        const inv = iDoc.data() || {};
-        const exp = coerceDateOrNull(inv.expiresAt);
-        if (inv.status === "pending" && (!exp || exp.getTime() > nowMs)) {
-          pendingInvitesCount += 1;
-        }
-      }
-      const entitlements = entSnap.docs.map((d) => {
-        const data = d.data() || {};
-        return {
-          ...data,
-          id: d.id,
-          startsAt: coerceDateOrNull(data.startsAt),
-          expiresAt: coerceDateOrNull(data.expiresAt),
-          graceEndsAt: coerceDateOrNull(data.graceEndsAt),
-          activatedAt: coerceDateOrNull(data.activatedAt),
-          createdAt: coerceDateOrNull(data.createdAt)
-        };
-      });
-      teamHubService.syncWorkspaceBilling(workspaceId, {
-        ownerId,
-        ownerEmail: typeof wsData.ownerEmail === "string" ? wsData.ownerEmail : void 0,
-        ownerName: typeof wsData.ownerName === "string" ? wsData.ownerName : void 0,
-        plan: typeof wsData.plan === "string" ? wsData.plan : void 0,
-        licenseStatus: typeof wsData.licenseStatus === "string" ? wsData.licenseStatus : void 0,
-        baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
-        extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
-        licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
-        licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
-        suspended: Boolean(wsData.suspended),
-        activeStaffCount,
-        pendingInvitesCount,
-        suspendedMembersCount,
-        entitlements: entitlements.length > 0 ? entitlements : void 0
-      });
+  const teamBillingSyncInFlight = /* @__PURE__ */ new Map();
+  const teamBillingSyncLastAt = /* @__PURE__ */ new Map();
+  const TEAM_BILLING_SYNC_TTL_MS = 5e3;
+  const syncTeamHubAuthoritativeBilling = async (workspaceId, idToken, opts = {}) => {
+    const now = Date.now();
+    if (!opts.force && now - (teamBillingSyncLastAt.get(workspaceId) ?? 0) < TEAM_BILLING_SYNC_TTL_MS) {
       return;
-    } catch {
     }
-    if (!idToken) return;
-    const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
-    if (!projectId) return;
-    try {
-      const resp = await fetch(
-        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-        {
-          method: "GET",
-          headers: { Authorization: `Bearer ${idToken}` }
+    const existing = teamBillingSyncInFlight.get(workspaceId);
+    if (!opts.force && existing) {
+      return existing;
+    }
+    const run = (async () => {
+      try {
+        const db2 = getFirebaseAdminFirestore();
+        const wsRef = db2.collection("workspaces").doc(workspaceId);
+        const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
+          wsRef.get(),
+          wsRef.collection("members").get(),
+          wsRef.collection("inviteCodes").get(),
+          wsRef.collection("entitlements").get()
+        ]);
+        if (!wsSnap.exists) return;
+        const wsData = wsSnap.data() || {};
+        const ownerId = String(wsData.ownerId || workspaceId);
+        const nowMs = Date.now();
+        let activeStaffCount = 0;
+        let suspendedMembersCount = 0;
+        for (const mDoc of membersSnap.docs) {
+          const m = mDoc.data() || {};
+          if (mDoc.id === ownerId || m.uid === ownerId) continue;
+          if (m.status === "active") activeStaffCount += 1;
+          else if (m.status === "suspended") suspendedMembersCount += 1;
         }
-      );
-      if (!resp.ok) return;
-      const docJson = await resp.json().catch(() => null);
-      const fields = docJson?.fields || {};
-      teamHubService.syncWorkspaceBilling(workspaceId, {
-        ownerId: fields.ownerId?.stringValue || workspaceId,
-        ownerEmail: fields.ownerEmail?.stringValue || void 0,
-        ownerName: fields.ownerName?.stringValue || void 0,
-        plan: fields.plan?.stringValue || void 0,
-        licenseStatus: fields.licenseStatus?.stringValue || void 0,
-        baseSeats: Math.max(
-          0,
-          Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
-        ),
-        extraSeats: Math.max(
-          0,
-          Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
-        ),
-        licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
-        licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
-        suspended: Boolean(fields.suspended?.booleanValue)
-      });
-    } catch {
+        let pendingInvitesCount = 0;
+        for (const iDoc of invitesSnap.docs) {
+          const inv = iDoc.data() || {};
+          const exp = coerceDateOrNull(inv.expiresAt);
+          if (inv.status === "pending" && (!exp || exp.getTime() > nowMs)) {
+            pendingInvitesCount += 1;
+          }
+        }
+        const entitlements = entSnap.docs.map((d) => {
+          const data = d.data() || {};
+          return {
+            ...data,
+            id: d.id,
+            startsAt: coerceDateOrNull(data.startsAt),
+            expiresAt: coerceDateOrNull(data.expiresAt),
+            graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+            activatedAt: coerceDateOrNull(data.activatedAt),
+            createdAt: coerceDateOrNull(data.createdAt)
+          };
+        });
+        teamHubService.syncWorkspaceBilling(workspaceId, {
+          ownerId,
+          ownerEmail: typeof wsData.ownerEmail === "string" ? wsData.ownerEmail : void 0,
+          ownerName: typeof wsData.ownerName === "string" ? wsData.ownerName : void 0,
+          plan: typeof wsData.plan === "string" ? wsData.plan : void 0,
+          licenseStatus: typeof wsData.licenseStatus === "string" ? wsData.licenseStatus : void 0,
+          baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
+          extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
+          licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+          licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+          suspended: Boolean(wsData.suspended),
+          activeStaffCount,
+          pendingInvitesCount,
+          suspendedMembersCount,
+          entitlements: entitlements.length > 0 ? entitlements : void 0
+        });
+        return;
+      } catch {
+      }
+      if (!idToken) return;
+      const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+      if (!projectId) return;
+      try {
+        const resp = await fetch(
+          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+          {
+            method: "GET",
+            headers: { Authorization: `Bearer ${idToken}` }
+          }
+        );
+        if (!resp.ok) return;
+        const docJson = await resp.json().catch(() => null);
+        const fields = docJson?.fields || {};
+        teamHubService.syncWorkspaceBilling(workspaceId, {
+          ownerId: fields.ownerId?.stringValue || workspaceId,
+          ownerEmail: fields.ownerEmail?.stringValue || void 0,
+          ownerName: fields.ownerName?.stringValue || void 0,
+          plan: fields.plan?.stringValue || void 0,
+          licenseStatus: fields.licenseStatus?.stringValue || void 0,
+          baseSeats: Math.max(
+            0,
+            Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
+          ),
+          extraSeats: Math.max(
+            0,
+            Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
+          ),
+          licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
+          licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
+          suspended: Boolean(fields.suspended?.booleanValue)
+        });
+      } catch {
+      } finally {
+        teamBillingSyncLastAt.set(workspaceId, Date.now());
+      }
+    })();
+    if (!opts.force) {
+      teamBillingSyncInFlight.set(workspaceId, run);
+    }
+    try {
+      await run;
+    } finally {
+      if (teamBillingSyncInFlight.get(workspaceId) === run) {
+        teamBillingSyncInFlight.delete(workspaceId);
+      }
     }
   };
-  app2.get("/api/workspaces/:workspaceId/team/seats", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/seats", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43383,7 +44770,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to load seat breakdown.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/members", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/members", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43416,7 +44803,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to load team members.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/my-permissions", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/my-permissions", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43527,7 +44914,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to redeem invite.");
     }
   });
-  app2.patch("/api/workspaces/:workspaceId/team/members/:memberUid", authInviteRouteLimiter, async (req, res) => {
+  app2.patch("/api/workspaces/:workspaceId/team/members/:memberUid", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const memberUid = String(req.params.memberUid || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(memberUid)) {
@@ -43798,7 +45185,7 @@ View details in Veylo CRM.`,
       }
     }
   );
-  app2.get("/api/workspaces/:workspaceId/team/custom-roles", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/custom-roles", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43814,7 +45201,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to list custom roles.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/custom-roles", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/custom-roles", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43846,7 +45233,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to save custom role.");
     }
   });
-  app2.delete("/api/workspaces/:workspaceId/team/custom-roles/:roleId", authInviteRouteLimiter, async (req, res) => {
+  app2.delete("/api/workspaces/:workspaceId/team/custom-roles/:roleId", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const roleId = String(req.params.roleId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(roleId)) {
@@ -43868,7 +45255,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to delete custom role.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/settings", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/settings", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43889,7 +45276,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to load Team Hub settings.");
     }
   });
-  app2.put("/api/workspaces/:workspaceId/team/settings", authInviteRouteLimiter, async (req, res) => {
+  app2.put("/api/workspaces/:workspaceId/team/settings", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43918,7 +45305,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to update Team Hub settings.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/shares", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/shares", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43934,7 +45321,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to load shared records.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/shares", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/shares", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -43966,7 +45353,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to create scoped share.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/shares/:shareId/action", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/shares/:shareId/action", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const shareId = String(req.params.shareId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(shareId)) {
@@ -44001,7 +45388,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to process share action.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/assignments", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/assignments", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -44017,7 +45404,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to load lead assignments.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/assignments", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/assignments", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -44047,7 +45434,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to assign lead.");
     }
   });
-  app2.patch("/api/workspaces/:workspaceId/team/assignments/settings", authInviteRouteLimiter, async (req, res) => {
+  app2.patch("/api/workspaces/:workspaceId/team/assignments/settings", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -44072,7 +45459,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to update round-robin setting.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/transfers", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/transfers", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -44088,7 +45475,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to load ownership transfers.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/transfers", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/transfers", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -44119,7 +45506,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to initiate ownership transfer.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/transfers/:transferId/pull", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/transfers/:transferId/pull", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const transferId = String(req.params.transferId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
@@ -44136,7 +45523,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to pull staged transfer.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/transfers/:transferId/commit", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/transfers/:transferId/commit", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const transferId = String(req.params.transferId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
@@ -44165,7 +45552,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to verify destination transfer.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/transfers/:transferId/cancel", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/transfers/:transferId/cancel", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     const transferId = String(req.params.transferId || "").trim();
     if (!isValidFirestoreId(workspaceId) || !isValidFirestoreId(transferId)) {
@@ -44182,7 +45569,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to cancel transfer.");
     }
   });
-  app2.get("/api/workspaces/:workspaceId/team/performance", authInviteRouteLimiter, async (req, res) => {
+  app2.get("/api/workspaces/:workspaceId/team/performance", workspaceReadLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -44242,7 +45629,7 @@ View details in Veylo CRM.`,
       handleTeamRouteError(res, err, "Unable to authorize report export.");
     }
   });
-  app2.post("/api/workspaces/:workspaceId/team/performance/attest", authInviteRouteLimiter, async (req, res) => {
+  app2.post("/api/workspaces/:workspaceId/team/performance/attest", workspaceWriteLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!isValidFirestoreId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
@@ -44747,6 +46134,7 @@ View details in Veylo CRM.`,
     }
     next();
   });
+  app2.post("/api/workspaces/:workspaceId/sync/imports/contacts", workspaceWriteLimiter);
   app2.use(
     createSyncApiRouter({
       syncHub,

@@ -296,7 +296,9 @@ export function createOnlineSaveCoordinator<TPayload = Record<string, unknown>>(
    * Explicit user action to submit preserved in-memory pending changes once reconnected.
    * Reuses each draft's original idempotency key to prevent duplicates.
    */
-  const retryPendingDraftsExplicitly = async (): Promise<{
+  const retryPendingDraftsExplicitly = async (
+    shouldRetry?: (draft: PendingMemoryDraft<TPayload>) => boolean
+  ): Promise<{
     confirmedCount: number;
     failedCount: number;
   }> => {
@@ -304,6 +306,9 @@ export function createOnlineSaveCoordinator<TPayload = Record<string, unknown>>(
     let confirmedCount = 0;
     let failedCount = 0;
     for (const draft of drafts) {
+      if (shouldRetry && !shouldRetry(draft)) {
+        continue;
+      }
       const res = await saveOperation({
         entityType: draft.entityType,
         operation: draft.operation,

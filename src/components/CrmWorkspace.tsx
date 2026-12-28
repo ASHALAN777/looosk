@@ -147,11 +147,12 @@ function ViewSkeleton() {
 }
 
 type ActiveModal =
-  | { kind: 'contact'; editing?: Contact | null }
-  | { kind: 'company'; editing?: Company | null }
+  | { kind: 'contact'; editing?: Contact | null; baseRevision?: number }
+  | { kind: 'company'; editing?: Company | null; baseRevision?: number }
   | {
       kind: 'deal';
       editing?: Deal | null;
+      baseRevision?: number;
       defaultContactId?: string;
       defaultCompanyId?: string;
       defaultPipelineId?: string;
@@ -1651,7 +1652,10 @@ export function CrmWorkspace() {
 
         {!demoEntryActive &&
           !byosSyncPaused &&
-          (syncStatus === 'conflict' || syncStatus === 'read-only' || syncStatus === 'quota-exceeded') && (
+          (syncStatus === 'quota-exceeded' ||
+            (Boolean(workspace?.storageConnected) &&
+              activeStorageProvider !== 'none' &&
+              (syncStatus === 'conflict' || syncStatus === 'read-only'))) && (
             <div
               role="alert"
               data-testid="byos-storage-alert-banner"
@@ -2370,14 +2374,22 @@ export function CrmWorkspace() {
                 setUpgradeModalOpen(true);
                 return;
               }
-              setActiveModal({ kind: 'contact', editing: contact });
+              setActiveModal({
+                kind: 'contact',
+                editing: contact,
+                baseRevision: actions.getRecordRevision?.('contacts', contact.id),
+              });
             }}
             onEditCompany={(company) => {
               if (isPassLocked) {
                 setUpgradeModalOpen(true);
                 return;
               }
-              setActiveModal({ kind: 'company', editing: company });
+              setActiveModal({
+                kind: 'company',
+                editing: company,
+                baseRevision: actions.getRecordRevision?.('companies', company.id),
+              });
             }}
             onEditDeal={(deal) => {
               if (isPassLocked) {
@@ -2388,7 +2400,11 @@ export function CrmWorkspace() {
                 setPermissionDeniedNotice('Your custom role does not allow editing Deals.');
                 return;
               }
-              setActiveModal({ kind: 'deal', editing: deal });
+              setActiveModal({
+                kind: 'deal',
+                editing: deal,
+                baseRevision: actions.getRecordRevision?.('deals', deal.id),
+              });
             }}
             onNewDealForContext={(ctx) => {
               if (isPassLocked) {
@@ -2521,7 +2537,10 @@ export function CrmWorkspace() {
           onClose={() => setActiveModal(null)}
           onSave={async (payload) => {
             if (activeModal.editing) {
-              await actions.updateContact(activeModal.editing.id, payload);
+              await actions.updateContact(activeModal.editing.id, payload, {
+                baseRevision: activeModal.baseRevision,
+                baseSnapshot: activeModal.editing as unknown as Record<string, unknown>,
+              });
             } else {
               const id = await actions.createContact(payload);
               setSelectedRecord({ kind: 'contact', id });
@@ -2538,7 +2557,10 @@ export function CrmWorkspace() {
           onClose={() => setActiveModal(null)}
           onSave={async (payload) => {
             if (activeModal.editing) {
-              await actions.updateCompany(activeModal.editing.id, payload);
+              await actions.updateCompany(activeModal.editing.id, payload, {
+                baseRevision: activeModal.baseRevision,
+                baseSnapshot: activeModal.editing as unknown as Record<string, unknown>,
+              });
             } else {
               const id = await actions.createCompany(payload);
               setSelectedRecord({ kind: 'company', id });
@@ -2564,7 +2586,10 @@ export function CrmWorkspace() {
           onClose={() => setActiveModal(null)}
           onSave={async (payload) => {
             if (activeModal.editing) {
-              await actions.updateDeal(activeModal.editing.id, payload);
+              await actions.updateDeal(activeModal.editing.id, payload, {
+                baseRevision: activeModal.baseRevision,
+                baseSnapshot: activeModal.editing as unknown as Record<string, unknown>,
+              });
             } else {
               const id = await actions.createDeal(payload);
               setSelectedRecord({ kind: 'deal', id });

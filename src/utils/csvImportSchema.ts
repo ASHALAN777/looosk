@@ -99,6 +99,51 @@ export function normalizeHeaderToken(value: string): string {
 }
 
 /**
+ * Canonical exact-match key for company names across CSV import & PostgreSQL lookups.
+ * Trims, collapses repeated whitespace, and lowercases without fuzzy-merging distinct names.
+ */
+export function normalizeCompanyNameKey(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function normalizeContactEmail(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+export function extractPhoneMatchKey(value: string): string {
+  const digits = value.replace(/\D/g, '');
+  return digits.length >= 8 ? digits.slice(-8) : '';
+}
+
+export function isPlaceholderContactEmail(email: string): boolean {
+  const norm = normalizeContactEmail(email);
+  return (
+    !norm ||
+    norm === 'pending@example.com' ||
+    norm === 'unknown@example.com' ||
+    norm === 'lead@example.com' ||
+    norm === 'contact@example.com'
+  );
+}
+
+const BASIC_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function isValidCsvEmail(value: string): boolean {
+  const norm = normalizeContactEmail(value);
+  if (!norm) return true; // blank allowed only if caller has name/phone identity
+  if (norm.length > 254) return false;
+  return BASIC_EMAIL_REGEX.test(norm);
+}
+
+export function isValidCsvPhone(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (!/^[+\d()\s.\-#extEXT/]+$/.test(trimmed)) return false;
+  const digits = trimmed.replace(/\D/g, '');
+  return digits.length >= 7 && digits.length <= 15;
+}
+
+/**
  * Merges DEFAULT_CUSTOM_FIELDS with active workspace custom fields so schema
  * validation always honors DEFAULT_CUSTOM_FIELDS even if workspace fields are partial.
  */
@@ -143,13 +188,46 @@ export function parseCsvLine(line: string): string[] {
 }
 
 export function parseRawCsvMatrix(raw: string): { headers: string[]; rows: string[][] } {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return { headers: [], rows: [] };
-  const headers = parseCsvLine(lines[0]).map((h, idx) => h || `Column ${idx + 1}`);
-  const rows = lines.slice(1).map((line) => parseCsvLine(line));
+  const input = raw.replace(/^\uFEFF/, '');
+  if (!input.trim()) return { headers: [], rows: [] };
+
+  const records: string[][] = [];
+  let row: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '"') {
+      if (inQuotes && input[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      row.push(current.trim());
+      current = '';
+    } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
+      if (ch === '\r' && input[i + 1] === '\n') i++;
+      row.push(current.trim());
+      current = '';
+      if (row.some((cell) => cell.length > 0)) {
+        records.push(row);
+      }
+      row = [];
+    } else {
+      current += ch;
+    }
+  }
+  row.push(current.trim());
+  if (row.some((cell) => cell.length > 0)) {
+    records.push(row);
+  }
+
+  if (records.length === 0) return { headers: [], rows: [] };
+  const headers = records[0].map((h, idx) => h || `Column ${idx + 1}`);
+  const rows = records.slice(1);
   return { headers, rows };
 }
 
@@ -371,6 +449,7 @@ export function validateContactCsvImport(
   workspaceCustomFields?: CustomFieldDefinition[]
 ): {
   isValid: boolean;
+  hasSchemaErrors: boolean;
   issues: CsvValidationIssue[];
   parsedRows: ValidatedContactCsvRow[];
 } {
@@ -380,7 +459,7 @@ export function validateContactCsvImport(
 
   if (headers.length === 0) {
     issues.push({ code: 'EMPTY_CSV', message: 'Upload or paste CSV data with a header row.' });
-    return { isValid: false, issues, parsedRows: [] };
+    return { isValid: false, hasSchemaErrors: true, issues, parsedRows: [] };
   }
 
   const seenTargets = new Set<string>();
@@ -459,9 +538,17 @@ export function validateContactCsvImport(
       } else if (field === 'lastName') {
         lastName = sanitizeExternalText(val, 80);
       } else if (field === 'email') {
-        email = sanitizeExternalText(val.toLowerCase(), 200);
+        const cleanedEmail = sanitizeExternalText(val.toLowerCase(), 200);
+        if (cleanedEmail && !isValidCsvEmail(cleanedEmail)) {
+          rowErrors.push(`Invalid email address "${val}"`);
+        }
+        email = cleanedEmail;
       } else if (field === 'phone') {
-        phone = normalizePhoneDisplay(sanitizeExternalText(val, 40));
+        const rawPhone = sanitizeExternalText(val, 40);
+        if (rawPhone && !isValidCsvPhone(rawPhone)) {
+          rowErrors.push(`Invalid phone number "${val}"`);
+        }
+        phone = normalizePhoneDisplay(rawPhone);
       } else if (field === 'companyName') {
         companyName = sanitizeExternalText(val, 160);
       } else if (field === 'jobTitle') {
@@ -483,6 +570,10 @@ export function validateContactCsvImport(
       }
     });
 
+    if (!firstName && !lastName && !email && !phone) {
+      rowErrors.push('Row must include at least a name, email, or phone number.');
+    }
+
     if (rowErrors.length > 0) {
       issues.push({
         code: 'INVALID_FIELD_VALUE',
@@ -497,7 +588,7 @@ export function validateContactCsvImport(
       lastName: lastName || 'Lead',
       email: email || 'lead@example.com',
       phone,
-      companyName,
+      companyName: companyName.trim().replace(/\s+/g, ' '),
       jobTitle,
       source,
       lifecycleStage,
@@ -507,8 +598,10 @@ export function validateContactCsvImport(
     };
   });
 
+  const hasSchemaErrors = issues.some((i) => i.code !== 'INVALID_FIELD_VALUE');
   return {
     isValid: issues.length === 0 && parsedRows.length > 0,
+    hasSchemaErrors,
     issues,
     parsedRows,
   };

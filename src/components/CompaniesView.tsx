@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Building2, Download, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
@@ -120,11 +120,20 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
 
+  const inlineEditCommittedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (editingCell) inlineEditCommittedRef.current = null;
+  }, [editingCell]);
+
   const commitInlineEdit = async (company: Company) => {
     if (!editingCell || editingCell.id !== company.id || !actions) {
       setEditingCell(null);
       return;
     }
+    const cellKey = `${editingCell.id}:${editingCell.field}`;
+    if (inlineEditCommittedRef.current === cellKey) return;
+    inlineEditCommittedRef.current = cellKey;
     const { field } = editingCell;
     const trimmed = editDraft.trim();
     setEditingCell(null);

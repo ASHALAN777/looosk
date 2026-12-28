@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { z } from 'zod';
 import {
@@ -12,7 +13,12 @@ import {
   classifyPostgresError,
   PostgresUnavailableError,
 } from './postgresPool.ts';
-import type { PostgresSyncHub, SyncConflictItem, SyncRecordHead } from './postgresSyncHub.ts';
+import type {
+  CommitSyncOperationInput,
+  PostgresSyncHub,
+  SyncConflictItem,
+  SyncRecordHead,
+} from './postgresSyncHub.ts';
 import { redactSecretsForLog } from './sanitization.ts';
 import {
   getNotificationRecipientUid,
@@ -26,6 +32,15 @@ import {
 } from './syncSseBroker.ts';
 import { globalSyncTimingRecorder } from './syncTimingTelemetry.ts';
 import { getByosEncryptionKeyDiagnostics } from './googleByosTokens.ts';
+import {
+  extractPhoneMatchKey,
+  isPlaceholderContactEmail,
+  isValidCsvEmail,
+  isValidCsvPhone,
+  normalizeCompanyNameKey,
+  normalizeContactEmail,
+  normalizePhoneDisplay,
+} from '../utils/csvImportSchema.ts';
 
 export const ALLOWED_SYNC_MODULES = new Set([
   'companies',
@@ -71,6 +86,45 @@ const commitOperationBodySchema = z
 const commitBatchBodySchema = z
   .object({
     operations: z.array(commitOperationBodySchema).min(1).max(100),
+  })
+  .strict();
+
+const csvContactImportRowSchema = z
+  .object({
+    rowNumber: z.number().int().min(1).max(100_000),
+    idempotencyKey: z.string().trim().min(3).max(160),
+    recordId: z.string().trim().min(3).max(160).optional(),
+    firstName: z.string().max(120).default(''),
+    lastName: z.string().max(120).default(''),
+    email: z.string().max(260).default(''),
+    phone: z.string().max(60).default(''),
+    jobTitle: z.string().max(160).default(''),
+    companyName: z.string().max(200).default(''),
+    lifecycleStage: z
+      .enum(['Lead', 'MQL', 'SQL', 'Opportunity', 'Customer', 'Evangelist'])
+      .default('Lead'),
+    leadStatus: z.string().max(60).default('New'),
+    leadScore: z.number().finite().min(0).max(100).optional(),
+    source: z.string().max(80).default('Inbound Form'),
+    tags: z.array(z.string().max(60)).max(20).optional(),
+    notes: z.string().max(2000).default(''),
+    lastContactedAt: z.string().max(40).optional(),
+    customValues: z.record(z.string(), z.string().max(500)).optional(),
+  })
+  .strict();
+
+const csvContactsImportBodySchema = z
+  .object({
+    importId: z
+      .string()
+      .trim()
+      .min(3)
+      .max(100)
+      .regex(/^[a-zA-Z0-9_-]+$/),
+    batchIndex: z.number().int().min(0).max(10_000).default(0),
+    autoCreateCompanies: z.boolean().default(true),
+    skipExistingDuplicates: z.boolean().default(true),
+    rows: z.array(csvContactImportRowSchema).min(1).max(200),
   })
   .strict();
 
@@ -884,9 +938,30 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         quotes: 'quote',
       };
 
-      for (const op of parsed.data.operations) {
-        const idemKey = op.idempotencyKey || op.operationId;
-        try {
+      const batchStartedAt = performance.now();
+      const batchId = `bat_${crypto.randomBytes(6).toString('hex')}`;
+      const opsList = parsed.data.operations;
+      const containsWorkspaceUpdate = opsList.some((op) => op.module === 'workspace');
+      const useSingleTransaction =
+        !containsWorkspaceUpdate &&
+        typeof ready.syncHub.commitOperationsBatch === 'function';
+
+      let ssePublishMs = 0;
+      let pgQueryCount = 0;
+
+      if (useSingleTransaction) {
+        const resultSlots: Array<(typeof results)[number] | null> = new Array(opsList.length).fill(null);
+        const authorizedSlots: Array<{
+          slotIndex: number;
+          op: (typeof opsList)[number];
+          idemKey: string;
+          input: CommitSyncOperationInput;
+          existingRec: SyncRecordHead | null;
+        }> = [];
+
+        for (let i = 0; i < opsList.length; i++) {
+          const op = opsList[i]!;
+          const idemKey = op.idempotencyKey || op.operationId;
           const existingRec = existingByKey.get(`${op.module}::${op.recordId}`) ?? null;
           const authDenial = checkOperationWriteAuthorization({
             op,
@@ -899,7 +974,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           });
           if (authDenial) {
             rejectedCount += 1;
-            results.push({
+            resultSlots[i] = {
               operationId: op.operationId,
               idempotencyKey: idemKey,
               module: op.module,
@@ -909,159 +984,360 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
               httpStatus: authDenial.status,
               ...(authDenial.code ? { code: authDenial.code } : {}),
               error: authDenial.error,
-            });
+            };
             continue;
           }
-
-          const commitRes = await ready.syncHub.commitOperation({
-            workspaceId,
-            operationId: op.operationId,
-            idempotencyKey: op.idempotencyKey,
-            actorUid: auth.caller.uid,
-            actorName,
-            module: op.module,
-            recordId: op.recordId,
-            opType: op.opType,
-            baseRevision: op.baseRevision,
-            payload: op.payload,
-            changedFields: op.changedFields,
-            baseSnapshot: op.baseSnapshot,
-            clientCreatedAt: op.clientCreatedAt,
-            schemaVersion: op.schemaVersion,
-          });
-          latestState = commitRes.workspaceState;
-
-          if (commitRes.status === 'conflict') {
-            conflictCount += 1;
-            const conflictExistingRec =
-              existingRec ??
-              (commitRes.currentRecord
-                ? {
-                    ownerUid: commitRes.currentRecord.ownerUid,
-                    data: commitRes.currentRecord.data,
-                  }
-                : null);
-            ready.sseBroker.publishConflict(
-              commitRes.conflict,
-              activeBatchVisMode,
-              conflictExistingRec
-            );
-            const sanitizedConflict = isAdmin
-              ? commitRes.conflict
-              : sanitizeConflictForCaller(
-                  commitRes.conflict,
-                  {
-                    uid: auth.caller.uid,
-                    role: auth.teamCaller.role,
-                    isMaster: auth.teamCaller.isMaster,
-                    staffVisibilityMode: activeBatchVisMode,
-                    visibleRecordIdsByKind: batchVisibleIdsByKind,
-                  },
-                  conflictExistingRec
-                );
-            const sanitizedCurrentRecord = isAdmin
-              ? commitRes.currentRecord
-              : sanitizedConflict && commitRes.currentRecord
-                ? {
-                    ...commitRes.currentRecord,
-                    data: stripPrivateNoteFields(commitRes.currentRecord.data),
-                  }
-                : null;
-            results.push({
+          authorizedSlots.push({
+            slotIndex: i,
+            op,
+            idemKey,
+            existingRec,
+            input: {
+              workspaceId,
               operationId: op.operationId,
-              idempotencyKey: idemKey,
+              idempotencyKey: op.idempotencyKey,
+              actorUid: auth.caller.uid,
+              actorName,
               module: op.module,
               recordId: op.recordId,
-              ok: false,
-              status: 'conflict',
-              httpStatus: 409,
-              conflict: sanitizedConflict,
-              currentRecord: sanitizedCurrentRecord,
-            });
-            continue;
-          }
+              opType: op.opType,
+              baseRevision: op.baseRevision,
+              payload: op.payload,
+              changedFields: op.changedFields,
+              baseSnapshot: op.baseSnapshot,
+              clientCreatedAt: op.clientCreatedAt,
+              schemaVersion: op.schemaVersion,
+            },
+          });
+        }
 
-          if (commitRes.record) {
-            existingByKey.set(`${op.module}::${op.recordId}`, commitRes.record);
-            if (commitRes.record.module === 'workspace' && !commitRes.record.isDeleted) {
-              if (commitRes.record.data?.staffVisibilityMode === 'assigned') {
-                activeBatchVisMode = 'assigned';
-              } else if (commitRes.record.data?.staffVisibilityMode === 'all') {
-                activeBatchVisMode = 'all';
-              }
-            }
-            if (!isAdmin && batchVisibleIdsByKind) {
-              const kind = moduleToKindMap[commitRes.record.module];
-              if (kind) {
-                if (
-                  !commitRes.record.isDeleted &&
-                  isRecordDataAccessibleToCaller(
-                    commitRes.record.module,
-                    commitRes.record.data,
+        if (authorizedSlots.length > 0) {
+          const batchCommit = await ready.syncHub.commitOperationsBatch(
+            authorizedSlots.map((s) => s.input)
+          );
+          latestState = batchCommit.workspaceState;
+          pgQueryCount = batchCommit.queryCount;
+
+          const tSse = performance.now();
+          for (let j = 0; j < authorizedSlots.length; j++) {
+            const slot = authorizedSlots[j]!;
+            const commitRes = batchCommit.results[j]!;
+
+            if (commitRes.status === 'conflict') {
+              conflictCount += 1;
+              const conflictExistingRec =
+                slot.existingRec ??
+                (commitRes.currentRecord
+                  ? {
+                      ownerUid: commitRes.currentRecord.ownerUid,
+                      data: commitRes.currentRecord.data,
+                    }
+                  : null);
+              ready.sseBroker.publishConflict(
+                commitRes.conflict,
+                activeBatchVisMode,
+                conflictExistingRec
+              );
+              const sanitizedConflict = isAdmin
+                ? commitRes.conflict
+                : sanitizeConflictForCaller(
+                    commitRes.conflict,
                     {
                       uid: auth.caller.uid,
                       role: auth.teamCaller.role,
                       isMaster: auth.teamCaller.isMaster,
                       staffVisibilityMode: activeBatchVisMode,
+                      visibleRecordIdsByKind: batchVisibleIdsByKind,
                     },
-                    commitRes.record.ownerUid
-                  )
-                ) {
-                  batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
-                } else {
-                  batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
+                    conflictExistingRec
+                  );
+              const sanitizedCurrentRecord = isAdmin
+                ? commitRes.currentRecord
+                : sanitizedConflict && commitRes.currentRecord
+                  ? {
+                      ...commitRes.currentRecord,
+                      data: stripPrivateNoteFields(commitRes.currentRecord.data),
+                    }
+                  : null;
+              resultSlots[slot.slotIndex] = {
+                operationId: slot.op.operationId,
+                idempotencyKey: slot.idemKey,
+                module: slot.op.module,
+                recordId: slot.op.recordId,
+                ok: false,
+                status: 'conflict',
+                httpStatus: 409,
+                conflict: sanitizedConflict,
+                currentRecord: sanitizedCurrentRecord,
+              };
+              continue;
+            }
+
+            if (commitRes.record) {
+              existingByKey.set(`${slot.op.module}::${slot.op.recordId}`, commitRes.record);
+              if (!isAdmin && batchVisibleIdsByKind) {
+                const kind = moduleToKindMap[commitRes.record.module];
+                if (kind) {
+                  if (
+                    !commitRes.record.isDeleted &&
+                    isRecordDataAccessibleToCaller(
+                      commitRes.record.module,
+                      commitRes.record.data,
+                      {
+                        uid: auth.caller.uid,
+                        role: auth.teamCaller.role,
+                        isMaster: auth.teamCaller.isMaster,
+                        staffVisibilityMode: activeBatchVisMode,
+                      },
+                      commitRes.record.ownerUid
+                    )
+                  ) {
+                    batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
+                  } else {
+                    batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
+                  }
                 }
               }
             }
-          }
 
-          if (commitRes.status === 'accepted') {
-            acceptedCount += 1;
-            if (
-              commitRes.operation.module === 'workspace' &&
-              ready.sseBroker.getConnectedCount(workspaceId) > 0
-            ) {
-              const currentRecs = Array.from(existingByKey.values());
-              ready.sseBroker.refreshWorkspaceClientVisibility(
-                workspaceId,
-                activeBatchVisMode,
-                (caller) => buildVisibleIdsByKindFromRecords(currentRecs, caller, activeBatchVisMode)
-              );
+            if (commitRes.status === 'accepted') {
+              acceptedCount += 1;
+              ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
+            } else {
+              duplicateCount += 1;
             }
-            ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
-          } else {
-            duplicateCount += 1;
+
+            const sanitizedBatchOp = isAdmin
+              ? commitRes.operation
+              : {
+                  ...commitRes.operation,
+                  payload: stripPrivateNoteFields(commitRes.operation.payload),
+                };
+            const sanitizedBatchRec = isAdmin
+              ? commitRes.record
+              : commitRes.record
+                ? {
+                    ...commitRes.record,
+                    data: stripPrivateNoteFields(commitRes.record.data),
+                  }
+                : commitRes.record;
+
+            resultSlots[slot.slotIndex] = {
+              operationId: slot.op.operationId,
+              idempotencyKey: slot.idemKey,
+              module: slot.op.module,
+              recordId: slot.op.recordId,
+              ok: true,
+              status: commitRes.status,
+              httpStatus: 200,
+              operation: sanitizedBatchOp,
+              record: sanitizedBatchRec,
+              autoMergedFields: commitRes.status === 'accepted' ? commitRes.autoMergedFields : [],
+            };
           }
+          ssePublishMs = performance.now() - tSse;
+        }
 
-          const sanitizedBatchOp = isAdmin
-            ? commitRes.operation
-            : {
-                ...commitRes.operation,
-                payload: stripPrivateNoteFields(commitRes.operation.payload),
-              };
-          const sanitizedBatchRec = isAdmin
-            ? commitRes.record
-            : commitRes.record
-              ? {
-                  ...commitRes.record,
-                  data: stripPrivateNoteFields(commitRes.record.data),
+        for (const r of resultSlots) {
+          if (r) results.push(r);
+        }
+      } else {
+        for (const op of opsList) {
+          const idemKey = op.idempotencyKey || op.operationId;
+          try {
+            const existingRec = existingByKey.get(`${op.module}::${op.recordId}`) ?? null;
+            const authDenial = checkOperationWriteAuthorization({
+              op,
+              auth,
+              isAdmin,
+              perms,
+              staffVisibilityMode: activeBatchVisMode,
+              existingRec,
+              visibleRecordIdsByKind: batchVisibleIdsByKind,
+            });
+            if (authDenial) {
+              rejectedCount += 1;
+              results.push({
+                operationId: op.operationId,
+                idempotencyKey: idemKey,
+                module: op.module,
+                recordId: op.recordId,
+                ok: false,
+                status: 'rejected',
+                httpStatus: authDenial.status,
+                ...(authDenial.code ? { code: authDenial.code } : {}),
+                error: authDenial.error,
+              });
+              continue;
+            }
+
+            const commitRes = await ready.syncHub.commitOperation({
+              workspaceId,
+              operationId: op.operationId,
+              idempotencyKey: op.idempotencyKey,
+              actorUid: auth.caller.uid,
+              actorName,
+              module: op.module,
+              recordId: op.recordId,
+              opType: op.opType,
+              baseRevision: op.baseRevision,
+              payload: op.payload,
+              changedFields: op.changedFields,
+              baseSnapshot: op.baseSnapshot,
+              clientCreatedAt: op.clientCreatedAt,
+              schemaVersion: op.schemaVersion,
+            });
+            latestState = commitRes.workspaceState;
+            pgQueryCount += 6;
+
+            if (commitRes.status === 'conflict') {
+              conflictCount += 1;
+              const conflictExistingRec =
+                existingRec ??
+                (commitRes.currentRecord
+                  ? {
+                      ownerUid: commitRes.currentRecord.ownerUid,
+                      data: commitRes.currentRecord.data,
+                    }
+                  : null);
+              ready.sseBroker.publishConflict(
+                commitRes.conflict,
+                activeBatchVisMode,
+                conflictExistingRec
+              );
+              const sanitizedConflict = isAdmin
+                ? commitRes.conflict
+                : sanitizeConflictForCaller(
+                    commitRes.conflict,
+                    {
+                      uid: auth.caller.uid,
+                      role: auth.teamCaller.role,
+                      isMaster: auth.teamCaller.isMaster,
+                      staffVisibilityMode: activeBatchVisMode,
+                      visibleRecordIdsByKind: batchVisibleIdsByKind,
+                    },
+                    conflictExistingRec
+                  );
+              const sanitizedCurrentRecord = isAdmin
+                ? commitRes.currentRecord
+                : sanitizedConflict && commitRes.currentRecord
+                  ? {
+                      ...commitRes.currentRecord,
+                      data: stripPrivateNoteFields(commitRes.currentRecord.data),
+                    }
+                  : null;
+              results.push({
+                operationId: op.operationId,
+                idempotencyKey: idemKey,
+                module: op.module,
+                recordId: op.recordId,
+                ok: false,
+                status: 'conflict',
+                httpStatus: 409,
+                conflict: sanitizedConflict,
+                currentRecord: sanitizedCurrentRecord,
+              });
+              continue;
+            }
+
+            if (commitRes.record) {
+              existingByKey.set(`${op.module}::${op.recordId}`, commitRes.record);
+              if (commitRes.record.module === 'workspace' && !commitRes.record.isDeleted) {
+                if (commitRes.record.data?.staffVisibilityMode === 'assigned') {
+                  activeBatchVisMode = 'assigned';
+                } else if (commitRes.record.data?.staffVisibilityMode === 'all') {
+                  activeBatchVisMode = 'all';
                 }
-              : commitRes.record;
+              }
+              if (!isAdmin && batchVisibleIdsByKind) {
+                const kind = moduleToKindMap[commitRes.record.module];
+                if (kind) {
+                  if (
+                    !commitRes.record.isDeleted &&
+                    isRecordDataAccessibleToCaller(
+                      commitRes.record.module,
+                      commitRes.record.data,
+                      {
+                        uid: auth.caller.uid,
+                        role: auth.teamCaller.role,
+                        isMaster: auth.teamCaller.isMaster,
+                        staffVisibilityMode: activeBatchVisMode,
+                      },
+                      commitRes.record.ownerUid
+                    )
+                  ) {
+                    batchVisibleIdsByKind[kind]?.add(commitRes.record.recordId);
+                  } else {
+                    batchVisibleIdsByKind[kind]?.delete(commitRes.record.recordId);
+                  }
+                }
+              }
+            }
 
-          results.push({
-            operationId: op.operationId,
-            idempotencyKey: idemKey,
-            module: op.module,
-            recordId: op.recordId,
-            ok: true,
-            status: commitRes.status,
-            httpStatus: 200,
-            operation: sanitizedBatchOp,
-            record: sanitizedBatchRec,
-            autoMergedFields: commitRes.status === 'accepted' ? commitRes.autoMergedFields : [],
-          });
-        } catch (opErr) {
-          if (opErr instanceof CustomRolePermissionError) {
+            if (commitRes.status === 'accepted') {
+              acceptedCount += 1;
+              if (
+                commitRes.operation.module === 'workspace' &&
+                ready.sseBroker.getConnectedCount(workspaceId) > 0
+              ) {
+                const currentRecs = Array.from(existingByKey.values());
+                ready.sseBroker.refreshWorkspaceClientVisibility(
+                  workspaceId,
+                  activeBatchVisMode,
+                  (caller) => buildVisibleIdsByKindFromRecords(currentRecs, caller, activeBatchVisMode)
+                );
+              }
+              ready.sseBroker.publishOperation(commitRes.operation, activeBatchVisMode);
+            } else {
+              duplicateCount += 1;
+            }
+
+            const sanitizedBatchOp = isAdmin
+              ? commitRes.operation
+              : {
+                  ...commitRes.operation,
+                  payload: stripPrivateNoteFields(commitRes.operation.payload),
+                };
+            const sanitizedBatchRec = isAdmin
+              ? commitRes.record
+              : commitRes.record
+                ? {
+                    ...commitRes.record,
+                    data: stripPrivateNoteFields(commitRes.record.data),
+                  }
+                : commitRes.record;
+
+            results.push({
+              operationId: op.operationId,
+              idempotencyKey: idemKey,
+              module: op.module,
+              recordId: op.recordId,
+              ok: true,
+              status: commitRes.status,
+              httpStatus: 200,
+              operation: sanitizedBatchOp,
+              record: sanitizedBatchRec,
+              autoMergedFields: commitRes.status === 'accepted' ? commitRes.autoMergedFields : [],
+            });
+          } catch (opErr) {
+            if (opErr instanceof CustomRolePermissionError) {
+              rejectedCount += 1;
+              results.push({
+                operationId: op.operationId,
+                idempotencyKey: idemKey,
+                module: op.module,
+                recordId: op.recordId,
+                ok: false,
+                status: 'rejected',
+                httpStatus: opErr.status,
+                code: opErr.code,
+                error: opErr.message,
+              });
+              continue;
+            }
+            if (opErr instanceof PostgresUnavailableError) {
+              throw opErr;
+            }
             rejectedCount += 1;
             results.push({
               operationId: op.operationId,
@@ -1069,29 +1345,31 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
               module: op.module,
               recordId: op.recordId,
               ok: false,
-              status: 'rejected',
-              httpStatus: opErr.status,
-              code: opErr.code,
-              error: opErr.message,
+              status: 'error',
+              httpStatus: 500,
+              error: opErr instanceof Error ? opErr.message : 'Failed to commit operation.',
             });
-            continue;
           }
-          if (opErr instanceof PostgresUnavailableError) {
-            throw opErr;
-          }
-          rejectedCount += 1;
-          results.push({
-            operationId: op.operationId,
-            idempotencyKey: idemKey,
-            module: op.module,
-            recordId: op.recordId,
-            ok: false,
-            status: 'error',
-            httpStatus: 500,
-            error: opErr instanceof Error ? opErr.message : 'Failed to commit operation.',
-          });
         }
       }
+
+      const totalBatchMs = Number((performance.now() - batchStartedAt).toFixed(2));
+      console.info(
+        JSON.stringify({
+          event: 'sync_batch_completed',
+          batchId,
+          workspaceId,
+          mode: useSingleTransaction ? 'single_tx_bulk' : 'sequential_tx',
+          opCount: opsList.length,
+          acceptedCount,
+          duplicateCount,
+          conflictCount,
+          rejectedCount,
+          pgQueryCount,
+          ssePublishMs: Number(ssePublishMs.toFixed(2)),
+          totalServerMs: totalBatchMs,
+        })
+      );
 
       const allConfirmed = conflictCount === 0 && rejectedCount === 0;
       res.status(200).json({
@@ -1101,11 +1379,597 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         duplicateCount,
         conflictCount,
         rejectedCount,
+        queryCount: pgQueryCount,
         results,
         state: latestState,
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Failed to synchronize CRM batch operations.');
+    }
+  });
+
+  // 2c. Optimized Bulk CSV Contact + Company Import Pipeline
+  // Resolves existing companies & duplicate contacts in bulk, creates missing companies in 1 transaction,
+  // commits valid contacts in 1 transaction, preserves RBAC & idempotency, and logs safe timing metrics.
+  router.post('/api/workspaces/:workspaceId/sync/imports/contacts', async (req, res) => {
+    const startedAt = performance.now();
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: deps.enforcePaidPass,
+    });
+    if (!auth) return;
+    const ready = getReadySyncDeps(res);
+    if (!ready) return;
+
+    const parsed = csvContactsImportBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid CSV contact import payload.',
+      });
+      return;
+    }
+
+    const { importId, batchIndex, autoCreateCompanies, skipExistingDuplicates, rows } = parsed.data;
+    const isAdmin =
+      auth.teamCaller.isMaster || auth.teamCaller.role === 'company_admin';
+    const actorName =
+      auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || auth.caller.uid;
+    const nowIso = new Date().toISOString();
+    const todayDate = nowIso.slice(0, 10);
+
+    let companyLookupMs = 0;
+    let companyCreateMs = 0;
+    let contactLookupMs = 0;
+    let contactWriteMs = 0;
+    let auditLogMs = 0;
+    let ssePublishMs = 0;
+    let queryCount = 0;
+
+    type ImportOutcome =
+      | 'imported'
+      | 'duplicate_skipped'
+      | 'validation_rejected'
+      | 'permission_denied'
+      | 'conflict'
+      | 'database_failure'
+      | 'pending_retry';
+
+    interface RowOutcome {
+      rowNumber: number;
+      idempotencyKey: string;
+      outcome: ImportOutcome;
+      recordId?: string;
+      companyId?: string;
+      companyName?: string;
+      idempotentReplay?: boolean;
+      error?: string;
+      code?: string;
+    }
+
+    try {
+      const perms = await deps.getEffectivePermissions(workspaceId, auth.teamCaller);
+      const visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
+      queryCount += 1;
+
+      const hasPerm = (perm: 'create_leads' | 'create_contacts' | 'create_companies'): boolean => {
+        if (isAdmin) return true;
+        try {
+          assertCustomRolePermission(perms, perm);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const canCreateLead = hasPerm('create_leads');
+      const canCreateContact = hasPerm('create_contacts');
+      const canCreateCompany = hasPerm('create_companies');
+
+      const rowOutcomes = new Map<number, RowOutcome>();
+      const validRows: Array<(typeof rows)[number]> = [];
+
+      // 1. Validate rows and check per-row creation permissions
+      for (const row of rows) {
+        const cleanEmail = normalizeContactEmail(row.email);
+        const cleanPhone = row.phone.trim();
+        const cleanFirst = row.firstName.trim();
+        const cleanLast = row.lastName.trim();
+        const hasRealEmail = Boolean(cleanEmail) && !isPlaceholderContactEmail(cleanEmail);
+
+        if (hasRealEmail && !isValidCsvEmail(cleanEmail)) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: 'validation_rejected',
+            error: `Invalid email address "${row.email.trim()}".`,
+          });
+          continue;
+        }
+        if (cleanPhone && !isValidCsvPhone(cleanPhone)) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: 'validation_rejected',
+            error: `Invalid phone number "${cleanPhone}".`,
+          });
+          continue;
+        }
+        if (!cleanFirst && !cleanLast && !hasRealEmail && !cleanPhone) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: 'validation_rejected',
+            error: 'Row must include at least a name, email, or phone number.',
+          });
+          continue;
+        }
+
+        const isLeadRow = row.lifecycleStage.trim().toLowerCase() === 'lead';
+        if ((isLeadRow && !canCreateLead) || (!isLeadRow && !canCreateContact)) {
+          rowOutcomes.set(row.rowNumber, {
+            rowNumber: row.rowNumber,
+            idempotencyKey: row.idempotencyKey,
+            outcome: 'permission_denied',
+            code: 'PERMISSION_DENIED',
+            error: isLeadRow
+              ? 'Your role does not allow creating leads.'
+              : 'Your role does not allow creating contacts.',
+          });
+          continue;
+        }
+
+        validRows.push(row);
+      }
+
+      // 2. Bulk company resolution (single parameterized workspace-scoped query)
+      const companyIdByNorm = new Map<string, string>();
+      const companyDisplayByNorm = new Map<string, string>();
+      const companyPhoneByNorm = new Map<string, string>();
+      for (const row of validRows) {
+        const displayName = row.companyName.trim().replace(/\s+/g, ' ');
+        const normKey = normalizeCompanyNameKey(displayName);
+        if (!normKey) continue;
+        if (!companyDisplayByNorm.has(normKey)) {
+          companyDisplayByNorm.set(normKey, displayName);
+          companyPhoneByNorm.set(normKey, row.phone.trim() ? normalizePhoneDisplay(row.phone) : '');
+        }
+      }
+
+      const uniqueNormCompanyNames = Array.from(companyDisplayByNorm.keys());
+      const createdCompanies: SyncRecordHead[] = [];
+      let companyPermissionDenied = false;
+
+      if (uniqueNormCompanyNames.length > 0) {
+        const tCoLookup = performance.now();
+        const existingCompanies = await ready.syncHub.findCompaniesByNormalizedNames(
+          workspaceId,
+          uniqueNormCompanyNames
+        );
+        queryCount += 1;
+        companyLookupMs = performance.now() - tCoLookup;
+
+        for (const co of existingCompanies) {
+          const nameVal = typeof co.data.name === 'string' ? co.data.name : '';
+          const normKey = normalizeCompanyNameKey(nameVal);
+          if (!normKey || companyIdByNorm.has(normKey)) continue;
+          // Reuse existing company ID even across case/whitespace differences without overwriting data.
+          // For Staff under assigned-only visibility, avoid leaking inaccessible company metadata.
+          if (
+            !isAdmin &&
+            visMode === 'assigned' &&
+            !isRecordDataAccessibleToCaller(
+              'companies',
+              co.data,
+              {
+                uid: auth.caller.uid,
+                role: auth.teamCaller.role,
+                isMaster: auth.teamCaller.isMaster,
+                staffVisibilityMode: visMode,
+              },
+              co.ownerUid
+            )
+          ) {
+            // Mark as matched to avoid creating a duplicate company owned by someone else,
+            // while never exposing its private fields in the response.
+            companyIdByNorm.set(normKey, co.recordId);
+            continue;
+          }
+          companyIdByNorm.set(normKey, co.recordId);
+        }
+
+        // 3. Bulk-create genuinely missing companies in ONE single transaction
+        if (autoCreateCompanies) {
+          const missingNorms = uniqueNormCompanyNames.filter((k) => !companyIdByNorm.has(k));
+          if (missingNorms.length > 0) {
+            if (!canCreateCompany) {
+              companyPermissionDenied = true;
+            } else {
+              const companyOps: CommitSyncOperationInput[] = missingNorms.map((normKey) => {
+                const displayName = companyDisplayByNorm.get(normKey)!;
+                const hash = crypto
+                  .createHash('sha256')
+                  .update(`${workspaceId}:company:${normKey}`)
+                  .digest('hex');
+                const recordId = `cmp_imp_${hash.slice(0, 16)}`;
+                const idemKey = `imp_co_${hash.slice(0, 24)}`;
+                return {
+                  workspaceId,
+                  operationId: idemKey,
+                  idempotencyKey: idemKey,
+                  actorUid: auth.caller.uid,
+                  actorName,
+                  module: 'companies',
+                  recordId,
+                  opType: 'create',
+                  baseRevision: 0,
+                  payload: {
+                    id: recordId,
+                    ownerId: auth.caller.uid,
+                    ownerName: actorName,
+                    name: displayName,
+                    domain: '',
+                    industry: 'General',
+                    size: '1-10',
+                    annualRevenue: 0,
+                    phone: companyPhoneByNorm.get(normKey) || '',
+                    city: '',
+                    country: '',
+                    accountType: 'Prospect',
+                    notes: 'Auto-created from CSV contact import.',
+                    customValues: {},
+                    createdAt: nowIso,
+                    updatedAt: nowIso,
+                  },
+                  clientCreatedAt: nowIso,
+                };
+              });
+
+              const tCoCreate = performance.now();
+              const coBatchRes = await ready.syncHub.commitOperationsBatch(companyOps);
+              queryCount += coBatchRes.queryCount;
+              companyCreateMs = performance.now() - tCoCreate;
+
+              const tCoSse = performance.now();
+              for (const resItem of coBatchRes.results) {
+                if (resItem.status === 'accepted') {
+                  const normKey = normalizeCompanyNameKey(
+                    String(resItem.record.data.name || '')
+                  );
+                  if (normKey) companyIdByNorm.set(normKey, resItem.record.recordId);
+                  createdCompanies.push(resItem.record);
+                  ready.sseBroker.publishOperation(resItem.operation, visMode);
+                } else if (resItem.status === 'duplicate' && resItem.record) {
+                  const normKey = normalizeCompanyNameKey(
+                    String(resItem.record.data.name || '')
+                  );
+                  if (normKey) companyIdByNorm.set(normKey, resItem.record.recordId);
+                  createdCompanies.push(resItem.record);
+                }
+              }
+              ssePublishMs += performance.now() - tCoSse;
+            }
+          }
+        }
+      }
+
+      // 4. Bulk contact duplicate lookup (existing DB rows + in-batch duplicate check)
+      const emailsToCheck: string[] = [];
+      const phonesToCheck: string[] = [];
+      for (const row of validRows) {
+        const normEmail = normalizeContactEmail(row.email);
+        if (!isPlaceholderContactEmail(normEmail)) emailsToCheck.push(normEmail);
+        const pk = extractPhoneMatchKey(row.phone);
+        if (pk) phonesToCheck.push(pk);
+      }
+
+      const existingEmailSet = new Set<string>();
+      const existingPhoneSet = new Set<string>();
+      const existingIdemToRecord = new Map<string, string>();
+      if (skipExistingDuplicates && (emailsToCheck.length > 0 || phonesToCheck.length > 0)) {
+        const tCtLookup = performance.now();
+        const existingContacts = await ready.syncHub.findContactsByEmailsAndPhones(
+          workspaceId,
+          emailsToCheck,
+          phonesToCheck
+        );
+        queryCount += 1;
+        contactLookupMs = performance.now() - tCtLookup;
+
+        for (const c of existingContacts) {
+          const emailVal =
+            typeof c.data.email === 'string' ? normalizeContactEmail(c.data.email) : '';
+          if (!isPlaceholderContactEmail(emailVal)) existingEmailSet.add(emailVal);
+          const phoneVal = typeof c.data.phone === 'string' ? extractPhoneMatchKey(c.data.phone) : '';
+          if (phoneVal) existingPhoneSet.add(phoneVal);
+          if (c.lastOperationId) {
+            existingIdemToRecord.set(c.lastOperationId, c.recordId);
+          }
+        }
+      }
+
+      const seenBatchEmails = new Set<string>();
+      const seenBatchPhones = new Set<string>();
+      const contactOps: CommitSyncOperationInput[] = [];
+      const contactMetaByOpId = new Map<
+        string,
+        { row: (typeof rows)[number]; companyId: string; companyName: string }
+      >();
+
+      for (const row of validRows) {
+        const normEmail = normalizeContactEmail(row.email);
+        const hasRealEmail = !isPlaceholderContactEmail(normEmail);
+        const pk = extractPhoneMatchKey(row.phone);
+        const cleanCompanyName = row.companyName.trim().replace(/\s+/g, ' ');
+        const companyNorm = normalizeCompanyNameKey(cleanCompanyName);
+        const resolvedCompanyId = companyNorm ? companyIdByNorm.get(companyNorm) || '' : '';
+
+        if (skipExistingDuplicates) {
+          const matchesBatch =
+            (hasRealEmail && seenBatchEmails.has(normEmail)) ||
+            (Boolean(pk) && seenBatchPhones.has(pk));
+          const matchesDb =
+            (hasRealEmail && existingEmailSet.has(normEmail)) ||
+            (Boolean(pk) && existingPhoneSet.has(pk));
+          // Allow idempotent replay when the exact same operation/idempotencyKey already committed this record
+          const isExactReplay = existingIdemToRecord.has(row.idempotencyKey);
+          if (!isExactReplay && (matchesBatch || matchesDb)) {
+            rowOutcomes.set(row.rowNumber, {
+              rowNumber: row.rowNumber,
+              idempotencyKey: row.idempotencyKey,
+              outcome: 'duplicate_skipped',
+              companyId: resolvedCompanyId || undefined,
+              companyName: cleanCompanyName || undefined,
+              error: matchesBatch
+                ? 'Duplicate email or phone within the same CSV batch.'
+                : 'Matches an existing contact in this workspace.',
+            });
+            continue;
+          }
+        }
+
+        if (hasRealEmail) seenBatchEmails.add(normEmail);
+        if (pk) seenBatchPhones.add(pk);
+
+        const hash = crypto
+          .createHash('sha256')
+          .update(`${workspaceId}:contact:${row.idempotencyKey}`)
+          .digest('hex');
+        const recordId = row.recordId || `cnt_imp_${hash.slice(0, 16)}`;
+        const opId = row.idempotencyKey;
+        const formattedPhone = row.phone.trim() ? normalizePhoneDisplay(row.phone) : '';
+
+        contactOps.push({
+          workspaceId,
+          operationId: opId,
+          idempotencyKey: row.idempotencyKey,
+          actorUid: auth.caller.uid,
+          actorName,
+          module: 'contacts',
+          recordId,
+          opType: 'create',
+          baseRevision: 0,
+          payload: {
+            id: recordId,
+            ownerId: auth.caller.uid,
+            ownerName: actorName,
+            firstName: row.firstName.trim() || 'Imported',
+            lastName: row.lastName.trim() || 'Lead',
+            email: normEmail || 'lead@example.com',
+            phone: formattedPhone,
+            jobTitle: row.jobTitle.trim(),
+            companyId: resolvedCompanyId,
+            companyName: cleanCompanyName,
+            lifecycleStage: row.lifecycleStage,
+            leadStatus: row.leadStatus || 'New',
+            leadScore: typeof row.leadScore === 'number' ? Math.round(row.leadScore) : 35,
+            source: row.source || 'Inbound Form',
+            tags: (row.tags && row.tags.length > 0 ? row.tags : ['CSV Import']).slice(0, 20),
+            notes: row.notes.trim(),
+            lastContactedAt: row.lastContactedAt || todayDate,
+            customValues: row.customValues || {},
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          clientCreatedAt: nowIso,
+        });
+        contactMetaByOpId.set(opId, {
+          row,
+          companyId: resolvedCompanyId,
+          companyName: cleanCompanyName,
+        });
+      }
+
+      // 5. Commit valid contacts in ONE single PostgreSQL transaction
+      let latestState: Awaited<ReturnType<PostgresSyncHub['getWorkspaceState']>> | null = null;
+      const importedContacts: SyncRecordHead[] = [];
+
+      if (contactOps.length > 0) {
+        const tCtWrite = performance.now();
+        const ctBatchRes = await ready.syncHub.commitOperationsBatch(contactOps);
+        queryCount += ctBatchRes.queryCount;
+        latestState = ctBatchRes.workspaceState;
+        contactWriteMs = performance.now() - tCtWrite;
+
+        const tCtSse = performance.now();
+        for (let i = 0; i < contactOps.length; i++) {
+          const op = contactOps[i]!;
+          const meta = contactMetaByOpId.get(op.operationId)!;
+          const resItem = ctBatchRes.results[i]!;
+
+          if (resItem.status === 'accepted') {
+            importedContacts.push(resItem.record);
+            ready.sseBroker.publishOperation(resItem.operation, visMode);
+            rowOutcomes.set(meta.row.rowNumber, {
+              rowNumber: meta.row.rowNumber,
+              idempotencyKey: meta.row.idempotencyKey,
+              outcome: 'imported',
+              recordId: resItem.record.recordId,
+              companyId: meta.companyId || undefined,
+              companyName: meta.companyName || undefined,
+            });
+          } else if (resItem.status === 'duplicate') {
+            if (resItem.record) {
+              importedContacts.push(resItem.record);
+            }
+            rowOutcomes.set(meta.row.rowNumber, {
+              rowNumber: meta.row.rowNumber,
+              idempotencyKey: meta.row.idempotencyKey,
+              outcome: 'imported',
+              idempotentReplay: true,
+              recordId: resItem.record?.recordId,
+              companyId: meta.companyId || undefined,
+              companyName: meta.companyName || undefined,
+            });
+          } else if (resItem.status === 'conflict') {
+            ready.sseBroker.publishConflict(resItem.conflict, visMode, resItem.currentRecord);
+            rowOutcomes.set(meta.row.rowNumber, {
+              rowNumber: meta.row.rowNumber,
+              idempotencyKey: meta.row.idempotencyKey,
+              outcome: 'conflict',
+              recordId: resItem.currentRecord.recordId,
+              companyId: meta.companyId || undefined,
+              companyName: meta.companyName || undefined,
+              error: 'Record conflicted with a newer workspace change.',
+            });
+          }
+        }
+        ssePublishMs += performance.now() - tCtSse;
+      }
+
+      // 6. Single batch audit log (best-effort; never fails already-committed contacts)
+      if (importedContacts.length > 0 && isAdmin) {
+        const tAudit = performance.now();
+        try {
+          const auditHash = crypto
+            .createHash('sha256')
+            .update(`${workspaceId}:audit:${importId}:${batchIndex}`)
+            .digest('hex')
+            .slice(0, 16);
+          const auditId = `aud_imp_${auditHash}`;
+          const auditRes = await ready.syncHub.commitOperation({
+            workspaceId,
+            operationId: auditId,
+            idempotencyKey: auditId,
+            actorUid: auth.caller.uid,
+            actorName,
+            module: 'auditLogs',
+            recordId: auditId,
+            opType: 'create',
+            baseRevision: 0,
+            payload: {
+              id: auditId,
+              actorUid: auth.caller.uid,
+              actorName,
+              action: 'BULK_CONTACTS_IMPORTED',
+              entityType: 'contact',
+              entityId: importId,
+              entityName: `${importedContacts.length} Contacts CSV Import (Batch ${batchIndex + 1})`,
+              metadata: {
+                importId,
+                batchIndex,
+                contactsImported: importedContacts.length,
+                companiesCreated: createdCompanies.length,
+                source: 'CSV Import',
+              },
+              createdAt: nowIso,
+            },
+            clientCreatedAt: nowIso,
+          });
+          queryCount += 6;
+          if (auditRes.status === 'accepted') {
+            latestState = auditRes.workspaceState;
+            ready.sseBroker.publishOperation(auditRes.operation, visMode);
+          }
+        } catch {
+          // Best-effort audit write must not invalidate already-committed contacts.
+        }
+        auditLogMs = performance.now() - tAudit;
+      }
+
+      const orderedResults = rows.map(
+        (r) =>
+          rowOutcomes.get(r.rowNumber) ?? {
+            rowNumber: r.rowNumber,
+            idempotencyKey: r.idempotencyKey,
+            outcome: 'database_failure' as const,
+            error: 'Row did not produce a confirmed outcome.',
+          }
+      );
+
+      const counts = {
+        total: orderedResults.length,
+        imported: 0,
+        duplicateSkipped: 0,
+        validationRejected: 0,
+        permissionDenied: 0,
+        conflict: 0,
+        databaseFailure: 0,
+        pendingRetry: 0,
+        companiesCreated: createdCompanies.length,
+        companiesReused: Math.max(0, companyIdByNorm.size - createdCompanies.length),
+      };
+      for (const r of orderedResults) {
+        if (r.outcome === 'imported') counts.imported += 1;
+        else if (r.outcome === 'duplicate_skipped') counts.duplicateSkipped += 1;
+        else if (r.outcome === 'validation_rejected') counts.validationRejected += 1;
+        else if (r.outcome === 'permission_denied') counts.permissionDenied += 1;
+        else if (r.outcome === 'conflict') counts.conflict += 1;
+        else if (r.outcome === 'database_failure') counts.databaseFailure += 1;
+        else if (r.outcome === 'pending_retry') counts.pendingRetry += 1;
+      }
+
+      const totalServerMs = Number((performance.now() - startedAt).toFixed(2));
+      const timings = {
+        companyLookupMs: Number(companyLookupMs.toFixed(2)),
+        companyCreateMs: Number(companyCreateMs.toFixed(2)),
+        contactLookupMs: Number(contactLookupMs.toFixed(2)),
+        contactWriteMs: Number(contactWriteMs.toFixed(2)),
+        auditLogMs: Number(auditLogMs.toFixed(2)),
+        ssePublishMs: Number(ssePublishMs.toFixed(2)),
+        totalServerMs,
+      };
+
+      // Safe structured telemetry log (no tokens, cookies, passwords, emails, or phones)
+      console.info(
+        JSON.stringify({
+          event: 'csv_contacts_import_batch',
+          importId,
+          batchIndex,
+          workspaceId,
+          counts,
+          queryCount,
+          timings,
+        })
+      );
+
+      const companyMapping: Record<string, string> = {};
+      for (const [k, id] of companyIdByNorm.entries()) {
+        companyMapping[k] = id;
+      }
+
+      res.status(200).json({
+        ok: counts.databaseFailure === 0 && counts.conflict === 0,
+        importId,
+        batchIndex,
+        counts,
+        companyPermissionDenied,
+        companyMapping,
+        createdCompanies: createdCompanies.map((c) => ({
+          ...(isAdmin ? c : { ...c, data: stripPrivateNoteFields(c.data) }),
+        })),
+        importedContacts: importedContacts.map((c) => ({
+          ...(isAdmin ? c : { ...c, data: stripPrivateNoteFields(c.data) }),
+        })),
+        results: orderedResults,
+        queryCount,
+        timings,
+        state: latestState,
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, 'Failed to import CSV contacts batch.');
     }
   });
 

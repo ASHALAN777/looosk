@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -232,6 +232,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     return Array.from(set).sort();
   }, [teamMembers, contacts]);
 
+  const inlineEditCommittedRef = useRef<string | null>(null);
+
   const startInlineEdit = (
     e: React.MouseEvent,
     id: string,
@@ -239,12 +241,16 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     currentValue: string
   ) => {
     e.stopPropagation();
+    inlineEditCommittedRef.current = null;
     setEditingCell({ id, field });
     setEditDraft(currentValue);
   };
 
   const commitInlineEdit = async (contact: Contact) => {
     if (!editingCell || editingCell.id !== contact.id) return;
+    const cellKey = `${editingCell.id}:${editingCell.field}`;
+    if (inlineEditCommittedRef.current === cellKey) return;
+    inlineEditCommittedRef.current = cellKey;
     const { field } = editingCell;
     const trimmed = editDraft.trim();
     setEditingCell(null);

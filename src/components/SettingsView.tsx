@@ -2235,9 +2235,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
 
             {!isDemoMode &&
-              (syncStatus === 'conflict' ||
-                syncStatus === 'read-only' ||
-                syncStatus === 'quota-exceeded') && (
+              (syncStatus === 'quota-exceeded' ||
+                (Boolean(workspace?.storageConnected) &&
+                  activeStorageProvider !== 'none' &&
+                  (syncStatus === 'conflict' || syncStatus === 'read-only'))) && (
                 <div
                   role="alert"
                   data-testid="settings-byos-error-banner"

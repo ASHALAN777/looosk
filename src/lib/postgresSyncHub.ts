@@ -140,6 +140,24 @@ export type CommitSyncOperationResult =
       workspaceState: WorkspaceSyncStateRow;
     };
 
+export interface CommitBatchTimings {
+  stateLockMs: number;
+  idempotencyLookupMs: number;
+  existingRecordsLookupMs: number;
+  opsInsertMs: number;
+  recordsUpsertMs: number;
+  conflictsInsertMs: number;
+  stateUpdateMs: number;
+  totalMs: number;
+}
+
+export interface CommitSyncOperationsBatchResult {
+  results: CommitSyncOperationResult[];
+  workspaceState: WorkspaceSyncStateRow;
+  queryCount: number;
+  timings: CommitBatchTimings;
+}
+
 export interface WorkspaceSyncStatusSummary {
   workspaceId: string;
   state: WorkspaceSyncStateRow;
@@ -639,6 +657,504 @@ export function createPostgresSyncHub(
       });
     },
 
+    async commitOperationsBatch(
+      inputs: ReadonlyArray<CommitSyncOperationInput>
+    ): Promise<CommitSyncOperationsBatchResult> {
+      if (inputs.length === 0) {
+        throw new Error('commitOperationsBatch requires at least one operation.');
+      }
+      const workspaceId = inputs[0]!.workspaceId;
+      for (const item of inputs) {
+        if (item.workspaceId !== workspaceId) {
+          throw new Error('All operations in a batch must belong to the same workspace.');
+        }
+      }
+
+      const batchStartedAt = performance.now();
+      const nowEpoch = nowMs();
+      const nowIso = new Date(nowEpoch).toISOString();
+      let queryCount = 0;
+
+      const timings: CommitBatchTimings = {
+        stateLockMs: 0,
+        idempotencyLookupMs: 0,
+        existingRecordsLookupMs: 0,
+        opsInsertMs: 0,
+        recordsUpsertMs: 0,
+        conflictsInsertMs: 0,
+        stateUpdateMs: 0,
+        totalMs: 0,
+      };
+
+      return executor.transaction(async (tx) => {
+        const tLock = performance.now();
+        const wsState = await ensureWorkspaceStateTx(tx, workspaceId, true);
+        queryCount += 2; // INSERT ON CONFLICT DO NOTHING + SELECT FOR UPDATE
+        timings.stateLockMs = performance.now() - tLock;
+
+        // 1. Bulk idempotency / duplicate operation lookup
+        const opIds: string[] = [];
+        const idemKeys: string[] = [];
+        for (const inp of inputs) {
+          opIds.push(inp.operationId);
+          idemKeys.push((inp.idempotencyKey || inp.operationId).trim());
+        }
+        const tIdem = performance.now();
+        const dupRes = await tx.query<Record<string, unknown>>(
+          `SELECT * FROM sync_operations
+           WHERE workspace_id = $1
+             AND (operation_id = ANY($2::text[]) OR idempotency_key = ANY($3::text[]))`,
+          [workspaceId, Array.from(new Set(opIds)), Array.from(new Set(idemKeys))]
+        );
+        queryCount += 1;
+        timings.idempotencyLookupMs = performance.now() - tIdem;
+
+        const existingOpByOpId = new Map<string, SyncOperationRecord>();
+        const existingOpByIdem = new Map<string, SyncOperationRecord>();
+        const recordKeysToFetch = new Map<string, { module: string; recordId: string }>();
+        for (const inp of inputs) {
+          recordKeysToFetch.set(`${inp.module}::${inp.recordId}`, {
+            module: inp.module,
+            recordId: inp.recordId,
+          });
+        }
+        for (const row of dupRes.rows) {
+          const op = mapOperationRow(row);
+          existingOpByOpId.set(op.operationId, op);
+          existingOpByIdem.set(op.idempotencyKey, op);
+          recordKeysToFetch.set(`${op.module}::${op.recordId}`, {
+            module: op.module,
+            recordId: op.recordId,
+          });
+        }
+
+        // 2. Bulk existing records lookup with row-level FOR UPDATE lock
+        const fetchModules: string[] = [];
+        const fetchRecordIds: string[] = [];
+        for (const key of recordKeysToFetch.values()) {
+          fetchModules.push(key.module);
+          fetchRecordIds.push(key.recordId);
+        }
+        const existingRecByKey = new Map<string, SyncRecordHead>();
+        const tRecLookup = performance.now();
+        if (fetchModules.length > 0) {
+          const existingRecsRes = await tx.query<Record<string, unknown>>(
+            `SELECT r.*
+             FROM sync_records r
+             INNER JOIN unnest($2::text[], $3::text[]) AS k(module, record_id)
+               ON r.module = k.module AND r.record_id = k.record_id
+             WHERE r.workspace_id = $1
+             FOR UPDATE`,
+            [workspaceId, fetchModules, fetchRecordIds]
+          );
+          queryCount += 1;
+          for (const row of existingRecsRes.rows) {
+            const rec = mapRecordRow(row);
+            existingRecByKey.set(`${rec.module}::${rec.recordId}`, rec);
+          }
+        }
+        timings.existingRecordsLookupMs = performance.now() - tRecLookup;
+
+        // 3. Evaluate all ops in memory while maintaining sequential seqNo & in-batch state
+        let nextSeqNo = wsState.nextSeqNo;
+        let lastAcceptedSeqNo = wsState.lastAcceptedSeqNo;
+
+        const resultSlots: Array<CommitSyncOperationResult | null> = new Array(inputs.length).fill(null);
+        const acceptedOpMeta: Array<{
+          slotIndex: number;
+          input: CommitSyncOperationInput;
+          seqNo: number;
+          resultingRevision: number;
+          ownerUid: string | null;
+          cleanData: Record<string, unknown>;
+          changedFields: string[];
+          updatedFieldRevisions: Record<string, number>;
+          isDeleted: boolean;
+          deletedAt: string | null;
+          clientCreatedIso: string;
+          idempotencyKey: string;
+        }> = [];
+        const pendingConflicts: Array<{
+          slotIndex: number;
+          conflictId: string;
+          input: CommitSyncOperationInput;
+          conflictType: string;
+          baseData: Record<string, unknown>;
+          localData: Record<string, unknown>;
+          remoteData: Record<string, unknown>;
+          conflictingFields: string[];
+          existingRec: SyncRecordHead;
+        }> = [];
+
+        for (let i = 0; i < inputs.length; i++) {
+          const inp = inputs[i]!;
+          const idemKey = (inp.idempotencyKey || inp.operationId).trim();
+
+          // Check DB and earlier in-batch idempotency
+          const existingOp =
+            existingOpByOpId.get(inp.operationId) ?? existingOpByIdem.get(idemKey);
+          if (existingOp) {
+            resultSlots[i] = {
+              status: 'duplicate',
+              operation: existingOp,
+              record: existingRecByKey.get(`${existingOp.module}::${existingOp.recordId}`) ?? null,
+              workspaceState: wsState,
+            };
+            continue;
+          }
+
+          const recKey = `${inp.module}::${inp.recordId}`;
+          const existingRec = existingRecByKey.get(recKey) ?? null;
+
+          const detection = detectAndMergeSyncConflict({
+            module: inp.module,
+            recordId: inp.recordId,
+            opType: inp.opType,
+            baseRevision: inp.baseRevision,
+            currentRevision: existingRec?.currentRevision ?? 0,
+            currentIsDeleted: existingRec?.isDeleted ?? false,
+            currentData: existingRec?.data ?? {},
+            fieldRevisions: existingRec?.fieldRevisions ?? {},
+            incomingData: inp.payload,
+            changedFields: inp.changedFields,
+            baseSnapshot: inp.baseSnapshot,
+            lastOperationId: existingRec?.lastOperationId ?? '',
+            lastActorUid: existingRec?.ownerUid ?? undefined,
+          });
+
+          if (detection.hasConflict && existingRec) {
+            pendingConflicts.push({
+              slotIndex: i,
+              conflictId: `conf_${crypto.randomBytes(10).toString('hex')}`,
+              input: inp,
+              conflictType: detection.conflictType || 'same_field',
+              baseData: detection.baseData,
+              localData: detection.localData,
+              remoteData: detection.remoteData,
+              conflictingFields: detection.conflictingFields,
+              existingRec,
+            });
+            continue;
+          }
+
+          const seqNo = nextSeqNo++;
+          lastAcceptedSeqNo = seqNo;
+          const resultingRevision = (existingRec?.currentRevision ?? 0) + 1;
+          const isDeleted =
+            inp.opType === 'delete'
+              ? true
+              : inp.opType === 'restore'
+                ? false
+                : existingRec?.isDeleted ?? false;
+          const deletedAt =
+            inp.opType === 'delete'
+              ? typeof detection.autoMergedData.deletedAt === 'string'
+                ? detection.autoMergedData.deletedAt
+                : nowIso
+              : inp.opType === 'restore'
+                ? null
+                : existingRec?.deletedAt ?? null;
+
+          const cleanData: Record<string, unknown> = {
+            ...detection.autoMergedData,
+            id: detection.autoMergedData.id ?? inp.recordId,
+          };
+          if (isDeleted && deletedAt) {
+            cleanData.deletedAt = deletedAt;
+          } else if (inp.opType === 'restore') {
+            delete cleanData.deletedAt;
+          }
+
+          const ownerUid = extractOwnerUid(cleanData, existingRec?.ownerUid ?? null, inp.actorUid);
+          const clientCreatedIso = inp.clientCreatedAt || nowIso;
+
+          acceptedOpMeta.push({
+            slotIndex: i,
+            input: inp,
+            seqNo,
+            resultingRevision,
+            ownerUid,
+            cleanData,
+            changedFields: detection.autoMergedFields,
+            updatedFieldRevisions: detection.updatedFieldRevisions,
+            isDeleted,
+            deletedAt,
+            clientCreatedIso,
+            idempotencyKey: idemKey,
+          });
+
+          // Update in-batch views so subsequent operations in the same batch see latest state
+          const syntheticOp: SyncOperationRecord = {
+            workspaceId,
+            operationId: inp.operationId,
+            seqNo,
+            actorUid: inp.actorUid,
+            actorName: inp.actorName || '',
+            module: inp.module,
+            recordId: inp.recordId,
+            opType: inp.opType,
+            baseRevision: inp.baseRevision,
+            resultingRevision,
+            payload: cleanData,
+            changedFields: detection.autoMergedFields,
+            schemaVersion: inp.schemaVersion ?? SYNC_SCHEMA_VERSION,
+            clientCreatedAt: clientCreatedIso,
+            serverReceivedAt: nowIso,
+            idempotencyKey: idemKey,
+            status: 'accepted',
+          };
+          existingOpByOpId.set(inp.operationId, syntheticOp);
+          existingOpByIdem.set(idemKey, syntheticOp);
+          existingRecByKey.set(recKey, {
+            workspaceId,
+            module: inp.module,
+            recordId: inp.recordId,
+            currentRevision: resultingRevision,
+            ownerUid,
+            data: cleanData,
+            fieldRevisions: detection.updatedFieldRevisions,
+            isDeleted,
+            deletedAt,
+            lastSeqNo: seqNo,
+            lastOperationId: inp.operationId,
+            updatedAt: nowIso,
+          });
+        }
+
+        // 4. Bulk insert accepted sync_operations in ONE parameterized statement
+        const mappedOpsBySlot = new Map<number, SyncOperationRecord>();
+        if (acceptedOpMeta.length > 0) {
+          const tOps = performance.now();
+          const opValues: unknown[] = [];
+          const opTuples: string[] = [];
+          for (const item of acceptedOpMeta) {
+            const b = opValues.length;
+            opTuples.push(
+              `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}, $${b + 7}, $${b + 8}, $${b + 9}, $${b + 10}, $${b + 11}::jsonb, $${b + 12}::jsonb, $${b + 13}, $${b + 14}::timestamptz, $${b + 15}::timestamptz, $${b + 16}, 'accepted')`
+            );
+            opValues.push(
+              workspaceId,
+              item.input.operationId,
+              item.seqNo,
+              item.input.actorUid,
+              item.input.actorName || '',
+              item.input.module,
+              item.input.recordId,
+              item.input.opType,
+              item.input.baseRevision,
+              item.resultingRevision,
+              JSON.stringify(item.cleanData),
+              JSON.stringify(item.changedFields),
+              item.input.schemaVersion ?? SYNC_SCHEMA_VERSION,
+              item.clientCreatedIso,
+              nowIso,
+              item.idempotencyKey
+            );
+          }
+          const opInsertRes = await tx.query<Record<string, unknown>>(
+            `INSERT INTO sync_operations (
+               workspace_id, operation_id, seq_no, actor_uid, actor_name,
+               module, record_id, op_type, base_revision, resulting_revision,
+               payload_json, changed_fields_json, schema_version,
+               client_created_at, server_received_at, idempotency_key, status
+             ) VALUES ${opTuples.join(', ')}
+             RETURNING *`,
+            opValues
+          );
+          queryCount += 1;
+          timings.opsInsertMs = performance.now() - tOps;
+          const byOpId = new Map<string, SyncOperationRecord>();
+          for (const row of opInsertRes.rows) {
+            const mapped = mapOperationRow(row);
+            byOpId.set(mapped.operationId, mapped);
+          }
+          for (const item of acceptedOpMeta) {
+            const mapped = byOpId.get(item.input.operationId);
+            if (mapped) mappedOpsBySlot.set(item.slotIndex, mapped);
+          }
+
+          // 5. Bulk upsert sync_records (dedupe by PK keeping latest mutation in batch)
+          const latestMetaByRecKey = new Map<string, (typeof acceptedOpMeta)[number]>();
+          for (const item of acceptedOpMeta) {
+            latestMetaByRecKey.set(`${item.input.module}::${item.input.recordId}`, item);
+          }
+          const tRecUpsert = performance.now();
+          const recValues: unknown[] = [];
+          const recTuples: string[] = [];
+          for (const item of latestMetaByRecKey.values()) {
+            const b = recValues.length;
+            recTuples.push(
+              `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}::jsonb, $${b + 7}::jsonb, $${b + 8}, $${b + 9}::timestamptz, $${b + 10}, $${b + 11}, $${b + 12}::timestamptz)`
+            );
+            recValues.push(
+              workspaceId,
+              item.input.module,
+              item.input.recordId,
+              item.resultingRevision,
+              item.ownerUid,
+              JSON.stringify(item.cleanData),
+              JSON.stringify(item.updatedFieldRevisions),
+              item.isDeleted,
+              item.deletedAt,
+              item.seqNo,
+              item.input.operationId,
+              nowIso
+            );
+          }
+          const recUpsertRes = await tx.query<Record<string, unknown>>(
+            `INSERT INTO sync_records (
+               workspace_id, module, record_id, current_revision, owner_uid,
+               data_json, field_revisions_json, is_deleted, deleted_at,
+               last_seq_no, last_operation_id, updated_at
+             ) VALUES ${recTuples.join(', ')}
+             ON CONFLICT (workspace_id, module, record_id)
+             DO UPDATE SET
+               current_revision = EXCLUDED.current_revision,
+               owner_uid = EXCLUDED.owner_uid,
+               data_json = EXCLUDED.data_json,
+               field_revisions_json = EXCLUDED.field_revisions_json,
+               is_deleted = EXCLUDED.is_deleted,
+               deleted_at = EXCLUDED.deleted_at,
+               last_seq_no = EXCLUDED.last_seq_no,
+               last_operation_id = EXCLUDED.last_operation_id,
+               updated_at = EXCLUDED.updated_at
+             RETURNING *`,
+            recValues
+          );
+          queryCount += 1;
+          timings.recordsUpsertMs = performance.now() - tRecUpsert;
+          const upsertedByKey = new Map<string, SyncRecordHead>();
+          for (const row of recUpsertRes.rows) {
+            const mapped = mapRecordRow(row);
+            upsertedByKey.set(`${mapped.module}::${mapped.recordId}`, mapped);
+          }
+          for (const item of acceptedOpMeta) {
+            const recKey = `${item.input.module}::${item.input.recordId}`;
+            const mappedRec =
+              upsertedByKey.get(recKey)?.lastSeqNo === item.seqNo
+                ? upsertedByKey.get(recKey)!
+                : existingRecByKey.get(recKey)!;
+            resultSlots[item.slotIndex] = {
+              status: 'accepted',
+              operation: mappedOpsBySlot.get(item.slotIndex)!,
+              record: mappedRec,
+              workspaceState: wsState,
+              autoMergedFields: item.changedFields,
+            };
+          }
+        }
+
+        // 6. Bulk insert conflicts if any (deduping existing open conflicts by local_op_id)
+        if (pendingConflicts.length > 0) {
+          const tConf = performance.now();
+          const opIdsToCheck = Array.from(new Set(pendingConflicts.map((c) => c.input.operationId)));
+          const existingConfRes = await tx.query<Record<string, unknown>>(
+            `SELECT * FROM sync_conflicts
+             WHERE workspace_id = $1 AND status = 'open' AND local_op_id = ANY($2::text[])`,
+            [workspaceId, opIdsToCheck]
+          );
+          queryCount += 1;
+          const existingConfByKey = new Map<string, SyncConflictItem>();
+          for (const row of existingConfRes.rows) {
+            const mapped = mapConflictRow(row);
+            existingConfByKey.set(`${mapped.module}::${mapped.recordId}::${mapped.localOpId}`, mapped);
+          }
+
+          const toInsert = pendingConflicts.filter(
+            (c) => !existingConfByKey.has(`${c.input.module}::${c.input.recordId}::${c.input.operationId}`)
+          );
+          const confById = new Map<string, SyncConflictItem>();
+          if (toInsert.length > 0) {
+            const cValues: unknown[] = [];
+            const cTuples: string[] = [];
+            for (const c of toInsert) {
+              const b = cValues.length;
+              cTuples.push(
+                `($${b + 1}, $${b + 2}, $${b + 3}, $${b + 4}, $${b + 5}, $${b + 6}::jsonb, $${b + 7}::jsonb, $${b + 8}::jsonb, $${b + 9}::jsonb, $${b + 10}, $${b + 11}, $${b + 12}, $${b + 13}, 'open', $${b + 14}::timestamptz)`
+              );
+              cValues.push(
+                c.conflictId,
+                workspaceId,
+                c.input.module,
+                c.input.recordId,
+                c.conflictType,
+                JSON.stringify(c.baseData),
+                JSON.stringify(c.localData),
+                JSON.stringify(c.remoteData),
+                JSON.stringify(c.conflictingFields),
+                c.input.operationId,
+                c.existingRec.lastOperationId || 'remote',
+                c.input.actorUid,
+                c.existingRec.ownerUid || '',
+                nowIso
+              );
+            }
+            const confRes = await tx.query<Record<string, unknown>>(
+              `INSERT INTO sync_conflicts (
+                 conflict_id, workspace_id, module, record_id, conflict_type,
+                 base_json, local_json, remote_json, conflicting_fields_json,
+                 local_op_id, remote_op_id, local_actor_uid, remote_actor_uid,
+                 status, created_at
+               ) VALUES ${cTuples.join(', ')}
+               RETURNING *`,
+              cValues
+            );
+            queryCount += 1;
+            for (const row of confRes.rows) {
+              const mapped = mapConflictRow(row);
+              confById.set(mapped.conflictId, mapped);
+            }
+          }
+          timings.conflictsInsertMs = performance.now() - tConf;
+          for (const c of pendingConflicts) {
+            const reused = existingConfByKey.get(
+              `${c.input.module}::${c.input.recordId}::${c.input.operationId}`
+            );
+            resultSlots[c.slotIndex] = {
+              status: 'conflict',
+              conflict: reused ?? confById.get(c.conflictId)!,
+              currentRecord: c.existingRec,
+              workspaceState: wsState,
+            };
+          }
+        }
+
+        // 7. Single workspace state update advancing next_seq_no once for the entire batch
+        let finalState = wsState;
+        if (acceptedOpMeta.length > 0) {
+          const tState = performance.now();
+          const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
+          const wsUpdate = await tx.query<Record<string, unknown>>(
+            `UPDATE sync_workspace_state
+             SET next_seq_no = $2,
+                 last_accepted_seq_no = $3,
+                 last_accepted_change_at = $4::timestamptz,
+                 dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
+                 archive_due_at = $5::timestamptz,
+                 updated_at = $4::timestamptz
+             WHERE workspace_id = $1
+             RETURNING *`,
+            [workspaceId, nextSeqNo, lastAcceptedSeqNo, nowIso, cappedArchiveDueIso]
+          );
+          queryCount += 1;
+          timings.stateUpdateMs = performance.now() - tState;
+          finalState = mapWorkspaceStateRow(wsUpdate.rows[0]!);
+        }
+
+        const finalResults = resultSlots.map((slot) => ({
+          ...slot!,
+          workspaceState: finalState,
+        }));
+        timings.totalMs = performance.now() - batchStartedAt;
+        return {
+          results: finalResults,
+          workspaceState: finalState,
+          queryCount,
+          timings,
+        };
+      });
+    },
+
     async resolveConflict(params: {
       workspaceId: string;
       conflictId: string;
@@ -932,6 +1448,50 @@ export function createPostgresSyncHub(
         [workspaceId]
       );
       return res.rows[0] ? mapRecordRow(res.rows[0]) : null;
+    },
+
+    async findCompaniesByNormalizedNames(
+      workspaceId: string,
+      normalizedNames: ReadonlyArray<string>
+    ): Promise<SyncRecordHead[]> {
+      const unique = Array.from(
+        new Set(normalizedNames.map((n) => n.trim().replace(/\s+/g, ' ').toLowerCase()).filter(Boolean))
+      );
+      if (unique.length === 0) return [];
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1
+           AND module = 'companies'
+           AND is_deleted = FALSE
+           AND LOWER(TRIM(regexp_replace(COALESCE(data_json->>'name', ''), '\\s+', ' ', 'g'))) = ANY($2::text[])`,
+        [workspaceId, unique]
+      );
+      return res.rows.map(mapRecordRow);
+    },
+
+    async findContactsByEmailsAndPhones(
+      workspaceId: string,
+      normalizedEmails: ReadonlyArray<string>,
+      phoneKeys: ReadonlyArray<string>
+    ): Promise<SyncRecordHead[]> {
+      const emails = Array.from(
+        new Set(normalizedEmails.map((e) => e.trim().toLowerCase()).filter(Boolean))
+      );
+      const phones = Array.from(new Set(phoneKeys.map((p) => p.replace(/\D/g, '')).filter((p) => p.length >= 8)));
+      if (emails.length === 0 && phones.length === 0) return [];
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT * FROM sync_records
+         WHERE workspace_id = $1
+           AND module = 'contacts'
+           AND is_deleted = FALSE
+           AND (
+             (array_length($2::text[], 1) IS NOT NULL AND LOWER(TRIM(COALESCE(data_json->>'email', ''))) = ANY($2::text[]))
+             OR
+             (array_length($3::text[], 1) IS NOT NULL AND LENGTH(regexp_replace(COALESCE(data_json->>'phone', ''), '\\D', '', 'g')) >= 8 AND RIGHT(regexp_replace(COALESCE(data_json->>'phone', ''), '\\D', '', 'g'), 8) = ANY($3::text[]))
+           )`,
+        [workspaceId, emails, phones]
+      );
+      return res.rows.map(mapRecordRow);
     },
 
     async listAllTemporaryRecordsUpToWatermark(

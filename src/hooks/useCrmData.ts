@@ -62,6 +62,7 @@ import {
   fetchWithRetryAfter,
   parseRetryAfterMs,
 } from '../lib/httpRetry';
+import { computeChangedFields } from '../lib/syncConflictEngine';
 import {
   canCallerDeleteAttachment,
   mergeFileLinksConcurrent,
@@ -866,7 +867,12 @@ export interface CrmActions {
   ) => Promise<string>;
   updateCompany: (
     id: string,
-    patch: Partial<Omit<Company, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
+    patch: Partial<Omit<Company, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>,
+    options?: {
+      baseRevision?: number;
+      baseSnapshot?: Record<string, unknown>;
+      idempotencyKey?: string;
+    }
   ) => Promise<void>;
   deleteCompany: (id: string) => Promise<void>;
   createContact: (
@@ -874,7 +880,12 @@ export interface CrmActions {
   ) => Promise<string>;
   updateContact: (
     id: string,
-    patch: Partial<Omit<Contact, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
+    patch: Partial<Omit<Contact, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>,
+    options?: {
+      baseRevision?: number;
+      baseSnapshot?: Record<string, unknown>;
+      idempotencyKey?: string;
+    }
   ) => Promise<void>;
   recalculateContactLeadScore: (contactId: string) => Promise<void>;
   deleteContact: (id: string) => Promise<void>;
@@ -885,13 +896,80 @@ export interface CrmActions {
   importCompaniesBulk: (
     rows: Array<Omit<Company, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
   ) => Promise<number>;
+  importContactsCsvBatch?: (params: {
+    importId: string;
+    batchIndex: number;
+    autoCreateCompanies: boolean;
+    skipExistingDuplicates: boolean;
+    rows: Array<{
+      rowNumber: number;
+      idempotencyKey: string;
+      firstName: string;
+      lastName: string;
+      email: string;
+      phone: string;
+      jobTitle: string;
+      companyName: string;
+      lifecycleStage: Contact['lifecycleStage'];
+      leadStatus: string;
+      leadScore?: number;
+      source: string;
+      tags?: string[];
+      notes: string;
+      lastContactedAt?: string;
+      customValues?: Record<string, string>;
+    }>;
+  }) => Promise<{
+    ok: boolean;
+    importId: string;
+    batchIndex: number;
+    counts: {
+      total: number;
+      imported: number;
+      duplicateSkipped: number;
+      validationRejected: number;
+      permissionDenied: number;
+      conflict: number;
+      databaseFailure: number;
+      pendingRetry: number;
+      companiesCreated: number;
+      companiesReused: number;
+    };
+    companyPermissionDenied: boolean;
+    companyMapping: Record<string, string>;
+    results: Array<{
+      rowNumber: number;
+      idempotencyKey: string;
+      outcome:
+        | 'imported'
+        | 'duplicate_skipped'
+        | 'validation_rejected'
+        | 'permission_denied'
+        | 'conflict'
+        | 'database_failure'
+        | 'pending_retry';
+      recordId?: string;
+      companyId?: string;
+      companyName?: string;
+      idempotentReplay?: boolean;
+      error?: string;
+      code?: string;
+    }>;
+    timings?: Record<string, number>;
+    queryCount?: number;
+  }>;
   loadMoreCollection: (target: 'companies' | 'contacts' | 'deals' | 'activities' | 'quotes' | 'auditLogs') => void;
   createDeal: (
     input: Omit<Deal, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>
   ) => Promise<string>;
   updateDeal: (
     id: string,
-    patch: Partial<Omit<Deal, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>
+    patch: Partial<Omit<Deal, 'id' | 'ownerId' | 'ownerName' | 'createdAt' | 'updatedAt'>>,
+    options?: {
+      baseRevision?: number;
+      baseSnapshot?: Record<string, unknown>;
+      idempotencyKey?: string;
+    }
   ) => Promise<void>;
   moveDealStage: (id: string, stage: DealStage, lostReason?: string) => Promise<void>;
   reopenDeal: (id: string) => Promise<void>;
@@ -1219,6 +1297,7 @@ export interface CrmActions {
   }) => Promise<boolean>;
   triggerArchiveNow: () => Promise<{ ok: boolean; message?: string }>;
   refreshSyncState: () => Promise<void>;
+  getRecordRevision?: (module: string, recordId: string) => number | undefined;
   authorizeReportExport: () => Promise<boolean>;
 }
 
@@ -1831,6 +1910,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const remoteAppliedFingerprintsRef = useRef<Set<string>>(new Set());
   const hadConnectedByosRef = useRef(false);
   const byosSyncPausedRef = useRef(false);
+  const activeStorageProviderRef = useRef<StorageProviderId>(activeStorageProvider);
+  activeStorageProviderRef.current = activeStorageProvider;
+  const activeWorkspaceIdRef = useRef<string | null>(activeWorkspaceId);
+  activeWorkspaceIdRef.current = activeWorkspaceId;
   const baselineSnapshotRef = useRef<{ workspaceKey: string; fingerprint: string } | null>(null);
   const hydratedWorkspaceKeyRef = useRef<string | null>(null);
   const seededAutoPurgedKeyRef = useRef<string | null>(null);
@@ -3778,6 +3861,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       operation: SyncQueueOperation['operation'];
       recordId: string;
       payload?: Record<string, unknown>;
+      baseSnapshot?: Record<string, unknown>;
+      baseRevision?: number;
+      idempotencyKey?: string;
+      changedFields?: string[];
       snapshotOverride?: WorkspaceBackupSnapshot;
       rollback?: () => void;
       nonFatalSecondary?: boolean;
@@ -3818,18 +3905,37 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         const effectivePayload: Record<string, unknown> = snapshotRecord
           ? { ...snapshotRecord, ...cleanPatch, id: snapshotRecord.id ?? params.recordId }
           : { ...cleanPatch, id: cleanPatch.id ?? params.recordId };
+        const cleanBaseSnapshot = params.baseSnapshot
+          ? stripDatesToJsonPayload(params.baseSnapshot)
+          : undefined;
         const changedFields =
-          (params.operation === 'update' || params.operation === 'restore') && params.payload
-            ? Object.keys(params.payload).filter(Boolean)
-            : undefined;
+          params.changedFields && params.changedFields.length > 0
+            ? params.changedFields
+            : (params.operation === 'update' || params.operation === 'restore')
+              ? cleanBaseSnapshot
+                ? computeChangedFields(cleanBaseSnapshot, effectivePayload)
+                : params.payload
+                  ? Object.keys(params.payload).filter(Boolean)
+                  : undefined
+              : undefined;
 
         const result = await controller.commitDirectOperation({
           entityType: params.entityType,
           operation: params.operation,
           recordId: params.recordId,
           payload: effectivePayload,
-          changedFields,
+          ...(changedFields ? { changedFields } : {}),
+          ...(cleanBaseSnapshot ? { baseSnapshot: cleanBaseSnapshot } : {}),
+          ...(typeof params.baseRevision === 'number' && Number.isFinite(params.baseRevision)
+            ? { baseRevision: params.baseRevision }
+            : {}),
+          ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
         });
+
+        // Ignore stale async completion if user switched workspaces while save was in flight
+        if (controller.isDestroyed() || syncControllerRef.current !== controller) {
+          return;
+        }
 
         const controllerSnap = controller.getState();
         setPendingSyncCount(controllerSnap.pendingMemoryDraftsCount);
@@ -3844,8 +3950,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             params.rollback?.();
             return;
           }
+          const byosConnected =
+            Boolean(workspaceRef.current?.storageConnected) && activeStorageProvider !== 'none';
           if (result.status === 'conflict') {
-            setSyncStatus('conflict');
+            // PostgreSQL conflicts are surfaced via syncUiState.openConflicts (sync-conflicts-banner),
+            // never as a false remote BYOS/Google Drive storage conflict when storage is disconnected.
+            if (byosConnected) {
+              setSyncStatus('conflict');
+            }
           } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
             setSyncStatus('offline-queued');
           } else {
@@ -3925,14 +4037,21 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         );
       }
       const res = await controller.commitDirectBatch(inputs, options);
+      if (controller.isDestroyed() || syncControllerRef.current !== controller) {
+        return res;
+      }
       const controllerSnap = controller.getState();
       setPendingSyncCount(controllerSnap.pendingMemoryDraftsCount);
       setHasByosUnsyncedChanges(controllerSnap.pendingMemoryDraftsCount > 0);
+      const byosConnected =
+        Boolean(workspaceRef.current?.storageConnected) && activeStorageProvider !== 'none';
       if (res.allConfirmed) {
         setSyncStatus('saved');
         setLocalCacheError(null);
       } else if (res.conflictCount > 0) {
-        setSyncStatus('conflict');
+        if (byosConnected) {
+          setSyncStatus('conflict');
+        }
       } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setSyncStatus('offline-queued');
       } else {
@@ -4743,7 +4862,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   );
 
   const updateCompany = useCallback<CrmActions['updateCompany']>(
-    async (id, patch) => {
+    async (id, patch, options) => {
       assertActivePaidPlan('update companies');
       const prevCompanies = latestCrmStateRef.current.companies;
       const existing = prevCompanies.find((c) => c.id === id);
@@ -4795,11 +4914,25 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setCompanies(nextCompanies);
       if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
+        const baseSnap = options?.baseSnapshot
+          ? stripDatesToJsonPayload(options.baseSnapshot)
+          : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
+        const cleanUpdatePayload = stripDatesToJsonPayload(updatedFields as Record<string, unknown>);
+        const changedFields = computeChangedFields(baseSnap, {
+          ...baseSnap,
+          ...cleanUpdatePayload,
+        });
         await enqueueByosOperation({
           entityType: 'company',
           operation: 'update',
           recordId: id,
-          payload: updatedFields,
+          payload: cleanUpdatePayload,
+          baseSnapshot: baseSnap,
+          ...(typeof options?.baseRevision === 'number'
+            ? { baseRevision: options.baseRevision }
+            : {}),
+          ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+          changedFields,
           snapshotOverride: buildSnapshotFromState({
             companies: nextCompanies,
             ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
@@ -4975,7 +5108,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   );
 
   const updateContact = useCallback<CrmActions['updateContact']>(
-    async (id, patch) => {
+    async (id, patch, options) => {
       assertActivePaidPlan('update contacts');
       const prevContacts = latestCrmStateRef.current.contacts;
       const existing = prevContacts.find((c) => c.id === id);
@@ -5035,11 +5168,31 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
       setContacts(nextContacts);
       if (user && !isDemoMode) {
+        const baseSnap = options?.baseSnapshot
+          ? stripDatesToJsonPayload(options.baseSnapshot)
+          : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
+        const updatePayload = stripDatesToJsonPayload({
+          ...updatedFields,
+          leadScore: breakdown.totalScore,
+          leadScoreBreakdown: breakdown,
+        } as Record<string, unknown>);
+        // Diff against the merged full record so untouched keys like id/ownerId/ownerName
+        // are never falsely reported in changedFields.
+        const changedFields = computeChangedFields(baseSnap, {
+          ...baseSnap,
+          ...updatePayload,
+        });
         await enqueueByosOperation({
           entityType: 'contact',
           operation: 'update',
           recordId: id,
-          payload: { ...updatedFields, leadScore: breakdown.totalScore, leadScoreBreakdown: breakdown },
+          payload: updatePayload,
+          baseSnapshot: baseSnap,
+          ...(typeof options?.baseRevision === 'number'
+            ? { baseRevision: options.baseRevision }
+            : {}),
+          ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+          changedFields,
           snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
           rollback: () => {
             latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: prevContacts };
@@ -5413,6 +5566,284 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     ]
   );
 
+  const importContactsCsvBatch = useCallback<NonNullable<CrmActions['importContactsCsvBatch']>>(
+    async (params) => {
+      assertActivePaidPlan('import contacts');
+      if (params.rows.length === 0) {
+        return {
+          ok: true,
+          importId: params.importId,
+          batchIndex: params.batchIndex,
+          counts: {
+            total: 0,
+            imported: 0,
+            duplicateSkipped: 0,
+            validationRejected: 0,
+            permissionDenied: 0,
+            conflict: 0,
+            databaseFailure: 0,
+            pendingRetry: 0,
+            companiesCreated: 0,
+            companiesReused: 0,
+          },
+          companyPermissionDenied: false,
+          companyMapping: {},
+          results: [],
+        };
+      }
+
+      // Online PostgreSQL-first bulk endpoint
+      if (user && !isDemoMode && activeStorageProvider !== 'local-folder') {
+        const wsId = activeWorkspaceId || workspaceKey;
+        const idToken = await user.getIdToken();
+        const resp = await fetchWithRetryAfter(
+          `/api/workspaces/${encodeURIComponent(wsId)}/sync/imports/contacts`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify(params),
+          },
+          { maxRetries: 2, baseDelayMs: 600, maxDelayMs: 8000 }
+        );
+        const body = await resp.json().catch(() => null);
+        if (!resp.ok || !body) {
+          const msg =
+            (body && typeof body.error === 'string' && body.error) ||
+            `Import batch failed (HTTP ${resp.status}).`;
+          const err = new Error(msg) as Error & { status?: number; retryable?: boolean };
+          err.status = resp.status;
+          err.retryable = resp.status === 429 || resp.status >= 500 || resp.status === 408;
+          throw err;
+        }
+
+        // Guard against stale async completion if user switched workspaces during import
+        if (activeWorkspaceIdRef.current && activeWorkspaceIdRef.current !== wsId) {
+          return body;
+        }
+
+        // Merge server-confirmed companies & contacts immediately into local React state
+        const rawCompanies: Array<{ recordId: string; currentRevision: number; data: Record<string, unknown> }> =
+          Array.isArray(body.createdCompanies) ? body.createdCompanies : [];
+        const rawContacts: Array<{ recordId: string; currentRevision: number; data: Record<string, unknown> }> =
+          Array.isArray(body.importedContacts) ? body.importedContacts : [];
+
+        // CRITICAL: register server-assigned revisions so subsequent edits send the real baseRevision
+        // instead of 0 (which would cause false same_field conflicts on CSV-imported records).
+        if (
+          syncControllerRef.current &&
+          syncControllerRef.current.getWorkspaceId() === wsId &&
+          (rawCompanies.length > 0 || rawContacts.length > 0)
+        ) {
+          syncControllerRef.current.registerConfirmedRecords([
+            ...rawCompanies.map((r) => ({
+              module: 'companies',
+              recordId: r.recordId,
+              currentRevision: r.currentRevision,
+              data: r.data,
+            })),
+            ...rawContacts.map((r) => ({
+              module: 'contacts',
+              recordId: r.recordId,
+              currentRevision: r.currentRevision,
+              data: r.data,
+            })),
+          ]);
+        }
+
+        if (rawCompanies.length > 0) {
+          const existingIds = new Set(latestCrmStateRef.current.companies.map((c) => c.id));
+          const addedCompanies: Company[] = rawCompanies
+            .filter((r) => r?.recordId && !existingIds.has(r.recordId))
+            .map((r) => {
+              const d = r.data || {};
+              return {
+                ...(d as unknown as Company),
+                id: r.recordId,
+                createdAt: d.createdAt ? new Date(String(d.createdAt)) : new Date(),
+                updatedAt: d.updatedAt ? new Date(String(d.updatedAt)) : new Date(),
+              };
+            });
+          if (addedCompanies.length > 0) {
+            const nextCompanies = [...addedCompanies, ...latestCrmStateRef.current.companies].sort(
+              (a, b) => a.name.localeCompare(b.name)
+            );
+            latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: nextCompanies };
+            setCompanies(nextCompanies);
+          }
+        }
+
+        if (rawContacts.length > 0) {
+          const existingIds = new Set(latestCrmStateRef.current.contacts.map((c) => c.id));
+          const addedContacts: Contact[] = rawContacts
+            .filter((r) => r?.recordId && !existingIds.has(r.recordId))
+            .map((r) => {
+              const d = r.data || {};
+              return {
+                ...(d as unknown as Contact),
+                id: r.recordId,
+                createdAt: d.createdAt ? new Date(String(d.createdAt)) : new Date(),
+                updatedAt: d.updatedAt ? new Date(String(d.updatedAt)) : new Date(),
+              };
+            });
+          if (addedContacts.length > 0) {
+            const nextContacts = [...addedContacts, ...latestCrmStateRef.current.contacts];
+            latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
+            setContacts(nextContacts);
+          }
+        }
+
+        return body;
+      }
+
+      // Demo / single-device local-folder bulk path (no sequential per-company calls)
+      const now = new Date();
+      const normalizeCo = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+      const companyIdByNorm = new Map<string, string>();
+      for (const c of latestCrmStateRef.current.companies) {
+        companyIdByNorm.set(normalizeCo(c.name), c.id);
+      }
+      const newCompanies: Company[] = [];
+      if (params.autoCreateCompanies) {
+        for (const r of params.rows) {
+          const cleanName = r.companyName.trim().replace(/\s+/g, ' ');
+          const norm = normalizeCo(cleanName);
+          if (!norm || companyIdByNorm.has(norm)) continue;
+          const id = generateRecordId('cmp');
+          companyIdByNorm.set(norm, id);
+          newCompanies.push({
+            id,
+            ownerId: user?.uid || 'local',
+            ownerName,
+            name: cleanName,
+            domain: '',
+            industry: 'General',
+            size: '1-10',
+            annualRevenue: 0,
+            phone: r.phone || '',
+            city: '',
+            country: '',
+            accountType: 'Prospect',
+            notes: 'Auto-created from CSV contact import.',
+            customValues: {},
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        if (newCompanies.length > 0) {
+          const nextCo = [...newCompanies, ...latestCrmStateRef.current.companies].sort((a, b) =>
+            a.name.localeCompare(b.name)
+          );
+          latestCrmStateRef.current = { ...latestCrmStateRef.current, companies: nextCo };
+          setCompanies(nextCo);
+        }
+      }
+
+      const existingEmails = new Set(
+        latestCrmStateRef.current.contacts
+          .map((c) => c.email.trim().toLowerCase())
+          .filter((e) => e && e !== 'lead@example.com')
+      );
+      const addedContacts: Contact[] = [];
+      const rowResults: Array<{
+        rowNumber: number;
+        idempotencyKey: string;
+        outcome: 'imported' | 'duplicate_skipped';
+        recordId?: string;
+        companyId?: string;
+        companyName?: string;
+      }> = [];
+      let duplicateSkipped = 0;
+
+      for (const r of params.rows) {
+        const emailNorm = r.email.trim().toLowerCase();
+        if (params.skipExistingDuplicates && emailNorm && emailNorm !== 'lead@example.com' && existingEmails.has(emailNorm)) {
+          duplicateSkipped += 1;
+          rowResults.push({
+            rowNumber: r.rowNumber,
+            idempotencyKey: r.idempotencyKey,
+            outcome: 'duplicate_skipped',
+          });
+          continue;
+        }
+        if (emailNorm && emailNorm !== 'lead@example.com') existingEmails.add(emailNorm);
+        const cleanCo = r.companyName.trim().replace(/\s+/g, ' ');
+        const coId = cleanCo ? companyIdByNorm.get(normalizeCo(cleanCo)) || '' : '';
+        const id = generateRecordId('cnt');
+        addedContacts.push({
+          id,
+          ownerId: user?.uid || 'local',
+          ownerName,
+          firstName: r.firstName || 'Imported',
+          lastName: r.lastName || 'Lead',
+          email: emailNorm || 'lead@example.com',
+          phone: r.phone || '',
+          jobTitle: r.jobTitle || '',
+          companyId: coId,
+          companyName: cleanCo,
+          lifecycleStage: r.lifecycleStage,
+          leadStatus: (r.leadStatus as Contact['leadStatus']) || 'New',
+          leadScore: typeof r.leadScore === 'number' ? Math.round(r.leadScore) : 35,
+          source: (r.source as Contact['source']) || 'Inbound Form',
+          tags: r.tags || ['CSV Import'],
+          notes: r.notes || '',
+          lastContactedAt: r.lastContactedAt || todayISO(),
+          customValues: r.customValues || {},
+          createdAt: now,
+          updatedAt: now,
+        });
+        rowResults.push({
+          rowNumber: r.rowNumber,
+          idempotencyKey: r.idempotencyKey,
+          outcome: 'imported',
+          recordId: id,
+          companyId: coId || undefined,
+          companyName: cleanCo || undefined,
+        });
+      }
+
+      if (addedContacts.length > 0) {
+        const nextContacts = [...addedContacts, ...latestCrmStateRef.current.contacts];
+        latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
+        setContacts(nextContacts);
+      }
+      const companyMapping: Record<string, string> = {};
+      for (const [k, v] of companyIdByNorm.entries()) companyMapping[k] = v;
+
+      return {
+        ok: true,
+        importId: params.importId,
+        batchIndex: params.batchIndex,
+        counts: {
+          total: params.rows.length,
+          imported: addedContacts.length,
+          duplicateSkipped,
+          validationRejected: 0,
+          permissionDenied: 0,
+          conflict: 0,
+          databaseFailure: 0,
+          pendingRetry: 0,
+          companiesCreated: newCompanies.length,
+          companiesReused: Math.max(0, companyIdByNorm.size - newCompanies.length),
+        },
+        companyPermissionDenied: false,
+        companyMapping,
+        results: rowResults,
+      };
+    },
+    [
+      assertActivePaidPlan,
+      user,
+      isDemoMode,
+      activeStorageProvider,
+      activeWorkspaceId,
+      workspaceKey,
+      ownerName,
+    ]
+  );
+
   const importCompaniesBulk = useCallback<CrmActions['importCompaniesBulk']>(
     async (rows) => {
       assertActivePaidPlan('import companies');
@@ -5639,7 +6070,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   );
 
   const updateDeal = useCallback<CrmActions['updateDeal']>(
-    async (id, patch) => {
+    async (id, patch, options) => {
       assertActivePaidPlan('update deals');
       if (!canPerformPermission('manage_deals')) {
         throw new CustomRolePermissionError('manage_deals');
@@ -5789,11 +6220,25 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setDeals(nextDeals);
       if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
+        const baseSnap = options?.baseSnapshot
+          ? stripDatesToJsonPayload(options.baseSnapshot)
+          : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
+        const cleanUpdatePayload = stripDatesToJsonPayload(updatedFields);
+        const changedFields = computeChangedFields(baseSnap, {
+          ...baseSnap,
+          ...cleanUpdatePayload,
+        });
         await enqueueByosOperation({
           entityType: 'deal',
           operation: 'update',
           recordId: id,
-          payload: updatedFields,
+          payload: cleanUpdatePayload,
+          baseSnapshot: baseSnap,
+          ...(typeof options?.baseRevision === 'number'
+            ? { baseRevision: options.baseRevision }
+            : {}),
+          ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+          changedFields,
           snapshotOverride: buildSnapshotFromState({
             deals: nextDeals,
             ...(nextContacts !== prevContacts ? { contacts: nextContacts } : {}),
@@ -10485,6 +10930,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   // Initialize direct PostgreSQL + SSE Sync Controller (Stage 1: zero SQLite/IndexedDB CRM path)
   useEffect(() => {
+    // Clear workspace-specific transient sync/conflict state immediately on workspace switch or sign-out
+    setSyncUiState({
+      detailedState: 'restoring',
+      storageEngine: 'postgres-direct',
+      pendingOutboxCount: 0,
+      lastAcceptedSeqNo: 0,
+      lastVerifiedSeqWatermark: 0,
+      lastVerifiedBackupAt: null,
+      lastVerifiedProvider: null,
+      archiveDueAt: null,
+      msUntilArchival: null,
+      archivalStatus: 'idle',
+      archivalError: null,
+      postgresAvailable: true,
+      sseConnected: false,
+      openConflicts: [],
+      restoreError: null,
+      pendingMemoryDraftsCount: 0,
+    });
+    setPendingSyncCount(0);
+    setHasByosUnsyncedChanges(false);
+
     if (isDemoMode || !authReady || !user || !activeWorkspaceId) {
       if (syncControllerRef.current) {
         syncControllerRef.current.destroy();
@@ -10496,7 +10963,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     const syncController = new WorkspaceSyncController({
       workspaceId: activeWorkspaceId,
       workspaceKey,
-      storageProvider: activeStorageProvider,
+      storageProvider: activeStorageProviderRef.current,
       directPostgresMode: true,
       getAuthHeaders: () => getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId }),
       onRemoteStateApplied: (remoteSnap) => {
@@ -10512,16 +10979,28 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         } else if (nextUi.postgresAvailable) {
           setLocalCacheError(null);
         }
+        // Only reflect remote storage status when a BYOS provider is actually connected.
+        // PostgreSQL record conflicts live strictly in syncUiState.openConflicts (never as a
+        // false "Storage Sync Conflict Detected" warning when Google Drive is disconnected).
+        const byosConnected =
+          Boolean(workspaceRef.current?.storageConnected) &&
+          activeStorageProviderRef.current !== 'none';
         if (nextUi.detailedState === 'conflict') {
-          setSyncStatus('conflict');
+          if (byosConnected) {
+            setSyncStatus('conflict');
+          } else {
+            setSyncStatus('saved');
+          }
         } else if (nextUi.detailedState === 'drive-needs-reconnect') {
-          setSyncStatus('needs-reconnect');
+          setSyncStatus(byosConnected ? 'needs-reconnect' : 'saved');
         } else if (
           nextUi.detailedState === 'archiving' ||
           nextUi.detailedState === 'verifying-backup' ||
           nextUi.detailedState === 'restoring'
         ) {
-          setSyncStatus('syncing');
+          if (byosConnected) {
+            setSyncStatus('syncing');
+          }
         } else if (
           nextUi.detailedState === 'backed-up' ||
           nextUi.detailedState === 'shared-team' ||
@@ -10552,11 +11031,20 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   }, [
     workspaceKey,
     activeWorkspaceId,
-    activeStorageProvider,
     isDemoMode,
     authReady,
     user?.uid,
   ]);
+
+  // Keep storageProvider updated on the active sync controller without destroying revisions or SSE state
+  useEffect(() => {
+    syncControllerRef.current?.updateStorageProvider(activeStorageProvider);
+    if (activeStorageProvider === 'none') {
+      byosSyncPausedRef.current = false;
+      setByosSyncPaused(false);
+      setByosSyncPausedReason(null);
+    }
+  }, [activeStorageProvider]);
 
   // Hydrate server Cloud BYOS status + attachments and durable IndexedDB orphan queue across refresh/login
   useEffect(() => {
@@ -10777,7 +11265,9 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (result.status === 'conflict' && result.remoteSnapshot) {
         baselineSnapshotRef.current = null;
         await restoreWorkspaceBackup(result.remoteSnapshot);
-        setSyncStatus('conflict');
+        if (activeStorageProviderRef.current !== 'none' && workspaceRef.current?.storageConnected) {
+          setSyncStatus('conflict');
+        }
         const remaining = await getPendingSyncOperations(workspaceKey).catch(() => []);
         setPendingSyncCount(remaining.length);
         return;
@@ -10965,6 +11455,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     }
     await syncControllerRef.current.refreshStatus();
   }, []);
+
+  const getRecordRevision = useCallback<NonNullable<CrmActions['getRecordRevision']>>(
+    (module, recordId) => syncControllerRef.current?.getRecordRevision(module, recordId),
+    []
+  );
 
   const retryByosSync = useCallback<CrmActions['retryByosSync']>(async () => {
     assertActivePaidPlan('retry BYOS cloud sync');
@@ -14631,6 +15126,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       deleteContact,
       mergeDuplicateContacts,
       importContactsBulk,
+      importContactsCsvBatch,
       importCompaniesBulk,
       recalculateContactLeadScore,
       loadMoreCollection,
@@ -14727,6 +15223,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       resolveSyncConflict,
       triggerArchiveNow,
       refreshSyncState,
+      getRecordRevision,
       authorizeReportExport,
     }),
     [
@@ -14759,6 +15256,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       deleteContact,
       mergeDuplicateContacts,
       importContactsBulk,
+      importContactsCsvBatch,
       importCompaniesBulk,
       recalculateContactLeadScore,
       loadMoreCollection,
@@ -14855,6 +15353,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       resolveSyncConflict,
       triggerArchiveNow,
       refreshSyncState,
+      getRecordRevision,
       authorizeReportExport,
     ]
   );

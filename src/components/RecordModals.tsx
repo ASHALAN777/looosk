@@ -207,14 +207,17 @@ export const ContactModal: React.FC<ContactModalProps> = ({
     initial?.customValues || {}
   );
   const [saving, setSaving] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (!firstName.trim() || !lastName.trim() || !email.trim()) {
       setError('First name, last name, and email are required.');
       return;
     }
+    submittingRef.current = true;
     setSaving(true);
     setError(null);
     const matchedCompany = companies.find((c) => c.id === companyId);
@@ -238,13 +241,14 @@ export const ContactModal: React.FC<ContactModalProps> = ({
         source,
         tags,
         notes: notes.trim(),
-        lastContactedAt: initial?.lastContactedAt || todayISO(),
+        lastContactedAt: initial ? initial.lastContactedAt : todayISO(),
         customValues,
       });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save contact.');
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };
@@ -475,14 +479,17 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
     initial?.customValues || {}
   );
   const [saving, setSaving] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (!name.trim()) {
       setError('Company name is required.');
       return;
     }
+    submittingRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -503,6 +510,7 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save company.');
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };
@@ -815,12 +823,15 @@ export const DealModal: React.FC<DealModalProps> = ({
 
   const selectedStageStatus = getStageStatus(stage, stages);
 
+  const submittingRef = useRef(false);
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (!title.trim()) {
       setError('Deal title is required.');
       return;
     }
+    submittingRef.current = true;
     setSaving(true);
     setError(null);
     const matchedCompany = companies.find((c) => c.id === companyId);
@@ -864,6 +875,7 @@ export const DealModal: React.FC<DealModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save deal.');
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };

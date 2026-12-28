@@ -13370,6 +13370,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     next();
   });
 
+  app.post('/api/workspaces/:workspaceId/sync/imports/contacts', workspaceWriteLimiter);
   app.use(
     createSyncApiRouter({
       syncHub,

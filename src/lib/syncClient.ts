@@ -81,6 +81,7 @@ export interface DirectCommitInput {
   payload?: Record<string, unknown>;
   changedFields?: string[];
   baseSnapshot?: Record<string, unknown>;
+  baseRevision?: number;
   idempotencyKey?: string;
 }
 
@@ -242,6 +243,12 @@ export class WorkspaceSyncController {
   >;
   private inMemorySnapshot: WorkspaceBackupSnapshot | null = null;
   private recordRevisions = new Map<string, number>();
+  private ownCommittedRevisions = new Map<string, number>();
+  private inFlightByRecord = new Map<string, Promise<unknown>>();
+  private inFlightIdenticalOps = new Map<
+    string,
+    { signature: string; promise: Promise<DirectCommitResult> }
+  >();
   private restoreError: string | null = null;
   private hasCompletedInitialRestore = false;
 
@@ -265,7 +272,9 @@ export class WorkspaceSyncController {
   private drivePersistenceIdleMinutes: number | undefined = undefined;
   private pendingTemporaryOpsCount = 0;
   private openConflicts: SyncConflictUiRecord[] = [];
+  private resolvedConflictIds = new Set<string>();
   private processedOpIds = new Set<string>();
+  private storageProvider: string;
   private sseConnecting = false;
   private sseRetryAttempt = 0;
   private readonly maxSseRetries = 6;
@@ -280,6 +289,7 @@ export class WorkspaceSyncController {
 
   constructor(opts: WorkspaceSyncControllerOptions) {
     this.opts = opts;
+    this.storageProvider = opts.storageProvider;
     this.fetchImpl = opts.fetchImpl ?? fetch.bind(globalThis);
     this.directMode = opts.directPostgresMode ?? !opts.sqliteStore;
     this.coordinator = createOnlineSaveCoordinator<Record<string, unknown>>({
@@ -363,6 +373,46 @@ export class WorkspaceSyncController {
 
   getRecordRevision(module: string, recordId: string): number {
     return this.recordRevisions.get(recordRevisionKey(module, recordId)) ?? 0;
+  }
+
+  updateStorageProvider(provider: string): void {
+    if (this.storageProvider === provider) return;
+    this.storageProvider = provider;
+    this.emitUiState(this.getDirectPendingCount());
+  }
+
+  registerConfirmedRecords(
+    records: Array<{
+      module: string;
+      recordId: string;
+      currentRevision: number;
+      isDeleted?: boolean;
+      data?: Record<string, unknown>;
+    }>
+  ): void {
+    if (this.destroyed || !Array.isArray(records) || records.length === 0) return;
+    let snapshot = this.inMemorySnapshot;
+    for (const rec of records) {
+      if (!rec || typeof rec.module !== 'string' || typeof rec.recordId !== 'string') continue;
+      if (typeof rec.currentRevision === 'number' && Number.isFinite(rec.currentRevision) && rec.currentRevision >= 0) {
+        const key = recordRevisionKey(rec.module, rec.recordId);
+        const existingRev = this.recordRevisions.get(key) ?? 0;
+        if (rec.currentRevision >= existingRev) {
+          this.recordRevisions.set(key, rec.currentRevision);
+          if (rec.data && typeof rec.data === 'object') {
+            snapshot = applyConfirmedRecordToSnapshot(snapshot, {
+              workspaceId: this.opts.workspaceId,
+              module: rec.module,
+              recordId: rec.recordId,
+              opType: rec.isDeleted ? 'delete' : 'create',
+              data: rec.data,
+              isDeleted: Boolean(rec.isDeleted),
+            });
+          }
+        }
+      }
+    }
+    this.inMemorySnapshot = snapshot;
   }
 
   getRestoreError(): string | null {
@@ -487,7 +537,7 @@ export class WorkspaceSyncController {
       lastVerifiedSeqWatermark: this.lastVerifiedSeqWatermark,
       pendingTemporaryOpsCount: this.pendingTemporaryOpsCount,
       sseConnected: this.sseConnected,
-      storageProvider: this.opts.storageProvider,
+      storageProvider: this.storageProvider,
     });
 
     this.opts.onSyncUiStateChange({
@@ -515,7 +565,6 @@ export class WorkspaceSyncController {
   }
 
   async commitDirectOperation(input: DirectCommitInput): Promise<DirectCommitResult> {
-    const idempotencyKey = input.idempotencyKey || generateIdempotencyKey();
     const mappedModule = mapEntityTypeToSyncModule(input.entityType);
     const mappedOpType = normalizeSyncOpType(input.operation);
 
@@ -525,13 +574,48 @@ export class WorkspaceSyncController {
         confirmed: false,
         blocked: false,
         status: 'skipped',
-        idempotencyKey,
+        idempotencyKey: input.idempotencyKey || generateIdempotencyKey(),
       };
     }
 
-    const baseRevision = this.getRecordRevision(mappedModule, input.recordId);
-    const draftId = `${mappedModule}:${input.recordId}:${idempotencyKey}`;
+    const revKey = recordRevisionKey(mappedModule, input.recordId);
     const cleanPayload = stripDatesToJsonPayload(input.payload);
+    const hasExplicitBaseRevision =
+      typeof input.baseRevision === 'number' &&
+      Number.isFinite(input.baseRevision) &&
+      input.baseRevision >= 0;
+
+    // Build deterministic signature for identical in-flight duplicate detection.
+    // Reuses the pending promise & idempotency key instead of sending a second POST with a new key.
+    const sortedKeys = Object.keys(cleanPayload).sort();
+    const signaturePayload: Record<string, unknown> = {};
+    for (const k of sortedKeys) {
+      if (k === 'updatedAt' || k === 'leadScoreBreakdown') continue;
+      signaturePayload[k] = cleanPayload[k];
+    }
+    const opSignature = JSON.stringify({
+      module: mappedModule,
+      recordId: input.recordId,
+      opType: mappedOpType,
+      baseRevision: hasExplicitBaseRevision ? input.baseRevision : null,
+      changedFields: input.changedFields ? [...input.changedFields].sort() : null,
+      payload: signaturePayload,
+    });
+
+    const existingIdentical = this.inFlightIdenticalOps.get(revKey);
+    if (existingIdentical && existingIdentical.signature === opSignature) {
+      return existingIdentical.promise;
+    }
+
+    // Capture the base revision at the moment this call started so we NEVER silently
+    // adopt an intervening SSE revision from another session while waiting in the queue.
+    const initialBaseRevision = hasExplicitBaseRevision
+      ? input.baseRevision!
+      : this.getRecordRevision(mappedModule, input.recordId);
+    const priorOwnCommittedRev = this.ownCommittedRevisions.get(revKey) ?? 0;
+
+    const idempotencyKey = input.idempotencyKey || generateIdempotencyKey();
+    const draftId = `${mappedModule}:${input.recordId}:${idempotencyKey}`;
     const coordinatorOp: 'create' | 'update' | 'delete' =
       mappedOpType === 'create'
         ? 'create'
@@ -539,24 +623,44 @@ export class WorkspaceSyncController {
           ? 'delete'
           : 'update';
 
-    this.directDraftMeta.set(draftId, {
-      module: mappedModule,
-      opType: mappedOpType,
-      baseRevision,
-      changedFields: input.changedFields,
-      baseSnapshot: input.baseSnapshot ? stripDatesToJsonPayload(input.baseSnapshot) : undefined,
-    });
+    const previousInFlight = hasExplicitBaseRevision
+      ? null
+      : (this.inFlightByRecord.get(revKey) ?? null);
 
-    const result = await this.coordinator.saveOperation({
-      entityType: mappedModule,
-      operation: coordinatorOp,
-      recordId: input.recordId,
-      payload: cleanPayload,
-      idempotencyKey,
-      draftId,
-    });
+    const runOperation = async (): Promise<DirectCommitResult> => {
+      if (previousInFlight) {
+        await previousInFlight.catch(() => undefined);
+      }
 
-    const meta = this.directDraftMeta.get(draftId);
+      // If caller supplied an explicit baseRevision (e.g. captured when edit form opened),
+      // ALWAYS preserve it verbatim. Otherwise, advance ONLY over this tab's own newly
+      // committed write — never over an intervening SSE update from another session.
+      let effectiveBaseRevision = initialBaseRevision;
+      if (!hasExplicitBaseRevision) {
+        const latestOwnCommittedRev = this.ownCommittedRevisions.get(revKey) ?? 0;
+        if (latestOwnCommittedRev > priorOwnCommittedRev) {
+          effectiveBaseRevision = Math.max(initialBaseRevision, latestOwnCommittedRev);
+        }
+      }
+
+      this.directDraftMeta.set(draftId, {
+        module: mappedModule,
+        opType: mappedOpType,
+        baseRevision: effectiveBaseRevision,
+        changedFields: input.changedFields,
+        baseSnapshot: input.baseSnapshot ? stripDatesToJsonPayload(input.baseSnapshot) : undefined,
+      });
+
+      const result = await this.coordinator.saveOperation({
+        entityType: mappedModule,
+        operation: coordinatorOp,
+        recordId: input.recordId,
+        payload: cleanPayload,
+        idempotencyKey,
+        draftId,
+      });
+
+      const meta = this.directDraftMeta.get(draftId);
 
     if (result.confirmed) {
       const ackRecord = meta?.ackRecord;
@@ -620,6 +724,24 @@ export class WorkspaceSyncController {
       idempotencyKey,
       error: result.error,
     };
+    };
+
+    const opPromise = runOperation();
+    const trackedIdentical = { signature: opSignature, promise: opPromise };
+    this.inFlightIdenticalOps.set(revKey, trackedIdentical);
+    if (!hasExplicitBaseRevision) {
+      this.inFlightByRecord.set(revKey, opPromise);
+    }
+    try {
+      return await opPromise;
+    } finally {
+      if (this.inFlightIdenticalOps.get(revKey) === trackedIdentical) {
+        this.inFlightIdenticalOps.delete(revKey);
+      }
+      if (this.inFlightByRecord.get(revKey) === opPromise) {
+        this.inFlightByRecord.delete(revKey);
+      }
+    }
   }
 
   async commitDirectBatch(
@@ -1091,7 +1213,9 @@ export class WorkspaceSyncController {
           }
           const nextRev = r.record?.currentRevision ?? r.operation.resultingRevision;
           if (typeof nextRev === 'number' && Number.isFinite(nextRev)) {
-            this.recordRevisions.set(recordRevisionKey(item.mappedModule, item.input.recordId), nextRev);
+            const key = recordRevisionKey(item.mappedModule, item.input.recordId);
+            const prevRev = this.recordRevisions.get(key) ?? 0;
+            this.recordRevisions.set(key, Math.max(prevRev, nextRev));
           }
           this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
             workspaceId: this.opts.workspaceId,
@@ -1120,7 +1244,7 @@ export class WorkspaceSyncController {
           conflictCount += 1;
           const msg = r.error || 'Conflicting edit detected in PostgreSQL.';
           firstError = firstError || msg;
-          if (r.conflict) {
+          if (r.conflict && !this.resolvedConflictIds.has(r.conflict.conflictId)) {
             this.openConflicts = [
               r.conflict,
               ...this.openConflicts.filter((c) => c.conflictId !== r.conflict!.conflictId),
@@ -1286,7 +1410,7 @@ export class WorkspaceSyncController {
         state?: SyncStatusApiResponse['state'];
         error?: string;
       };
-      if (body.conflict) {
+      if (body.conflict && !this.resolvedConflictIds.has(body.conflict.conflictId)) {
         if (meta) {
           meta.conflict = body.conflict;
           meta.currentRecord = body.currentRecord ?? null;
@@ -1385,7 +1509,12 @@ export class WorkspaceSyncController {
 
     const nextRev = ack.record?.currentRevision ?? ack.operation.resultingRevision;
     if (typeof nextRev === 'number' && Number.isFinite(nextRev)) {
-      this.recordRevisions.set(recordRevisionKey(moduleName, draft.recordId), nextRev);
+      const key = recordRevisionKey(moduleName, draft.recordId);
+      const prevRev = this.recordRevisions.get(key) ?? 0;
+      const monotonicRev = Math.max(prevRev, nextRev);
+      this.recordRevisions.set(key, monotonicRev);
+      const prevOwn = this.ownCommittedRevisions.get(key) ?? 0;
+      this.ownCommittedRevisions.set(key, Math.max(prevOwn, nextRev));
     }
 
     this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
@@ -1415,7 +1544,11 @@ export class WorkspaceSyncController {
   }
 
   async retryPendingDrafts(): Promise<{ confirmedCount: number; failedCount: number }> {
-    const res = await this.coordinator.retryPendingDraftsExplicitly();
+    const res = await this.coordinator.retryPendingDraftsExplicitly((draft) => {
+      const meta = this.directDraftMeta.get(draft.draftId);
+      // Do not blindly re-POST conflicted (409) drafts — those belong in the Conflict Resolution Drawer.
+      return !meta?.conflict;
+    });
     if (res.confirmedCount > 0 && this.inMemorySnapshot && !this.destroyed) {
       this.opts.onRemoteStateApplied(this.inMemorySnapshot);
     }
@@ -1526,9 +1659,56 @@ export class WorkspaceSyncController {
 
         if (this.directMode || !this.opts.sqliteStore) {
           this.hasCompletedInitialRestore = true;
-          this.recordRevisions = buildRevisionMapFromRestore(data.pendingRecords);
-          const restoredSnapshot =
+          const restoredRevs = buildRevisionMapFromRestore(data.pendingRecords);
+          const previousRevs = this.recordRevisions;
+          const previousSnapshot = this.inMemorySnapshot;
+          const mergedRevs = new Map<string, number>(previousRevs);
+          const preservedNewerRecords: Array<{ module: string; recordId: string; data: Record<string, unknown> }> = [];
+
+          for (const [key, restoredRev] of restoredRevs.entries()) {
+            const existingRev = previousRevs.get(key) ?? 0;
+            if (restoredRev >= existingRev) {
+              mergedRevs.set(key, restoredRev);
+            }
+          }
+
+          // Preserve any local server-confirmed edits whose revision advanced WHILE restore was in flight
+          if (previousSnapshot) {
+            for (const [key, existingRev] of previousRevs.entries()) {
+              const restoredRev = restoredRevs.get(key) ?? 0;
+              if (existingRev > restoredRev) {
+                const sep = key.indexOf('::');
+                if (sep > 0) {
+                  const mod = key.slice(0, sep);
+                  const recId = key.slice(sep + 2);
+                  const list = (previousSnapshot as unknown as Record<string, unknown>)[mod];
+                  if (Array.isArray(list)) {
+                    const idField = mod === 'crmHistory' ? 'eventKey' : 'id';
+                    const match = (list as Array<Record<string, unknown>>).find(
+                      (item) => String(item?.[idField] ?? item?.id ?? '') === recId
+                    );
+                    if (match) {
+                      preservedNewerRecords.push({ module: mod, recordId: recId, data: match });
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          this.recordRevisions = mergedRevs;
+          let restoredSnapshot =
             data.snapshot ?? createEmptyWorkspaceSnapshot(this.opts.workspaceId);
+          for (const newer of preservedNewerRecords) {
+            restoredSnapshot = applyConfirmedRecordToSnapshot(restoredSnapshot, {
+              workspaceId: this.opts.workspaceId,
+              module: newer.module,
+              recordId: newer.recordId,
+              opType: 'update',
+              data: newer.data,
+              isDeleted: Boolean(newer.data.deletedAt),
+            });
+          }
           this.inMemorySnapshot = restoredSnapshot;
           if (!this.destroyed) {
             this.opts.onRemoteStateApplied(restoredSnapshot);
@@ -1627,7 +1807,7 @@ export class WorkspaceSyncController {
     this.lastVerifiedBackupAt = state.lastVerifiedAt;
     this.lastVerifiedProvider = state.lastVerifiedDriveProvider;
     this.archiveDueAt = state.archiveDueAt;
-    this.openConflicts = conflicts;
+    this.openConflicts = conflicts.filter((c) => !this.resolvedConflictIds.has(c.conflictId));
     this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, state.lastAcceptedSeqNo);
   }
 
@@ -1889,12 +2069,12 @@ export class WorkspaceSyncController {
     };
 
     if (this.directMode || !this.opts.sqliteStore) {
+      this.resolvedConflictIds.add(params.conflictId);
       this.processedOpIds.add(body.operation.operationId);
       this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, body.operation.seqNo);
-      this.recordRevisions.set(
-        recordRevisionKey(body.operation.module, body.operation.recordId),
-        body.operation.resultingRevision
-      );
+      const revKey = recordRevisionKey(body.operation.module, body.operation.recordId);
+      const prevRev = this.recordRevisions.get(revKey) ?? 0;
+      this.recordRevisions.set(revKey, Math.max(prevRev, body.operation.resultingRevision));
       this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
         workspaceId: this.opts.workspaceId,
         module: body.operation.module,
@@ -2006,10 +2186,12 @@ export class WorkspaceSyncController {
     this.lastAcceptedSeqNo = Math.max(this.lastAcceptedSeqNo, op.seqNo);
 
     if (this.directMode || !this.opts.sqliteStore) {
-      this.recordRevisions.set(
-        recordRevisionKey(op.module, op.recordId),
-        op.resultingRevision
-      );
+      const revKey = recordRevisionKey(op.module, op.recordId);
+      const existingRev = this.recordRevisions.get(revKey) ?? 0;
+      if (op.resultingRevision < existingRev) {
+        return false;
+      }
+      this.recordRevisions.set(revKey, Math.max(existingRev, op.resultingRevision));
       this.inMemorySnapshot = applyConfirmedRecordToSnapshot(this.inMemorySnapshot, {
         workspaceId: this.opts.workspaceId,
         module: op.module,
@@ -2144,6 +2326,7 @@ export class WorkspaceSyncController {
       es.addEventListener('sync.conflict', async (event) => {
         try {
           const conflict = JSON.parse((event as MessageEvent).data) as SyncConflictUiRecord;
+          if (this.resolvedConflictIds.has(conflict.conflictId)) return;
           if (!this.directMode && this.opts.sqliteStore) {
             await this.opts.sqliteStore.recordConflictFromServer({
               workspaceKey: this.opts.workspaceKey,
@@ -2166,6 +2349,7 @@ export class WorkspaceSyncController {
             conflict?: SyncConflictUiRecord;
           };
           if (payload.conflict) {
+            this.resolvedConflictIds.add(payload.conflict.conflictId);
             if (!this.directMode && this.opts.sqliteStore) {
               await this.opts.sqliteStore.removeConflict(
                 this.opts.workspaceKey,
