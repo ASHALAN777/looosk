@@ -80,6 +80,9 @@ interface SimpleWorkspaceViewProps {
   canCreateContacts?: boolean;
   canManageDeals?: boolean;
   canViewCompanyRevenue?: boolean;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
 }
 
 interface RadarAlert {
@@ -159,6 +162,9 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
   canCreateContacts = true,
   canManageDeals = true,
   canViewCompanyRevenue = true,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
 }) => {
   const canCreateContactOrLead = canCreateLeads || canCreateContacts;
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
@@ -885,6 +891,36 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
         onOpenUpgradeModal={onOpenUpgradeModal}
       />
 
+      {/* Hydration Error State */}
+      {!isHydrating && hydrationError && (
+        <div
+          role="alert"
+          data-testid="simple-hydration-error"
+          className="studio-card p-4 flex flex-wrap items-center justify-between gap-3 border-rose-200 dark:border-rose-800/80 bg-rose-50/70 dark:bg-rose-950/40"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-rose-900 dark:text-rose-100">
+                Unable to load today&apos;s workspace counts
+              </p>
+              <p className="text-[11px] text-rose-700 dark:text-rose-200 mt-0.5">
+                {hydrationError}
+              </p>
+            </div>
+          </div>
+          {onRetryHydration && (
+            <button
+              type="button"
+              onClick={onRetryHydration}
+              className="h-8 px-3 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer shrink-0"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Simple Top Bar: 3 essential numbers + 1-click quick actions */}
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
         <div className="studio-card hover:border-light-outline/30 dark:hover:border-slate-700 p-5 flex items-center justify-between gap-4 min-w-0">
@@ -892,18 +928,29 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
               Tasks To Do
             </span>
-            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums">
-              {stats.tasksCount}
-            </p>
-            <p className="mt-0.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {stats.overdueCount > 0 ? (
-                <span className="text-light-error dark:text-dark-error font-medium">
-                  {stats.overdueCount} overdue
-                </span>
-              ) : (
-                'All on schedule'
-              )}
-            </p>
+            {isHydrating ? (
+              <div className="space-y-2 mt-1.5">
+                <div className="h-7 w-14 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                <div className="h-3.5 w-24 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              </div>
+            ) : (
+              <>
+                <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums">
+                  {hydrationError ? '—' : stats.tasksCount}
+                </p>
+                <p className="mt-0.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                  {hydrationError ? (
+                    'Data unavailable'
+                  ) : stats.overdueCount > 0 ? (
+                    <span className="text-light-error dark:text-dark-error font-medium">
+                      {stats.overdueCount} overdue
+                    </span>
+                  ) : (
+                    'All on schedule'
+                  )}
+                </p>
+              </>
+            )}
           </div>
           <button
             type="button"
@@ -920,16 +967,31 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
               Active Deals
             </span>
-            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums truncate">
-              {formatCurrency(stats.openVal, currency)}
-            </p>
-            <p className="mt-0.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums truncate">
-              {stats.openCount} open{' '}
-              <span aria-hidden="true" className="opacity-60">
-                ·
-              </span>{' '}
-              {canViewCompanyRevenue ? `${formatCurrency(stats.wonVal, currency)} won` : 'Revenue restricted'}
-            </p>
+            {isHydrating ? (
+              <div className="space-y-2 mt-1.5">
+                <div className="h-7 w-28 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                <div className="h-3.5 w-32 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              </div>
+            ) : (
+              <>
+                <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums truncate">
+                  {hydrationError ? '—' : formatCurrency(stats.openVal, currency)}
+                </p>
+                <p className="mt-0.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums truncate">
+                  {hydrationError ? (
+                    'Data unavailable'
+                  ) : (
+                    <>
+                      {stats.openCount} open{' '}
+                      <span aria-hidden="true" className="opacity-60">
+                        ·
+                      </span>{' '}
+                      {canViewCompanyRevenue ? `${formatCurrency(stats.wonVal, currency)} won` : 'Revenue restricted'}
+                    </>
+                  )}
+                </p>
+              </>
+            )}
           </div>
           <button
             type="button"
@@ -948,12 +1010,21 @@ export const SimpleWorkspaceView: React.FC<SimpleWorkspaceViewProps> = ({
             <span className="text-xs font-medium text-light-on-surface-variant dark:text-dark-on-surface-variant">
               People Directory
             </span>
-            <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums">
-              {contacts.length}
-            </p>
-            <p className="mt-0.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Saved contacts &amp; leads
-            </p>
+            {isHydrating ? (
+              <div className="space-y-2 mt-1.5">
+                <div className="h-7 w-14 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                <div className="h-3.5 w-28 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              </div>
+            ) : (
+              <>
+                <p className="mt-1 text-[26px] leading-tight tracking-tight font-semibold text-light-on-surface dark:text-dark-on-surface font-mono tabular-nums">
+                  {hydrationError ? '—' : contacts.length}
+                </p>
+                <p className="mt-0.5 text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  {hydrationError ? 'Data unavailable' : 'Saved contacts & leads'}
+                </p>
+              </>
+            )}
           </div>
           <button
             type="button"

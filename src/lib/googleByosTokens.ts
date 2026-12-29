@@ -45,6 +45,12 @@ export interface GoogleByosTokenStore {
     provider?: CloudByosProviderId;
   }) => Promise<void>;
   deleteWorkspaceTokens: (workspaceId: string) => Promise<void>;
+  resolveStorageReference?: (params: {
+    workspaceId: string;
+    uid: string;
+    provider?: CloudByosProviderId;
+    credentialScope?: ByosCredentialScope;
+  }) => { backend: string; storageKey: string; reference: string };
 }
 
 export interface EncryptedCredentialEnvelope {
@@ -102,15 +108,38 @@ function deriveAes256KeyFromSecret(secretSource: string, keyVersion: number): Bu
     .digest();
 }
 
+function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === 'production' && !isTestRuntime();
+}
+
+function collectLegacyFallbackSecrets(): string[] {
+  const out: string[] = [];
+  for (const k of ['BYOS_TOKEN_ENCRYPTION_KEY_PREV', 'APP_SECRET', 'MASTER_SESSION_SECRET']) {
+    const val = (process.env[k] || '').trim();
+    if (val) out.push(val);
+  }
+  return out;
+}
+
 function resolvePrimarySecret(explicitSecret?: string): string {
-  const configured = (
-    explicitSecret ||
-    process.env.BYOS_TOKEN_ENCRYPTION_KEY ||
+  if (explicitSecret && explicitSecret.trim()) {
+    return explicitSecret.trim();
+  }
+  const dedicated = (process.env.BYOS_TOKEN_ENCRYPTION_KEY || '').trim();
+  if (dedicated) return dedicated;
+  if (isProductionRuntime()) {
+    throw new ByosCredentialStoreError(
+      503,
+      'BYOS_CREDENTIAL_KEY_MISSING',
+      'Dedicated BYOS_TOKEN_ENCRYPTION_KEY must be configured in production (do not share APP_SECRET or MASTER_SESSION_SECRET).'
+    );
+  }
+  const devFallback = (
     process.env.APP_SECRET ||
     process.env.MASTER_SESSION_SECRET ||
     ''
   ).trim();
-  if (configured) return configured;
+  if (devFallback) return devFallback;
   if (isTestRuntime()) {
     return 'veylo-test-only-byos-encryption-key-v2-do-not-use-in-prod';
   }
@@ -477,8 +506,7 @@ export function createGoogleByosTokenStore(
   options: CreateGoogleByosTokenStoreOptions = {}
 ): GoogleByosTokenStore {
   const previousSecrets =
-    options.previousSecrets ??
-    (process.env.BYOS_TOKEN_ENCRYPTION_KEY_PREV ? [process.env.BYOS_TOKEN_ENCRYPTION_KEY_PREV] : []);
+    options.previousSecrets ?? collectLegacyFallbackSecrets();
 
   let resolvedBackend: DurableCredentialBackend | null = options.backend ?? null;
 
@@ -753,6 +781,28 @@ export function createGoogleByosTokenStore(
         }
       }
       await bestEffortPurgeLegacyFirestoreTokenDoc(workspaceId);
+    },
+
+    resolveStorageReference({
+      workspaceId,
+      uid,
+      provider = 'google-drive',
+      credentialScope = 'owner_workspace_shared',
+    }) {
+      const primarySecret = resolvePrimarySecret(options.encryptionSecret);
+      const backend = getBackend();
+      const storageKey = buildDeterministicStorageKey({
+        workspaceId,
+        uid,
+        provider,
+        credentialScope,
+        hmacSecret: primarySecret,
+      });
+      const reference =
+        backend.name === 'firestore'
+          ? `firestore:workspaces/${workspaceId}/byos_tokens/${storageKey}`
+          : `${backend.name}:${storageKey}`;
+      return { backend: backend.name, storageKey, reference };
     },
   };
 }

@@ -30,12 +30,26 @@ function yieldToBrowserFrame(): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, 0));
 }
 
-function makeImportCorrelationId(): string {
-  const rand =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
-      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  return `csv_${rand}`;
+async function computeStableCsvCorrelationId(fileName: string, content: string): Promise<string> {
+  const material = `${fileName.trim().toLowerCase()}::${content.length}::${content}`;
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const encoded = new TextEncoder().encode(material);
+      const digest = await crypto.subtle.digest('SHA-256', encoded);
+      const hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return `csv_${hex.slice(0, 16)}`;
+    }
+  } catch {
+    // Fallback below if SubtleCrypto is unavailable in a non-secure test environment
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < material.length; i += 1) {
+    hash ^= material.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `csv_${(hash >>> 0).toString(16).padStart(8, '0')}_${content.length.toString(16)}`;
 }
 
 function makeStableRowIdempotencyKey(importId: string, rowNumber: number): string {
@@ -471,16 +485,19 @@ export const ContactsCsvModal: React.FC<ContactsCsvModalProps> = ({
         new File([csvText], `contacts-import-${todayISO()}.csv`, {
           type: 'text/csv',
         });
+      const sourceCsvContent = uploadedFile ? await uploadedFile.text().catch(() => csvText) : csvText;
+      const importId = await computeStableCsvCorrelationId(sourceCsvFile.name, sourceCsvContent);
+      const uploadOperationId = `op_ct_${importId}`;
       const persistResult = await persistFileToByosBeforeSuccess({
         file: sourceCsvFile,
         sourceCategory: 'csv_import',
+        operationId: uploadOperationId,
         uploadAttachment: actions.uploadAttachment,
       });
       const fileNote = persistResult.persisted
-        ? ' Original CSV saved to Files.'
+        ? ` Original CSV saved to Files${persistResult.link?.externalId ? ' (canonical Drive ID recorded)' : ''}.`
         : ' Original CSV was not archived to cloud storage (no storage provider connected).';
 
-      const importId = makeImportCorrelationId();
       const today = todayISO();
       const payloadRows: PendingImportRowPayload[] = validCandidates.map((r) => ({
         rowNumber: r.rowNumber,

@@ -134,6 +134,7 @@ export interface ServerByosBrokerOptions {
     workspaceId: string,
     provider: CloudByosProviderId
   ) => Promise<ByosFileTransport | ServerCloudByosTransport | null>;
+  onNeedsReconnect?: (workspaceId: string, reason: string) => Promise<void>;
 }
 
 export class ByosBrokerError extends Error {
@@ -903,6 +904,18 @@ export function createFullServerCloudByosTransport(params: {
           id: externalIdResolved,
           modifiedTime: meta.modifiedTime,
         });
+        if (registry) {
+          await registry
+            .recordCanonicalFileId({
+              workspaceId: canonicalWorkspaceId,
+              uid: existing.memberUid,
+              relativePath: cleanRelativePath,
+              fileId: externalIdResolved,
+              parentFolderId: parentId,
+              mimeType: upload.mimeType,
+            })
+            .catch(() => undefined);
+        }
         return {
           externalId: externalIdResolved,
           relativePath: cleanRelativePath,
@@ -918,6 +931,16 @@ export function createFullServerCloudByosTransport(params: {
             throw new ByosTransportError('not_found', 'Binary file not found on Google Drive.');
           }
           targetId = found.file.id;
+        } else if (registry && targetId) {
+          const entries = await registry.listCanonicalFileIds(canonicalWorkspaceId).catch(() => []);
+          const belongsToWorkspace = entries.some((entry) => entry.fileId === targetId);
+          if (entries.length > 0 && !belongsToWorkspace) {
+            throw new ByosTransportError(
+              'workspace_mismatch',
+              'Refusing download: Drive file ID is not registered to this workspace.',
+              { status: 403 }
+            );
+          }
         }
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?alt=media`,
@@ -948,11 +971,30 @@ export function createFullServerCloudByosTransport(params: {
       },
       async deleteBinaryFile({ externalId, relativePath }): Promise<void> {
         let targetId = externalId;
+        let resolvedMemberUid: string | null = null;
+        let resolvedCleanPath: string | null = null;
+        if (relativePath) {
+          const parsed = parseRel(relativePath);
+          resolvedMemberUid = parsed.memberUid;
+          resolvedCleanPath = parsed.cleanPath;
+        }
         if ((!targetId || targetId.startsWith('attachments/') || targetId.startsWith('attachment_')) && relativePath) {
           const found = await lookup(relativePath);
           fileMetaCache.delete(found.cleanPath);
+          resolvedMemberUid = found.memberUid;
+          resolvedCleanPath = found.cleanPath;
           if (!found.file?.id) return;
           targetId = found.file.id;
+        } else if (registry && targetId) {
+          const entries = await registry.listCanonicalFileIds(canonicalWorkspaceId).catch(() => []);
+          const belongsToWorkspace = entries.some((entry) => entry.fileId === targetId);
+          if (entries.length > 0 && !belongsToWorkspace) {
+            throw new ByosTransportError(
+              'workspace_mismatch',
+              'Refusing delete: Drive file ID is not registered to this workspace.',
+              { status: 403 }
+            );
+          }
         }
         const resp = await fetchImpl(
           `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}`,
@@ -963,6 +1005,18 @@ export function createFullServerCloudByosTransport(params: {
         }
         if (!resp.ok && resp.status !== 404) {
           throw new Error(`Google Drive attachment deletion failed (${resp.status}).`);
+        }
+        if (resolvedCleanPath) {
+          fileMetaCache.delete(resolvedCleanPath);
+        }
+        if (registry && resolvedMemberUid && resolvedCleanPath) {
+          await registry
+            .deleteCanonicalFileId({
+              workspaceId: canonicalWorkspaceId,
+              uid: resolvedMemberUid,
+              relativePath: resolvedCleanPath,
+            })
+            .catch(() => undefined);
         }
       },
     };
@@ -1180,6 +1234,38 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           if (data.access_token) {
             refreshedToken = data.access_token;
             refreshedExpiresIn = Number(data.expires_in) || 3500;
+          }
+        } else {
+          const errPayload = (await resp.json().catch(() => ({}))) as {
+            error?: string;
+            error_description?: string;
+          };
+          const oauthError = String(errPayload.error || '').toLowerCase();
+          if (resp.status === 401 || (resp.status === 400 && oauthError === 'invalid_grant')) {
+            const reason =
+              errPayload.error_description ||
+              'Google Drive authorization was revoked or expired. Reconnect Google Drive in Settings.';
+            await options.tokenStore
+              .saveToken({
+                workspaceId: stored.workspaceId,
+                uid: stored.uid,
+                email: stored.email,
+                refreshToken: stored.refreshToken,
+                provider: stored.provider,
+                credentialScope: stored.credentialScope,
+                accessToken: undefined,
+                accessTokenExpiresAtIso: undefined,
+              })
+              .catch(() => undefined);
+            if (folderRegistry) {
+              await folderRegistry
+                .markConnectionNeedsReconnect(stored.workspaceId, reason)
+                .catch(() => undefined);
+            }
+            if (options.onNeedsReconnect) {
+              await options.onNeedsReconnect(stored.workspaceId, reason).catch(() => undefined);
+            }
+            throw new ByosBrokerError(401, 'DRIVE_RECONNECT_REQUIRED', reason);
           }
         }
       }
@@ -2267,6 +2353,46 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         fetchImpl,
         accessToken,
       });
+    },
+
+    async getValidGoogleAccessToken(workspaceId: string): Promise<{
+      accessToken: string;
+      email: string | null;
+      uid: string;
+      tokenRef: string;
+    }> {
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new ByosBrokerError(
+          409,
+          'BYOS_DISCONNECTED',
+          'Admin Google Drive is not connected for this workspace.'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new ByosBrokerError(
+          401,
+          'BYOS_AUTH_EXPIRED',
+          'Admin Google Drive authorization expired. Ask the Company Admin to reconnect Google Drive.'
+        );
+      }
+      const resolvedRef = options.tokenStore.resolveStorageReference
+        ? options.tokenStore.resolveStorageReference({
+            workspaceId,
+            uid: stored.uid,
+            provider: 'google-drive',
+            credentialScope: stored.credentialScope,
+          }).reference
+        : `unknown:${workspaceId}:google-drive`;
+      return {
+        accessToken,
+        email: stored.email ?? null,
+        uid: stored.uid,
+        tokenRef: resolvedRef,
+      };
     },
   };
 }

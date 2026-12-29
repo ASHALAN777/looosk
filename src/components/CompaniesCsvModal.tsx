@@ -25,6 +25,27 @@ function yieldToBrowserFrame(): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, 0));
 }
 
+async function computeStableCompanyCsvOpId(fileName: string, content: string): Promise<string> {
+  const material = `${fileName.trim().toLowerCase()}::${content.length}::${content}`;
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle) {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
+      const hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return `op_co_csv_${hex.slice(0, 16)}`;
+    }
+  } catch {
+    // Fallback below if SubtleCrypto is unavailable
+  }
+  let hash = 2166136261;
+  for (let i = 0; i < material.length; i += 1) {
+    hash ^= material.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `op_co_csv_${(hash >>> 0).toString(16).padStart(8, '0')}_${content.length.toString(16)}`;
+}
+
 interface CompaniesCsvModalProps {
   companies: Company[];
   customFields?: CustomFieldDefinition[];
@@ -178,9 +199,12 @@ export const CompaniesCsvModal: React.FC<CompaniesCsvModalProps> = ({
         new File([csvText], `companies-import-${new Date().toISOString().slice(0, 10)}.csv`, {
           type: 'text/csv',
         });
+      const sourceCsvContent = uploadedFile ? await uploadedFile.text().catch(() => csvText) : csvText;
+      const uploadOperationId = await computeStableCompanyCsvOpId(sourceCsvFile.name, sourceCsvContent);
       const persistResult = await persistFileToByosBeforeSuccess({
         file: sourceCsvFile,
         sourceCategory: 'csv_import',
+        operationId: uploadOperationId,
         uploadAttachment: actions.uploadAttachment,
       });
 

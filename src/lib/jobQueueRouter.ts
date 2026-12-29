@@ -263,7 +263,10 @@ export function createJobsRouter(options: JobsRouterOptions): express.Router {
       const ttlMs = Math.max(1000, Math.ceil(expMs - nowMs));
       const key = `veylo:jobs:jti:${jti}`;
       try {
-        const res = await redisPool.executeCommand(['SET', key, '1', 'PX', String(ttlMs), 'NX']);
+        const res = await redisPool.executeCommand(
+          ['SET', key, '1', 'PX', String(ttlMs), 'NX'],
+          'jobQueue'
+        );
         return res === 'OK' ? 'claimed' : 'replayed';
       } catch {
         return 'unavailable';

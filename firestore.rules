@@ -727,6 +727,11 @@ service cloud.firestore {
         allow read, write: if false;
       }
 
+      // Server-only canonical Drive folder metadata registry (Firebase Admin SDK only; clients blocked)
+      match /byos_folders/{folderDocId} {
+        allow read, write: if false;
+      }
+
       // Minimal non-PII server control state for paginated legacy BYOS migration jobs (Admin SDK writes only)
       match /migration_jobs/{jobId} {
         allow get, list: if isPlatformOperator() || (isValidId(jobId) && (isWorkspaceOwner(workspaceId) || isCompanyAdmin(workspaceId)));

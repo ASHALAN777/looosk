@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   Building2,
   CheckCircle2,
@@ -27,6 +28,7 @@ import {
   isDueToday,
   isOverdue,
 } from '../utils/formatters';
+import { ActivityActionPopover } from './ActivityActionPopover';
 import { ExpiryWarningBanner } from './ExpiryWarningBanner';
 import { SelectedRecord } from './RecordDetailDrawer';
 import { SectionHeader } from './SectionHeader';
@@ -51,6 +53,10 @@ interface DashboardViewProps {
   canCreateCompanies?: boolean;
   canManageDeals?: boolean;
   canViewCompanyRevenue?: boolean;
+  isHydrating?: boolean;
+  hydrationError?: string | null;
+  onRetryHydration?: () => void;
+  onNotify?: (message: string, tone?: 'success' | 'error') => void;
 }
 
 const CARD_SURFACE_CLASS =
@@ -76,10 +82,48 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   canCreateCompanies: _canCreateCompanies = true,
   canManageDeals = true,
   canViewCompanyRevenue = true,
+  isHydrating = false,
+  hydrationError = null,
+  onRetryHydration,
+  onNotify,
 }) => {
   const canCreateContactOrLead = canCreateLeads || canCreateContacts;
   const currency = workspace?.baseCurrency || workspace?.currency || 'USD';
   const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(5);
+  const [openActivityMenuId, setOpenActivityMenuId] = useState<string | null>(null);
+
+  const handleOpenActivityDetails = (act: Activity) => {
+    if (act.dealId) {
+      onSelectRecord({ kind: 'deal', id: act.dealId });
+      return;
+    }
+    if (act.contactId) {
+      onSelectRecord({ kind: 'contact', id: act.contactId });
+      return;
+    }
+    if (act.companyId) {
+      onSelectRecord({ kind: 'company', id: act.companyId });
+      return;
+    }
+    onNavigate('activities');
+  };
+
+  const handleCompleteActivity = async (activityId: string) => {
+    await actions.completeActivity(activityId, 'Completed from dashboard');
+    onNotify?.('Activity marked as completed.');
+  };
+
+  const handleRescheduleActivity = async (
+    activityId: string,
+    patch: { dueDate: string; meetingTime?: string }
+  ) => {
+    await actions.updateActivity(activityId, patch);
+    onNotify?.(
+      patch.meetingTime
+        ? `Activity rescheduled to ${patch.dueDate} at ${patch.meetingTime}.`
+        : `Activity rescheduled to ${patch.dueDate}.`
+    );
+  };
 
   const metrics = useMemo(
     () =>
@@ -139,8 +183,40 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onOpenUpgradeModal={onOpenUpgradeModal}
       />
 
-      {/* Empty Workspace Quick Start Prompt */}
-      {metrics.totalContacts === 0 &&
+      {/* Hydration Error State */}
+      {!isHydrating && hydrationError && (
+        <div
+          role="alert"
+          data-testid="dashboard-hydration-error"
+          className={`${CARD_SURFACE_CLASS} p-4 flex flex-wrap items-center justify-between gap-3 border-rose-200 dark:border-rose-800/80 bg-rose-50/70 dark:bg-rose-950/40`}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-rose-900 dark:text-rose-100">
+                Unable to load workspace counts
+              </p>
+              <p className="text-[11px] text-rose-700 dark:text-rose-200 mt-0.5">
+                {hydrationError}
+              </p>
+            </div>
+          </div>
+          {onRetryHydration && (
+            <button
+              type="button"
+              onClick={onRetryHydration}
+              className="h-8 px-3 text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-lg cursor-pointer shrink-0"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Empty Workspace Quick Start Prompt (suppressed while hydrating or errored) */}
+      {!isHydrating &&
+        !hydrationError &&
+        metrics.totalContacts === 0 &&
         metrics.totalCompanies === 0 &&
         metrics.openCount === 0 &&
         metrics.wonCount === 0 &&
@@ -199,13 +275,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
           </div>
           <div>
-            <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {formatCurrency(metrics.totalOpenValue, currency)}
-            </p>
-            <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {metrics.openCount} active deal{metrics.openCount === 1 ? '' : 's'} · weighted{' '}
-              {formatCompactCurrency(metrics.weightedForecast, currency)}
-            </p>
+            {isHydrating ? (
+              <div data-testid="kpi-skeleton-pipeline" className="space-y-2 py-0.5">
+                <div className="h-7 w-28 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                <div className="h-3.5 w-36 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              </div>
+            ) : (
+              <>
+                <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
+                  {hydrationError ? '—' : formatCurrency(metrics.totalOpenValue, currency)}
+                </p>
+                <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                  {hydrationError
+                    ? 'Data unavailable'
+                    : `${metrics.openCount} active deal${metrics.openCount === 1 ? '' : 's'} · weighted ${formatCompactCurrency(metrics.weightedForecast, currency)}`}
+                </p>
+              </>
+            )}
           </div>
         </article>
 
@@ -220,20 +306,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
           </div>
           <div>
-            <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {canViewCompanyRevenue ? formatCurrency(metrics.wonRevenue, currency) : 'Restricted'}
-            </p>
-            <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {!canViewCompanyRevenue ? (
-                'Requires View Company Revenue permission'
-              ) : metrics.monthlyGoal !== null && metrics.goalProgress !== null ? (
-                <>
-                  {metrics.goalProgress}% of {formatCompactCurrency(metrics.monthlyGoal, currency)} goal
-                </>
-              ) : (
-                'No monthly goal set'
-              )}
-            </p>
+            {isHydrating ? (
+              <div className="space-y-2 py-0.5">
+                <div className="h-7 w-28 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                <div className="h-3.5 w-32 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              </div>
+            ) : (
+              <>
+                <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
+                  {!canViewCompanyRevenue
+                    ? 'Restricted'
+                    : hydrationError
+                      ? '—'
+                      : formatCurrency(metrics.wonRevenue, currency)}
+                </p>
+                <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                  {!canViewCompanyRevenue ? (
+                    'Requires View Company Revenue permission'
+                  ) : hydrationError ? (
+                    'Data unavailable'
+                  ) : metrics.monthlyGoal !== null && metrics.goalProgress !== null ? (
+                    <>
+                      {metrics.goalProgress}% of {formatCompactCurrency(metrics.monthlyGoal, currency)} goal
+                    </>
+                  ) : (
+                    'No monthly goal set'
+                  )}
+                </p>
+              </>
+            )}
           </div>
         </article>
 
@@ -248,12 +349,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
           </div>
           <div>
-            <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {metrics.openCount}
-            </p>
-            <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {metrics.closingThisWeekCount} closing this week · {metrics.wonCount} won / {metrics.lostCount} lost
-            </p>
+            {isHydrating ? (
+              <div className="space-y-2 py-0.5">
+                <div className="h-7 w-16 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                <div className="h-3.5 w-36 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              </div>
+            ) : (
+              <>
+                <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
+                  {hydrationError ? '—' : metrics.openCount}
+                </p>
+                <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                  {hydrationError
+                    ? 'Data unavailable'
+                    : `${metrics.closingThisWeekCount} closing this week · ${metrics.wonCount} won / ${metrics.lostCount} lost`}
+                </p>
+              </>
+            )}
           </div>
         </article>
 
@@ -268,16 +380,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
           </div>
           <div>
-            <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
-              {metrics.winRate !== null ? `${metrics.winRate}%` : '—'}
-            </p>
-            <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {metrics.winRate !== null
-                ? metrics.avgCycleDays !== null
-                  ? `avg cycle ${metrics.avgCycleDays}d · ${metrics.wonCount + metrics.lostCount} closed`
-                  : `${metrics.wonCount + metrics.lostCount} closed deal${metrics.wonCount + metrics.lostCount === 1 ? '' : 's'}`
-                : 'No closed deals yet'}
-            </p>
+            {isHydrating ? (
+              <div className="space-y-2 py-0.5">
+                <div className="h-7 w-16 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                <div className="h-3.5 w-28 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              </div>
+            ) : (
+              <>
+                <p className="text-2xl font-bold font-mono text-light-on-surface dark:text-dark-on-surface tabular-nums">
+                  {hydrationError ? '—' : metrics.winRate !== null ? `${metrics.winRate}%` : '—'}
+                </p>
+                <p className="mt-1 text-xs font-mono text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                  {hydrationError
+                    ? 'Data unavailable'
+                    : metrics.winRate !== null
+                      ? metrics.avgCycleDays !== null
+                        ? `avg cycle ${metrics.avgCycleDays}d · ${metrics.wonCount + metrics.lostCount} closed`
+                        : `${metrics.wonCount + metrics.lostCount} closed deal${metrics.wonCount + metrics.lostCount === 1 ? '' : 's'}`
+                      : 'No closed deals yet'}
+                </p>
+              </>
+            )}
           </div>
         </article>
       </section>
@@ -297,7 +420,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span>Total Contacts</span>
           </span>
           <span className="font-mono font-semibold tabular-nums text-light-on-surface dark:text-dark-on-surface">
-            {metrics.totalContacts}
+            {isHydrating ? (
+              <span className="inline-block w-7 h-4 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse align-middle" />
+            ) : hydrationError ? (
+              '—'
+            ) : (
+              metrics.totalContacts
+            )}
           </span>
         </button>
         <button
@@ -310,7 +439,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span>Total Companies</span>
           </span>
           <span className="font-mono font-semibold tabular-nums text-light-on-surface dark:text-dark-on-surface">
-            {metrics.totalCompanies}
+            {isHydrating ? (
+              <span className="inline-block w-7 h-4 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse align-middle" />
+            ) : hydrationError ? (
+              '—'
+            ) : (
+              metrics.totalCompanies
+            )}
           </span>
         </button>
         <div className={`${CARD_SURFACE_CLASS} px-3.5 py-2.5 flex items-center justify-between gap-2`}>
@@ -318,7 +453,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             Won Deals
           </span>
           <span className="font-mono font-semibold tabular-nums text-emerald">
-            {metrics.wonCount}
+            {isHydrating ? (
+              <span className="inline-block w-7 h-4 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse align-middle" />
+            ) : hydrationError ? (
+              '—'
+            ) : (
+              metrics.wonCount
+            )}
           </span>
         </div>
         <div className={`${CARD_SURFACE_CLASS} px-3.5 py-2.5 flex items-center justify-between gap-2`}>
@@ -326,7 +467,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             Lost Deals
           </span>
           <span className="font-mono font-semibold tabular-nums text-light-on-surface dark:text-dark-on-surface">
-            {metrics.lostCount}
+            {isHydrating ? (
+              <span className="inline-block w-7 h-4 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse align-middle" />
+            ) : hydrationError ? (
+              '—'
+            ) : (
+              metrics.lostCount
+            )}
           </span>
         </div>
       </section>
@@ -352,7 +499,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             )}
           </header>
 
-          {!canViewCompanyRevenue ? (
+          {isHydrating ? (
+            <div className="h-48 sm:h-56 grid grid-cols-6 gap-2 sm:gap-3 items-end pt-4 border-b border-light-outline-variant dark:border-dark-outline-variant pb-2">
+              {[35, 55, 42, 70, 48, 62].map((pct, idx) => (
+                <div
+                  key={idx}
+                  style={{ height: `${pct}%` }}
+                  className="w-full max-w-[42px] mx-auto rounded-t-sm bg-light-surface-container dark:bg-dark-surface-container animate-pulse"
+                />
+              ))}
+            </div>
+          ) : !canViewCompanyRevenue ? (
             <div
               data-testid="dashboard-monthly-revenue-restricted"
               className="h-48 sm:h-56 flex flex-col items-center justify-center text-center px-4 border-b border-light-outline-variant dark:border-dark-outline-variant"
@@ -450,12 +607,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </p>
             </div>
             <span className="font-mono text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
-              {metrics.openTasksCount} open{metrics.overdueCount > 0 ? ` · ${metrics.overdueCount} overdue` : ''}
+              {isHydrating ? (
+                <span className="inline-block w-14 h-3.5 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse align-middle" />
+              ) : hydrationError ? (
+                '—'
+              ) : (
+                `${metrics.openTasksCount} open${metrics.overdueCount > 0 ? ` · ${metrics.overdueCount} overdue` : ''}`
+              )}
             </span>
           </header>
 
-          <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant flex-1 overflow-y-auto max-h-72">
-            {metrics.actionQueue.length === 0 ? (
+          <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant flex-1 overflow-visible">
+            {isHydrating ? (
+              <div className="space-y-3 py-2">
+                {[1, 2, 3].map((i) => (
+                  <div key={i} className="space-y-1.5">
+                    <div className="h-3.5 w-3/4 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                    <div className="h-3 w-1/2 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                  </div>
+                ))}
+              </div>
+            ) : metrics.actionQueue.length === 0 ? (
               <div className="py-8 text-center flex flex-col items-center justify-center">
                 <CheckCircle2 className="w-6 h-6 text-emerald mb-2" />
                 <p className="text-xs font-medium text-light-on-surface dark:text-dark-on-surface">
@@ -469,44 +641,48 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               metrics.actionQueue.map((act) => {
                 const overdue = isOverdue(act.dueDate);
                 const today = isDueToday(act.dueDate);
+                const menuKey = `queue:${act.id}`;
                 return (
-                  <div
-                    key={act.id}
-                    className="py-2.5 flex items-start justify-between gap-2.5 hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low px-1 rounded transition-colors"
-                  >
-                    <label className="flex items-start gap-2.5 cursor-pointer min-w-0 flex-1">
-                      <input
-                        type="checkbox"
-                        checked={act.status === 'Completed'}
-                        onChange={() =>
-                          actions.completeActivity(act.id, 'Completed from dashboard')
-                        }
-                        className="mt-0.5 rounded-sm border-light-outline dark:border-dark-outline text-light-primary dark:text-dark-primary focus:ring-1 focus:ring-blue-500 cursor-pointer"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={`text-xs font-medium text-light-on-surface dark:text-dark-on-surface truncate ${
-                            act.status === 'Completed' ? 'line-through opacity-60' : ''
+                  <div key={act.id} className="py-0.5">
+                    <ActivityActionPopover
+                      activity={act}
+                      isOpen={openActivityMenuId === menuKey}
+                      onToggle={() =>
+                        setOpenActivityMenuId((prev) => (prev === menuKey ? null : menuKey))
+                      }
+                      onClose={() => setOpenActivityMenuId(null)}
+                      onComplete={handleCompleteActivity}
+                      onReschedule={handleRescheduleActivity}
+                      onViewDetails={handleOpenActivityDetails}
+                      onEdit={() => onNavigate('activities')}
+                      canEdit={true}
+                    >
+                      <div className="flex items-start justify-between gap-2.5 min-w-0">
+                        <div className="min-w-0 flex-1">
+                          <p
+                            className={`text-xs font-medium text-light-on-surface dark:text-dark-on-surface truncate ${
+                              act.status === 'Completed' ? 'line-through opacity-60' : ''
+                            }`}
+                          >
+                            {act.subject}
+                          </p>
+                          <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant truncate font-body">
+                            {act.type} · {[act.contactName, act.companyName].filter(Boolean).join(' · ') || 'General follow-up'}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full font-mono text-[10px] shrink-0 ${
+                            overdue
+                              ? 'bg-rose-soft dark:bg-rose-dark-soft text-light-on-error-container dark:text-dark-on-error-container'
+                              : today
+                                ? 'bg-amber-soft dark:bg-amber-dark-soft text-amber-text dark:text-amber-dark-text'
+                                : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
                           }`}
                         >
-                          {act.subject}
-                        </p>
-                        <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant truncate font-body">
-                          {act.type} · {[act.contactName, act.companyName].filter(Boolean).join(' · ') || 'General follow-up'}
-                        </p>
+                          {overdue ? 'Overdue' : today ? 'Today' : formatShortDate(act.dueDate)}
+                        </span>
                       </div>
-                    </label>
-                    <span
-                      className={`px-1.5 py-0.5 rounded-full font-mono text-[10px] shrink-0 ${
-                        overdue
-                          ? 'bg-rose-soft dark:bg-rose-dark-soft text-light-on-error-container dark:text-dark-on-error-container'
-                          : today
-                            ? 'bg-amber-soft dark:bg-amber-dark-soft text-amber-text dark:text-amber-dark-text'
-                            : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
-                      }`}
-                    >
-                      {overdue ? 'Overdue' : today ? 'Today' : formatShortDate(act.dueDate)}
-                    </span>
+                    </ActivityActionPopover>
                   </div>
                 );
               })
@@ -558,9 +734,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </header>
 
-          {metrics.recentDeals.length === 0 ? (
+          {isHydrating ? (
+            <div className="p-4 space-y-2.5">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="h-8 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+              ))}
+            </div>
+          ) : metrics.recentDeals.length === 0 ? (
             <div className="p-8 text-center text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              No active deals yet. Create your first deal to begin forecasting.
+              {hydrationError ? 'Deal data is temporarily unavailable.' : 'No active deals yet. Create your first deal to begin forecasting.'}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -627,9 +809,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </header>
 
-          {metrics.openCount === 0 && metrics.wonCount === 0 ? (
+          {isHydrating ? (
+            <div className="space-y-3 py-2">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="space-y-1">
+                  <div className="h-3 w-2/3 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                  <div className="h-2 w-full rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                </div>
+              ))}
+            </div>
+          ) : metrics.openCount === 0 && metrics.wonCount === 0 ? (
             <div className="py-6 text-center text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              No deal stage data available yet.
+              {hydrationError ? 'Stage data unavailable.' : 'No deal stage data available yet.'}
             </div>
           ) : (
             <div className="space-y-2.5 flex-1">
@@ -671,28 +862,55 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 onClick={() => onNavigate('activities')}
                 className="text-[11px] text-light-primary dark:text-dark-primary hover:underline cursor-pointer"
               >
-                All ({activities.filter((a) => !a.deletedAt).length})
+                {isHydrating
+                  ? 'All (...)'
+                  : hydrationError
+                    ? 'All (—)'
+                    : `All (${activities.filter((a) => !a.deletedAt).length})`}
               </button>
             </div>
-            {metrics.recentActivities.length === 0 ? (
+            {isHydrating ? (
+              <div className="space-y-1.5">
+                {[1, 2].map((i) => (
+                  <div key={i} className="h-4 rounded bg-light-surface-container dark:bg-dark-surface-container animate-pulse" />
+                ))}
+              </div>
+            ) : metrics.recentActivities.length === 0 ? (
               <p className="text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                No recent activities logged yet.
+                {hydrationError ? 'Activity data unavailable.' : 'No recent activities logged yet.'}
               </p>
             ) : (
-              <ul className="space-y-1.5">
-                {metrics.recentActivities.slice(0, 3).map((act) => (
-                  <li
-                    key={act.id}
-                    className="flex items-center justify-between gap-2 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant"
-                  >
-                    <span className="truncate text-light-on-surface dark:text-dark-on-surface">
-                      {act.type} · {act.subject}
-                    </span>
-                    <span className="font-mono shrink-0 tabular-nums">
-                      {formatShortDate(act.dueDate)}
-                    </span>
-                  </li>
-                ))}
+              <ul className="space-y-0.5">
+                {metrics.recentActivities.slice(0, 3).map((act) => {
+                  const menuKey = `recent:${act.id}`;
+                  return (
+                    <li key={act.id}>
+                      <ActivityActionPopover
+                        activity={act}
+                        isOpen={openActivityMenuId === menuKey}
+                        onToggle={() =>
+                          setOpenActivityMenuId((prev) => (prev === menuKey ? null : menuKey))
+                        }
+                        onClose={() => setOpenActivityMenuId(null)}
+                        onComplete={handleCompleteActivity}
+                        onReschedule={handleRescheduleActivity}
+                        onViewDetails={handleOpenActivityDetails}
+                        onEdit={() => onNavigate('activities')}
+                        canEdit={true}
+                        compact
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant min-w-0">
+                          <span className="truncate text-light-on-surface dark:text-dark-on-surface">
+                            {act.type} · {act.subject}
+                          </span>
+                          <span className="font-mono shrink-0 tabular-nums">
+                            {formatShortDate(act.dueDate)}
+                          </span>
+                        </div>
+                      </ActivityActionPopover>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>

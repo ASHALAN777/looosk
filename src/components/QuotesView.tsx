@@ -8,6 +8,7 @@ import {
   Copy,
   Download,
   FileText,
+  Loader2,
   Lock,
   Mail,
   MessageSquare,
@@ -1635,17 +1636,19 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 <div className="flex items-center gap-2.5">
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => setEditorOpen(false)}
-                    className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg cursor-pointer"
+                    className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     type="submit"
                     disabled={saving}
-                    className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg cursor-pointer"
+                    className="h-9 px-4 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    {saving ? 'Saving...' : editingQuote ? 'Save Changes' : `Create ${kind}`}
+                    {saving && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                    <span>{saving ? 'Saving...' : editingQuote ? 'Save Changes' : `Create ${kind}`}</span>
                   </button>
                 </div>
               </div>

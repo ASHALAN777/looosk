@@ -5,6 +5,8 @@ import {
   sanitizeRedisErrorMessage,
   type ParsedRedisConfig,
 } from './redisConfig.ts';
+import type { RedisConnectionPool } from './redisPool.ts';
+import { defaultRedisTelemetry, type RedisTelemetryComponent } from './redisTelemetry.ts';
 
 export interface AiLockHandle {
   key: string;
@@ -156,16 +158,19 @@ export function createIoRedisLockBackend(
   return {
     async setNxPx(key: string, token: string, ttlMs: number): Promise<boolean> {
       await ensureConnected();
+      defaultRedisTelemetry.record('aiLock', 'SET', { kind: 'write' });
       const res = await client.set(key, token, 'PX', Math.max(1000, Math.floor(ttlMs)), 'NX');
       return res === 'OK';
     },
     async compareAndDelete(key: string, token: string): Promise<boolean> {
       await ensureConnected();
+      defaultRedisTelemetry.record('aiLock', 'EVAL', { kind: 'write', opCount: 2 });
       const res = await client.eval(LUA_RELEASE_IF_OWNER, 1, key, token);
       return Number(res) === 1;
     },
     async compareAndExtend(key: string, token: string, ttlMs: number): Promise<boolean> {
       await ensureConnected();
+      defaultRedisTelemetry.record('aiLock', 'EVAL', { kind: 'write', opCount: 2 });
       const res = await client.eval(
         LUA_EXTEND_IF_OWNER,
         1,
@@ -178,6 +183,7 @@ export function createIoRedisLockBackend(
     async ping(): Promise<boolean> {
       try {
         await ensureConnected();
+        defaultRedisTelemetry.record('aiLock', 'PING', { kind: 'read' });
         const pong = await client.ping();
         return pong === 'PONG';
       } catch {
@@ -191,6 +197,46 @@ export function createIoRedisLockBackend(
       } catch {
         client.disconnect();
       }
+    },
+  };
+}
+
+/**
+ * Reuses the shared RedisConnectionPool for distributed locks instead of opening
+ * dedicated ioredis connections per subsystem (zero extra sockets).
+ * `close()` is a deliberate no-op because `pool.drain()` owns socket shutdown.
+ */
+export function createPooledRedisLockBackend(
+  pool: RedisConnectionPool,
+  component: RedisTelemetryComponent = 'aiLock'
+): RedisLockBackend {
+  return {
+    async setNxPx(key: string, token: string, ttlMs: number): Promise<boolean> {
+      const res = await pool.executeCommand(
+        ['SET', key, token, 'PX', String(Math.max(1000, Math.floor(ttlMs))), 'NX'],
+        component
+      );
+      return res === 'OK';
+    },
+    async compareAndDelete(key: string, token: string): Promise<boolean> {
+      const res = await pool.executeCommand(
+        ['EVAL', LUA_RELEASE_IF_OWNER, '1', key, token],
+        component
+      );
+      return Number(res) === 1;
+    },
+    async compareAndExtend(key: string, token: string, ttlMs: number): Promise<boolean> {
+      const res = await pool.executeCommand(
+        ['EVAL', LUA_EXTEND_IF_OWNER, '1', key, token, String(Math.max(1000, Math.floor(ttlMs)))],
+        component
+      );
+      return Number(res) === 1;
+    },
+    async ping(): Promise<boolean> {
+      return pool.ping(component);
+    },
+    async close(): Promise<void> {
+      // Shared pool lifecycle is managed by RedisConnectionPool.drain()
     },
   };
 }

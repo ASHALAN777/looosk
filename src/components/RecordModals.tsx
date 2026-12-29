@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Loader2, X } from 'lucide-react';
 import { useAccessibleDialog } from '../hooks/useAccessibleDialog';
 import {
   ACCOUNT_TYPES,
@@ -45,22 +45,31 @@ import {
 interface ModalWrapperProps {
   title: string;
   onClose: () => void;
+  preventClose?: boolean;
   children: React.ReactNode;
 }
 
-const ModalWrapper: React.FC<ModalWrapperProps> = ({ title, onClose, children }) => {
+const ModalWrapper: React.FC<ModalWrapperProps> = ({
+  title,
+  onClose,
+  preventClose = false,
+  children,
+}) => {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const titleId = `record-modal-title-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+  const guardedClose = () => {
+    if (!preventClose) onClose();
+  };
 
   useAccessibleDialog({
     open: true,
     containerRef: dialogRef,
-    onClose,
+    onClose: guardedClose,
   });
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-hidden">
-      <div className="fixed inset-0 bg-black/70" onClick={onClose} aria-hidden="true" />
+      <div className="fixed inset-0 bg-black/70" onClick={guardedClose} aria-hidden="true" />
       <div
         ref={dialogRef}
         role="dialog"
@@ -75,9 +84,10 @@ const ModalWrapper: React.FC<ModalWrapperProps> = ({ title, onClose, children })
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={guardedClose}
+            disabled={preventClose}
             aria-label="Close modal"
-            className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#161F30] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer studio-press"
+            className="p-1.5 text-slate-400 hover:text-slate-900 dark:hover:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#161F30] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2563EB] shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed studio-press"
           >
             <X className="w-4 h-4" />
           </button>
@@ -254,7 +264,7 @@ export const ContactModal: React.FC<ContactModalProps> = ({
   };
 
   return (
-    <ModalWrapper title={initial ? 'Edit Contact' : 'New Contact'} onClose={onClose}>
+    <ModalWrapper title={initial ? 'Edit Contact' : 'New Contact'} onClose={onClose} preventClose={saving}>
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
@@ -432,16 +442,18 @@ export const ContactModal: React.FC<ContactModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            disabled={saving}
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer studio-press"
           >
-            {saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Contact'}
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+            <span>{saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Contact'}</span>
           </button>
         </div>
       </form>
@@ -516,7 +528,7 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
   };
 
   return (
-    <ModalWrapper title={initial ? 'Edit Company' : 'New Company'} onClose={onClose}>
+    <ModalWrapper title={initial ? 'Edit Company' : 'New Company'} onClose={onClose} preventClose={saving}>
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
@@ -661,16 +673,18 @@ export const CompanyModal: React.FC<CompanyModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            disabled={saving}
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer studio-press"
           >
-            {saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Company'}
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+            <span>{saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Company'}</span>
           </button>
         </div>
       </form>
@@ -881,7 +895,7 @@ export const DealModal: React.FC<DealModalProps> = ({
   };
 
   return (
-    <ModalWrapper title={initial ? 'Edit Deal' : 'New Deal'} onClose={onClose}>
+    <ModalWrapper title={initial ? 'Edit Deal' : 'New Deal'} onClose={onClose} preventClose={saving}>
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
@@ -1098,16 +1112,18 @@ export const DealModal: React.FC<DealModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            disabled={saving}
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer studio-press"
           >
-            {saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Deal'}
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+            <span>{saving ? 'Saving...' : initial ? 'Save Changes' : 'Create Deal'}</span>
           </button>
         </div>
       </form>
@@ -1189,7 +1205,7 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
   };
 
   return (
-    <ModalWrapper title="Log Activity or Task" onClose={onClose}>
+    <ModalWrapper title="Log Activity or Task" onClose={onClose} preventClose={saving}>
       <form onSubmit={handleSubmit} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-5 sm:p-6 space-y-4">
         {error && (
@@ -1342,16 +1358,18 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            disabled={saving}
+            className="h-9 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
           >
             Cancel
           </button>
           <button
             type="submit"
             disabled={saving}
-            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-lg whitespace-nowrap shrink-0 cursor-pointer studio-press"
+            className="h-9 px-4 text-xs font-semibold text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 disabled:cursor-not-allowed rounded-lg whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer studio-press"
           >
-            {saving ? 'Saving...' : 'Save Activity'}
+            {saving && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+            <span>{saving ? 'Saving...' : 'Save Activity'}</span>
           </button>
         </div>
       </form>

@@ -1,4 +1,4 @@
-import { Queue, QueueEvents, Worker, type Job, type JobsOptions } from 'bullmq';
+import { Queue, Worker, type Job, type JobsOptions } from 'bullmq';
 import Redis from 'ioredis';
 import type { VeyloAiTaskType } from './aiModels.ts';
 import {
@@ -6,12 +6,35 @@ import {
   sanitizeRedisErrorMessage,
   type ParsedRedisConfig,
 } from './redisConfig.ts';
+import { defaultRedisTelemetry } from './redisTelemetry.ts';
 
 export const AI_QUEUE_NAME = 'veylo-ai-requests';
-export const AI_WORKER_STALLED_INTERVAL_MS = 60_000;
+export const AI_WORKER_STALLED_INTERVAL_MS = 300_000; // 5 minutes (cuts idle moveStalledJobsToWait Lua calls by 80%)
+export const AI_WORKER_DRAIN_DELAY_SEC = 300; // 5 minutes (Queue.add ZADD marker wakes BZPOPMIN immediately in ~1-5ms)
 export const AI_WORKER_LOCK_DURATION_MS = 120_000;
 export const AI_MAX_JOB_ATTEMPTS = 3;
 export const AI_STALE_RESERVATION_MS = 3 * 60_000; // 3 minutes
+export const AI_TELEMETRY_CACHE_TTL_MS = 5_000;
+
+export function parseAiWorkerDrainDelaySec(
+  env: Record<string, string | undefined> = process.env
+): number {
+  const raw = (env.AI_WORKER_DRAIN_DELAY_SEC || '').trim();
+  if (!raw) return AI_WORKER_DRAIN_DELAY_SEC;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return AI_WORKER_DRAIN_DELAY_SEC;
+  return Math.min(600, Math.max(5, Math.floor(parsed)));
+}
+
+export function parseAiWorkerStalledIntervalMs(
+  env: Record<string, string | undefined> = process.env
+): number {
+  const raw = (env.AI_WORKER_STALLED_INTERVAL_MS || '').trim();
+  if (!raw) return AI_WORKER_STALLED_INTERVAL_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return AI_WORKER_STALLED_INTERVAL_MS;
+  return Math.min(600_000, Math.max(30_000, Math.floor(parsed)));
+}
 
 /**
  * Minimal Redis job pointer — NEVER store prompts, CRM data, files, or AI outputs in Redis.
@@ -98,6 +121,7 @@ export function createBullMqRedisConnection(
     db: cfg.db,
     maxRetriesPerRequest: null, // Required by BullMQ worker / blocking commands
     enableReadyCheck: false, // Required for Upstash Redis compatibility & lower command usage
+    keepAlive: 30_000, // Keep long-lived Upstash TLS NAT sockets healthy during idle BZPOPMIN
     lazyConnect: false,
     connectTimeout: cfg.pool.connectTimeoutMs,
     ...(cfg.tls
@@ -284,14 +308,16 @@ export function createBullMqAiQueueManager(
     : /^rediss:\/\//i.test(rawUrl);
   const concurrency = options?.concurrency ?? parseAiQueueConcurrency();
 
+  const drainDelay = options?.startInProcessWorker ? parseAiWorkerDrainDelaySec() : AI_WORKER_DRAIN_DELAY_SEC;
+  const stalledInterval = parseAiWorkerStalledIntervalMs();
+
   const producerConnection = createBullMqRedisConnection(
     'producer',
     redisUrlOverride,
     options?.parsedConfigOverride
   );
-  const eventsConnection = producerConnection
-    ? createBullMqRedisConnection('events', redisUrlOverride, options?.parsedConfigOverride)
-    : null;
+  // QueueEvents is intentionally omitted: zero subscribers exist in the codebase,
+  // and BullMQ QueueEvents runs a 10s XREAD BLOCK 10000 loop (~8,640 READs/day) when idle.
   const workerConnection =
     producerConnection && options?.startInProcessWorker && options?.processor
       ? createBullMqRedisConnection('worker', redisUrlOverride, options?.parsedConfigOverride)
@@ -302,10 +328,6 @@ export function createBullMqAiQueueManager(
         connection: producerConnection,
         defaultJobOptions: DEFAULT_AI_JOB_OPTIONS,
       })
-    : null;
-
-  const events = eventsConnection
-    ? new QueueEvents(AI_QUEUE_NAME, { connection: eventsConnection })
     : null;
 
   const worker =
@@ -321,13 +343,16 @@ export function createBullMqAiQueueManager(
             connection: workerConnection,
             concurrency,
             lockDuration: AI_WORKER_LOCK_DURATION_MS,
-            stalledInterval: AI_WORKER_STALLED_INTERVAL_MS,
+            stalledInterval,
+            drainDelay,
           }
         )
       : null;
 
   let workerReady = false;
   let lastWorkerError: string | null = null;
+  let cachedTelemetry: { value: AiQueueTelemetry; expiresAt: number } | null = null;
+  let telemetryInFlight: Promise<AiQueueTelemetry> | null = null;
 
   if (worker) {
     worker.on('ready', () => {
@@ -355,6 +380,7 @@ export function createBullMqAiQueueManager(
     async isHealthy() {
       if (!producerConnection) return false;
       try {
+        defaultRedisTelemetry.record('aiQueue', 'PING', { kind: 'read' });
         const pong = await producerConnection.ping();
         return pong === 'PONG';
       } catch {
@@ -366,6 +392,8 @@ export function createBullMqAiQueueManager(
       if (!queue) {
         throw new Error('AI queue Redis connection is not configured.');
       }
+      defaultRedisTelemetry.record('aiQueue', 'QUEUE_ADD', { kind: 'write', opCount: 4 });
+      cachedTelemetry = null;
       await queue.add(data.taskType, data, {
         jobId: data.jobId,
         ...DEFAULT_AI_JOB_OPTIONS,
@@ -376,6 +404,7 @@ export function createBullMqAiQueueManager(
     async cancelIfQueued(jobId) {
       if (!queue) return 'active_or_missing';
       try {
+        defaultRedisTelemetry.record('aiQueue', 'GET_JOB', { kind: 'read', opCount: 2 });
         const job = await queue.getJob(jobId);
         if (!job) return 'active_or_missing';
         const state = await job.getState();
@@ -385,6 +414,8 @@ export function createBullMqAiQueueManager(
           state === 'prioritized' ||
           state === 'waiting-children'
         ) {
+          defaultRedisTelemetry.record('aiQueue', 'JOB_REMOVE', { kind: 'write', opCount: 3 });
+          cachedTelemetry = null;
           await job.remove();
           return 'removed';
         }
@@ -413,55 +444,69 @@ export function createBullMqAiQueueManager(
           error: 'Redis queue not configured',
         };
       }
-      try {
-        const counts = await queue.getJobCounts(
-          'waiting',
-          'active',
-          'delayed',
-          'failed',
-          'completed'
-        );
-        return {
-          configured: true,
-          connected: producerConnection.status === 'ready' || producerConnection.status === 'connect',
-          mode: 'redis',
-          tls: isTls,
-          concurrency,
-          waiting: counts.waiting || 0,
-          active: counts.active || 0,
-          delayed: counts.delayed || 0,
-          failed: counts.failed || 0,
-          completed: counts.completed || 0,
-          workerRunning: worker ? worker.isRunning() : false,
-          workerReady,
-          workerError: lastWorkerError,
-        };
-      } catch {
-        return {
-          configured: true,
-          connected: false,
-          mode: 'redis',
-          tls: isTls,
-          concurrency,
-          waiting: 0,
-          active: 0,
-          delayed: 0,
-          failed: 0,
-          completed: 0,
-          workerRunning: worker ? worker.isRunning() : false,
-          workerReady,
-          workerError: lastWorkerError,
-          error: 'Queue telemetry temporarily unavailable',
-        };
+      const now = Date.now();
+      if (cachedTelemetry && cachedTelemetry.expiresAt > now) {
+        return cachedTelemetry.value;
       }
+      if (telemetryInFlight) {
+        return telemetryInFlight;
+      }
+      telemetryInFlight = (async (): Promise<AiQueueTelemetry> => {
+        try {
+          defaultRedisTelemetry.record('aiQueue', 'GET_COUNTS', { kind: 'read', opCount: 5 });
+          const counts = await queue.getJobCounts(
+            'waiting',
+            'active',
+            'delayed',
+            'failed',
+            'completed'
+          );
+          const value: AiQueueTelemetry = {
+            configured: true,
+            connected: producerConnection.status === 'ready' || producerConnection.status === 'connect',
+            mode: 'redis',
+            tls: isTls,
+            concurrency,
+            waiting: counts.waiting || 0,
+            active: counts.active || 0,
+            delayed: counts.delayed || 0,
+            failed: counts.failed || 0,
+            completed: counts.completed || 0,
+            workerRunning: worker ? worker.isRunning() : false,
+            workerReady,
+            workerError: lastWorkerError,
+          };
+          cachedTelemetry = { value, expiresAt: Date.now() + AI_TELEMETRY_CACHE_TTL_MS };
+          return value;
+        } catch {
+          return {
+            configured: true,
+            connected: false,
+            mode: 'redis',
+            tls: isTls,
+            concurrency,
+            waiting: 0,
+            active: 0,
+            delayed: 0,
+            failed: 0,
+            completed: 0,
+            workerRunning: worker ? worker.isRunning() : false,
+            workerReady,
+            workerError: lastWorkerError,
+            error: 'Queue telemetry temporarily unavailable',
+          };
+        } finally {
+          telemetryInFlight = null;
+        }
+      })();
+      return telemetryInFlight;
     },
 
     async close() {
+      cachedTelemetry = null;
       await worker?.close().catch(() => undefined);
-      await events?.close().catch(() => undefined);
       await queue?.close().catch(() => undefined);
       await workerConnection?.quit().catch(() => workerConnection?.disconnect());
-      await eventsConnection?.quit().catch(() => eventsConnection?.disconnect());
       await producerConnection?.quit().catch(() => producerConnection?.disconnect());
     },
   };

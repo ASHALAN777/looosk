@@ -9,6 +9,7 @@ import {
   parseRedisUrl,
   sanitizeRedisErrorMessage,
 } from './redisConfig';
+import { defaultRedisTelemetry, type RedisTelemetryComponent } from './redisTelemetry';
 
 export interface RedisSocketLike extends EventEmitter {
   destroyed?: boolean;
@@ -521,8 +522,12 @@ export class RedisConnectionPool {
     this.dispatchWaiters();
   }
 
-  async executePipeline(commands: string[][]): Promise<unknown[]> {
+  async executePipeline(
+    commands: string[][],
+    component: RedisTelemetryComponent = 'pool'
+  ): Promise<unknown[]> {
     if (commands.length === 0) return [];
+    defaultRedisTelemetry.recordPipeline(component, commands);
     const conn = await this.acquire();
     try {
       const result = await conn.sendBatch(commands);
@@ -543,15 +548,18 @@ export class RedisConnectionPool {
     }
   }
 
-  async executeCommand(args: string[]): Promise<unknown> {
-    const [result] = await this.executePipeline([args]);
+  async executeCommand(
+    args: string[],
+    component: RedisTelemetryComponent = 'pool'
+  ): Promise<unknown> {
+    const [result] = await this.executePipeline([args], component);
     return result;
   }
 
-  async ping(): Promise<boolean> {
+  async ping(component: RedisTelemetryComponent = 'healthCheck'): Promise<boolean> {
     if (!this.config.configured) return false;
     try {
-      const resp = await this.executeCommand(['PING']);
+      const resp = await this.executeCommand(['PING'], component);
       const ok = resp === 'PONG';
       if (ok) {
         this.lastConnectionError = null;
