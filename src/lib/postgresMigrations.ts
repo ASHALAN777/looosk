@@ -168,6 +168,88 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
         ON sync_workspace_state (dirty_since_at, archival_status)`,
     ],
   },
+  {
+    version: 3,
+    name: '003_migrate_ops_and_scheduler_to_postgres',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS feedback_reports (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'under_review',
+        admin_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_feedback_reports_user_created
+        ON feedback_reports (user_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_feedback_reports_ws
+        ON feedback_reports (workspace_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_feedback_reports_created
+        ON feedback_reports (created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS tally_support_receipts (
+        dedup_key TEXT PRIMARY KEY,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_tally_support_receipts_received
+        ON tally_support_receipts (received_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS tally_runtime_config (
+        config_key TEXT PRIMARY KEY,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE TABLE IF NOT EXISTS system_announcements (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'info',
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_system_announcements_active_updated
+        ON system_announcements (active, updated_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS scheduler_links (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        public_token TEXT NOT NULL UNIQUE,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_scheduler_links_ws_updated
+        ON scheduler_links (workspace_id, updated_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS scheduler_bookings (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        booking_link_id TEXT NOT NULL,
+        manage_token_hash TEXT UNIQUE,
+        idempotency_composite TEXT UNIQUE,
+        start_iso TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_scheduler_bookings_ws_start
+        ON scheduler_bookings (workspace_id, start_iso ASC)`,
+      `CREATE TABLE IF NOT EXISTS scheduler_sync_spool (
+        workspace_id TEXT NOT NULL,
+        booking_id TEXT NOT NULL,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, booking_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS calendar_oauth_tokens (
+        workspace_id TEXT NOT NULL,
+        storage_key TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'google-calendar',
+        envelope_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, storage_key)
+      )`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -229,6 +311,14 @@ export const REQUIRED_SYNC_TABLES = [
   'sync_archives',
   'sync_consumer_cursors',
   'sync_sse_tickets',
+  'feedback_reports',
+  'tally_support_receipts',
+  'tally_runtime_config',
+  'system_announcements',
+  'scheduler_links',
+  'scheduler_bookings',
+  'scheduler_sync_spool',
+  'calendar_oauth_tokens',
 ] as const;
 
 export interface PostgresMigrationStatus {

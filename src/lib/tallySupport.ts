@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { getAdminFirestore } from './dodoBilling.ts';
+import type { PostgresExecutor } from './postgresPool.ts';
 import { sanitizeExternalText } from './sanitization.ts';
 
 export interface TallyRuntimeConfig {
@@ -208,8 +208,19 @@ export function verifyTallyWebhookSignature(
   return crypto.timingSafeEqual(a, b);
 }
 
-function toSafeDocId(dedupKey: string): string {
-  return crypto.createHash('sha256').update(dedupKey, 'utf8').digest('hex').slice(0, 48);
+function parseJsonPayload<T>(raw: unknown): T | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object') {
+    return raw as T;
+  }
+  return null;
 }
 
 function findMatchingFieldValue(
@@ -289,7 +300,11 @@ export function parseTallyWebhookReceipt(
 }
 
 export interface CreateTallyReceiptStoreOptions {
+  /** Deprecated: tally receipts are stored in PostgreSQL (or local file/memory fallback). */
   useFirestore?: boolean;
+  postgresExecutor?: PostgresExecutor | null;
+  getPostgresExecutor?: () => PostgresExecutor | null;
+  ensureMigrations?: () => Promise<void>;
   storeFilePath?: string | null;
 }
 
@@ -304,13 +319,24 @@ export function resolveDefaultTallyReceiptStorePath(): string {
 export function createTallySupportReceiptStore(
   options: CreateTallyReceiptStoreOptions = {}
 ): TallySupportReceiptStore {
-  const useFirestore = options.useFirestore ?? false;
   const storeFilePath =
     options.storeFilePath === undefined
       ? resolveDefaultTallyReceiptStorePath()
       : options.storeFilePath;
 
   const memoryReceipts = new Map<string, TallyWebhookReceipt>();
+
+  const resolvePg = async (): Promise<PostgresExecutor | null> => {
+    const pg =
+      typeof options.getPostgresExecutor === 'function'
+        ? options.getPostgresExecutor()
+        : (options.postgresExecutor ?? null);
+    if (!pg) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg;
+  };
 
   const loadFromDisk = async (): Promise<Map<string, TallyWebhookReceipt>> => {
     const map = new Map<string, TallyWebhookReceipt>(memoryReceipts);
@@ -345,26 +371,27 @@ export function createTallySupportReceiptStore(
 
   return {
     async recordReceipt(receipt) {
-      if (useFirestore) {
-        const db = getAdminFirestore();
-        const docId = toSafeDocId(receipt.dedupKey);
-        const docRef = db.collection('tally_support_receipts').doc(docId);
-        try {
-          await docRef.create(receipt);
-          return { duplicate: false, receipt };
-        } catch (err) {
-          const code =
-            err && typeof err === 'object' && 'code' in err
-              ? String((err as { code?: unknown }).code)
-              : '';
-          const msg = err instanceof Error ? err.message.toLowerCase() : '';
-          if (code === '6' || code.includes('already-exists') || msg.includes('already exists')) {
-            const snap = await docRef.get();
-            const existing = snap.exists ? (snap.data() as TallyWebhookReceipt) : receipt;
-            return { duplicate: true, receipt: existing };
-          }
-          throw err;
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const inserted = await pg.query<{ dedup_key: string }>(
+          `INSERT INTO tally_support_receipts (dedup_key, payload_json, received_at)
+           VALUES ($1, $2::jsonb, $3::timestamptz)
+           ON CONFLICT (dedup_key) DO NOTHING
+           RETURNING dedup_key`,
+          [receipt.dedupKey, JSON.stringify(receipt), receipt.receivedAt]
+        );
+        if (inserted.rows.length === 0) {
+          const existingRes = await pg.query<{ payload_json: unknown }>(
+            'SELECT payload_json FROM tally_support_receipts WHERE dedup_key = $1 LIMIT 1',
+            [receipt.dedupKey]
+          );
+          const existing =
+            existingRes.rows.length > 0
+              ? parseJsonPayload<TallyWebhookReceipt>(existingRes.rows[0].payload_json)
+              : null;
+          return { duplicate: true, receipt: existing || receipt };
         }
+        return { duplicate: false, receipt };
       }
 
       const existingMap = await loadFromDisk();
@@ -378,14 +405,14 @@ export function createTallySupportReceiptStore(
     },
 
     async listReceipts() {
-      if (useFirestore) {
-        const db = getAdminFirestore();
-        const snap = await db
-          .collection('tally_support_receipts')
-          .orderBy('receivedAt', 'desc')
-          .limit(200)
-          .get();
-        return snap.docs.map((d) => d.data() as TallyWebhookReceipt);
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM tally_support_receipts ORDER BY received_at DESC LIMIT 200'
+        );
+        return res.rows
+          .map((r) => parseJsonPayload<TallyWebhookReceipt>(r.payload_json))
+          .filter((r): r is TallyWebhookReceipt => Boolean(r));
       }
       const map = await loadFromDisk();
       return Array.from(map.values()).sort(
@@ -404,13 +431,30 @@ export function resolveDefaultTallyConfigPath(): string {
 }
 
 export function createTallyConfigStore(
-  options: { useFirestore?: boolean; storeFilePath?: string | null } = {}
+  options: {
+    useFirestore?: boolean;
+    postgresExecutor?: PostgresExecutor | null;
+    getPostgresExecutor?: () => PostgresExecutor | null;
+    ensureMigrations?: () => Promise<void>;
+    storeFilePath?: string | null;
+  } = {}
 ): TallyConfigStore {
-  const useFirestore = options.useFirestore ?? false;
   const storeFilePath =
     options.storeFilePath === undefined ? resolveDefaultTallyConfigPath() : options.storeFilePath;
 
   let memoryOverride: TallyRuntimeOverride | null = null;
+
+  const resolvePg = async (): Promise<PostgresExecutor | null> => {
+    const pg =
+      typeof options.getPostgresExecutor === 'function'
+        ? options.getPostgresExecutor()
+        : (options.postgresExecutor ?? null);
+    if (!pg) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg;
+  };
 
   const normalize = (raw: unknown): TallyRuntimeOverride | null => {
     if (!raw || typeof raw !== 'object') return null;
@@ -440,11 +484,14 @@ export function createTallyConfigStore(
 
   return {
     async getOverride() {
-      if (useFirestore) {
-        const db = getAdminFirestore();
-        const snap = await db.collection('platform_config').doc('tally_integrations').get();
-        if (!snap.exists) return null;
-        return normalize(snap.data());
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM tally_runtime_config WHERE config_key = $1 LIMIT 1',
+          ['tally_integrations']
+        );
+        if (res.rows.length === 0) return null;
+        return normalize(parseJsonPayload(res.rows[0].payload_json));
       }
       if (memoryOverride) return memoryOverride;
       if (!storeFilePath) return null;
@@ -468,9 +515,17 @@ export function createTallyConfigStore(
         updatedAt: new Date().toISOString(),
         updatedByEmail: null,
       };
-      if (useFirestore) {
-        const db = getAdminFirestore();
-        await db.collection('platform_config').doc('tally_integrations').set(normalized);
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query(
+          `INSERT INTO tally_runtime_config (config_key, payload_json, updated_at)
+           VALUES ($1, $2::jsonb, $3::timestamptz)
+           ON CONFLICT (config_key) DO UPDATE SET
+             payload_json = EXCLUDED.payload_json,
+             updated_at = EXCLUDED.updated_at`,
+          ['tally_integrations', JSON.stringify(normalized), normalized.updatedAt || new Date().toISOString()]
+        );
+        memoryOverride = normalized;
         return normalized;
       }
       memoryOverride = normalized;
@@ -488,13 +543,11 @@ export function createTallyConfigStore(
 
     async clearOverride() {
       memoryOverride = null;
-      if (useFirestore) {
-        const db = getAdminFirestore();
-        await db
-          .collection('platform_config')
-          .doc('tally_integrations')
-          .delete()
-          .catch(() => undefined);
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query('DELETE FROM tally_runtime_config WHERE config_key = $1', [
+          'tally_integrations',
+        ]);
         return;
       }
       if (storeFilePath) {

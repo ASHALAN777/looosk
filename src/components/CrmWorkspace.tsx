@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, HardDrive, Kanban, LayoutDashboard, Lock, Megaphone, Menu, RefreshCw, Sparkles, Users, X } from 'lucide-react';
+import { AlertTriangle, Database, HardDrive, Kanban, LayoutDashboard, Lock, Megaphone, Menu, RefreshCw, Sparkles, Users, X } from 'lucide-react';
 import {
   AuthViewMode,
   buildAuthUrl,
@@ -956,6 +956,57 @@ export function CrmWorkspace() {
       ? 'dashboard'
       : activeSection;
 
+  useEffect(() => {
+    if (demoEntryActive || !authReady || !user || needsEmailVerification || !workspace?.id) return;
+    if (effectiveSection === 'billing') {
+      void actions.ensureBillingLoaded().catch(() => undefined);
+      return;
+    }
+    if (effectiveSection === 'settings') {
+      void actions.ensureWorkspaceMembersLoaded().catch(() => undefined);
+      if (canManageTeam(accessContext)) {
+        void actions.ensureInviteCodesLoaded().catch(() => undefined);
+      }
+      return;
+    }
+    if (effectiveSection.startsWith('team-')) {
+      const scope =
+        effectiveSection === 'team-members'
+          ? 'members'
+          : effectiveSection === 'team-roles'
+          ? 'roles'
+          : effectiveSection === 'team-collaboration'
+          ? 'collaboration'
+          : effectiveSection === 'team-performance'
+          ? 'performance'
+          : 'overview';
+      void actions.ensureTeamHubLoaded(scope).catch(() => undefined);
+    }
+  }, [
+    demoEntryActive,
+    authReady,
+    user,
+    needsEmailVerification,
+    workspace?.id,
+    effectiveSection,
+    accessContext,
+    actions,
+  ]);
+
+  useEffect(() => {
+    if (
+      demoEntryActive ||
+      !authReady ||
+      !user ||
+      needsEmailVerification ||
+      !workspace?.id ||
+      !selectedRecord
+    ) {
+      return;
+    }
+    void actions.ensureTeamHubLoaded('collaboration').catch(() => undefined);
+  }, [demoEntryActive, authReady, user, needsEmailVerification, workspace?.id, selectedRecord, actions]);
+
   const handleChangeInterfaceMode = async (mode: InterfaceMode) => {
     if (!isPassLocked && mode === 'simple' && !SIMPLE_ALLOWED_SECTIONS.includes(activeSection)) {
       setActiveSection('dashboard');
@@ -1486,30 +1537,35 @@ export function CrmWorkspace() {
         {!demoEntryActive &&
           Boolean(user) &&
           !needsEmailVerification &&
-          (!workspace?.storageConnected || activeStorageProvider === 'none') && (
+          (!syncUiState.postgresAvailable ||
+            Boolean(syncUiState.restoreError) ||
+            (syncUiState.pendingMemoryDraftsCount ?? 0) > 0) && (
             <div
-              role="status"
-              data-testid="local-only-storage-banner"
-              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-xl text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3"
+              role="alert"
+              data-testid="postgres-unavailable-banner"
+              className="mx-4 lg:mx-6 mt-4 px-4 py-3 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 rounded-xl text-xs text-rose-950 dark:text-rose-100 flex flex-wrap items-center justify-between gap-3"
             >
               <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-                <HardDrive className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                <Database className="w-4 h-4 text-rose-700 dark:text-rose-400 shrink-0 mt-0.5 sm:mt-0" />
                 <div className="min-w-0">
-                  <p className="font-semibold text-amber-950 dark:text-amber-100">
-                    Your data is stored locally
+                  <p className="font-semibold text-rose-950 dark:text-rose-100">
+                    Unable to connect to your CRM database. Changes have not been confirmed as saved.
                   </p>
-                  <p className="text-amber-900 dark:text-amber-200 mt-0.5 leading-relaxed">
-                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive or Local Folder to permanently save and synchronize your CRM data.
+                  <p className="text-rose-900 dark:text-rose-200 mt-0.5 leading-relaxed">
+                    {syncUiState.restoreError ||
+                      ((syncUiState.pendingMemoryDraftsCount ?? 0) > 0
+                        ? `${syncUiState.pendingMemoryDraftsCount} unsaved draft${syncUiState.pendingMemoryDraftsCount === 1 ? '' : 's'} held temporarily in browser memory. Retry once PostgreSQL is reachable.`
+                        : 'Your workspace could not verify connectivity with PostgreSQL.')}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                data-testid="local-only-connect-storage-btn"
-                onClick={() => handleOpenSettingsTab('byos')}
-                className="studio-press h-8 px-3.5 bg-[#0B1120] dark:bg-blue-600 hover:bg-[#1E293B] dark:hover:bg-blue-700 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+                data-testid="retry-postgres-connection-btn"
+                onClick={() => void actions.refreshSyncState()}
+                className="studio-press h-8 px-3.5 bg-rose-700 hover:bg-rose-800 text-white font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Connect Storage
+                Retry Connection
               </button>
             </div>
           )}
@@ -1565,7 +1621,7 @@ export function CrmWorkspace() {
             <div className="flex items-start sm:items-center gap-2.5 min-w-0">
               <AlertTriangle className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0 mt-0.5 sm:mt-0" />
               <div className="min-w-0">
-                <p className="font-semibold">Local Browser Storage Issue Detected</p>
+                <p className="font-semibold">Browser Cache Notice</p>
                 <p className="text-red-900 dark:text-red-200 mt-0.5 leading-relaxed">
                   {localCacheError}
                 </p>
@@ -1869,6 +1925,7 @@ export function CrmWorkspace() {
                   onStartCheckout={actions.startDodoCheckout}
                   onOverridePass={actions.overrideScheduledPass}
                   onSyncEntitlements={actions.syncEntitlements}
+                  onEnsureBillingLoaded={actions.ensureBillingLoaded}
                   onRefreshBilling={actions.refreshWorkspaceBilling}
                 />
               )}
@@ -1897,6 +1954,8 @@ export function CrmWorkspace() {
                   actions={actions}
                   accessContext={accessContext}
                   syncStatus={syncStatus}
+                  syncUiState={syncUiState}
+                  onRetrySync={actions.refreshSyncState}
                   byosSyncPaused={byosSyncPaused}
                   byosSyncPausedReason={byosSyncPausedReason}
                   retryingByosSync={retryingByosSync}

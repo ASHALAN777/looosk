@@ -438,7 +438,6 @@ export const AdminConsole: React.FC = () => {
   );
   const [perfMemory, setPerfMemory] = useState<MemorySample>(() => sampleMemoryUsage());
   const [perfChunks, setPerfChunks] = useState<ChunkSample>(() => sampleLoadedChunks());
-  const syncedAnnouncementKeysRef = useRef<Set<string>>(new Set());
 
   // Strictly Master Admin (admin === true) + verified 2FA session cookie
   const isMasterAdmin = operatorRole === 'master_admin';
@@ -706,15 +705,44 @@ export const AdminConsole: React.FC = () => {
       orderBy('updatedAt', 'desc'),
       limit(200)
     );
-    const annQuery = query(
-      collection(db, 'system_announcements'),
-      orderBy('createdAt', 'desc'),
-      limit(50)
-    );
     const adminsQuery = query(collection(db, 'platform_admins'), limit(100));
     const invitesQuery = isMasterAdmin
       ? query(collection(db, 'platform_admin_invites'), limit(100))
       : null;
+
+    const fetchMasterAnnouncements = async (): Promise<SystemAnnouncement[]> => {
+      const currentUser = auth.currentUser;
+      const idToken = currentUser ? await currentUser.getIdToken() : '';
+      if (!idToken) return [];
+      const resp = await fetch('/api/master/announcements', {
+        credentials: 'include',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!resp.ok) {
+        throw new Error(`Announcements endpoint returned HTTP ${resp.status}`);
+      }
+      const json = (await resp.json().catch(() => null)) as {
+        announcements?: Array<{
+          id?: string;
+          title?: string;
+          message?: string;
+          severity?: string;
+          active?: boolean;
+          updatedAt?: string;
+          createdAt?: string;
+        }>;
+      } | null;
+      const rows = Array.isArray(json?.announcements) ? json.announcements : [];
+      return rows.map((row) => ({
+        id: String(row.id || ''),
+        title: String(row.title || ''),
+        message: String(row.message || ''),
+        severity: row.severity === 'warning' ? 'warning' : 'info',
+        active: Boolean(row.active),
+        createdAt: row.createdAt ? new Date(row.createdAt) : row.updatedAt ? new Date(row.updatedAt) : new Date(),
+        updatedAt: row.updatedAt ? new Date(row.updatedAt) : new Date(),
+      }));
+    };
 
     const fetchMasterAuditLogs = async (): Promise<
       Array<{ id: string; data: Record<string, unknown> }>
@@ -758,7 +786,7 @@ export const AdminConsole: React.FC = () => {
     const results = await Promise.allSettled([
       getDocs(wsQuery),
       getDocs(licensesQuery),
-      getDocs(annQuery),
+      fetchMasterAnnouncements(),
       fetchMasterAuditLogs(),
       getDocs(adminsQuery),
       invitesQuery ? getDocs(invitesQuery) : Promise.resolve(null),
@@ -785,16 +813,16 @@ export const AdminConsole: React.FC = () => {
           ownerEmail: String(d.ownerEmail || ''),
           ownerName: String(d.ownerName || 'Workspace Owner'),
           name: String(d.name || 'Unnamed Workspace'),
-          industry: String(d.industry || 'General'),
-          currency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
-          baseCurrency: (d.baseCurrency || d.currency || 'USD') as CurrencyCode,
-          monthlyGoal: Number(d.monthlyGoal) || 0,
-          interfaceMode: d.interfaceMode === 'simple' ? 'simple' : 'complete',
-          customStages: Array.isArray(d.customStages) ? d.customStages : [],
-          pipelines: Array.isArray(d.pipelines) ? d.pipelines : [],
-          customFields: Array.isArray(d.customFields) ? d.customFields : [],
-          dashboardLayout: Array.isArray(d.dashboardLayout) ? d.dashboardLayout : [],
-          seeded: Boolean(d.seeded),
+          industry: 'General',
+          currency: 'USD' as CurrencyCode,
+          baseCurrency: 'USD' as CurrencyCode,
+          monthlyGoal: 0,
+          interfaceMode: 'complete',
+          customStages: [],
+          pipelines: [],
+          customFields: [],
+          dashboardLayout: [],
+          seeded: false,
           companyId: typeof d.companyId === 'string' ? d.companyId : docSnap.id,
           storageProvider,
           storageConnected,
@@ -841,49 +869,9 @@ export const AdminConsole: React.FC = () => {
 
     const annResult = results[2];
     if (annResult.status === 'fulfilled') {
-      const items: SystemAnnouncement[] = annResult.value.docs.map((docSnap) => {
-        const d = docSnap.data();
-        return {
-          id: docSnap.id,
-          title: String(d.title || ''),
-          message: String(d.message || ''),
-          severity: d.severity === 'warning' ? 'warning' : 'info',
-          active: Boolean(d.active),
-          createdAt: toDate(d.createdAt),
-          updatedAt: toDate(d.updatedAt),
-        };
-      });
-      setAnnouncements(items);
-      if (authUser) {
-        for (const ann of items.filter((item) => item.active).slice(0, 5)) {
-          const syncKey = `${ann.id}:${ann.active}:${ann.updatedAt.getTime()}`;
-          if (!syncedAnnouncementKeysRef.current.has(syncKey)) {
-            syncedAnnouncementKeysRef.current.add(syncKey);
-            void authUser
-              .getIdToken()
-              .then((token) =>
-                fetch('/api/master/announcements', {
-                  method: 'POST',
-                  credentials: 'include',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  },
-                  body: JSON.stringify({
-                    id: ann.id,
-                    title: ann.title,
-                    message: ann.message,
-                    severity: ann.severity,
-                    active: ann.active,
-                  }),
-                })
-              )
-              .catch(() => undefined);
-          }
-        }
-      }
+      setAnnouncements(annResult.value);
     } else {
-      handleFirestoreError(annResult.reason, OperationType.LIST, 'system_announcements');
+      setAnnouncements([]);
     }
 
     const eventsResult = results[3];
@@ -1235,27 +1223,7 @@ export const AdminConsole: React.FC = () => {
       }
 
       if (!summary) {
-        summary = createEmptyPurgeSummary(workspaceId);
-        const wsRef = doc(db, 'workspaces', workspaceId);
-        const wsSnap = await getDoc(wsRef);
-        const wsData = wsSnap.exists() ? wsSnap.data() : {};
-        const existingLinks = Array.isArray(wsData.fileLinks) ? wsData.fileLinks : [];
-        const cleanedLinks = existingLinks.filter((link) => {
-          if (link && typeof link === 'object' && isDemoVaultFileLink(link as Record<string, unknown>)) {
-            summary!.removedFileLinksCount += 1;
-            return false;
-          }
-          return true;
-        });
-
-        if (wsData.seeded === true || summary.removedFileLinksCount > 0) {
-          await updateDoc(wsRef, {
-            seeded: false,
-            ...(summary.removedFileLinksCount > 0 ? { fileLinks: cleanedLinks } : {}),
-            updatedAt: serverTimestamp(),
-          });
-          summary.workspaceSeededCleared = true;
-        }
+        throw new Error('Unable to purge seeded CRM records while server endpoint is unavailable.');
       }
 
       setSelectedWorkspace((prev) => (prev && prev.id === workspaceId ? { ...prev, seeded: false } : prev));
@@ -1360,21 +1328,15 @@ export const AdminConsole: React.FC = () => {
     try {
       const cleanTitle = newAnnouncementTitle.trim().slice(0, 160);
       const cleanMessage = newAnnouncementMessage.trim().slice(0, 2000);
-      const docRef = await addDoc(collection(db, 'system_announcements'), {
-        title: cleanTitle,
-        message: cleanMessage,
-        severity: newAnnouncementSeverity,
-        active: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await syncAnnouncementToServer({
-        id: docRef.id,
+      const ok = await syncAnnouncementToServer({
         title: cleanTitle,
         message: cleanMessage,
         severity: newAnnouncementSeverity,
         active: true,
       });
+      if (!ok) {
+        throw new Error('Unable to publish announcement to server.');
+      }
       setNewAnnouncementTitle('');
       setNewAnnouncementMessage('');
       setActionFeedback({
@@ -1387,7 +1349,6 @@ export const AdminConsole: React.FC = () => {
         type: 'error',
         message: err instanceof Error ? err.message : 'Unable to publish announcement.',
       });
-      handleFirestoreError(err, OperationType.CREATE, 'system_announcements');
     }
   };
 
@@ -1395,17 +1356,16 @@ export const AdminConsole: React.FC = () => {
     if (!isAuthorizedOwner) return;
     const nextActive = !ann.active;
     try {
-      await updateDoc(doc(db, 'system_announcements', ann.id), {
-        active: nextActive,
-        updatedAt: serverTimestamp(),
-      });
-      await syncAnnouncementToServer({
+      const ok = await syncAnnouncementToServer({
         id: ann.id,
         title: ann.title,
         message: ann.message,
         severity: ann.severity,
         active: nextActive,
       });
+      if (!ok) {
+        throw new Error('Unable to update announcement on server.');
+      }
       setActionFeedback({
         type: 'success',
         message: nextActive
@@ -1418,23 +1378,23 @@ export const AdminConsole: React.FC = () => {
         type: 'error',
         message: err instanceof Error ? err.message : 'Unable to update announcement.',
       });
-      handleFirestoreError(err, OperationType.UPDATE, `system_announcements/${ann.id}`);
     }
   };
 
   const handleDeleteAnnouncement = async (ann: SystemAnnouncement) => {
-    if (!isAuthorizedOwner) return;
+    if (!isAuthorizedOwner || !authUser) return;
     try {
-      await deleteDoc(doc(db, 'system_announcements', ann.id));
-      if (authUser) {
-        const token = await authUser.getIdToken();
-        await fetch(`/api/master/announcements/${encodeURIComponent(ann.id)}`, {
-          method: 'DELETE',
-          credentials: 'include',
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }).catch(() => undefined);
+      const token = await authUser.getIdToken();
+      const resp = await fetch(`/api/master/announcements/${encodeURIComponent(ann.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!resp.ok) {
+        const errJson = (await resp.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errJson?.error || `Delete failed (HTTP ${resp.status})`);
       }
       setActionFeedback({
         type: 'success',
@@ -1446,7 +1406,6 @@ export const AdminConsole: React.FC = () => {
         type: 'error',
         message: err instanceof Error ? err.message : 'Unable to delete announcement.',
       });
-      handleFirestoreError(err, OperationType.DELETE, `system_announcements/${ann.id}`);
     }
   };
 
@@ -2955,7 +2914,7 @@ export const AdminConsole: React.FC = () => {
                   required
                   value={newAnnouncementMessage}
                   onChange={(e) => setNewAnnouncementMessage(e.target.value)}
-                  placeholder="Broadcast message stored in system_announcements..."
+                  placeholder="Broadcast operational notice to all workspaces (stored in PostgreSQL)..."
                   className="flex-1 h-9 px-3 text-sm bg-[#F4F7FA] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] rounded-lg focus:outline-none focus:bg-white dark:focus:bg-[#0F1623] focus:border-blue-600"
                 />
                 <button

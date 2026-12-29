@@ -26,7 +26,6 @@ import {
   getDocFromServer,
   getDocs,
   limit,
-  onSnapshot,
   query,
   runTransaction,
   serverTimestamp,
@@ -1152,6 +1151,13 @@ export interface CrmActions {
   deleteWorkspace: (options?: { deleteAuthAccount?: boolean; scope?: 'self' | 'workspace' }) => Promise<void>;
   runLegacyMigration: () => Promise<void>;
   dismissLegacyMigration: () => void;
+  ensureBillingLoaded: (force?: boolean) => Promise<void>;
+  ensureInviteCodesLoaded: (force?: boolean) => Promise<void>;
+  ensureWorkspaceMembersLoaded: (force?: boolean) => Promise<void>;
+  ensureTeamHubLoaded: (
+    scope?: 'overview' | 'members' | 'roles' | 'collaboration' | 'performance' | 'permissions',
+    force?: boolean
+  ) => Promise<void>;
   refreshTeamHub: () => Promise<void>;
   updateTeamMemberAccess: (
     memberUid: string,
@@ -1496,64 +1502,6 @@ function createDefaultDemoState() {
   };
 }
 
-function saveLocalState(state: ReturnType<typeof createDefaultLocalState>) {
-  writeStorageKey('local', LOCAL_STORAGE_KEY, JSON.stringify(state));
-}
-
-function loadLocalState(): ReturnType<typeof createEmptyWorkspaceState> | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = readStorageWithLegacyFallback(
-      'local',
-      LOCAL_STORAGE_KEY,
-      LEGACY_LOCAL_STORAGE_KEY
-    );
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || !parsed.workspace) {
-      return null;
-    }
-    const toDate = (val: unknown) => (val ? new Date(val as string | number) : new Date());
-    const ws: Workspace = {
-      ...parsed.workspace,
-      createdAt: toDate(parsed.workspace.createdAt),
-      updatedAt: toDate(parsed.workspace.updatedAt),
-      licenseExpiresAt: parsed.workspace.licenseExpiresAt ? toDate(parsed.workspace.licenseExpiresAt) : null,
-      licenseGraceEndsAt: parsed.workspace.licenseGraceEndsAt ? toDate(parsed.workspace.licenseGraceEndsAt) : null,
-      activatedAt: parsed.workspace.activatedAt ? toDate(parsed.workspace.activatedAt) : null,
-    };
-    const hydrateList = <T extends Record<string, any>>(list: unknown): T[] => {
-      if (!Array.isArray(list)) return [];
-      return list.map((item) => {
-        if (!item || typeof item !== 'object') return item;
-        const res: Record<string, any> = { ...item };
-        if ('createdAt' in res && res.createdAt) res.createdAt = toDate(res.createdAt);
-        if ('updatedAt' in res && res.updatedAt) res.updatedAt = toDate(res.updatedAt);
-        if ('date' in res && res.date) res.date = toDate(res.date);
-        if ('dueDate' in res && res.dueDate) res.dueDate = toDate(res.dueDate);
-        if ('expectedCloseDate' in res && res.expectedCloseDate) res.expectedCloseDate = toDate(res.expectedCloseDate);
-        return res as T;
-      });
-    };
-    return {
-      workspace: ws,
-      companies: hydrateList<Company>(parsed.companies),
-      contacts: hydrateList<Contact>(parsed.contacts),
-      deals: hydrateList<Deal>(parsed.deals),
-      activities: hydrateList<Activity>(parsed.activities),
-      campaigns: hydrateList<Campaign>(parsed.campaigns),
-      quotes: hydrateList<Quote>(parsed.quotes),
-      automations: hydrateList<AutomationRule>(parsed.automations),
-      bookingLinks: hydrateList<BookingLink>(parsed.bookingLinks),
-      teamMembers: hydrateList<TeamMember>(parsed.teamMembers),
-      outboundWebhooks: hydrateList<OutboundWebhookConfig>(parsed.outboundWebhooks),
-    };
-  } catch (err) {
-    console.warn('Failed to parse local CRM state from localStorage:', err);
-    return null;
-  }
-}
-
 function getSnapshotFingerprint(snapshot: WorkspaceBackupSnapshot): string {
   return JSON.stringify({
     schemaVersion: snapshot.schemaVersion,
@@ -1578,11 +1526,9 @@ function getSnapshotFingerprint(snapshot: WorkspaceBackupSnapshot): string {
 
 export function useCrmData(options?: { isDemoMode?: boolean }) {
   const isDemoMode = Boolean(options?.isDemoMode);
-  const [initialLocal] = useState(() => {
-    if (isDemoMode) return createDefaultDemoState();
-    const saved = loadLocalState();
-    return saved ?? createEmptyWorkspaceState();
-  });
+  const [initialLocal] = useState(() =>
+    isDemoMode ? createDefaultDemoState() : createEmptyWorkspaceState()
+  );
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -1859,11 +1805,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     () => initialLocal.workspace.storageProvider || 'none'
   );
   const [activeEmailProvider, setActiveEmailProvider] = useState<EmailProviderId>('gmail');
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
-    !isDemoMode && (initialLocal.workspace.storageProvider || 'none') === 'none'
-      ? 'local-only'
-      : 'idle'
-  );
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [hasByosUnsyncedChanges, setHasByosUnsyncedChanges] = useState(false);
   const syncTarget = 'byos' as const;
   const [byosSyncPaused, setByosSyncPaused] = useState(false);
@@ -1882,7 +1824,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [byosConnectionState, setByosConnectionState] = useState<ByosConnectionState>(() => ({
     mode: isDemoMode ? 'demo' : 'disconnected',
     provider: isDemoMode ? 'demo-vault' : initialLocal.workspace.storageProvider || 'none',
-    label: isDemoMode ? 'Sample Demo Vault (In-Memory)' : 'Checking BYOS status...',
+    label: isDemoMode ? 'Sample Demo Vault (In-Memory)' : 'PostgreSQL (Primary Database)',
     isSingleDevice: isDemoMode,
     canUpload: isDemoMode,
   }));
@@ -1899,7 +1841,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
   const workspaceRef = useRef<Workspace | null>(workspace);
   workspaceRef.current = workspace;
-  const pendingLocalStateRef = useRef<ReturnType<typeof createDefaultLocalState> | null>(null);
   const pendingLegacySnapshotRef = useRef<{
     snapshot: WorkspaceBackupSnapshot;
     fileName: string;
@@ -1921,6 +1862,33 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const processingQueueIdsRef = useRef<Set<string>>(new Set());
   const bootstrapInFlightRef = useRef<{ uid: string; promise: Promise<string | null> } | null>(null);
   const bootstrappedUidRef = useRef<string | null>(null);
+  const operatorRoleCacheRef = useRef<Map<string, PlatformOperatorRole | null>>(new Map());
+  const upsertedProfileKeyRef = useRef<string | null>(null);
+  const workspaceMetaLoadedWsRef = useRef<string | null>(null);
+  const entitlementsLoadedWsRef = useRef<string | null>(null);
+  const entitlementsInFlightRef = useRef<{ wsId: string; promise: Promise<void> } | null>(null);
+  const paymentsLoadedWsRef = useRef<string | null>(null);
+  const paymentsInFlightRef = useRef<{ wsId: string; promise: Promise<void> } | null>(null);
+  const inviteCodesLoadedWsRef = useRef<string | null>(null);
+  const inviteCodesInFlightRef = useRef<{ wsId: string; promise: Promise<void> } | null>(null);
+  const membersLoadedWsRef = useRef<string | null>(null);
+  const membersInFlightRef = useRef<{ wsId: string; promise: Promise<void> } | null>(null);
+  const loadedTeamScopesRef = useRef<Map<string, Set<string>>>(new Map());
+  const teamScopeInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const clearSessionReadCaches = useCallback(() => {
+    upsertedProfileKeyRef.current = null;
+    workspaceMetaLoadedWsRef.current = null;
+    entitlementsLoadedWsRef.current = null;
+    entitlementsInFlightRef.current = null;
+    paymentsLoadedWsRef.current = null;
+    paymentsInFlightRef.current = null;
+    inviteCodesLoadedWsRef.current = null;
+    inviteCodesInFlightRef.current = null;
+    membersLoadedWsRef.current = null;
+    membersInFlightRef.current = null;
+    loadedTeamScopesRef.current.clear();
+    teamScopeInFlightRef.current.clear();
+  }, []);
   const [syncUiState, setSyncUiState] = useState<WorkspaceSyncUiState>(() => ({
     detailedState: 'restoring',
     storageEngine: 'postgres-direct',
@@ -2050,67 +2018,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   }, [isDemoMode, user, activeWorkspaceId]);
 
   useEffect(() => {
-    if (isDemoMode || user || !workspace) {
-      pendingLocalStateRef.current = null;
-      return;
-    }
-    pendingLocalStateRef.current = {
-      workspace,
-      companies,
-      contacts,
-      deals,
-      activities,
-      campaigns,
-      quotes,
-      automations,
-      bookingLinks,
-      teamMembers,
-      outboundWebhooks,
-    };
-    const timer = window.setTimeout(() => {
-      if (!isDemoMode && pendingLocalStateRef.current) {
-        saveLocalState(pendingLocalStateRef.current);
-        pendingLocalStateRef.current = null;
-      }
-    }, 350);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    isDemoMode,
-    user,
-    workspace,
-    companies,
-    contacts,
-    deals,
-    activities,
-    campaigns,
-    quotes,
-    automations,
-    bookingLinks,
-    teamMembers,
-    outboundWebhooks,
-  ]);
-
-  useEffect(() => {
-    const flushPendingLocal = () => {
-      if (isDemoMode) {
-        pendingLocalStateRef.current = null;
-        return;
-      }
-      if (pendingLocalStateRef.current) {
-        saveLocalState(pendingLocalStateRef.current);
-        pendingLocalStateRef.current = null;
-      }
-    };
-    window.addEventListener('pagehide', flushPendingLocal);
-    return () => {
-      window.removeEventListener('pagehide', flushPendingLocal);
-      flushPendingLocal();
-    };
-  }, [isDemoMode]);
-
-  useEffect(() => {
     if (!isFirebaseConfigured || !auth) {
       setAuthUser(null);
       setAuthReady(true);
@@ -2120,7 +2027,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setMembershipRole(null);
       setPlatformOperatorRole(null);
       bootstrappedUidRef.current = null;
-      const local = isDemoMode ? createDefaultDemoState() : (loadLocalState() ?? createEmptyWorkspaceState());
+      const local = isDemoMode ? createDefaultDemoState() : createEmptyWorkspaceState();
       setWorkspace(local.workspace);
       setCompanies(local.companies);
       setContacts(local.contacts);
@@ -2187,6 +2094,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           setActiveWorkspaceId(null);
           setReadyWorkspaceId(null);
           setMembershipRole(null);
+          setCompanies([]);
+          setContacts([]);
+          setDeals([]);
+          setActivities([]);
+          setCampaigns([]);
+          setQuotes([]);
+          setAutomations([]);
+          setBookingLinks([]);
+          setTeamMembers([]);
+          setOutboundWebhooks([]);
+          setCrmHistoryEvents([]);
         }
         try {
           const tokenResult = await firebaseUser.getIdTokenResult();
@@ -2199,12 +2117,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           }
         }
       } else {
+        clearSessionReadCaches();
         setTokenClaims(null);
         setActiveWorkspaceId(null);
         setReadyWorkspaceId(null);
         setMembershipRole(null);
         setPlatformOperatorRole(null);
-        const local = isDemoMode ? createDefaultDemoState() : (loadLocalState() ?? createEmptyWorkspaceState());
+        const local = isDemoMode ? createDefaultDemoState() : createEmptyWorkspaceState();
         setWorkspace(local.workspace);
         setCompanies(local.companies);
         setContacts(local.contacts);
@@ -2231,7 +2150,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       cancelled = true;
       unsub();
     };
-  }, [isDemoMode]);
+  }, [isDemoMode, clearSessionReadCaches]);
 
   useEffect(() => {
     if (!isDemoMode || user) return;
@@ -2532,7 +2451,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     []
   );
 
-  // Resolve platform operator status (note: master admin 2FA session lives strictly on masteradmin subdomain)
+  // Resolve platform operator status (cached per session per uid to avoid redundant reads on reloads)
   useEffect(() => {
     if (!authReady || !user) return;
     let cancelled = false;
@@ -2542,9 +2461,11 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       const platformCode =
         pendingPlatformInviteCode || readInitialPendingPlatformInviteCode();
       if (platformCode) {
+        operatorRoleCacheRef.current.delete(user.uid);
         const redeemed = await redeemPlatformAdminInviteWithUser(user, platformCode);
         if (cancelled) return;
         if (redeemed.ok) {
+          operatorRoleCacheRef.current.set(user.uid, 'admin_staff');
           return;
         }
         clearStoredPendingPlatformInviteCode();
@@ -2556,9 +2477,31 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       if (isMasterAdminSession(user, tokenClaims ? { claims: tokenClaims } : null)) {
         if (!cancelled) {
+          operatorRoleCacheRef.current.set(user.uid, 'master_admin');
           setPlatformOperatorRole('master_admin');
         }
         return;
+      }
+
+      if (operatorRoleCacheRef.current.has(user.uid)) {
+        if (!cancelled) {
+          setPlatformOperatorRole(operatorRoleCacheRef.current.get(user.uid) ?? null);
+        }
+        return;
+      }
+
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          const cachedOp = window.sessionStorage.getItem(`veylo_op_role_${user.uid}`);
+          if (cachedOp === 'admin_staff' || cachedOp === 'none') {
+            const parsedRole = cachedOp === 'admin_staff' ? 'admin_staff' : null;
+            operatorRoleCacheRef.current.set(user.uid, parsedRole);
+            if (!cancelled) setPlatformOperatorRole(parsedRole);
+            return;
+          }
+        }
+      } catch {
+        // ignore sessionStorage failures
       }
 
       try {
@@ -2569,6 +2512,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           adminSnap.data()?.role === 'admin_staff' &&
           adminSnap.data()?.status === 'active'
         ) {
+          operatorRoleCacheRef.current.set(user.uid, 'admin_staff');
+          try {
+            window.sessionStorage?.setItem(`veylo_op_role_${user.uid}`, 'admin_staff');
+          } catch {
+            // ignore
+          }
           setPlatformOperatorRole('admin_staff');
           return;
         }
@@ -2576,6 +2525,12 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         // Regular non-operator user
       }
 
+      operatorRoleCacheRef.current.set(user.uid, null);
+      try {
+        window.sessionStorage?.setItem(`veylo_op_role_${user.uid}`, 'none');
+      } catch {
+        // ignore
+      }
       if (!cancelled) {
         setPlatformOperatorRole(null);
       }
@@ -2614,6 +2569,22 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           ? clampString(currentUser.photoURL.trim(), 500)
           : undefined;
 
+      const profileKey = `${currentUser.uid}|${defaultWorkspaceId || ''}|${cleanEmail}|${cleanName}|${providerId}|${photoUrl || ''}|${Boolean(currentUser.emailVerified)}`;
+      if (upsertedProfileKeyRef.current === profileKey) {
+        return;
+      }
+      try {
+        if (typeof window !== 'undefined' && window.sessionStorage) {
+          const cachedKey = window.sessionStorage.getItem(`veylo_user_profile_synced_${currentUser.uid}`);
+          if (cachedKey === profileKey) {
+            upsertedProfileKeyRef.current = profileKey;
+            return;
+          }
+        }
+      } catch {
+        // ignore
+      }
+
       let existingUserSnap;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
@@ -2632,11 +2603,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
       if (!existingUserSnap) return;
 
+      const existingData = existingUserSnap.exists() ? existingUserSnap.data() : null;
       const resolvedDefaultWs =
         defaultWorkspaceId ||
-        (existingUserSnap.exists() && typeof existingUserSnap.data()?.defaultWorkspaceId === 'string'
-          ? String(existingUserSnap.data()?.defaultWorkspaceId)
+        (existingData && typeof existingData.defaultWorkspaceId === 'string'
+          ? String(existingData.defaultWorkspaceId)
           : currentUser.uid);
+
+      const resolvedProfileKey = `${currentUser.uid}|${resolvedDefaultWs}|${cleanEmail}|${cleanName}|${providerId}|${photoUrl || ''}|${Boolean(currentUser.emailVerified)}`;
 
       try {
         if (!existingUserSnap.exists()) {
@@ -2653,16 +2627,34 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             lastLoginAt: serverTimestamp(),
           });
         } else {
-          await updateDoc(userRef, {
-            email: cleanEmail,
-            displayName: cleanName,
-            ...(photoUrl ? { photoURL: photoUrl } : {}),
-            providerId,
-            emailVerified: Boolean(currentUser.emailVerified),
-            defaultWorkspaceId: resolvedDefaultWs,
-            updatedAt: serverTimestamp(),
-            lastLoginAt: serverTimestamp(),
-          });
+          const unchanged =
+            existingData?.email === cleanEmail &&
+            existingData?.displayName === cleanName &&
+            (photoUrl ? existingData?.photoURL === photoUrl : !existingData?.photoURL) &&
+            existingData?.providerId === providerId &&
+            Boolean(existingData?.emailVerified) === Boolean(currentUser.emailVerified) &&
+            existingData?.defaultWorkspaceId === resolvedDefaultWs;
+          if (!unchanged) {
+            await updateDoc(userRef, {
+              email: cleanEmail,
+              displayName: cleanName,
+              ...(photoUrl ? { photoURL: photoUrl } : {}),
+              providerId,
+              emailVerified: Boolean(currentUser.emailVerified),
+              defaultWorkspaceId: resolvedDefaultWs,
+              updatedAt: serverTimestamp(),
+              lastLoginAt: serverTimestamp(),
+            });
+          }
+        }
+        upsertedProfileKeyRef.current = resolvedProfileKey;
+        try {
+          window.sessionStorage?.setItem(
+            `veylo_user_profile_synced_${currentUser.uid}`,
+            resolvedProfileKey
+          );
+        } catch {
+          // ignore
         }
       } catch (err) {
         if (isTransientOfflineError(err)) return;
@@ -2964,6 +2956,14 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               `${VEYLO_STORAGE_KEYS.loginLoggedPrefix}${currentUser.uid}`,
               '1'
             );
+            try {
+              window.localStorage?.setItem(
+                `veylo_owner_member_ok_${targetWsId}_${currentUser.uid}`,
+                '1'
+              );
+            } catch {
+              // ignore
+            }
             removeStorageKeys(
               'session',
               `${VEYLO_STORAGE_KEYS.pendingSignupPrefix}${currentUser.uid}`,
@@ -2981,24 +2981,39 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           }
         } else {
           if (targetWsId === currentUser.uid) {
+            const ownerMemberMarkerKey = `veylo_owner_member_ok_${targetWsId}_${currentUser.uid}`;
+            let alreadyVerifiedOwnerMember = false;
             try {
-              const ownerMemberRef = doc(db, 'workspaces', targetWsId, 'members', currentUser.uid);
-              const ownerMemberSnap = await getDoc(ownerMemberRef);
-              if (!ownerMemberSnap.exists()) {
-                await setDoc(ownerMemberRef, {
-                  uid: currentUser.uid,
-                  email: ownerEmail,
-                  displayName: ownerName,
-                  workspaceId: targetWsId,
-                  companyId: targetWsId,
-                  role: 'company_admin',
-                  status: 'active',
-                  createdAt: serverTimestamp(),
-                  updatedAt: serverTimestamp(),
-                });
-              }
+              alreadyVerifiedOwnerMember =
+                window.localStorage?.getItem(ownerMemberMarkerKey) === '1';
             } catch {
-              // Non-fatal if member record already exists under strict admin checks
+              alreadyVerifiedOwnerMember = false;
+            }
+            if (!alreadyVerifiedOwnerMember) {
+              try {
+                const ownerMemberRef = doc(db, 'workspaces', targetWsId, 'members', currentUser.uid);
+                const ownerMemberSnap = await getDoc(ownerMemberRef);
+                if (!ownerMemberSnap.exists()) {
+                  await setDoc(ownerMemberRef, {
+                    uid: currentUser.uid,
+                    email: ownerEmail,
+                    displayName: ownerName,
+                    workspaceId: targetWsId,
+                    companyId: targetWsId,
+                    role: 'company_admin',
+                    status: 'active',
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+                try {
+                  window.localStorage?.setItem(ownerMemberMarkerKey, '1');
+                } catch {
+                  // ignore
+                }
+              } catch {
+                // Non-fatal if member record already exists under strict admin checks
+              }
             }
           }
 
@@ -3054,6 +3069,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               ].slice(0, 100)
             );
           }
+        }
+
+        if (existingSnap.exists()) {
+          applyWorkspaceMetaDoc(targetWsId, existingSnap.data() as Record<string, unknown>, currentUser.uid);
+          workspaceMetaLoadedWsRef.current = targetWsId;
+          setLoadingData(false);
+          setHydrating(false);
         }
 
         return targetWsId;
@@ -3120,134 +3142,119 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     bootstrapAuthenticatedWorkspace,
   ]);
 
-  // Real-time Firestore listeners once authenticated and bound to activeWorkspaceId
+  // Apply strictly permitted SaaS/Billing/Storage metadata from Firestore workspace document.
+  // All CRM business settings & configurations live exclusively in PostgreSQL.
+  const applyWorkspaceMetaDoc = useCallback(
+    (wsId: string, data: Record<string, unknown>, currentUid?: string) => {
+      const rawStorageProvider = data.storageProvider as StorageProviderId | undefined;
+      const isExplicitStorageConnected = Boolean(
+        data.storageConnected === true &&
+        rawStorageProvider &&
+        rawStorageProvider !== 'none'
+      );
+      const resolvedStorageProvider: StorageProviderId =
+        rawStorageProvider === 'google-drive' ||
+        rawStorageProvider === 'local-folder' ||
+        rawStorageProvider === 'none'
+          ? isExplicitStorageConnected
+            ? rawStorageProvider
+            : rawStorageProvider === 'google-drive' && data.storageConnected === undefined
+              ? 'none'
+              : rawStorageProvider
+          : 'none';
+      const cachedOnboarding = currentUid ? readCachedOnboardingState(currentUid, wsId) : null;
+      const effectiveOnboardingCompleted =
+        data.onboardingCompleted !== undefined
+          ? Boolean(data.onboardingCompleted) || Boolean(cachedOnboarding?.onboardingCompleted)
+          : cachedOnboarding?.onboardingCompleted ?? true;
+      const effectiveOnboardingSetupCompleted =
+        data.onboardingSetupCompleted !== undefined
+          ? Boolean(data.onboardingSetupCompleted) || Boolean(cachedOnboarding?.onboardingSetupCompleted)
+          : cachedOnboarding?.onboardingSetupCompleted ?? true;
+      if (currentUid && (effectiveOnboardingCompleted || effectiveOnboardingSetupCompleted)) {
+        writeCachedOnboardingState(currentUid, wsId, {
+          onboardingCompleted: effectiveOnboardingCompleted,
+          onboardingSetupCompleted: effectiveOnboardingSetupCompleted,
+        });
+      }
+      setWorkspace((prev) => {
+        const base =
+          prev && prev.id === wsId
+            ? prev
+            : {
+                ...createEmptyWorkspaceState().workspace,
+                id: wsId,
+              };
+        return {
+          ...base,
+          id: wsId,
+          ownerId: typeof data.ownerId === 'string' ? data.ownerId : base.ownerId,
+          ownerEmail: typeof data.ownerEmail === 'string' ? data.ownerEmail : base.ownerEmail,
+          ownerName: typeof data.ownerName === 'string' ? data.ownerName : base.ownerName,
+          name: typeof data.name === 'string' && data.name ? data.name : base.name,
+          companyId:
+            typeof data.companyId === 'string' && data.companyId ? data.companyId : wsId,
+          onboardingCompleted: effectiveOnboardingCompleted,
+          onboardingSetupCompleted: effectiveOnboardingSetupCompleted,
+          storageProvider: resolvedStorageProvider,
+          storageConnected: isExplicitStorageConnected,
+          aiEnabled: Boolean(data.aiEnabled),
+          suspended: Boolean(data.suspended),
+          plan: normalizeLegacyOrTierPlan(data.plan),
+          licenseStatus:
+            data.licenseStatus === 'active' ||
+            data.licenseStatus === 'expired' ||
+            data.licenseStatus === 'suspended' ||
+            data.licenseStatus === 'refunded'
+              ? data.licenseStatus
+              : 'unactivated',
+          baseSeats: Math.max(0, Number(data.baseSeats) || 0),
+          extraSeats: Math.max(0, Number(data.extraSeats) || 0),
+          licenseExpiresAt: coerceDateOrNull(data.licenseExpiresAt),
+          licenseGraceEndsAt: coerceDateOrNull(data.licenseGraceEndsAt),
+          activeEntitlementId:
+            typeof data.activeEntitlementId === 'string' && data.activeEntitlementId
+              ? data.activeEntitlementId
+              : null,
+          activatedAt: coerceDateOrNull(data.activatedAt),
+          lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : undefined,
+          dodoSubscriptionId:
+            typeof data.dodoSubscriptionId === 'string' ? data.dodoSubscriptionId : undefined,
+          activatedLicenseKey:
+            typeof data.activatedLicenseKey === 'string' ? data.activatedLicenseKey : undefined,
+          createdAt: toDate(data.createdAt),
+          updatedAt: toDate(data.updatedAt),
+        };
+      });
+      setActiveStorageProvider(resolvedStorageProvider);
+    },
+    []
+  );
+
+  // Fallback one-shot fetch ONLY if workspace metadata wasn't already hydrated during bootstrap
   useEffect(() => {
     if (!authReady || !user || !activeWorkspaceId || readyWorkspaceId !== activeWorkspaceId) return;
+    if (workspaceMetaLoadedWsRef.current === activeWorkspaceId && workspace?.id === activeWorkspaceId) {
+      setLoadingData(false);
+      setHydrating(false);
+      return;
+    }
+    let cancelled = false;
     setLoadingData(true);
     const wsId = activeWorkspaceId;
-
     const wsPath = `workspaces/${wsId}`;
-    const unsubWs = onSnapshot(
-      doc(db, 'workspaces', wsId),
-      (snap) => {
+    void getDoc(doc(db, 'workspaces', wsId))
+      .then((snap) => {
+        if (cancelled) return;
         if (snap.exists()) {
-          const data = snap.data();
-          const stages = sanitizeStages(data.customStages);
-          const pipelines = sanitizePipelines(data.pipelines, stages);
-          const normalizedWorkspaceCurrency = normalizeCurrencyCode(
-            data.baseCurrency ?? data.currency,
-            'USD'
-          );
-          const rawStorageProvider = data.storageProvider as StorageProviderId | undefined;
-          const isExplicitStorageConnected = Boolean(
-            data.storageConnected === true &&
-            rawStorageProvider &&
-            rawStorageProvider !== 'none'
-          );
-          const resolvedStorageProvider: StorageProviderId =
-            rawStorageProvider === 'google-drive' ||
-            rawStorageProvider === 'local-folder' ||
-            rawStorageProvider === 'none'
-              ? isExplicitStorageConnected
-                ? rawStorageProvider
-                : rawStorageProvider === 'google-drive' && data.storageConnected === undefined
-                  ? 'none'
-                  : rawStorageProvider
-              : 'none';
-          const cachedOnboarding = readCachedOnboardingState(user.uid, snap.id);
-          const rawOnboardingCompleted =
-            data.onboardingCompleted === undefined ? true : Boolean(data.onboardingCompleted);
-          const rawOnboardingSetupCompleted =
-            data.onboardingSetupCompleted === undefined
-              ? true
-              : Boolean(data.onboardingSetupCompleted);
-          const effectiveOnboardingCompleted =
-            rawOnboardingCompleted || Boolean(cachedOnboarding?.onboardingCompleted);
-          const effectiveOnboardingSetupCompleted =
-            rawOnboardingSetupCompleted || Boolean(cachedOnboarding?.onboardingSetupCompleted);
-          if (effectiveOnboardingCompleted || effectiveOnboardingSetupCompleted) {
-            writeCachedOnboardingState(user.uid, snap.id, {
-              onboardingCompleted: effectiveOnboardingCompleted,
-              onboardingSetupCompleted: effectiveOnboardingSetupCompleted,
-            });
-          }
-          setWorkspace((prev) => ({
-            id: snap.id,
-            ownerId: data.ownerId,
-            ownerEmail: data.ownerEmail,
-            ownerName: data.ownerName,
-            name: data.name,
-            industry: data.industry,
-            currency: normalizedWorkspaceCurrency,
-            baseCurrency: normalizedWorkspaceCurrency,
-            monthlyGoal: data.monthlyGoal,
-            interfaceMode: data.interfaceMode === 'simple' ? 'simple' : 'complete',
-            customStages: pipelines[0]?.stages || stages,
-            pipelines,
-            customFields: data.customFields
-              ? sanitizeCustomFields(data.customFields)
-              : DEFAULT_CUSTOM_FIELDS,
-            serviceCatalog: sanitizeServiceCatalog(data.serviceCatalog),
-            savedViews: sanitizeSavedViews(data.savedViews),
-            fileLinks:
-              Array.isArray(data.fileLinks) && data.fileLinks.length > 0
-                ? sanitizeFileLinks(data.fileLinks)
-                : prev?.id === snap.id && Array.isArray(prev.fileLinks)
-                  ? prev.fileLinks
-                  : [],
-            dashboardLayout: sanitizeDashboardLayout(data.dashboardLayout),
-            seeded: Boolean(data.seeded),
-            companyId:
-              typeof data.companyId === 'string' && data.companyId ? data.companyId : snap.id,
-            defaultCountryCode:
-              typeof data.defaultCountryCode === 'string' && data.defaultCountryCode
-                ? data.defaultCountryCode
-                : '+1',
-            onboardingCompleted: effectiveOnboardingCompleted,
-            onboardingSetupCompleted: effectiveOnboardingSetupCompleted,
-            teamSizeBand:
-              data.teamSizeBand === 'just-me' ||
-              data.teamSizeBand === '2-5' ||
-              data.teamSizeBand === '6-15' ||
-              data.teamSizeBand === '15+'
-                ? data.teamSizeBand
-                : undefined,
-            storageProvider: resolvedStorageProvider,
-            storageConnected: isExplicitStorageConnected,
-            staffVisibilityMode: data.staffVisibilityMode === 'assigned' ? 'assigned' : 'all',
-            aiEnabled: Boolean(data.aiEnabled),
-            suspended: Boolean(data.suspended),
-            plan: normalizeLegacyOrTierPlan(data.plan),
-            licenseStatus:
-              data.licenseStatus === 'active' ||
-              data.licenseStatus === 'expired' ||
-              data.licenseStatus === 'suspended' ||
-              data.licenseStatus === 'refunded'
-                ? data.licenseStatus
-                : 'unactivated',
-            baseSeats: Math.max(0, Number(data.baseSeats) || 0),
-            extraSeats: Math.max(0, Number(data.extraSeats) || 0),
-            licenseExpiresAt: coerceDateOrNull(data.licenseExpiresAt),
-            licenseGraceEndsAt: coerceDateOrNull(data.licenseGraceEndsAt),
-            activeEntitlementId:
-              typeof data.activeEntitlementId === 'string' && data.activeEntitlementId
-                ? data.activeEntitlementId
-                : null,
-            activatedAt: coerceDateOrNull(data.activatedAt),
-            lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : undefined,
-            dodoSubscriptionId:
-              typeof data.dodoSubscriptionId === 'string' ? data.dodoSubscriptionId : undefined,
-            activatedLicenseKey:
-              typeof data.activatedLicenseKey === 'string' ? data.activatedLicenseKey : undefined,
-            createdAt: toDate(data.createdAt),
-            updatedAt: toDate(data.updatedAt),
-          }));
-          setActiveStorageProvider(resolvedStorageProvider);
+          applyWorkspaceMetaDoc(snap.id, snap.data() as Record<string, unknown>, user.uid);
+          workspaceMetaLoadedWsRef.current = wsId;
         }
         setLoadingData(false);
         setHydrating(false);
-      },
-      (err) => {
+      })
+      .catch((err) => {
+        if (cancelled) return;
         setLoadingData(false);
         setHydrating(false);
         if (isTransientOfflineError(err)) {
@@ -3255,137 +3262,159 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           return;
         }
         handleFirestoreError(err, OperationType.GET, wsPath);
-      }
-    );
-
-    const membersPath = `workspaces/${wsId}/members`;
-    const unsubMembers = onSnapshot(
-      query(collection(db, 'workspaces', wsId, 'members'), limit(250)),
-      (snap) => {
-        let count = 0;
-        const memberRows: WorkspaceMember[] = [];
-        for (const memberDoc of snap.docs) {
-          const m = memberDoc.data();
-          const role = m.role === 'company_admin' ? 'company_admin' : 'company_staff';
-          const status =
-            m.status === 'suspended' || m.status === 'revoked' ? m.status : 'active';
-          if (status === 'active' && role === 'company_staff') {
-            count += 1;
-          }
-          if (memberDoc.id === user.uid && status === 'active') {
-            setMembershipRole(role);
-          }
-          const stageVal =
-            m.handoverStage === 'access_suspended' ||
-            m.handoverStage === 'crm_verified' ||
-            m.handoverStage === 'ai_transferred' ||
-            m.handoverStage === 'completed'
-              ? (m.handoverStage as HandoverSagaStage)
-              : null;
-          memberRows.push({
-            id: memberDoc.id,
-            uid: String(m.uid || memberDoc.id),
-            email: String(m.email || ''),
-            displayName: String(m.displayName || m.name || m.email || memberDoc.id),
-            workspaceId: String(m.workspaceId || wsId),
-            companyId: String(m.companyId || wsId),
-            role,
-            status,
-            seatAccessState:
-              m.seatAccessState === 'seat_locked' ? 'seat_locked' : 'active',
-            handoverPending: m.handoverPending === true,
-            handoverOperationId:
-              typeof m.handoverOperationId === 'string' ? m.handoverOperationId : null,
-            handoverStage: stageVal,
-            handoverCrmVerified:
-              stageVal === 'crm_verified' ||
-              stageVal === 'ai_transferred' ||
-              stageVal === 'completed',
-            handoverReason: typeof m.handoverReason === 'string' ? m.handoverReason : null,
-            handoverSuspendedAt: m.handoverSuspendedAt
-              ? toDate(m.handoverSuspendedAt).toISOString()
-              : null,
-            handoverSuspendedByUid:
-              typeof m.handoverSuspendedByUid === 'string' ? m.handoverSuspendedByUid : null,
-            handoverReplacementUid:
-              typeof m.handoverReplacementUid === 'string' ? m.handoverReplacementUid : null,
-            handoverCompletedAt: m.handoverCompletedAt
-              ? toDate(m.handoverCompletedAt).toISOString()
-              : null,
-            handoverCompletedByUid:
-              typeof m.handoverCompletedByUid === 'string' ? m.handoverCompletedByUid : null,
-            createdAt: toDate(m.createdAt),
-            updatedAt: toDate(m.updatedAt),
-          });
-        }
-        setWorkspaceMembers(memberRows);
-        setActiveStaffCount(count);
-      },
-      () => {
-        // Non-fatal if member roster cannot be read during unactivated setup
-      }
-    );
-
-    return () => {
-      unsubWs();
-      unsubMembers();
-    };
-  }, [authReady, user, activeWorkspaceId, readyWorkspaceId]);
-
-  const fetchEntitlementsOnce = useCallback(async (wsId: string) => {
-    try {
-      const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'entitlements'), limit(200)));
-      const rows: RawEntitlementInput[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          entitlementId: typeof data.entitlementId === 'string' ? data.entitlementId : d.id,
-          paymentId: typeof data.paymentId === 'string' ? data.paymentId : '',
-          kind: data.kind,
-          planKey: data.planKey,
-          planName: typeof data.planName === 'string' ? data.planName : undefined,
-          billingCategory: data.billingCategory,
-          billingCycle: data.billingCycle,
-          seats: data.seats,
-          baseSeats: data.baseSeats,
-          extraSeats: data.extraSeats,
-          durationDays: data.durationDays,
-          startsAt: coerceDateOrNull(data.startsAt),
-          expiresAt: coerceDateOrNull(data.expiresAt),
-          graceEndsAt: coerceDateOrNull(data.graceEndsAt),
-          status: data.status,
-          linkedPassEntitlementId:
-            typeof data.linkedPassEntitlementId === 'string'
-              ? data.linkedPassEntitlementId
-              : null,
-          overriddenAt: coerceDateOrNull(data.overriddenAt),
-          overriddenByEntitlementId:
-            typeof data.overriddenByEntitlementId === 'string'
-              ? data.overriddenByEntitlementId
-              : null,
-          refundSuperseded: data.refundSuperseded === true,
-          refundSupersededAt: coerceDateOrNull(data.refundSupersededAt),
-          refundedAt: coerceDateOrNull(data.refundedAt),
-          refundId: typeof data.refundId === 'string' ? data.refundId : null,
-          amountCents: data.amountCents,
-          grantedByEmail: typeof data.grantedByEmail === 'string' ? data.grantedByEmail : null,
-          reason: typeof data.reason === 'string' ? data.reason : null,
-          createdAt: coerceDateOrNull(data.createdAt),
-        };
       });
-      setEntitlements(rows);
-    } catch {
-      setEntitlements([]);
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user, activeWorkspaceId, readyWorkspaceId, workspace?.id, applyWorkspaceMetaDoc]);
+
+  const fetchWorkspaceMembersOnce = useCallback(
+    async (wsId: string, force = false) => {
+      if (!force && membersLoadedWsRef.current === wsId) return;
+      if (!force && membersInFlightRef.current?.wsId === wsId) {
+        return membersInFlightRef.current.promise;
+      }
+      const promise = (async () => {
+        try {
+          const snap = await getDocs(
+            query(collection(db, 'workspaces', wsId, 'members'), limit(250))
+          );
+          let count = 0;
+          const memberRows: WorkspaceMember[] = [];
+          for (const memberDoc of snap.docs) {
+            const m = memberDoc.data();
+            const role = m.role === 'company_admin' ? 'company_admin' : 'company_staff';
+            const status =
+              m.status === 'suspended' || m.status === 'revoked' ? m.status : 'active';
+            if (status === 'active' && role === 'company_staff') {
+              count += 1;
+            }
+            if (user?.uid && memberDoc.id === user.uid && status === 'active') {
+              setMembershipRole(role);
+            }
+            const stageVal =
+              m.handoverStage === 'access_suspended' ||
+              m.handoverStage === 'crm_verified' ||
+              m.handoverStage === 'ai_transferred' ||
+              m.handoverStage === 'completed'
+                ? (m.handoverStage as HandoverSagaStage)
+                : null;
+            memberRows.push({
+              id: memberDoc.id,
+              uid: String(m.uid || memberDoc.id),
+              email: String(m.email || ''),
+              displayName: String(m.displayName || m.name || m.email || memberDoc.id),
+              workspaceId: String(m.workspaceId || wsId),
+              companyId: String(m.companyId || wsId),
+              role,
+              status,
+              seatAccessState:
+                m.seatAccessState === 'seat_locked' ? 'seat_locked' : 'active',
+              handoverPending: m.handoverPending === true,
+              handoverOperationId:
+                typeof m.handoverOperationId === 'string' ? m.handoverOperationId : null,
+              handoverStage: stageVal,
+              handoverCrmVerified:
+                stageVal === 'crm_verified' ||
+                stageVal === 'ai_transferred' ||
+                stageVal === 'completed',
+              handoverReason: typeof m.handoverReason === 'string' ? m.handoverReason : null,
+              handoverSuspendedAt: m.handoverSuspendedAt
+                ? toDate(m.handoverSuspendedAt).toISOString()
+                : null,
+              handoverSuspendedByUid:
+                typeof m.handoverSuspendedByUid === 'string' ? m.handoverSuspendedByUid : null,
+              handoverReplacementUid:
+                typeof m.handoverReplacementUid === 'string' ? m.handoverReplacementUid : null,
+              handoverCompletedAt: m.handoverCompletedAt
+                ? toDate(m.handoverCompletedAt).toISOString()
+                : null,
+              handoverCompletedByUid:
+                typeof m.handoverCompletedByUid === 'string' ? m.handoverCompletedByUid : null,
+              createdAt: toDate(m.createdAt),
+              updatedAt: toDate(m.updatedAt),
+            });
+          }
+          membersLoadedWsRef.current = wsId;
+          setWorkspaceMembers(memberRows);
+          setActiveStaffCount(count);
+        } catch {
+          // Non-fatal if member roster cannot be read during unactivated setup
+        } finally {
+          if (membersInFlightRef.current?.wsId === wsId) {
+            membersInFlightRef.current = null;
+          }
+        }
+      })();
+      membersInFlightRef.current = { wsId, promise };
+      return promise;
+    },
+    [user?.uid]
+  );
+
+  const fetchEntitlementsOnce = useCallback(async (wsId: string, force = false) => {
+    if (!force && entitlementsLoadedWsRef.current === wsId) return;
+    if (!force && entitlementsInFlightRef.current?.wsId === wsId) {
+      return entitlementsInFlightRef.current.promise;
     }
+    const promise = (async () => {
+      try {
+        const snap = await getDocs(
+          query(collection(db, 'workspaces', wsId, 'entitlements'), limit(200))
+        );
+        const rows: RawEntitlementInput[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            entitlementId: typeof data.entitlementId === 'string' ? data.entitlementId : d.id,
+            paymentId: typeof data.paymentId === 'string' ? data.paymentId : '',
+            kind: data.kind,
+            planKey: data.planKey,
+            planName: typeof data.planName === 'string' ? data.planName : undefined,
+            billingCategory: data.billingCategory,
+            billingCycle: data.billingCycle,
+            seats: data.seats,
+            baseSeats: data.baseSeats,
+            extraSeats: data.extraSeats,
+            durationDays: data.durationDays,
+            startsAt: coerceDateOrNull(data.startsAt),
+            expiresAt: coerceDateOrNull(data.expiresAt),
+            graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+            status: data.status,
+            linkedPassEntitlementId:
+              typeof data.linkedPassEntitlementId === 'string'
+                ? data.linkedPassEntitlementId
+                : null,
+            overriddenAt: coerceDateOrNull(data.overriddenAt),
+            overriddenByEntitlementId:
+              typeof data.overriddenByEntitlementId === 'string'
+                ? data.overriddenByEntitlementId
+                : null,
+            refundSuperseded: data.refundSuperseded === true,
+            refundSupersededAt: coerceDateOrNull(data.refundSupersededAt),
+            refundedAt: coerceDateOrNull(data.refundedAt),
+            refundId: typeof data.refundId === 'string' ? data.refundId : null,
+            amountCents: data.amountCents,
+            grantedByEmail: typeof data.grantedByEmail === 'string' ? data.grantedByEmail : null,
+            reason: typeof data.reason === 'string' ? data.reason : null,
+            createdAt: coerceDateOrNull(data.createdAt),
+          };
+        });
+        entitlementsLoadedWsRef.current = wsId;
+        setEntitlements(rows);
+      } catch {
+        setEntitlements([]);
+      } finally {
+        if (entitlementsInFlightRef.current?.wsId === wsId) {
+          entitlementsInFlightRef.current = null;
+        }
+      }
+    })();
+    entitlementsInFlightRef.current = { wsId, promise };
+    return promise;
   }, []);
 
   const userUid = user?.uid ?? null;
-  useEffect(() => {
-    if (!authReady || !userUid || !activeWorkspaceId || readyWorkspaceId !== activeWorkspaceId) {
-      return;
-    }
-    void fetchEntitlementsOnce(activeWorkspaceId);
-  }, [authReady, userUid, activeWorkspaceId, readyWorkspaceId, fetchEntitlementsOnce]);
 
   const workspaceHasPaidAccess = useMemo(() => {
     if (isDemoMode || !user) return true;
@@ -3538,204 +3567,229 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const isCompanyStaffBool = accessContext.isCompanyStaff;
   const loadedWorkspaceId = workspace?.id ?? null;
 
-  const fetchInviteCodesOnce = useCallback(async (wsId: string) => {
-    const invitesPath = `workspaces/${wsId}/inviteCodes`;
-    try {
-      const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'inviteCodes'), limit(100)));
-      const list = snap.docs
-        .map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            code: String(data.code || ''),
-            email: String(data.email || ''),
-            companyId: String(data.companyId || wsId),
-            systemRole: 'company_staff' as const,
-            status:
-              data.status === 'accepted' || data.status === 'revoked' ? data.status : 'pending',
-            invitedByUid: String(data.invitedByUid || wsId),
-            invitedByEmail: String(data.invitedByEmail || ''),
-            expiresAt: toDate(data.expiresAt),
-            createdAt: toDate(data.createdAt),
-            updatedAt: toDate(data.updatedAt),
-            emailDeliveryStatus:
-              data.emailDeliveryStatus === 'pending' ||
-              data.emailDeliveryStatus === 'sent' ||
-              data.emailDeliveryStatus === 'failed'
-                ? data.emailDeliveryStatus
-                : 'not_sent',
-            emailDeliverySenderId:
-              typeof data.emailDeliverySenderId === 'string' ? data.emailDeliverySenderId : null,
-            emailDeliverySenderEmail:
-              typeof data.emailDeliverySenderEmail === 'string' ? data.emailDeliverySenderEmail : null,
-            emailDeliveryRecipientEmail:
-              typeof data.emailDeliveryRecipientEmail === 'string'
-                ? data.emailDeliveryRecipientEmail
-                : null,
-            emailDeliveryAttemptedAt: data.emailDeliveryAttemptedAt
-              ? toDate(data.emailDeliveryAttemptedAt)
-              : null,
-            emailDeliverySentAt: data.emailDeliverySentAt ? toDate(data.emailDeliverySentAt) : null,
-            emailDeliveryError:
-              typeof data.emailDeliveryError === 'string' ? data.emailDeliveryError : null,
-            emailDeliveryMessageId:
-              typeof data.emailDeliveryMessageId === 'string' ? data.emailDeliveryMessageId : null,
-          } as StaffInvite;
-        })
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-      setInviteCodes(list);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, invitesPath);
+  const fetchInviteCodesOnce = useCallback(async (wsId: string, force = false) => {
+    if (!force && inviteCodesLoadedWsRef.current === wsId) return;
+    if (!force && inviteCodesInFlightRef.current?.wsId === wsId) {
+      return inviteCodesInFlightRef.current.promise;
     }
+    const invitesPath = `workspaces/${wsId}/inviteCodes`;
+    const promise = (async () => {
+      try {
+        const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'inviteCodes'), limit(100)));
+        const list = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              code: String(data.code || ''),
+              email: String(data.email || ''),
+              companyId: String(data.companyId || wsId),
+              systemRole: 'company_staff' as const,
+              status:
+                data.status === 'accepted' || data.status === 'revoked' ? data.status : 'pending',
+              invitedByUid: String(data.invitedByUid || wsId),
+              invitedByEmail: String(data.invitedByEmail || ''),
+              expiresAt: toDate(data.expiresAt),
+              createdAt: toDate(data.createdAt),
+              updatedAt: toDate(data.updatedAt),
+              emailDeliveryStatus:
+                data.emailDeliveryStatus === 'pending' ||
+                data.emailDeliveryStatus === 'sent' ||
+                data.emailDeliveryStatus === 'failed'
+                  ? data.emailDeliveryStatus
+                  : 'not_sent',
+              emailDeliverySenderId:
+                typeof data.emailDeliverySenderId === 'string' ? data.emailDeliverySenderId : null,
+              emailDeliverySenderEmail:
+                typeof data.emailDeliverySenderEmail === 'string' ? data.emailDeliverySenderEmail : null,
+              emailDeliveryRecipientEmail:
+                typeof data.emailDeliveryRecipientEmail === 'string'
+                  ? data.emailDeliveryRecipientEmail
+                  : null,
+              emailDeliveryAttemptedAt: data.emailDeliveryAttemptedAt
+                ? toDate(data.emailDeliveryAttemptedAt)
+                : null,
+              emailDeliverySentAt: data.emailDeliverySentAt ? toDate(data.emailDeliverySentAt) : null,
+              emailDeliveryError:
+                typeof data.emailDeliveryError === 'string' ? data.emailDeliveryError : null,
+              emailDeliveryMessageId:
+                typeof data.emailDeliveryMessageId === 'string' ? data.emailDeliveryMessageId : null,
+            } as StaffInvite;
+          })
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        inviteCodesLoadedWsRef.current = wsId;
+        setInviteCodes(list);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, invitesPath);
+      } finally {
+        if (inviteCodesInFlightRef.current?.wsId === wsId) {
+          inviteCodesInFlightRef.current = null;
+        }
+      }
+    })();
+    inviteCodesInFlightRef.current = { wsId, promise };
+    return promise;
   }, []);
 
-  // Fetch company inviteCodes once ONLY for Company Admins (re-fetched on explicit actions)
-  useEffect(() => {
-    if (
-      !authReady ||
-      !userUid ||
-      !activeWorkspaceId ||
-      loadedWorkspaceId !== activeWorkspaceId ||
-      !canManageTeamBool
-    ) {
-      if (userUid && isCompanyStaffBool && !canPerformPermission('invite_team_members')) {
-        setInviteCodes([]);
-      }
-      return;
-    }
-    void fetchInviteCodesOnce(activeWorkspaceId);
-  }, [
-    authReady,
-    userUid,
-    activeWorkspaceId,
-    loadedWorkspaceId,
-    canManageTeamBool,
-    isCompanyStaffBool,
-    canPerformPermission,
-    fetchInviteCodesOnce,
-  ]);
-
-  // Audit logs are stored exclusively in local state + IndexedDB + partitioned BYOS (never Firestore)
+  // Audit logs are stored exclusively in local state + PostgreSQL (never Firestore)
   useEffect(() => {
     if (userUid && isCompanyStaffBool && !canViewAuditLogsBool) {
       setAuditLogs([]);
     }
   }, [userUid, isCompanyStaffBool, canViewAuditLogsBool]);
 
-  const fetchPaymentsOnce = useCallback(async (wsId: string) => {
-    try {
-      const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'payments'), limit(100)));
-      const list = snap.docs
-        .map((d) => {
-          const data = d.data();
-          const tier = typeof data.tier === 'string' ? data.tier : 'starter';
-          const kind: PaymentRecord['kind'] =
-            data.kind === 'override'
-              ? 'override'
-              : data.kind === 'admin_grant'
-                ? 'admin_grant'
-                : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
-                  ? 'extra_seats'
-                  : data.kind === 'refund' || data.type === 'refund'
-                    ? 'refund'
-                    : data.kind === 'license' || data.type === 'license_redemption'
-                      ? 'license'
-                      : 'plan';
-          const amountCents =
-            typeof data.amountCents === 'number'
-              ? data.amountCents
-              : typeof data.amount === 'number'
-                ? Math.round(data.amount)
-                : 0;
-          const status: PaymentRecord['status'] =
-            data.status === 'overridden'
-              ? 'overridden'
-              : data.status === 'granted'
-                ? 'granted'
-                : data.status === 'refunded'
-                  ? 'refunded'
-                  : data.status === 'failed' || data.status === 'cancelled'
-                    ? 'failed'
-                    : 'succeeded';
-          return {
-            id: d.id,
-            companyId: typeof data.companyId === 'string' ? data.companyId : wsId,
-            workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : wsId,
-            paymentId:
-              typeof data.paymentId === 'string'
-                ? data.paymentId
-                : typeof data.providerPaymentId === 'string'
-                  ? data.providerPaymentId
-                  : d.id,
-            entitlementId:
-              typeof data.entitlementId === 'string' ? data.entitlementId : undefined,
-            kind,
-            tier,
-            planName:
-              typeof data.planName === 'string'
-                ? data.planName
-                : typeof data.description === 'string'
-                  ? data.description
-                  : getPlanDisplayName(normalizeLegacyOrTierPlan(tier)),
-            billingCategory:
-              data.billingCategory === 'monthly' || data.billingCategory === 'multi_year'
-                ? data.billingCategory
-                : undefined,
-            amountCents,
-            currency: typeof data.currency === 'string' ? data.currency : 'USD',
-            extraSeatsGranted: Math.max(
-              0,
-              Number(data.extraSeatsGranted ?? data.seatsGranted ?? data.extraSeatsAdded) || 0
-            ),
-            daysGranted:
-              typeof data.daysGranted === 'number' && Number.isFinite(data.daysGranted)
-                ? data.daysGranted
-                : undefined,
-            grantedByEmail:
-              typeof data.grantedByEmail === 'string' ? data.grantedByEmail : undefined,
-            overriddenByEntitlementId:
-              typeof data.overriddenByEntitlementId === 'string'
-                ? data.overriddenByEntitlementId
-                : undefined,
-            reason: typeof data.reason === 'string' ? data.reason : undefined,
-            status,
-            refundedAt: coerceDateOrNull(data.refundedAt),
-            createdAt: toDate(data.createdAt),
-          } satisfies PaymentRecord;
-        })
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-      setPayments(list);
-    } catch {
-      // Non-fatal if payments collection is empty or temporarily unavailable
+  const fetchPaymentsOnce = useCallback(async (wsId: string, force = false) => {
+    if (!force && paymentsLoadedWsRef.current === wsId) return;
+    if (!force && paymentsInFlightRef.current?.wsId === wsId) {
+      return paymentsInFlightRef.current.promise;
     }
+    const promise = (async () => {
+      try {
+        const snap = await getDocs(query(collection(db, 'workspaces', wsId, 'payments'), limit(100)));
+        const list = snap.docs
+          .map((d) => {
+            const data = d.data();
+            const tier = typeof data.tier === 'string' ? data.tier : 'starter';
+            const kind: PaymentRecord['kind'] =
+              data.kind === 'override'
+                ? 'override'
+                : data.kind === 'admin_grant'
+                  ? 'admin_grant'
+                  : data.kind === 'extra_seats' || data.addonType === 'extra_seats'
+                    ? 'extra_seats'
+                    : data.kind === 'refund' || data.type === 'refund'
+                      ? 'refund'
+                      : data.kind === 'license' || data.type === 'license_redemption'
+                        ? 'license'
+                        : 'plan';
+            const amountCents =
+              typeof data.amountCents === 'number'
+                ? data.amountCents
+                : typeof data.amount === 'number'
+                  ? Math.round(data.amount)
+                  : 0;
+            const status: PaymentRecord['status'] =
+              data.status === 'overridden'
+                ? 'overridden'
+                : data.status === 'granted'
+                  ? 'granted'
+                  : data.status === 'refunded'
+                    ? 'refunded'
+                    : data.status === 'failed' || data.status === 'cancelled'
+                      ? 'failed'
+                      : 'succeeded';
+            return {
+              id: d.id,
+              companyId: typeof data.companyId === 'string' ? data.companyId : wsId,
+              workspaceId: typeof data.workspaceId === 'string' ? data.workspaceId : wsId,
+              paymentId:
+                typeof data.paymentId === 'string'
+                  ? data.paymentId
+                  : typeof data.providerPaymentId === 'string'
+                    ? data.providerPaymentId
+                    : d.id,
+              entitlementId:
+                typeof data.entitlementId === 'string' ? data.entitlementId : undefined,
+              kind,
+              tier,
+              planName:
+                typeof data.planName === 'string'
+                  ? data.planName
+                  : typeof data.description === 'string'
+                    ? data.description
+                    : getPlanDisplayName(normalizeLegacyOrTierPlan(tier)),
+              billingCategory:
+                data.billingCategory === 'monthly' || data.billingCategory === 'multi_year'
+                  ? data.billingCategory
+                  : undefined,
+              amountCents,
+              currency: typeof data.currency === 'string' ? data.currency : 'USD',
+              extraSeatsGranted: Math.max(
+                0,
+                Number(data.extraSeatsGranted ?? data.seatsGranted ?? data.extraSeatsAdded) || 0
+              ),
+              daysGranted:
+                typeof data.daysGranted === 'number' && Number.isFinite(data.daysGranted)
+                  ? data.daysGranted
+                  : undefined,
+              grantedByEmail:
+                typeof data.grantedByEmail === 'string' ? data.grantedByEmail : undefined,
+              overriddenByEntitlementId:
+                typeof data.overriddenByEntitlementId === 'string'
+                  ? data.overriddenByEntitlementId
+                  : undefined,
+              reason: typeof data.reason === 'string' ? data.reason : undefined,
+              status,
+              refundedAt: coerceDateOrNull(data.refundedAt),
+              createdAt: toDate(data.createdAt),
+            } satisfies PaymentRecord;
+          })
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        paymentsLoadedWsRef.current = wsId;
+        setPayments(list);
+      } catch {
+        // Non-fatal if payments collection is empty or temporarily unavailable
+      } finally {
+        if (paymentsInFlightRef.current?.wsId === wsId) {
+          paymentsInFlightRef.current = null;
+        }
+      }
+    })();
+    paymentsInFlightRef.current = { wsId, promise };
+    return promise;
   }, []);
 
-  // Fetch billing payments ledger once ONLY for Company Admins & Platform Operators
-  useEffect(() => {
-    if (
-      !authReady ||
-      !userUid ||
-      !activeWorkspaceId ||
-      readyWorkspaceId !== activeWorkspaceId ||
-      loadedWorkspaceId !== activeWorkspaceId ||
-      !canManageBillingBool
-    ) {
-      if (userUid && isCompanyStaffBool) {
-        setPayments([]);
+  const ensureWorkspaceMembersLoaded = useCallback<CrmActions['ensureWorkspaceMembersLoaded']>(
+    async (force = false) => {
+      if (isDemoMode || !user || !activeWorkspaceId) return;
+      await fetchWorkspaceMembersOnce(activeWorkspaceId, force);
+    },
+    [isDemoMode, user, activeWorkspaceId, fetchWorkspaceMembersOnce]
+  );
+
+  const ensureInviteCodesLoaded = useCallback<CrmActions['ensureInviteCodesLoaded']>(
+    async (force = false) => {
+      if (isDemoMode || !user || !activeWorkspaceId) return;
+      if (!canManageTeam(accessContextRef.current)) return;
+      await fetchInviteCodesOnce(activeWorkspaceId, force);
+    },
+    [isDemoMode, user, activeWorkspaceId, fetchInviteCodesOnce]
+  );
+
+  const ensureBillingLoaded = useCallback<CrmActions['ensureBillingLoaded']>(
+    async (force = false) => {
+      if (isDemoMode || !user || !activeWorkspaceId) return;
+      const tasks: Promise<void>[] = [
+        fetchEntitlementsOnce(activeWorkspaceId, force),
+        fetchWorkspaceMembersOnce(activeWorkspaceId, force),
+      ];
+      if (canManageBilling(accessContextRef.current)) {
+        tasks.push(fetchPaymentsOnce(activeWorkspaceId, force));
       }
-      return;
+      if (canManageTeam(accessContextRef.current)) {
+        tasks.push(fetchInviteCodesOnce(activeWorkspaceId, force));
+      }
+      await Promise.all(tasks);
+    },
+    [
+      isDemoMode,
+      user,
+      activeWorkspaceId,
+      fetchEntitlementsOnce,
+      fetchWorkspaceMembersOnce,
+      fetchPaymentsOnce,
+      fetchInviteCodesOnce,
+    ]
+  );
+
+  useEffect(() => {
+    if (userUid && isCompanyStaffBool) {
+      setPayments([]);
+      if (!canPerformPermission('invite_team_members')) {
+        setInviteCodes([]);
+      }
     }
-    void fetchPaymentsOnce(activeWorkspaceId);
-  }, [
-    authReady,
-    userUid,
-    activeWorkspaceId,
-    readyWorkspaceId,
-    loadedWorkspaceId,
-    canManageBillingBool,
-    isCompanyStaffBool,
-    fetchPaymentsOnce,
-  ]);
+  }, [userUid, isCompanyStaffBool, canPerformPermission]);
 
   // Inbound public form leads are staged in the server's EncryptedTtlSpool and drained below (never Firestore)
 
@@ -3874,17 +3928,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         params.entityType === 'auditLog' || Boolean(params.nonFatalSecondary);
       const snap = params.snapshotOverride || buildSnapshotFromState();
       try {
-        if (activeStorageProvider === 'local-folder') {
-          if (autoSyncRef.current) {
-            await autoSyncRef.current.scheduleSave(snap);
-          }
-          baselineSnapshotRef.current = {
-            workspaceKey,
-            fingerprint: getSnapshotFingerprint(snap),
-          };
-          return;
-        }
-
         const controller = syncControllerRef.current;
         if (!controller) {
           if (isSecondaryAuditLog) {
@@ -3994,26 +4037,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const commitDirectBatchOperations = useCallback(
     async (inputs: DirectCommitInput[], options?: { chunkSize?: number }) => {
       if (isDemoMode || !user || inputs.length === 0) {
-        return {
-          ok: true,
-          allConfirmed: true,
-          confirmedCount: inputs.length,
-          acceptedCount: inputs.length,
-          duplicateCount: 0,
-          conflictCount: 0,
-          rejectedCount: 0,
-          transientFailureCount: 0,
-          confirmedKeys: new Set<string>(
-            inputs.map((i) => recordRevisionKey(mapEntityTypeToSyncModule(i.entityType) || i.entityType, i.recordId))
-          ),
-          results: [],
-        };
-      }
-      if (activeStorageProvider === 'local-folder') {
-        const snap = buildSnapshotFromState();
-        if (autoSyncRef.current) {
-          await autoSyncRef.current.scheduleSave(snap);
-        }
         return {
           ok: true,
           allConfirmed: true,
@@ -4347,6 +4370,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       bootstrappedUidRef.current = null;
       bootstrapInFlightRef.current = null;
       hydratedWorkspaceKeyRef.current = null;
+      clearSessionReadCaches();
       setActiveWorkspaceId(null);
       setReadyWorkspaceId(null);
       setMembershipRole(null);
@@ -4372,12 +4396,18 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           `${VEYLO_STORAGE_KEYS.pendingSignupPrefix}${currentUid}`,
           `${LEGACY_KESTREL_STORAGE_KEYS.pendingSignupPrefix}${currentUid}`
         );
+        try {
+          window.sessionStorage?.removeItem(`veylo_user_profile_synced_${currentUid}`);
+          window.sessionStorage?.removeItem(`veylo_op_role_${currentUid}`);
+        } catch {
+          // ignore
+        }
       }
       if (isFirebaseConfigured && auth) {
         await firebaseSignOut(auth);
       }
     },
-    [isDemoMode, user, hasUnsyncedChanges, workspaceKey]
+    [isDemoMode, user, hasUnsyncedChanges, workspaceKey, clearSessionReadCaches]
   );
 
   const pendingInvitesCount = useMemo(() => {
@@ -9154,25 +9184,36 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (target?.email) {
         const cleanEmail = target.email.trim().toLowerCase();
         try {
-          const membersSnap = await getDocs(
-            query(collection(db, 'workspaces', wsId, 'members'), limit(250))
-          );
-          for (const memberDoc of membersSnap.docs) {
-            const m = memberDoc.data();
-            const docEmail = typeof m.email === 'string' ? m.email.trim().toLowerCase() : '';
-            if (docEmail === cleanEmail && m.role === 'company_staff') {
-              await updateDoc(doc(db, 'workspaces', wsId, 'members', memberDoc.id), {
-                status: 'revoked',
-                revokedAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-              await updateDoc(doc(db, 'user_memberships', memberDoc.id), {
-                status: 'suspended',
-                updatedAt: serverTimestamp(),
-              }).catch(() => {
-                // Non-fatal if user_memberships rule only allows self/admin updates
-              });
-            }
+          let candidateUids = workspaceMembers
+            .filter(
+              (m) =>
+                m.email.trim().toLowerCase() === cleanEmail && m.role === 'company_staff'
+            )
+            .map((m) => m.uid);
+          if (candidateUids.length === 0) {
+            const membersSnap = await getDocs(
+              query(collection(db, 'workspaces', wsId, 'members'), limit(250))
+            );
+            candidateUids = membersSnap.docs
+              .filter((memberDoc) => {
+                const m = memberDoc.data();
+                const docEmail = typeof m.email === 'string' ? m.email.trim().toLowerCase() : '';
+                return docEmail === cleanEmail && m.role === 'company_staff';
+              })
+              .map((memberDoc) => memberDoc.id);
+          }
+          for (const memberUid of candidateUids) {
+            await updateDoc(doc(db, 'workspaces', wsId, 'members', memberUid), {
+              status: 'revoked',
+              revokedAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            await updateDoc(doc(db, 'user_memberships', memberUid), {
+              status: 'suspended',
+              updatedAt: serverTimestamp(),
+            }).catch(() => {
+              // Non-fatal if user_memberships rule only allows self/admin updates
+            });
           }
         } catch {
           // Non-fatal fallback if roster query is unavailable
@@ -9189,7 +9230,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         },
       });
     },
-    [user, isDemoMode, activeWorkspaceId, accessContext, teamMembers, enqueueByosOperation, recordAuditLog]
+    [user, isDemoMode, activeWorkspaceId, accessContext, teamMembers, workspaceMembers, enqueueByosOperation, recordAuditLog]
   );
 
   const recordTeamActivity = useCallback<CrmActions['recordTeamActivity']>(
@@ -10888,7 +10929,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setSyncStatus('needs-reconnect');
     } else {
       hadConnectedByosRef.current = false;
-      setSyncStatus('local-only');
+      setSyncStatus('saved');
     }
 
     if (activeStorageProvider === 'local-folder') {
@@ -10952,7 +10993,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     setPendingSyncCount(0);
     setHasByosUnsyncedChanges(false);
 
-    if (isDemoMode || !authReady || !user || !activeWorkspaceId) {
+    if (isDemoMode || !authReady || !user || !activeWorkspaceId || readyWorkspaceId !== activeWorkspaceId) {
       if (syncControllerRef.current) {
         syncControllerRef.current.destroy();
         syncControllerRef.current = null;
@@ -10969,14 +11010,27 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       onRemoteStateApplied: (remoteSnap) => {
         applyRemoteSnapshotToStateRef.current(remoteSnap);
       },
+      onSessionInvalidated: (reason) => {
+        if (reason === 'permissions_changed') {
+          loadedTeamScopesRef.current.clear();
+          if (accessContextRef.current.isCompanyStaff) {
+            void ensureTeamHubLoadedRef.current?.('permissions', true).catch(() => undefined);
+          } else {
+            void ensureTeamHubLoadedRef.current?.('members', true).catch(() => undefined);
+          }
+          return;
+        }
+        if (reason === 'access_revoked' || reason === 'workspace_removed') {
+          clearSessionReadCaches();
+          void refreshWorkspaceBillingRef.current?.({ refreshTeamHub: false }).catch(() => undefined);
+        }
+      },
       onSyncUiStateChange: (nextUi) => {
         setSyncUiState(nextUi);
         const memoryDrafts = nextUi.pendingMemoryDraftsCount ?? nextUi.pendingOutboxCount;
         setPendingSyncCount(memoryDrafts);
         setHasByosUnsyncedChanges(memoryDrafts > 0);
-        if (nextUi.restoreError) {
-          setLocalCacheError(nextUi.restoreError);
-        } else if (nextUi.postgresAvailable) {
+        if (nextUi.postgresAvailable) {
           setLocalCacheError(null);
         }
         // Only reflect remote storage status when a BYOS provider is actually connected.
@@ -11031,6 +11085,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   }, [
     workspaceKey,
     activeWorkspaceId,
+    readyWorkspaceId,
     isDemoMode,
     authReady,
     user?.uid,
@@ -11200,15 +11255,23 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     });
   }, [isDemoMode, hasUnsyncedChanges]);
 
-  // On reconnect or tab focus, only recheck connectivity (Rule 1: never silently auto-submit pending changes)
+  // On reconnect or tab focus, only recheck connectivity when unhealthy or pending recovery (never storm /sync/restore on healthy tabs)
   useEffect(() => {
     if (!user || isDemoMode) return;
-    const handleOnlineOrVisible = () => {
+    const handleOnlineOrVisible = (ev?: Event) => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
-      if (syncControllerRef.current) {
-        syncControllerRef.current.retryConnection();
+      const ctrl = syncControllerRef.current;
+      if (!ctrl) return;
+      const st = ctrl.getState();
+      const needsRecovery =
+        !st.hasCompletedInitialRestore ||
+        !st.postgresAvailable ||
+        Boolean(st.restoreError) ||
+        st.pendingMemoryDraftsCount > 0;
+      if (ev?.type === 'online' || needsRecovery) {
+        ctrl.retryConnection();
       }
     };
     window.addEventListener('online', handleOnlineOrVisible);
@@ -11449,11 +11512,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   }, [accessContext]);
 
   const refreshSyncState = useCallback<CrmActions['refreshSyncState']>(async () => {
-    if (!syncControllerRef.current) return;
-    if (syncControllerRef.current.getState().pendingMemoryDraftsCount > 0) {
-      await syncControllerRef.current.retryPendingDrafts();
+    const ctrl = syncControllerRef.current;
+    if (!ctrl) return;
+    if (ctrl.getState().pendingMemoryDraftsCount > 0) {
+      await ctrl.retryPendingDrafts();
     }
-    await syncControllerRef.current.refreshStatus();
+    const st = ctrl.getState();
+    if (!st.hasCompletedInitialRestore || !st.postgresAvailable || st.restoreError) {
+      ctrl.retryConnection();
+      return;
+    }
+    await ctrl.refreshStatus();
   }, []);
 
   const getRecordRevision = useCallback<NonNullable<CrmActions['getRecordRevision']>>(
@@ -11706,41 +11775,13 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       try {
         const [snap] = await Promise.all([
           getDocFromServer(doc(db, 'workspaces', wsId)),
-          fetchEntitlementsOnce(wsId),
-          canManageBilling(accessContext) ? fetchPaymentsOnce(wsId) : Promise.resolve(),
+          fetchEntitlementsOnce(wsId, true),
+          fetchWorkspaceMembersOnce(wsId, true),
+          canManageBilling(accessContext) ? fetchPaymentsOnce(wsId, true) : Promise.resolve(),
         ]);
         if (!snap.exists()) return;
-        const data = snap.data();
-        setWorkspace((prev) =>
-          prev
-            ? {
-                ...prev,
-                suspended: Boolean(data.suspended),
-                plan: normalizeLegacyOrTierPlan(data.plan),
-                licenseStatus:
-                  data.licenseStatus === 'active' ||
-                  data.licenseStatus === 'expired' ||
-                  data.licenseStatus === 'suspended' ||
-                  data.licenseStatus === 'refunded'
-                    ? data.licenseStatus
-                    : 'unactivated',
-                baseSeats: Math.max(0, Number(data.baseSeats) || 0),
-                extraSeats: Math.max(0, Number(data.extraSeats) || 0),
-                licenseExpiresAt: coerceDateOrNull(data.licenseExpiresAt),
-                licenseGraceEndsAt: coerceDateOrNull(data.licenseGraceEndsAt),
-                activeEntitlementId:
-                  typeof data.activeEntitlementId === 'string' && data.activeEntitlementId
-                    ? data.activeEntitlementId
-                    : null,
-                activatedAt: coerceDateOrNull(data.activatedAt),
-                lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : undefined,
-                dodoSubscriptionId:
-                  typeof data.dodoSubscriptionId === 'string' ? data.dodoSubscriptionId : undefined,
-                activatedLicenseKey:
-                  typeof data.activatedLicenseKey === 'string' ? data.activatedLicenseKey : undefined,
-              }
-            : prev
-        );
+        applyWorkspaceMetaDoc(snap.id, snap.data() as Record<string, unknown>, user.uid);
+        workspaceMetaLoadedWsRef.current = wsId;
         if (opts?.refreshTeamHub && refreshTeamHubRef.current) {
           void refreshTeamHubRef.current().catch(() => undefined);
         }
@@ -11753,10 +11794,17 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       activeWorkspaceId,
       workspace?.id,
       accessContext,
+      applyWorkspaceMetaDoc,
       fetchEntitlementsOnce,
+      fetchWorkspaceMembersOnce,
       fetchPaymentsOnce,
     ]
   );
+
+  const refreshWorkspaceBillingRef = useRef<
+    ((opts?: { refreshTeamHub?: boolean }) => Promise<void>) | null
+  >(null);
+  refreshWorkspaceBillingRef.current = refreshWorkspaceBillingImpl;
 
   const refreshWorkspaceBilling = useCallback<CrmActions['refreshWorkspaceBilling']>(
     () => refreshWorkspaceBillingImpl({ refreshTeamHub: true }),
@@ -12483,6 +12531,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       teamHubAbortRef.current = null;
       teamHubInFlightRef.current = null;
       teamHubBackoffUntilRef.current = 0;
+      loadedTeamScopesRef.current.clear();
+      teamScopeInFlightRef.current.clear();
     }
     activeTeamHubKeyRef.current = nextKey;
     return () => {
@@ -12494,34 +12544,294 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     };
   }, [isDemoMode, user, activeWorkspaceId, workspace?.id]);
 
+  const applyTeamMembersPayload = useCallback(
+    (
+      wsId: string,
+      requestKey: string,
+      membersRes: {
+        ok?: boolean;
+        members?: unknown;
+        invites?: unknown;
+        customRoles?: unknown;
+        effectivePermissions?: unknown;
+      } | null
+    ) => {
+      if (activeTeamHubKeyRef.current && activeTeamHubKeyRef.current !== requestKey) return;
+      if (membersRes?.ok && Array.isArray(membersRes.members)) {
+        const serverMembers = membersRes.members as TeamMemberDirectoryEntry[];
+        setTeamDirectoryMembers(serverMembers);
+        let activeStaff = 0;
+        const mappedMembers: WorkspaceMember[] = [];
+        for (const sm of serverMembers) {
+          if (sm.status === 'active' && sm.systemRole === 'company_staff') {
+            activeStaff += 1;
+          }
+          mappedMembers.push({
+            id: sm.uid,
+            uid: sm.uid,
+            email: sm.email,
+            displayName: sm.displayName,
+            workspaceId: sm.workspaceId || wsId,
+            companyId: sm.companyId || wsId,
+            role: sm.systemRole,
+            status: sm.status,
+            handoverPending: sm.handoverPending,
+            handoverOperationId: sm.handoverOperationId ?? null,
+            handoverStage: sm.handoverStage ?? null,
+            handoverCrmVerified: sm.handoverCrmVerified,
+            handoverAiStatus: sm.handoverAiStatus ?? null,
+            handoverAiTransferredCredits: sm.handoverAiTransferredCredits,
+            handoverReason: sm.handoverReason ?? null,
+            handoverSuspendedAt: sm.handoverSuspendedAt ?? null,
+            handoverSuspendedByUid: sm.handoverSuspendedByUid ?? null,
+            handoverReplacementUid: sm.handoverReplacementUid ?? null,
+            handoverCompletedAt: sm.handoverCompletedAt ?? null,
+            handoverCompletedByUid: sm.handoverCompletedByUid ?? null,
+            createdAt: toDate(sm.joinedAt),
+            updatedAt: toDate(sm.updatedAt),
+          });
+        }
+        setWorkspaceMembers(mappedMembers);
+        setActiveStaffCount(activeStaff);
+        membersLoadedWsRef.current = wsId;
+      }
+      if (membersRes?.ok && membersRes.effectivePermissions) {
+        setServerEffectivePermissions(
+          membersRes.effectivePermissions as EffectiveCustomRolePermissions
+        );
+      }
+      if (membersRes?.ok && Array.isArray(membersRes.customRoles)) {
+        setTeamCustomRoles(membersRes.customRoles as CompanyCustomRole[]);
+      }
+      if (
+        !canManageTeam(accessContextRef.current) &&
+        membersRes?.ok &&
+        Array.isArray(membersRes.invites) &&
+        canPerformCustomRoleAction(
+          (membersRes.effectivePermissions as EffectiveCustomRolePermissions) ?? null,
+          'invite_team_members'
+        )
+      ) {
+        const mappedInvites: StaffInvite[] = (
+          membersRes.invites as Array<{
+            id: string;
+            code: string;
+            email: string;
+            companyId: string;
+            systemRole: 'company_staff';
+            status: 'pending' | 'accepted' | 'revoked' | 'expired';
+            invitedByUid: string;
+            invitedByEmail: string;
+            expiresAt: string;
+            createdAt: string;
+            updatedAt: string;
+          }>
+        )
+          .map((inv) => ({
+            id: inv.id,
+            code: inv.code,
+            email: inv.email,
+            companyId: inv.companyId,
+            systemRole: 'company_staff' as const,
+            status: (
+              inv.status === 'accepted' || inv.status === 'revoked'
+                ? inv.status
+                : inv.status === 'expired'
+                  ? 'revoked'
+                  : 'pending'
+            ) as StaffInvite['status'],
+            invitedByUid: inv.invitedByUid,
+            invitedByEmail: inv.invitedByEmail,
+            expiresAt: toDate(inv.expiresAt),
+            createdAt: toDate(inv.createdAt),
+            updatedAt: toDate(inv.updatedAt),
+          }))
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        setInviteCodes(mappedInvites);
+      }
+    },
+    []
+  );
+
+  const ensureTeamHubLoaded = useCallback<CrmActions['ensureTeamHubLoaded']>(
+    async (scope = 'overview', force = false) => {
+      if (isDemoMode || !user) return;
+      const wsId = activeWorkspaceId || workspace?.id || user.uid;
+      if (!wsId) return;
+      if (Date.now() < teamHubBackoffUntilRef.current) return;
+
+      const requestKey = `${user.uid}:${wsId}`;
+      activeTeamHubKeyRef.current = requestKey;
+      const scopeSet = loadedTeamScopesRef.current.get(requestKey) ?? new Set<string>();
+      loadedTeamScopesRef.current.set(requestKey, scopeSet);
+      if (!force && scopeSet.has(scope)) return;
+
+      const inFlightKey = `${requestKey}:${scope}`;
+      if (!force && teamScopeInFlightRef.current.has(inFlightKey)) {
+        return teamScopeInFlightRef.current.get(inFlightKey);
+      }
+
+      const promise = (async () => {
+        try {
+          const idToken = await user.getIdToken();
+          if (activeTeamHubKeyRef.current !== requestKey) return;
+          const headers = { Authorization: `Bearer ${idToken}` };
+          const encodedWs = encodeURIComponent(wsId);
+
+          const fetchJson = async (url: string) => {
+            const resp = await fetchWithRetryAfter(
+              url,
+              { headers },
+              { maxRetries: 1, baseDelayMs: 600, maxDelayMs: 8_000 }
+            );
+            if (resp.status === 429) {
+              const retryMs =
+                parseRetryAfterMs(resp.headers.get('Retry-After'), Date.now(), 30_000) ?? 15_000;
+              teamHubBackoffUntilRef.current = Date.now() + Math.max(5_000, retryMs);
+              return null;
+            }
+            const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+            return resp.ok ? body : null;
+          };
+
+          if (scope === 'permissions') {
+            const myPermsRes = await fetchJson(`/api/workspaces/${encodedWs}/team/my-permissions`);
+            if (
+              activeTeamHubKeyRef.current === requestKey &&
+              myPermsRes?.ok &&
+              Array.isArray(myPermsRes.permissions)
+            ) {
+              setServerEffectivePermissions({
+                isCompanyAdmin: Boolean(myPermsRes.isCompanyAdmin),
+                hasCustomRole: Boolean(myPermsRes.hasCustomRole),
+                customRoleId:
+                  typeof myPermsRes.customRoleId === 'string' ? myPermsRes.customRoleId : null,
+                customRoleName:
+                  typeof myPermsRes.customRoleName === 'string' ? myPermsRes.customRoleName : null,
+                permissions: myPermsRes.permissions as CustomRolePermissionKey[],
+              });
+              scopeSet.add('permissions');
+            }
+            return;
+          }
+
+          const tasks: Promise<void>[] = [];
+          const needMembers = force || !scopeSet.has('members_core');
+          if (needMembers) {
+            tasks.push(
+              fetchJson(`/api/workspaces/${encodedWs}/team/members`).then((membersRes) => {
+                if (membersRes) {
+                  applyTeamMembersPayload(wsId, requestKey, membersRes);
+                  scopeSet.add('members_core');
+                }
+              })
+            );
+          }
+
+          if (scope === 'overview' || scope === 'members') {
+            if (force || !scopeSet.has('seats')) {
+              tasks.push(
+                fetchJson(`/api/workspaces/${encodedWs}/team/seats`).then((seatsRes) => {
+                  if (seatsRes?.ok && seatsRes.seats) {
+                    setTeamSeats(seatsRes.seats as AuthoritativeSeatBreakdown);
+                    scopeSet.add('seats');
+                  }
+                })
+              );
+            }
+            if (scope === 'members' && canManageTeam(accessContextRef.current)) {
+              tasks.push(fetchInviteCodesOnce(wsId, force));
+            }
+          }
+
+          if (scope === 'collaboration') {
+            if (force || !scopeSet.has('shares')) {
+              tasks.push(
+                fetchJson(`/api/workspaces/${encodedWs}/team/shares`).then((sharesRes) => {
+                  if (sharesRes?.ok && Array.isArray(sharesRes.shares)) {
+                    setTeamShares(sharesRes.shares as ScopedShareCoordination[]);
+                    scopeSet.add('shares');
+                  }
+                })
+              );
+            }
+            if (force || !scopeSet.has('assignments')) {
+              tasks.push(
+                fetchJson(`/api/workspaces/${encodedWs}/team/assignments`).then((assignRes) => {
+                  if (assignRes?.ok) {
+                    if (Array.isArray(assignRes.assignments)) {
+                      setLeadAssignments(assignRes.assignments as LeadAssignmentRecord[]);
+                    }
+                    if (typeof assignRes.roundRobinEnabled === 'boolean') {
+                      setTeamSettings((prev) => ({
+                        ...prev,
+                        roundRobinEnabled: assignRes.roundRobinEnabled as boolean,
+                      }));
+                    }
+                    scopeSet.add('assignments');
+                  }
+                })
+              );
+            }
+            if (force || !scopeSet.has('transfers')) {
+              tasks.push(
+                fetchJson(`/api/workspaces/${encodedWs}/team/transfers`).then((xferRes) => {
+                  if (xferRes?.ok && Array.isArray(xferRes.transfers)) {
+                    setOwnershipTransfers(xferRes.transfers as OwnershipTransferCoordination[]);
+                    scopeSet.add('transfers');
+                  }
+                })
+              );
+            }
+          }
+
+          if (scope === 'performance' && (force || !scopeSet.has('performance'))) {
+            tasks.push(
+              fetchJson(`/api/workspaces/${encodedWs}/team/performance`).then((perfRes) => {
+                if (perfRes?.ok && Array.isArray(perfRes.members)) {
+                  setTeamPerformanceAttestations(
+                    perfRes.members as MemberRevenueAttestation[]
+                  );
+                  scopeSet.add('performance');
+                }
+              })
+            );
+          }
+
+          await Promise.all(tasks);
+          scopeSet.add(scope);
+        } finally {
+          teamScopeInFlightRef.current.delete(inFlightKey);
+        }
+      })();
+
+      teamScopeInFlightRef.current.set(inFlightKey, promise);
+      return promise;
+    },
+    [
+      isDemoMode,
+      user,
+      activeWorkspaceId,
+      workspace?.id,
+      applyTeamMembersPayload,
+      fetchInviteCodesOnce,
+    ]
+  );
+
+  const ensureTeamHubLoadedRef = useRef<CrmActions['ensureTeamHubLoaded'] | null>(null);
+  ensureTeamHubLoadedRef.current = ensureTeamHubLoaded;
+
   const refreshTeamHubRef = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
     refreshTeamHubRef.current = refreshTeamHub;
   }, [refreshTeamHub]);
 
-  const lastTeamHubHydrateKeyRef = useRef<string | null>(null);
+  // For Company Staff ONLY, fetch lightweight effective permissions once per session after hydration
+  // (Company Admins already hold all permissions and trigger 0 /team/* calls on mount).
   useEffect(() => {
-    if (!crmHydrationReady || !workspace?.id) return;
-    const key = `${userUid}:${workspace.id}`;
-    if (lastTeamHubHydrateKeyRef.current === key) return;
-    lastTeamHubHydrateKeyRef.current = key;
-    lastTeamHubFocusRefreshRef.current = Date.now();
-    void refreshTeamHub().catch(() => undefined);
-  }, [crmHydrationReady, workspace?.id, userUid, refreshTeamHub]);
-
-  useEffect(() => {
-    if (isDemoMode || !user || !workspace?.id || !crmHydrationReady) return;
-    const onFocus = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      // Persistent ref-backed 60s cooldown prevents workspace updates from resetting debounce
-      if (now - lastTeamHubFocusRefreshRef.current < 60_000) return;
-      lastTeamHubFocusRefreshRef.current = now;
-      void refreshTeamHub().catch(() => undefined);
-    };
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [isDemoMode, user, workspace?.id, crmHydrationReady, refreshTeamHub]);
+    if (!crmHydrationReady || !workspace?.id || !isCompanyStaffBool) return;
+    void ensureTeamHubLoaded('permissions').catch(() => undefined);
+  }, [crmHydrationReady, workspace?.id, isCompanyStaffBool, ensureTeamHubLoaded]);
 
   const updateTeamMemberAccess = useCallback<CrmActions['updateTeamMemberAccess']>(
     async (memberUid, patch) => {
@@ -15190,6 +15500,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       deleteWorkspace,
       runLegacyMigration,
       dismissLegacyMigration,
+      ensureBillingLoaded,
+      ensureInviteCodesLoaded,
+      ensureWorkspaceMembersLoaded,
+      ensureTeamHubLoaded,
       refreshTeamHub,
       updateTeamMemberAccess,
       createCustomRole,
@@ -15320,6 +15634,10 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       deleteWorkspace,
       runLegacyMigration,
       dismissLegacyMigration,
+      ensureBillingLoaded,
+      ensureInviteCodesLoaded,
+      ensureWorkspaceMembersLoaded,
+      ensureTeamHubLoaded,
       refreshTeamHub,
       updateTeamMemberAccess,
       createCustomRole,

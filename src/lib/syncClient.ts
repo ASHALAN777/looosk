@@ -178,6 +178,35 @@ export function isTransientSyncErrorStatus(status: number): boolean {
   );
 }
 
+export function formatPostgresNetworkError(
+  err: unknown,
+  context: 'restore' | 'save' | 'batch'
+): string {
+  const raw = err instanceof Error ? err.message.trim() : '';
+  const lower = raw.toLowerCase();
+  const isGenericNetworkFailure =
+    !raw ||
+    lower === 'failed to fetch' ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed') ||
+    lower.includes('network request failed') ||
+    lower.includes('aborted') ||
+    lower.includes('abort') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout');
+  if (isGenericNetworkFailure) {
+    if (context === 'restore') {
+      return 'Unable to connect to your CRM database. Changes have not been confirmed as saved.';
+    }
+    if (context === 'batch') {
+      return 'Unable to connect to your CRM database. Batch changes have not been confirmed as saved; drafts are held temporarily in memory.';
+    }
+    return 'Unable to connect to your CRM database. Changes have not been confirmed as saved; your draft is held temporarily in memory.';
+  }
+  return raw;
+}
+
 export function deriveDetailedSyncState(params: {
   restoring: boolean;
   isOnline: boolean;
@@ -229,6 +258,7 @@ export interface WorkspaceSyncControllerOptions {
   getAuthHeaders: () => Promise<Record<string, string>>;
   onRemoteStateApplied: (snapshot: WorkspaceBackupSnapshot) => void;
   onSyncUiStateChange: (uiState: WorkspaceSyncUiState) => void;
+  onSessionInvalidated?: (reason: string) => void;
   fetchImpl?: typeof fetch;
   isBrowserOnline?: () => boolean;
 }
@@ -284,6 +314,7 @@ export class WorkspaceSyncController {
   private permanentErrorCode: number | null = null;
   private restoreRetryAttempt = 0;
   private restoreRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeRestoreAbort: AbortController | null = null;
   private readonly maxRestoreRetries = 6;
   private restoreExhausted = false;
 
@@ -492,13 +523,20 @@ export class WorkspaceSyncController {
 
   retryConnection(): void {
     if (this.destroyed) return;
+    const needsRestore =
+      !this.hasCompletedInitialRestore ||
+      !this.postgresAvailable ||
+      Boolean(this.restoreError);
+    const hasPendingDrafts = this.getDirectPendingCount() > 0;
     this.sseRetryAttempt = 0;
     this.sseExhausted = false;
     this.restoreRetryAttempt = 0;
     this.restoreExhausted = false;
     this.syncPausedForPermanentError = false;
     this.permanentErrorCode = null;
-    this.restoreError = null;
+    if (needsRestore) {
+      this.restoreError = null;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -512,11 +550,17 @@ export class WorkspaceSyncController {
       this.flushTimer = null;
     }
     if (this.directMode) {
-      void this.coordinator.recheckConnection();
+      if (hasPendingDrafts || !this.postgresAvailable) {
+        void this.coordinator.recheckConnection();
+      }
     } else {
       void this.refreshStatus();
     }
-    void this.initializeAndRestore();
+    if (needsRestore) {
+      void this.initializeAndRestore();
+    } else if (!this.sseConnected && !this.sseConnecting && !this.ssePausedForAuth) {
+      void this.connectSseStream();
+    }
   }
 
   private emitUiState(pendingOutboxCount = 0): void {
@@ -987,10 +1031,7 @@ export class WorkspaceSyncController {
           }
         );
       } catch (err) {
-        const msg =
-          err instanceof Error
-            ? `Network error while saving batch to PostgreSQL: ${err.message}`
-            : 'Network error while saving batch to PostgreSQL.';
+        const msg = formatPostgresNetworkError(err, 'batch');
         firstError = firstError || msg;
         this.postgresAvailable = false;
         for (const item of chunk) {
@@ -1393,10 +1434,7 @@ export class WorkspaceSyncController {
       return {
         ok: false,
         transient: true,
-        error:
-          err instanceof Error
-            ? `Network error while saving to PostgreSQL: ${err.message}`
-            : 'Network error while saving to PostgreSQL.',
+        error: formatPostgresNetworkError(err, 'save'),
       };
     }
 
@@ -1580,6 +1618,14 @@ export class WorkspaceSyncController {
     this.emitUiState(pendingBeforeCount);
 
     let restoreSucceeded = false;
+    const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.activeRestoreAbort = abortController;
+    const restoreTimeout = abortController
+      ? setTimeout(() => {
+          abortController.abort();
+        }, 20_000)
+      : null;
+
     try {
       let lastVerifiedWatermark = 0;
       let lastVerifiedManifestSha256: string | null = null;
@@ -1597,7 +1643,9 @@ export class WorkspaceSyncController {
       const headers = await this.opts.getAuthHeaders();
       if (!headers.Authorization || this.destroyed) {
         this.restoring = false;
-        this.emitUiState(pendingBeforeCount);
+        if (!this.destroyed) {
+          this.emitUiState(pendingBeforeCount);
+        }
         return;
       }
 
@@ -1619,8 +1667,12 @@ export class WorkspaceSyncController {
         `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/restore${
           queryString ? `?${queryString}` : ''
         }`,
-        { headers }
+        abortController ? { headers, signal: abortController.signal } : { headers }
       );
+
+      if (this.destroyed) {
+        return;
+      }
 
       if (isPermanentSyncErrorStatus(resp.status)) {
         const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
@@ -1638,7 +1690,7 @@ export class WorkspaceSyncController {
         this.restoreError =
           errBody.error ||
           (resp.status === 503
-            ? 'PostgreSQL database is unavailable. Workspace data could not be loaded.'
+            ? 'Unable to connect to your CRM database. Changes have not been confirmed as saved.'
             : `Workspace restore temporarily failed (${resp.status}).`);
         this.restoring = false;
         this.emitUiState(pendingBeforeCount);
@@ -1756,14 +1808,19 @@ export class WorkspaceSyncController {
         }
       }
     } catch (err) {
+      if (this.destroyed) {
+        return;
+      }
       this.postgresAvailable = false;
-      this.restoreError =
-        err instanceof Error
-          ? err.message
-          : 'Network error while restoring workspace from PostgreSQL.';
+      this.restoreError = formatPostgresNetworkError(err, 'restore');
+      this.emitUiState(pendingBeforeCount);
       this.scheduleRestoreRetry();
     } finally {
       this.restoring = false;
+      if (restoreTimeout) clearTimeout(restoreTimeout);
+      if (this.activeRestoreAbort === abortController) {
+        this.activeRestoreAbort = null;
+      }
     }
 
     if (!restoreSucceeded || this.destroyed || this.syncPausedForPermanentError) return;
@@ -2382,10 +2439,12 @@ export class WorkspaceSyncController {
       es.addEventListener('sync.session_invalidated', (event) => {
         try {
           const info = JSON.parse((event as MessageEvent).data) as { reason?: string };
+          const reason = typeof info.reason === 'string' && info.reason ? info.reason : 'session_invalidated';
           this.sseConnected = false;
           es.close();
           this.eventSource = null;
-          if (info.reason === 'access_revoked' || info.reason === 'workspace_removed') {
+          this.opts.onSessionInvalidated?.(reason);
+          if (reason === 'access_revoked' || reason === 'workspace_removed') {
             this.ssePausedForAuth = true;
             this.syncPausedForPermanentError = true;
             this.permanentErrorCode = 403;
@@ -2440,6 +2499,10 @@ export class WorkspaceSyncController {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.activeRestoreAbort) {
+      this.activeRestoreAbort.abort();
+      this.activeRestoreAbort = null;
+    }
     this.coordinator.dispose();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     if (this.restoreRetryTimer) clearTimeout(this.restoreRetryTimer);

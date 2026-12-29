@@ -1182,7 +1182,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             className="p-3 bg-slate-50 dark:bg-slate-900/60 border border-light-outline-variant dark:border-dark-outline-variant rounded-lg text-xs text-light-on-surface-variant dark:text-dark-on-surface-variant flex items-center justify-between gap-2"
           >
             <span>
-              <strong>No BYOS Provider Connected:</strong> Team seats and pending share staging remain encrypted, while permanent custom roles and Team Hub bundles save only once a Cloud BYOS provider is connected.
+              <strong>Primary Storage Active (PostgreSQL):</strong> Team seats, custom roles, lead assignments, and CRM records are saved directly to your PostgreSQL workspace database. Optional Stage 2 BYOS cloud archive is currently disconnected.
             </span>
           </div>
         )}

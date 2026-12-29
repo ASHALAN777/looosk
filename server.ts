@@ -1565,6 +1565,67 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   );
 
   const SERVER_READ_CACHE_TTL_MS = 60_000;
+  const ACCESS_CHECK_CACHE_TTL_MS = 45_000;
+  const MAX_BOUNDED_CACHE_ENTRIES = 2_000;
+  const setBoundedMapEntry = <K, V>(map: Map<K, V>, key: K, value: V): void => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    if (map.size > MAX_BOUNDED_CACHE_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+  };
+
+  type WorkspaceAccessSnapshot = {
+    exists: boolean;
+    isPlanActive: boolean;
+    suspended: boolean;
+    ownerId: string;
+  };
+  const workspaceAccessCache = new Map<
+    string,
+    { value: WorkspaceAccessSnapshot; expiresAt: number }
+  >();
+  const workspaceAccessInFlight = new Map<string, Promise<WorkspaceAccessSnapshot>>();
+  const memberAccessCache = new Map<string, { allowed: boolean; expiresAt: number }>();
+  const memberAccessInFlight = new Map<string, Promise<boolean>>();
+  const handoverSnapshotCache = new Map<
+    string,
+    { value: Awaited<ReturnType<HandoverPersistenceStore['listWorkspaceHandoverState']>>; expiresAt: number }
+  >();
+  const handoverSnapshotInFlight = new Map<
+    string,
+    Promise<Awaited<ReturnType<HandoverPersistenceStore['listWorkspaceHandoverState']>>>
+  >();
+
+  let teamBillingSyncCacheInvalidator: ((workspaceId: string) => void) | null = null;
+  let serverPgExecutorRef: PostgresExecutor | null = null;
+  let serverEnsurePgMigrationsRef: (() => Promise<void>) | null = null;
+
+  const invalidateWorkspaceAccessCache = (workspaceId?: string) => {
+    if (!workspaceId) {
+      workspaceAccessCache.clear();
+      return;
+    }
+    workspaceAccessCache.delete(workspaceId);
+  };
+  const invalidateMemberAccessCache = (workspaceId: string, uid?: string) => {
+    if (uid) {
+      memberAccessCache.delete(`${workspaceId}:${uid}`);
+      return;
+    }
+    const prefix = `${workspaceId}:`;
+    for (const k of Array.from(memberAccessCache.keys())) {
+      if (k.startsWith(prefix)) memberAccessCache.delete(k);
+    }
+  };
+  const invalidateHandoverSnapshotCache = (workspaceId: string) => {
+    handoverSnapshotCache.delete(workspaceId);
+  };
+  const invalidateTeamBillingSyncCache = (workspaceId: string) => {
+    teamBillingSyncCacheInvalidator?.(workspaceId);
+  };
+
   type MasterDirectoryPayload = Awaited<ReturnType<MasterAdminDirectoryService['listUsers']>>;
   let masterDirectoryCache: { data: MasterDirectoryPayload; expiresAt: number } | null = null;
   let masterDirectoryInFlight: Promise<MasterDirectoryPayload> | null = null;
@@ -1706,6 +1767,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         }
         if (!result.duplicate) {
           invalidateMasterDirectoryWorkspace(result.workspaceId);
+          if (result.workspaceId) {
+            invalidateWorkspaceAccessCache(result.workspaceId);
+            invalidateTeamBillingSyncCache(result.workspaceId);
+          }
         }
         res.status(200).json({
           ok: true,
@@ -1730,7 +1795,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const tallyReceiptStore: TallySupportReceiptStore =
     options.tallyReceiptStore ??
     createTallySupportReceiptStore({
-      useFirestore: process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true',
+      getPostgresExecutor: () => serverPgExecutorRef,
+      ensureMigrations: async () => {
+        if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+      },
       ...(process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
         ? { storeFilePath: null }
         : {}),
@@ -1739,7 +1807,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const tallyConfigStore: TallyConfigStore =
     options.tallyConfigStore ??
     createTallyConfigStore({
-      useFirestore: process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true',
+      getPostgresExecutor: () => serverPgExecutorRef,
+      ensureMigrations: async () => {
+        if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+      },
       ...(process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
         ? { storeFilePath: null }
         : {}),
@@ -2256,9 +2327,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const emailSenderStore: EmailSenderStore =
     options.emailSenderStore ?? createEmailSenderStore();
   const googleCalendarTokenStore: GoogleCalendarTokenStore =
-    options.googleCalendarTokenStore ?? createGoogleCalendarTokenStore();
+    options.googleCalendarTokenStore ??
+    createGoogleCalendarTokenStore({
+      getPostgresExecutor: () => serverPgExecutorRef,
+      ensureMigrations: async () => {
+        if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+      },
+    });
   const googleCalendarBookingStore: GoogleCalendarBookingStore =
-    options.googleCalendarBookingStore ?? createGoogleCalendarBookingStore();
+    options.googleCalendarBookingStore ??
+    createGoogleCalendarBookingStore({
+      getPostgresExecutor: () => serverPgExecutorRef,
+      ensureMigrations: async () => {
+        if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+      },
+    });
   const calendarFetchImpl: typeof fetch = options.calendarFetch || oauthFetchImpl;
   const byosCoordinator: ByosWorkspaceCoordinator =
     options.byosCoordinator ??
@@ -2328,6 +2411,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       pgMigrationInFlight = null;
     }
   };
+  serverPgExecutorRef = postgresExecutor;
+  serverEnsurePgMigrationsRef = ensurePgMigrations;
   if (postgresExecutor) {
     try {
       const startupProbe = await postgresExecutor.healthCheck(5_000);
@@ -2449,71 +2534,102 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           : true;
       return { exists: true, isPlanActive, suspended, ownerId: workspaceId };
     }
-    try {
-      return await getWorkspaceAccessStatus(workspaceId);
-    } catch (err) {
-      if (!(err instanceof BillingHttpError) || err.status !== 503 || !idToken) {
-        return { exists: false, isPlanActive: false, suspended: false, ownerId: '' };
-      }
-      const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
-      if (!projectId) {
-        return { exists: false, isPlanActive: false, suspended: false, ownerId: '' };
-      }
+    const nowMs = Date.now();
+    const cached = workspaceAccessCache.get(workspaceId);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.value;
+    }
+    const inFlight = workspaceAccessInFlight.get(workspaceId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const fetchState = (async (): Promise<WorkspaceAccessSnapshot> => {
       try {
-        const resp = await fetch(
-          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-          {
-            method: 'GET',
-            headers: { Authorization: `Bearer ${idToken}` },
-          }
-        );
-        if (!resp.ok) {
+        const res = await getWorkspaceAccessStatus(workspaceId);
+        if (res.exists) {
+          setBoundedMapEntry(workspaceAccessCache, workspaceId, {
+            value: res,
+            expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS,
+          });
+        }
+        return res;
+      } catch (err) {
+        if (!(err instanceof BillingHttpError) || err.status !== 503 || !idToken) {
           return { exists: false, isPlanActive: false, suspended: false, ownerId: '' };
         }
-        const doc = (await resp.json().catch(() => null)) as {
-          fields?: Record<
-            string,
+        const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+        if (!projectId) {
+          return { exists: false, isPlanActive: false, suspended: false, ownerId: '' };
+        }
+        try {
+          const resp = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
             {
-              stringValue?: string;
-              integerValue?: string;
-              doubleValue?: number;
-              booleanValue?: boolean;
-              timestampValue?: string;
+              method: 'GET',
+              headers: { Authorization: `Bearer ${idToken}` },
             }
-          >;
-        } | null;
-        const fields = doc?.fields || {};
-        const suspended = Boolean(fields.suspended?.booleanValue);
-        const ownerId = String(fields.ownerId?.stringValue || '');
-        const licenseExpiresAt = fields.licenseExpiresAt?.timestampValue
-          ? coerceDateOrNull(fields.licenseExpiresAt.timestampValue)
-          : null;
-        const summary = computeWorkspaceBillingSummary(
-          {
-            plan: fields.plan?.stringValue as BillingTierId | undefined,
-            licenseStatus: fields.licenseStatus?.stringValue as
-              | 'unactivated'
-              | 'active'
-              | 'expired'
-              | 'suspended'
-              | 'refunded'
-              | undefined,
-            baseSeats: Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0),
-            extraSeats: Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0),
-            licenseExpiresAt,
-            suspended,
-          },
-          0,
-          0
-        );
-        return {
-          exists: true,
-          isPlanActive: summary.isPlanActive,
-          suspended: suspended || fields.licenseStatus?.stringValue === 'suspended',
-          ownerId,
-        };
-      } catch {
-        return { exists: false, isPlanActive: false, suspended: false, ownerId: '' };
+          );
+          if (!resp.ok) {
+            return { exists: false, isPlanActive: false, suspended: false, ownerId: '' };
+          }
+          const doc = (await resp.json().catch(() => null)) as {
+            fields?: Record<
+              string,
+              {
+                stringValue?: string;
+                integerValue?: string;
+                doubleValue?: number;
+                booleanValue?: boolean;
+                timestampValue?: string;
+              }
+            >;
+          } | null;
+          const fields = doc?.fields || {};
+          const suspended = Boolean(fields.suspended?.booleanValue);
+          const ownerId = String(fields.ownerId?.stringValue || '');
+          const licenseExpiresAt = fields.licenseExpiresAt?.timestampValue
+            ? coerceDateOrNull(fields.licenseExpiresAt.timestampValue)
+            : null;
+          const summary = computeWorkspaceBillingSummary(
+            {
+              plan: fields.plan?.stringValue as BillingTierId | undefined,
+              licenseStatus: fields.licenseStatus?.stringValue as
+                | 'unactivated'
+                | 'active'
+                | 'expired'
+                | 'suspended'
+                | 'refunded'
+                | undefined,
+              baseSeats: Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0),
+              extraSeats: Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0),
+              licenseExpiresAt,
+              suspended,
+            },
+            0,
+            0
+          );
+          const snapshot: WorkspaceAccessSnapshot = {
+            exists: true,
+            isPlanActive: summary.isPlanActive,
+            suspended: suspended || fields.licenseStatus?.stringValue === 'suspended',
+            ownerId,
+          };
+          setBoundedMapEntry(workspaceAccessCache, workspaceId, {
+            value: snapshot,
+            expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS,
+          });
+          return snapshot;
+        } catch {
+          return { exists: false, isPlanActive: false, suspended: false, ownerId: '' };
+        }
+      }
+    })();
+    workspaceAccessInFlight.set(workspaceId, fetchState);
+    try {
+      return await fetchState;
+    } finally {
+      if (workspaceAccessInFlight.get(workspaceId) === fetchState) {
+        workspaceAccessInFlight.delete(workspaceId);
       }
     }
   };
@@ -2532,64 +2648,118 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return false;
     }
 
-    if (handoverPersistenceStore.isConfigured()) {
-      try {
-        const persistedMember = await handoverPersistenceStore.getMember(workspaceId, caller.uid);
-        if (
-          persistedMember &&
-          (persistedMember.status === 'suspended' || persistedMember.status === 'revoked')
-        ) {
-          teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
-          return false;
-        }
-      } catch {
-        // Fall through to workspace member check if read temporarily fails
-      }
-    }
-
     if (options.checkWorkspaceMember) {
+      if (handoverPersistenceStore.isConfigured()) {
+        try {
+          const persistedMember = await handoverPersistenceStore.getMember(workspaceId, caller.uid);
+          if (
+            persistedMember &&
+            (persistedMember.status === 'suspended' || persistedMember.status === 'revoked')
+          ) {
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
+            return false;
+          }
+        } catch {
+          // Fall through to workspace member check if read temporarily fails
+        }
+      }
       const verdict = await options.checkWorkspaceMember(workspaceId, caller.uid, idToken);
       if (verdict === 'active' || verdict === 'owner') return true;
       if (verdict === 'inactive' || verdict === 'none') return false;
     }
 
-    const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
-    if (!projectId) {
-      return (
-        caller.companyId === workspaceId &&
-        (caller.role === 'company_admin' || caller.role === 'company_staff')
-      );
+    const cacheKey = `${workspaceId}:${caller.uid}`;
+    const nowMs = Date.now();
+    const cached = memberAccessCache.get(cacheKey);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.allowed;
     }
-    try {
-      const memberResp = await fetch(
-        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(caller.uid)}`,
-        { method: 'GET', headers: { Authorization: `Bearer ${idToken}` } }
-      );
-      if (memberResp.ok) {
-        const mDoc = (await memberResp.json().catch(() => null)) as {
-          fields?: { status?: { stringValue?: string }; role?: { stringValue?: string } };
-        } | null;
-        return Boolean(
-          mDoc?.fields?.status?.stringValue === 'active' &&
-            (mDoc.fields.role?.stringValue === 'company_admin' ||
-              mDoc.fields.role?.stringValue === 'company_staff')
-        );
-      }
-      if (memberResp.status === 404) {
-        const wsResp = await fetch(
-          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-          { method: 'GET', headers: { Authorization: `Bearer ${idToken}` } }
-        );
-        if (wsResp.ok) {
-          const wDoc = (await wsResp.json().catch(() => null)) as {
-            fields?: { ownerId?: { stringValue?: string } };
-          } | null;
-          return wDoc?.fields?.ownerId?.stringValue === caller.uid;
+    const inFlight = memberAccessInFlight.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const verifyRun = (async (): Promise<boolean> => {
+      if (handoverPersistenceStore.isConfigured()) {
+        try {
+          const persistedMember = await handoverPersistenceStore.getMember(workspaceId, caller.uid);
+          if (
+            persistedMember &&
+            (persistedMember.status === 'suspended' || persistedMember.status === 'revoked')
+          ) {
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
+            setBoundedMapEntry(memberAccessCache, cacheKey, {
+              allowed: false,
+              expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS,
+            });
+            return false;
+          }
+        } catch {
+          // Fall through to workspace member check if read temporarily fails
         }
       }
-      return false;
-    } catch {
-      return false;
+
+      const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+      if (!projectId) {
+        const allowed =
+          caller.companyId === workspaceId &&
+          (caller.role === 'company_admin' || caller.role === 'company_staff');
+        setBoundedMapEntry(memberAccessCache, cacheKey, {
+          allowed,
+          expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS,
+        });
+        return allowed;
+      }
+      try {
+        const memberResp = await fetch(
+          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(caller.uid)}`,
+          { method: 'GET', headers: { Authorization: `Bearer ${idToken}` } }
+        );
+        if (memberResp.ok) {
+          const mDoc = (await memberResp.json().catch(() => null)) as {
+            fields?: { status?: { stringValue?: string }; role?: { stringValue?: string } };
+          } | null;
+          const allowed = Boolean(
+            mDoc?.fields?.status?.stringValue === 'active' &&
+              (mDoc.fields.role?.stringValue === 'company_admin' ||
+                mDoc.fields.role?.stringValue === 'company_staff')
+          );
+          setBoundedMapEntry(memberAccessCache, cacheKey, {
+            allowed,
+            expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS,
+          });
+          return allowed;
+        }
+        if (memberResp.status === 404) {
+          const wsResp = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+            { method: 'GET', headers: { Authorization: `Bearer ${idToken}` } }
+          );
+          if (wsResp.ok) {
+            const wDoc = (await wsResp.json().catch(() => null)) as {
+              fields?: { ownerId?: { stringValue?: string } };
+            } | null;
+            const allowed = wDoc?.fields?.ownerId?.stringValue === caller.uid;
+            setBoundedMapEntry(memberAccessCache, cacheKey, {
+              allowed,
+              expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS,
+            });
+            return allowed;
+          }
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })();
+
+    memberAccessInFlight.set(cacheKey, verifyRun);
+    try {
+      return await verifyRun;
+    } finally {
+      if (memberAccessInFlight.get(cacheKey) === verifyRun) {
+        memberAccessInFlight.delete(cacheKey);
+      }
     }
   };
 
@@ -4393,7 +4563,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const feedbackService: FeedbackService =
     options.feedbackService ??
     createFeedbackService({
-      useFirestore: !isTestRuntime && process.env.NODE_ENV !== 'test',
+      getPostgresExecutor: () => serverPgExecutorRef,
+      ensureMigrations: async () => {
+        if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+      },
     });
 
   const resolveMasterBearerCaller = async (
@@ -4617,37 +4790,47 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const activeAnnouncementsStore: SystemAnnouncementBanner[] = await loadPersistedAnnouncements();
 
-  const loadFirestoreActiveAnnouncements = async (): Promise<SystemAnnouncementBanner[]> => {
-    if (isTestRuntime || process.env.NODE_ENV === 'test') return [];
+  const loadPostgresAnnouncements = async (
+    activeOnly: boolean
+  ): Promise<SystemAnnouncementBanner[] | null> => {
+    if (!postgresExecutor) return null;
     try {
-      const db = getAdminFirestore();
-      const snap = await db
-        .collection('system_announcements')
-        .where('active', '==', true)
-        .limit(10)
-        .get();
-      return snap.docs
-        .map((docSnap) => {
-          const d = docSnap.data() || {};
-          const rawUpdated = d.updatedAt || d.createdAt;
-          const updatedIso =
-            rawUpdated && typeof (rawUpdated as { toDate?: () => Date }).toDate === 'function'
-              ? (rawUpdated as { toDate: () => Date }).toDate().toISOString()
-              : typeof rawUpdated === 'string' && rawUpdated
-                ? rawUpdated
-                : new Date(0).toISOString();
-          return {
-            id: docSnap.id,
-            title: sanitizeExternalText(typeof d.title === 'string' ? d.title : '', 160),
-            message: sanitizeExternalText(typeof d.message === 'string' ? d.message : '', 2000),
-            severity: d.severity === 'warning' ? ('warning' as const) : ('info' as const),
-            active: Boolean(d.active),
-            updatedAt: updatedIso,
-          } satisfies SystemAnnouncementBanner;
-        })
-        .filter((a) => a.title && a.message && a.active);
+      await ensurePgMigrations();
+      const sql = activeOnly
+        ? `SELECT id, title, message, severity, active, updated_at
+           FROM system_announcements
+           WHERE active = TRUE
+           ORDER BY updated_at DESC
+           LIMIT 10`
+        : `SELECT id, title, message, severity, active, updated_at
+           FROM system_announcements
+           ORDER BY updated_at DESC
+           LIMIT 50`;
+      const res = await postgresExecutor.query<{
+        id: string;
+        title: string;
+        message: string;
+        severity: string;
+        active: boolean;
+        updated_at: string | Date;
+      }>(sql);
+      return res.rows
+        .map((row) => ({
+          id: String(row.id),
+          title: sanitizeExternalText(String(row.title || ''), 160),
+          message: sanitizeExternalText(String(row.message || ''), 2000),
+          severity: row.severity === 'warning' ? ('warning' as const) : ('info' as const),
+          active: Boolean(row.active),
+          updatedAt:
+            row.updated_at instanceof Date
+              ? row.updated_at.toISOString()
+              : typeof row.updated_at === 'string' && row.updated_at
+                ? new Date(row.updated_at).toISOString()
+                : new Date(0).toISOString(),
+        }))
+        .filter((a) => a.title && a.message && (!activeOnly || a.active));
     } catch {
-      return [];
+      return null;
     }
   };
 
@@ -4657,31 +4840,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.json({ announcements: announcementsCache.list });
       return;
     }
-    const mergedById = new Map<string, SystemAnnouncementBanner>();
-    const fsItems = await loadFirestoreActiveAnnouncements();
-    for (const item of fsItems) {
-      mergedById.set(item.id, item);
-    }
-    for (const item of activeAnnouncementsStore) {
-      const existing = mergedById.get(item.id);
-      if (!existing) {
-        if (item.active) mergedById.set(item.id, item);
-      } else {
-        const storeTime = new Date(item.updatedAt).getTime() || 0;
-        const fsTime = new Date(existing.updatedAt).getTime() || 0;
-        if (storeTime >= fsTime) {
-          if (item.active) {
-            mergedById.set(item.id, item);
-          } else {
-            mergedById.delete(item.id);
-          }
-        }
-      }
-    }
-    const list = Array.from(mergedById.values())
-      .filter((a) => a.active)
-      .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
-      .slice(0, 5);
+    const pgList = await loadPostgresAnnouncements(true);
+    const list = (
+      pgList ??
+      activeAnnouncementsStore
+        .filter((a) => a.active && a.title && a.message)
+        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+    ).slice(0, 5);
     announcementsCache = {
       list,
       expiresAt: nowMs + SERVER_READ_CACHE_TTL_MS,
@@ -5208,6 +5373,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         callerName: caller.email.split('@')[0] || 'Company Admin',
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(parsed.data.workspaceId);
+      invalidateTeamBillingSyncCache(parsed.data.workspaceId);
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -5256,6 +5423,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         callerUid: caller.uid,
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(parsed.data.workspaceId);
+      invalidateTeamBillingSyncCache(parsed.data.workspaceId);
       const workspace = result.workspace ?? {
         id: result.workspaceId,
         plan: result.planId,
@@ -5713,6 +5882,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         }
       );
 
+      invalidateMemberAccessCache(parsed.data.workspaceId, caller.uid);
+      invalidateTeamBillingSyncCache(parsed.data.workspaceId);
       res.status(200).json(outcome);
     } catch (err) {
       if (err instanceof DriveFolderRepairError) {
@@ -5953,6 +6124,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         newOwnerUid: parsed.data.newOwnerUid,
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -6362,6 +6536,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         },
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
       res.json({ ok: true, ...result });
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -6420,6 +6596,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           reason: parsed.data.reason,
         });
         invalidateMasterDirectoryCache();
+        invalidateWorkspaceAccessCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
         res.status(200).json(result);
       } catch (err) {
         if (err instanceof BillingHttpError) {
@@ -6434,6 +6612,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
     }
   );
+
+  app.get('/api/master/announcements', async (_req, res) => {
+    const pgList = await loadPostgresAnnouncements(false);
+    const list =
+      pgList ??
+      [...activeAnnouncementsStore].sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+      );
+    res.json({ ok: true, announcements: list });
+  });
 
   app.post('/api/master/announcements', async (req, res) => {
     const parsed = announcementPublishSchema.safeParse(req.body);
@@ -6460,22 +6648,26 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       if (activeAnnouncementsStore.length > 20) activeAnnouncementsStore.pop();
     }
     await persistAnnouncements(activeAnnouncementsStore);
-    if (!isTestRuntime && process.env.NODE_ENV !== 'test') {
-      try {
-        const db = getAdminFirestore();
-        await db.collection('system_announcements').doc(id).set(
-          {
-            title: cleanItem.title,
-            message: cleanItem.message,
-            severity: cleanItem.severity,
-            active: cleanItem.active,
-            updatedAt: cleanItem.updatedAt,
-          },
-          { merge: true }
-        );
-      } catch {
-        // Non-fatal when Admin credentials absent
-      }
+    if (postgresExecutor) {
+      await ensurePgMigrations();
+      await postgresExecutor.query(
+        `INSERT INTO system_announcements (id, title, message, severity, active, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $6::timestamptz)
+         ON CONFLICT (id) DO UPDATE SET
+           title = EXCLUDED.title,
+           message = EXCLUDED.message,
+           severity = EXCLUDED.severity,
+           active = EXCLUDED.active,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          cleanItem.id,
+          cleanItem.title,
+          cleanItem.message,
+          cleanItem.severity,
+          cleanItem.active,
+          cleanItem.updatedAt,
+        ]
+      );
     }
     invalidateAnnouncementsCache();
     res.status(201).json({ ok: true, announcement: cleanItem });
@@ -6498,13 +6690,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       activeAnnouncementsStore.splice(idx, 1);
       await persistAnnouncements(activeAnnouncementsStore);
     }
-    if (!isTestRuntime && process.env.NODE_ENV !== 'test') {
-      try {
-        const db = getAdminFirestore();
-        await db.collection('system_announcements').doc(targetId).delete();
-      } catch {
-        // Non-fatal
-      }
+    if (postgresExecutor) {
+      await ensurePgMigrations();
+      await postgresExecutor.query('DELETE FROM system_announcements WHERE id = $1', [targetId]);
     }
     invalidateAnnouncementsCache();
     res.json({ ok: true });
@@ -11677,7 +11865,38 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const teamBillingSyncInFlight = new Map<string, Promise<void>>();
   const teamBillingSyncLastAt = new Map<string, number>();
-  const TEAM_BILLING_SYNC_TTL_MS = 5_000;
+  const TEAM_BILLING_SYNC_TTL_MS = 60_000;
+  teamBillingSyncCacheInvalidator = (workspaceId: string) => {
+    teamBillingSyncLastAt.delete(workspaceId);
+  };
+
+  const getCachedHandoverSnapshot = async (workspaceId: string) => {
+    const nowMs = Date.now();
+    const cached = handoverSnapshotCache.get(workspaceId);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.value;
+    }
+    const inFlight = handoverSnapshotInFlight.get(workspaceId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const promise = handoverPersistenceStore
+      .listWorkspaceHandoverState(workspaceId)
+      .then((value) => {
+        setBoundedMapEntry(handoverSnapshotCache, workspaceId, {
+          value,
+          expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS,
+        });
+        return value;
+      })
+      .finally(() => {
+        if (handoverSnapshotInFlight.get(workspaceId) === promise) {
+          handoverSnapshotInFlight.delete(workspaceId);
+        }
+      });
+    handoverSnapshotInFlight.set(workspaceId, promise);
+    return promise;
+  };
 
   const syncTeamHubAuthoritativeBilling = async (
     workspaceId: string,
@@ -11696,115 +11915,117 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return existing;
     }
     const run = (async () => {
-    try {
-      const db = getFirebaseAdminFirestore();
-      const wsRef = db.collection('workspaces').doc(workspaceId);
-      const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
-        wsRef.get(),
-        wsRef.collection('members').get(),
-        wsRef.collection('inviteCodes').get(),
-        wsRef.collection('entitlements').get(),
-      ]);
-      if (!wsSnap.exists) return;
-      const wsData = wsSnap.data() || {};
-      const ownerId = String(wsData.ownerId || workspaceId);
-      const nowMs = Date.now();
-      let activeStaffCount = 0;
-      let suspendedMembersCount = 0;
-      for (const mDoc of membersSnap.docs) {
-        const m = mDoc.data() || {};
-        if (mDoc.id === ownerId || m.uid === ownerId) continue;
-        if (m.status === 'active') activeStaffCount += 1;
-        else if (m.status === 'suspended') suspendedMembersCount += 1;
-      }
-      let pendingInvitesCount = 0;
-      for (const iDoc of invitesSnap.docs) {
-        const inv = iDoc.data() || {};
-        const exp = coerceDateOrNull(inv.expiresAt);
-        if (inv.status === 'pending' && (!exp || exp.getTime() > nowMs)) {
-          pendingInvitesCount += 1;
-        }
-      }
-      const entitlements = entSnap.docs.map((d) => {
-        const data = d.data() || {};
-        return {
-          ...data,
-          id: d.id,
-          startsAt: coerceDateOrNull(data.startsAt),
-          expiresAt: coerceDateOrNull(data.expiresAt),
-          graceEndsAt: coerceDateOrNull(data.graceEndsAt),
-          activatedAt: coerceDateOrNull(data.activatedAt),
-          createdAt: coerceDateOrNull(data.createdAt),
-        } as unknown as Parameters<typeof computeWorkspaceBillingSummary>[5] extends Array<infer T> ? T : never;
-      });
-      teamHubService.syncWorkspaceBilling(workspaceId, {
-        ownerId,
-        ownerEmail: typeof wsData.ownerEmail === 'string' ? wsData.ownerEmail : undefined,
-        ownerName: typeof wsData.ownerName === 'string' ? wsData.ownerName : undefined,
-        plan: typeof wsData.plan === 'string' ? wsData.plan : undefined,
-        licenseStatus: typeof wsData.licenseStatus === 'string' ? wsData.licenseStatus : undefined,
-        baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
-        extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
-        licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
-        licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
-        suspended: Boolean(wsData.suspended),
-        activeStaffCount,
-        pendingInvitesCount,
-        suspendedMembersCount,
-        entitlements: entitlements.length > 0 ? entitlements : undefined,
-      });
-      return;
-    } catch {
-      // Fall through to caller-token REST read if Admin SDK credentials are absent
-    }
-    if (!idToken) return;
-    const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
-    if (!projectId) return;
-    try {
-      const resp = await fetch(
-        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-        {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${idToken}` },
-        }
-      );
-      if (!resp.ok) return;
-      const docJson = (await resp.json().catch(() => null)) as {
-        fields?: Record<
-          string,
-          {
-            stringValue?: string;
-            integerValue?: string;
-            doubleValue?: number;
-            booleanValue?: boolean;
-            timestampValue?: string;
+      try {
+        try {
+          const db = getFirebaseAdminFirestore();
+          const wsRef = db.collection('workspaces').doc(workspaceId);
+          const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
+            wsRef.get(),
+            wsRef.collection('members').get(),
+            wsRef.collection('inviteCodes').get(),
+            wsRef.collection('entitlements').get(),
+          ]);
+          if (!wsSnap.exists) return;
+          const wsData = wsSnap.data() || {};
+          const ownerId = String(wsData.ownerId || workspaceId);
+          const nowMs = Date.now();
+          let activeStaffCount = 0;
+          let suspendedMembersCount = 0;
+          for (const mDoc of membersSnap.docs) {
+            const m = mDoc.data() || {};
+            if (mDoc.id === ownerId || m.uid === ownerId) continue;
+            if (m.status === 'active') activeStaffCount += 1;
+            else if (m.status === 'suspended') suspendedMembersCount += 1;
           }
-        >;
-      } | null;
-      const fields = docJson?.fields || {};
-      teamHubService.syncWorkspaceBilling(workspaceId, {
-        ownerId: fields.ownerId?.stringValue || workspaceId,
-        ownerEmail: fields.ownerEmail?.stringValue || undefined,
-        ownerName: fields.ownerName?.stringValue || undefined,
-        plan: fields.plan?.stringValue || undefined,
-        licenseStatus: fields.licenseStatus?.stringValue || undefined,
-        baseSeats: Math.max(
-          0,
-          Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
-        ),
-        extraSeats: Math.max(
-          0,
-          Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
-        ),
-        licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
-        licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
-        suspended: Boolean(fields.suspended?.booleanValue),
-      });
-    } catch {
-      // Non-fatal: keep existing Team Hub state
-    } finally {
-      teamBillingSyncLastAt.set(workspaceId, Date.now());
-    }
+          let pendingInvitesCount = 0;
+          for (const iDoc of invitesSnap.docs) {
+            const inv = iDoc.data() || {};
+            const exp = coerceDateOrNull(inv.expiresAt);
+            if (inv.status === 'pending' && (!exp || exp.getTime() > nowMs)) {
+              pendingInvitesCount += 1;
+            }
+          }
+          const entitlements = entSnap.docs.map((d) => {
+            const data = d.data() || {};
+            return {
+              ...data,
+              id: d.id,
+              startsAt: coerceDateOrNull(data.startsAt),
+              expiresAt: coerceDateOrNull(data.expiresAt),
+              graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+              activatedAt: coerceDateOrNull(data.activatedAt),
+              createdAt: coerceDateOrNull(data.createdAt),
+            } as unknown as Parameters<typeof computeWorkspaceBillingSummary>[5] extends Array<infer T> ? T : never;
+          });
+          teamHubService.syncWorkspaceBilling(workspaceId, {
+            ownerId,
+            ownerEmail: typeof wsData.ownerEmail === 'string' ? wsData.ownerEmail : undefined,
+            ownerName: typeof wsData.ownerName === 'string' ? wsData.ownerName : undefined,
+            plan: typeof wsData.plan === 'string' ? wsData.plan : undefined,
+            licenseStatus: typeof wsData.licenseStatus === 'string' ? wsData.licenseStatus : undefined,
+            baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
+            extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
+            licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+            licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+            suspended: Boolean(wsData.suspended),
+            activeStaffCount,
+            pendingInvitesCount,
+            suspendedMembersCount,
+            entitlements: entitlements.length > 0 ? entitlements : undefined,
+          });
+          return;
+        } catch {
+          // Fall through to caller-token REST read if Admin SDK credentials are absent
+        }
+        if (!idToken) return;
+        const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+        if (!projectId) return;
+        try {
+          const resp = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${idToken}` },
+            }
+          );
+          if (!resp.ok) return;
+          const docJson = (await resp.json().catch(() => null)) as {
+            fields?: Record<
+              string,
+              {
+                stringValue?: string;
+                integerValue?: string;
+                doubleValue?: number;
+                booleanValue?: boolean;
+                timestampValue?: string;
+              }
+            >;
+          } | null;
+          const fields = docJson?.fields || {};
+          teamHubService.syncWorkspaceBilling(workspaceId, {
+            ownerId: fields.ownerId?.stringValue || workspaceId,
+            ownerEmail: fields.ownerEmail?.stringValue || undefined,
+            ownerName: fields.ownerName?.stringValue || undefined,
+            plan: fields.plan?.stringValue || undefined,
+            licenseStatus: fields.licenseStatus?.stringValue || undefined,
+            baseSeats: Math.max(
+              0,
+              Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
+            ),
+            extraSeats: Math.max(
+              0,
+              Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
+            ),
+            licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
+            licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
+            suspended: Boolean(fields.suspended?.booleanValue),
+          });
+        } catch {
+          // Non-fatal: keep existing Team Hub state
+        }
+      } finally {
+        teamBillingSyncLastAt.set(workspaceId, Date.now());
+      }
     })();
     if (!opts.force) {
       teamBillingSyncInFlight.set(workspaceId, run);
@@ -11848,7 +12069,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       await syncTeamHubAuthoritativeBilling(workspaceId, auth.idToken);
       if (handoverPersistenceStore.isConfigured()) {
-        const fsHandoverState = await handoverPersistenceStore.listWorkspaceHandoverState(workspaceId);
+        const fsHandoverState = await getCachedHandoverSnapshot(workspaceId);
         teamHubService.applyAuthoritativeHandoverSnapshot(workspaceId, fsHandoverState);
       }
       const data = teamHubService.listMembersAndInvites(workspaceId, auth.teamCaller);
@@ -11983,6 +12204,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         displayName: parsed.data.displayName || caller.displayName,
       });
       await teamHubService.persistWorkspace(workspaceId);
+      invalidateMemberAccessCache(workspaceId, caller.uid);
+      invalidateTeamBillingSyncCache(workspaceId);
       res.json({ ok: true, member });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to redeem invite.');
@@ -12016,6 +12239,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const member = teamHubService.updateMember(workspaceId, auth.teamCaller, memberUid, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      invalidateMemberAccessCache(workspaceId, memberUid);
+      invalidateTeamBillingSyncCache(workspaceId);
       if (member.status === 'suspended' || member.status === 'revoked') {
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
@@ -12099,6 +12324,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        invalidateMemberAccessCache(workspaceId, memberUid);
+        invalidateHandoverSnapshotCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
 
@@ -12262,6 +12490,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        invalidateMemberAccessCache(workspaceId, memberUid);
+        invalidateHandoverSnapshotCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
 
@@ -12979,6 +13210,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             callerUid: caller.uid,
             deleteAuthAccount,
           });
+          invalidateMemberAccessCache(wsId, caller.uid);
+          invalidateTeamBillingSyncCache(wsId);
           syncSseBroker?.disconnectUser(wsId, caller.uid, 'access_revoked');
           await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => undefined);
           res.json({ ok: true, scope: 'self', ...result, deletedWorkspace: false });
@@ -13017,6 +13250,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
         // Always revoke refresh tokens and SSE streams on self-deletion so active sessions stop immediately
         await getFirebaseAdminAuth().revokeRefreshTokens(caller.uid).catch(() => undefined);
+        invalidateMemberAccessCache(wsId, caller.uid);
+        invalidateTeamBillingSyncCache(wsId);
         syncSseBroker?.disconnectUser(wsId, caller.uid, 'access_revoked');
         await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => undefined);
 
@@ -13056,6 +13291,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           callerUid: caller.uid,
           deleteAuthAccount,
         });
+        invalidateWorkspaceAccessCache(wsId);
+        invalidateMemberAccessCache(wsId);
+        invalidateTeamBillingSyncCache(wsId);
         syncSseBroker?.disconnectWorkspaceAll(wsId, 'workspace_removed');
         res.json({ ok: true, ...result });
         return;
@@ -13194,6 +13432,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         .deleteReportsForDeletion({ userId: caller.uid, workspaceId: wsId })
         .catch(() => undefined);
       teamHubService.removeWorkspaceState(wsId);
+      invalidateWorkspaceAccessCache(wsId);
+      invalidateMemberAccessCache(wsId);
+      invalidateHandoverSnapshotCache(wsId);
+      invalidateTeamBillingSyncCache(wsId);
       syncSseBroker?.disconnectWorkspaceAll(wsId, 'workspace_removed');
       await adminDb.collection('byos_google_tokens').doc(`${wsId}__${caller.uid}`).delete().catch(() => undefined);
       await adminDb.collection('byos_google_tokens').doc(`${wsId}_${caller.uid}`).delete().catch(() => undefined);

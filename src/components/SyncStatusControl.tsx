@@ -79,6 +79,9 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
 
   const cloudLabel = getProviderLabel(syncUiState.lastVerifiedProvider || storageProvider);
   const state = syncUiState.detailedState;
+  const isCloudProvider = storageProvider === 'google-drive';
+  const pendingDraftCount =
+    syncUiState.pendingMemoryDraftsCount ?? syncUiState.pendingOutboxCount ?? 0;
 
   const presentation: {
     label: string;
@@ -156,29 +159,41 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
           Icon: CheckCircle2,
         };
       case 'shared-team':
-        return {
-          label: 'Workspace ready',
-          shortLabel: 'Workspace Ready',
-          toneClass:
-            'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200',
-          Icon: Cloud,
-        };
+        return isCloudProvider
+          ? {
+              label: 'Workspace ready',
+              shortLabel: 'Workspace Ready',
+              toneClass:
+                'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200',
+              Icon: Cloud,
+            }
+          : {
+              label: 'PostgreSQL Connected',
+              shortLabel: 'DB Saved',
+              toneClass:
+                'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200',
+              Icon: Database,
+            };
       case 'saved-device':
       default:
         return {
           label:
-            syncUiState.pendingOutboxCount > 0
+            pendingDraftCount > 0
               ? 'Save retry available'
-              : 'Workspace ready',
+              : isCloudProvider
+                ? 'Workspace ready'
+                : 'PostgreSQL Connected',
           shortLabel:
-            syncUiState.pendingOutboxCount > 0
-              ? `Retry (${syncUiState.pendingOutboxCount})`
-              : 'Workspace Ready',
+            pendingDraftCount > 0
+              ? `Retry (${pendingDraftCount})`
+              : isCloudProvider
+                ? 'Workspace Ready'
+                : 'DB Saved',
           toneClass:
-            syncUiState.pendingOutboxCount > 0
+            pendingDraftCount > 0
               ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200',
-          Icon: HardDrive,
+              : 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200',
+          Icon: isCloudProvider ? HardDrive : Database,
         };
     }
   })();
@@ -187,7 +202,6 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
     syncUiState.drivePersistenceIdleMinutes ?? DEFAULT_DRIVE_PERSISTENCE_IDLE_MINUTES;
 
   const Icon = presentation.Icon;
-  const isCloudProvider = storageProvider === 'google-drive';
 
   const handleManualArchive = async () => {
     setArchivingManual(true);
@@ -239,17 +253,25 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
 
           <div className="py-3 space-y-2 text-xs">
             <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Unsaved / pending review</span>
-              <span className="font-semibold tabular-nums">
-                {syncUiState.pendingOutboxCount}
+              <span className="text-slate-500 dark:text-slate-400">Primary database</span>
+              <span className="font-semibold text-slate-800 dark:text-slate-100">
+                {syncUiState.postgresAvailable ? 'PostgreSQL (Online-first)' : 'PostgreSQL Unavailable'}
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Last verified Drive save</span>
-              <span className="font-medium tabular-nums">
-                {formatShortTimestamp(syncUiState.lastVerifiedBackupAt)}
+              <span className="text-slate-500 dark:text-slate-400">Pending in-memory drafts</span>
+              <span className="font-semibold tabular-nums">
+                {pendingDraftCount}
               </span>
             </div>
+            {isCloudProvider && (
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500 dark:text-slate-400">Last verified Drive save</span>
+                <span className="font-medium tabular-nums">
+                  {formatShortTimestamp(syncUiState.lastVerifiedBackupAt)}
+                </span>
+              </div>
+            )}
             {isCloudProvider && (
               <div className="flex items-center justify-between">
                 <span className="text-slate-500 dark:text-slate-400">
@@ -262,9 +284,10 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
                 </span>
               </div>
             )}
-            {syncUiState.restoreError && (
+            {(syncUiState.restoreError || state === 'pg-unavailable') && (
               <p className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-[11px] leading-relaxed">
-                {syncUiState.restoreError}
+                {syncUiState.restoreError ||
+                  'Unable to connect to your CRM database. Changes have not been confirmed as saved.'}
               </p>
             )}
             {syncUiState.archivalError && (

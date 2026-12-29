@@ -5,6 +5,7 @@ import {
   CloudOff,
   Command,
   CreditCard,
+  Database,
   HardDrive,
   Layers,
   LayoutGrid,
@@ -442,13 +443,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 onOpenStorageSettings={onReconnectStorage || (() => undefined)}
               />
             ) : !storageConnected || storageProvider === 'none' || syncStatus === 'local-only' ? (
-              syncStatus === 'offline-queued' ? (
+              syncStatus === 'offline-queued' || syncStatus === 'error' ? (
                 <button
                   type="button"
                   data-testid="topbar-sync-status"
                   data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                   onClick={onReconnectStorage}
-                  title="Connection unavailable — CRM saves are blocked until PostgreSQL reconnects. Unsaved form drafts remain in browser memory while this tab stays open."
+                  title="Unable to connect to your CRM database. Changes have not been confirmed as saved."
                   className="h-9 px-2 2xl:px-2.5 bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-900 dark:text-rose-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <CloudOff className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
@@ -460,11 +461,11 @@ export const TopBar: React.FC<TopBarProps> = ({
                   data-testid="topbar-sync-status"
                   data-unsynced={hasUnsyncedChanges ? 'true' : 'false'}
                   onClick={onReconnectStorage}
-                  title="Stored on this device only — connect Google Drive or Local Folder in Settings to save and synchronize your CRM data."
-                  className="h-9 px-2 2xl:px-2.5 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-amber-900 dark:text-amber-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Your CRM data is securely stored in PostgreSQL."
+                  className="h-9 px-2 2xl:px-2.5 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 text-xs font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <HardDrive className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
-                  <span className="hidden 2xl:inline">Local only</span>
+                  <Database className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                  <span className="hidden 2xl:inline">DB Saved</span>
                 </button>
               )
             ) : syncStatus === 'needs-reconnect' ||

@@ -71,6 +71,7 @@ interface PricingBillingViewProps {
   }>;
   onSyncEntitlements?: () => Promise<void>;
   onRefreshBilling?: () => Promise<void>;
+  onEnsureBillingLoaded?: () => Promise<void>;
 }
 
 const SHORT_MONTHS = [
@@ -140,6 +141,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   onOverridePass,
   onSyncEntitlements,
   onRefreshBilling,
+  onEnsureBillingLoaded,
 }) => {
   const { plans } = useMemo(() => getClientPlanCatalog(), []);
   const [overrideCurrentPassOnCheckout, setOverrideCurrentPassOnCheckout] = useState(false);
@@ -157,7 +159,7 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   const [refreshingPasses, setRefreshingPasses] = useState(false);
   const [showAiTopUp, setShowAiTopUp] = useState(false);
 
-  const syncOnceForWsRef = useRef<string | null>(null);
+  const billingLoadedForWsRef = useRef<string | null>(null);
   const checkoutInFlightRef = useRef(false);
   const overrideInFlightRef = useRef(false);
 
@@ -188,11 +190,13 @@ export const PricingBillingView: React.FC<PricingBillingViewProps> = ({
   }, [categorySeatPasses]);
 
   useEffect(() => {
-    if (isDemoPreview || !isAuthenticated || !workspace?.id || !onSyncEntitlements) return;
-    if (syncOnceForWsRef.current === workspace.id) return;
-    syncOnceForWsRef.current = workspace.id;
-    void onSyncEntitlements();
-  }, [isDemoPreview, isAuthenticated, workspace?.id, onSyncEntitlements]);
+    if (isDemoPreview || !isAuthenticated || !workspace?.id) return;
+    if (billingLoadedForWsRef.current === workspace.id) return;
+    billingLoadedForWsRef.current = workspace.id;
+    if (onEnsureBillingLoaded) {
+      void onEnsureBillingLoaded();
+    }
+  }, [isDemoPreview, isAuthenticated, workspace?.id, onEnsureBillingLoaded]);
 
   const displayPayments = useMemo(() => {
     const nonRefundByPayId = new Map<string, PaymentRecord>();

@@ -779,7 +779,7 @@ describe('Stage 1 — Direct PostgreSQL-First Frontend Save & Load (PGlite)', ()
       })
     ).rejects.toThrow(/LEGACY_UPLOAD_CONFIRMATION_REQUIRED/);
 
-    // Drive disconnected does NOT block Stage 1 CRM saves
+    // Drive disconnected does NOT block Stage 1 CRM saves — workspace is ready with PostgreSQL primary
     const state = deriveConnectionPersistenceState({
       driveConnected: false,
       postgresAvailable: true,
@@ -788,7 +788,7 @@ describe('Stage 1 — Direct PostgreSQL-First Frontend Save & Load (PGlite)', ()
       lastAcceptedSeqNo: 0,
       lastVerifiedSeqWatermark: 0,
     });
-    expect(state).toBe('not-connected');
+    expect(state).toBe('workspace-ready');
     expect(getConnectionPersistencePresentation(state).blocksCrmSaves).toBe(false);
 
     // Static guard: live frontend & server Staff visibility decoupled from IndexedDB/SQLite/Drive

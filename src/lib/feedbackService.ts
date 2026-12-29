@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { BillingHttpError, getAdminFirestore } from './dodoBilling.ts';
+import { BillingHttpError } from './dodoBilling.ts';
 import type { MasterPlanActionPayload, MasterPlanActionResult } from './masterAdminUsers.ts';
+import type { PostgresExecutor } from './postgresPool.ts';
 import { sanitizeExternalText } from './sanitization.ts';
 
 export type FeedbackReportStatus = 'under_review' | 'verified_gifted' | 'closed';
@@ -94,7 +95,11 @@ export interface FeedbackService {
 }
 
 export interface CreateFeedbackServiceOptions {
+  /** Deprecated: feedback_reports is strictly stored in PostgreSQL (or local disk/memory in tests). */
   useFirestore?: boolean;
+  postgresExecutor?: PostgresExecutor | null;
+  getPostgresExecutor?: () => PostgresExecutor | null;
+  ensureMigrations?: () => Promise<void>;
   storeFilePath?: string | null;
   screenshotsDir?: string;
   screenshotEncryptionSecret?: string;
@@ -245,7 +250,6 @@ function resolveSafeScreenshotPath(baseDir: string, filename: string): string {
 }
 
 export function createFeedbackService(options: CreateFeedbackServiceOptions = {}): FeedbackService {
-  const useFirestore = options.useFirestore ?? false;
   const ttlMs = options.screenshotTtlMs ?? FEEDBACK_SCREENSHOT_TTL_MS;
   const storeFilePath =
     options.storeFilePath === undefined
@@ -254,6 +258,28 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
   const screenshotsDir = path.resolve(
     options.screenshotsDir || path.join(os.tmpdir(), 'veylo-feedback-screenshots')
   );
+
+  const resolvePg = async (): Promise<PostgresExecutor | null> => {
+    const pg =
+      typeof options.getPostgresExecutor === 'function'
+        ? options.getPostgresExecutor()
+        : (options.postgresExecutor ?? null);
+    if (!pg) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg;
+  };
+
+  const parsePayload = (raw: unknown, id: string): FeedbackReportRecord | null => {
+    if (!raw) return null;
+    const obj =
+      typeof raw === 'string'
+        ? (JSON.parse(raw) as FeedbackReportRecord)
+        : (raw as FeedbackReportRecord);
+    if (!obj || typeof obj !== 'object') return null;
+    return { ...obj, id: obj.id || id };
+  };
 
   let inMemoryReports: FeedbackReportRecord[] = [];
   let loadedFromDisk = false;
@@ -283,29 +309,44 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
   };
 
   const readRecordById = async (reportId: string): Promise<FeedbackReportRecord | null> => {
-    if (useFirestore) {
-      try {
-        const db = getAdminFirestore();
-        const snap = await db.collection('feedback_reports').doc(reportId).get();
-        if (snap.exists) {
-          return { ...(snap.data() as FeedbackReportRecord), id: snap.id };
-        }
-      } catch {
-        // Fall through to local store if Admin credentials are unavailable
+    const pg = await resolvePg().catch(() => null);
+    if (pg) {
+      const res = await pg.query<{ id: string; payload_json: unknown }>(
+        'SELECT id, payload_json FROM feedback_reports WHERE id = $1 LIMIT 1',
+        [reportId]
+      );
+      if (res.rows.length > 0) {
+        return parsePayload(res.rows[0].payload_json, String(res.rows[0].id));
       }
+      return null;
     }
     const list = await ensureLoaded();
     return list.find((r) => r.id === reportId) || null;
   };
 
   const upsertRecord = async (record: FeedbackReportRecord): Promise<void> => {
-    if (useFirestore) {
-      try {
-        const db = getAdminFirestore();
-        await db.collection('feedback_reports').doc(record.id).set(record, { merge: true });
-      } catch {
-        // Fall through to local persistence in preview/unconfigured environments
-      }
+    const pg = await resolvePg().catch(() => null);
+    if (pg) {
+      await pg.query(
+        `INSERT INTO feedback_reports (id, user_id, workspace_id, status, admin_read, created_at, updated_at, payload_json)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz, $8::jsonb)
+         ON CONFLICT (id) DO UPDATE SET
+           status = EXCLUDED.status,
+           admin_read = EXCLUDED.admin_read,
+           updated_at = EXCLUDED.updated_at,
+           payload_json = EXCLUDED.payload_json`,
+        [
+          record.id,
+          record.userId,
+          record.workspaceId,
+          record.status,
+          record.adminRead,
+          record.createdAt,
+          record.updatedAt,
+          JSON.stringify(record),
+        ]
+      );
+      return;
     }
     const list = await ensureLoaded();
     const idx = list.findIndex((r) => r.id === record.id);
@@ -328,18 +369,14 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
   };
 
   const listAllRaw = async (): Promise<FeedbackReportRecord[]> => {
-    if (useFirestore) {
-      try {
-        const db = getAdminFirestore();
-        const snap = await db
-          .collection('feedback_reports')
-          .orderBy('createdAt', 'desc')
-          .limit(300)
-          .get();
-        return snap.docs.map((d) => ({ ...(d.data() as FeedbackReportRecord), id: d.id }));
-      } catch {
-        // Fallback when Admin credentials absent
-      }
+    const pg = await resolvePg().catch(() => null);
+    if (pg) {
+      const res = await pg.query<{ id: string; payload_json: unknown }>(
+        'SELECT id, payload_json FROM feedback_reports ORDER BY created_at DESC LIMIT 300'
+      );
+      return res.rows
+        .map((r) => parsePayload(r.payload_json, String(r.id)))
+        .filter((r): r is FeedbackReportRecord => Boolean(r));
     }
     const list = await ensureLoaded();
     return [...list].sort(
@@ -377,6 +414,30 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
 
     async deleteReportsForDeletion({ userId, workspaceId }) {
       let deletedCount = 0;
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ id: string; payload_json: unknown }>(
+          `SELECT id, payload_json FROM feedback_reports
+           WHERE ($1::text <> '' AND user_id = $1::text)
+              OR ($2::text <> '' AND workspace_id = $2::text)`,
+          [userId || '', workspaceId || '']
+        );
+        for (const row of res.rows) {
+          const rec = parsePayload(row.payload_json, String(row.id));
+          await deleteScreenshotFile(rec?.screenshotFilename);
+          deletedCount += 1;
+        }
+        if (deletedCount > 0) {
+          await pg.query(
+            `DELETE FROM feedback_reports
+             WHERE ($1::text <> '' AND user_id = $1::text)
+                OR ($2::text <> '' AND workspace_id = $2::text)`,
+            [userId || '', workspaceId || '']
+          );
+        }
+        return { deletedCount };
+      }
+
       const all = await listAllRaw();
       const matching = all.filter(
         (r) => (userId && r.userId === userId) || (workspaceId && r.workspaceId === workspaceId)
@@ -384,14 +445,6 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
       for (const rec of matching) {
         await deleteScreenshotFile(rec.screenshotFilename);
         deletedCount += 1;
-        if (useFirestore) {
-          try {
-            const db = getAdminFirestore();
-            await db.collection('feedback_reports').doc(rec.id).delete().catch(() => undefined);
-          } catch {
-            // Ignore when Admin unavailable
-          }
-        }
       }
       const list = await ensureLoaded();
       const remaining = list.filter(
@@ -475,21 +528,16 @@ export function createFeedbackService(options: CreateFeedbackServiceOptions = {}
 
     async listUserReports(userId: string) {
       const cleanUid = userId.trim();
-      if (useFirestore) {
-        try {
-          const db = getAdminFirestore();
-          const snap = await db
-            .collection('feedback_reports')
-            .where('userId', '==', cleanUid)
-            .limit(100)
-            .get();
-          const items = snap.docs
-            .map((d) => ({ ...(d.data() as FeedbackReportRecord), id: d.id }))
-            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-          return items.map(toPublicDto);
-        } catch {
-          // Fallback to disk store
-        }
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ id: string; payload_json: unknown }>(
+          'SELECT id, payload_json FROM feedback_reports WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100',
+          [cleanUid]
+        );
+        return res.rows
+          .map((r) => parsePayload(r.payload_json, String(r.id)))
+          .filter((r): r is FeedbackReportRecord => Boolean(r))
+          .map(toPublicDto);
       }
       const list = await ensureLoaded();
       return list

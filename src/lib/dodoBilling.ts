@@ -619,24 +619,27 @@ export async function purgeWorkspaceSeededRecords(params: {
       summary.workspaceSeededCleared = true;
     }
 
-    for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
-      try {
-        const snap = await wsRef.collection(subcol).get();
-        const refsToDelete = snap.docs
-          .filter((d) => isSeededRecord(subcol, d.id, d.data() || {}))
-          .map((d) => d.ref);
+    // CRM records live in PostgreSQL; only scan legacy Firestore CRM subcollections when explicitly flagged as seeded.
+    if (wsData.seeded === true) {
+      for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
+        try {
+          const snap = await wsRef.collection(subcol).get();
+          const refsToDelete = snap.docs
+            .filter((d) => isSeededRecord(subcol, d.id, d.data() || {}))
+            .map((d) => d.ref);
 
-        for (let i = 0; i < refsToDelete.length; i += 400) {
-          const batch = db.batch();
-          for (const ref of refsToDelete.slice(i, i + 400)) {
-            batch.delete(ref);
+          for (let i = 0; i < refsToDelete.length; i += 400) {
+            const batch = db.batch();
+            for (const ref of refsToDelete.slice(i, i + 400)) {
+              batch.delete(ref);
+            }
+            await batch.commit();
           }
-          await batch.commit();
+          summary.deletedByCollection[subcol] = refsToDelete.length;
+          summary.totalDeleted += refsToDelete.length;
+        } catch {
+          summary.deletedByCollection[subcol] = 0;
         }
-        summary.deletedByCollection[subcol] = refsToDelete.length;
-        summary.totalDeleted += refsToDelete.length;
-      } catch {
-        summary.deletedByCollection[subcol] = 0;
       }
     }
 

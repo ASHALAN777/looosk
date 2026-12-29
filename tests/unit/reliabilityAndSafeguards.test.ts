@@ -486,8 +486,10 @@ describe('Reliability Corrections, Final Safeguards & Acceptance Regressions', (
     const hooksSrc = fs.readFileSync(path.join(root, 'src/hooks/useBackgroundJobs.ts'), 'utf8');
 
     // Exact customer-facing messages & plain-language banners without technical jargon
-    expect(workspaceSrc.includes('Your data is stored locally')).toBe(true);
-    expect(workspaceSrc.includes('Connect Storage')).toBe(true);
+    expect(workspaceSrc.includes('Your data is stored locally')).toBe(false);
+    expect(workspaceSrc.includes('Local Browser Storage Issue Detected')).toBe(false);
+    expect(workspaceSrc.includes('postgres-unavailable-banner')).toBe(true);
+    expect(workspaceSrc.includes('Retry Connection')).toBe(true);
     expect(workspaceSrc.includes('signout-unsynced-modal')).toBe(true);
     expect(workspaceSrc.includes('signout-connect-sync-btn')).toBe(true);
     expect(workspaceSrc.includes('Discard & Sign Out')).toBe(true);

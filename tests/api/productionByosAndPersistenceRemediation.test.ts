@@ -182,7 +182,18 @@ describe('13-state authoritative connection & persistence state machine', () => 
         lastAcceptedSeqNo: 0,
         lastVerifiedSeqWatermark: 0,
       })
-    ).toBe('not-connected');
+    ).toBe('workspace-ready');
+
+    expect(
+      deriveConnectionPersistenceState({
+        driveConnected: false,
+        postgresAvailable: false,
+        archivalStatus: 'idle',
+        pendingTemporaryOpsCount: 0,
+        lastAcceptedSeqNo: 0,
+        lastVerifiedSeqWatermark: 0,
+      })
+    ).toBe('postgres-unavailable');
 
     expect(
       deriveConnectionPersistenceState({

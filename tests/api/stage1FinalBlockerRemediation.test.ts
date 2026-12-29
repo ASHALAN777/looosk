@@ -1004,8 +1004,8 @@ describe('Stage 1 Final Blocker Remediation Regressions', () => {
       await runPostgresSyncMigrations(executor);
       const status = await getPostgresMigrationStatus(executor);
       expect(status.upToDate).toBe(true);
-      expect(status.currentVersion).toBe(2);
-      expect(status.appliedVersions).toEqual([1, 2]);
+      expect(status.currentVersion).toBe(3);
+      expect(status.appliedVersions).toEqual([1, 2, 3]);
     } finally {
       await executor.drain();
     }

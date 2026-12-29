@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Cloud,
   Copy,
+  Database,
   Download,
   Eye,
   EyeOff,
@@ -121,6 +122,7 @@ import {
   Workspace,
   WorkspaceBackupSnapshot,
   WorkspaceMember,
+  WorkspaceSyncUiState,
 } from '../types/crm';
 import { CurrencySelector } from './CurrencySelector';
 import { downloadWorkspaceBackup, validateWorkspaceBackupSnapshot } from '../utils/backup';
@@ -154,6 +156,8 @@ interface SettingsViewProps {
   actions: CrmActions;
   accessContext?: UserAccessContext;
   syncStatus?: SyncStatus;
+  syncUiState?: WorkspaceSyncUiState;
+  onRetrySync?: () => Promise<void> | void;
   byosSyncPaused?: boolean;
   byosSyncPausedReason?: string | null;
   retryingByosSync?: boolean;
@@ -237,6 +241,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   actions,
   accessContext = DEFAULT_SETTINGS_ACCESS,
   syncStatus = 'idle',
+  syncUiState,
+  onRetrySync,
   byosSyncPaused = false,
   byosSyncPausedReason = null,
   retryingByosSync = false,
@@ -2176,27 +2182,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <span>Bring Your Own Storage (BYOS)</span>
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Customer-owned storage in your Google Drive or Local Folder with automatic local recovery on this device.
+                  PostgreSQL is your primary CRM database. Optional customer-owned cloud archival (Google Drive) can be configured here.
                 </p>
               </div>
               <span className="text-xs font-mono text-slate-600 dark:text-slate-400">
-                Sync status: {isDemoMode ? 'Sample Demo Vault' : workspaceLocked ? 'Locked' : syncStatus}
+                Sync status:{' '}
+                {isDemoMode
+                  ? 'Sample Demo Vault'
+                  : workspaceLocked
+                    ? 'Locked'
+                    : activeStorageProvider === 'none'
+                      ? syncUiState?.postgresAvailable === false
+                        ? 'postgres-unavailable'
+                        : 'postgresql-connected'
+                      : syncStatus}
               </span>
             </div>
 
             {!isDemoMode &&
               (!workspace?.storageConnected || activeStorageProvider === 'none') && (
-                <div
-                  role="status"
-                  data-testid="settings-local-only-notice"
-                  className="p-4 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl text-xs text-amber-950 dark:text-amber-200 space-y-1"
-                >
-                  <p className="font-semibold">Your data is stored locally</p>
-                  <p className="text-amber-900 dark:text-amber-200/85 leading-relaxed">
-                    Your changes are currently stored in this browser on this device. They are not yet backed up to your personal storage provider. Connect Google Drive or Local Folder below to permanently save and synchronize your CRM data.
-                    {hasUnsyncedChanges ? ' You have local changes ready to upload once connected.' : ''}
-                  </p>
-                </div>
+                syncUiState &&
+                (!syncUiState.postgresAvailable ||
+                  Boolean(syncUiState.restoreError) ||
+                  (syncUiState.pendingMemoryDraftsCount ?? 0) > 0) ? (
+                  <div
+                    role="alert"
+                    data-testid="settings-postgres-unavailable-notice"
+                    className="p-4 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 rounded-xl text-xs text-rose-950 dark:text-rose-200 flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <p className="font-semibold flex items-center gap-1.5">
+                        <Database className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                        <span>Unable to connect to your CRM database. Changes have not been confirmed as saved.</span>
+                      </p>
+                      <p className="text-rose-900 dark:text-rose-200/85 leading-relaxed">
+                        {syncUiState.restoreError ||
+                          'PostgreSQL is currently unreachable. Any unsaved edits are held only temporarily in browser memory.'}
+                      </p>
+                    </div>
+                    {onRetrySync && (
+                      <button
+                        type="button"
+                        onClick={() => void onRetrySync()}
+                        className="h-8 px-3 bg-rose-700 hover:bg-rose-800 text-white font-semibold rounded-lg cursor-pointer shrink-0"
+                      >
+                        Retry Connection
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div
+                    role="status"
+                    data-testid="settings-postgres-primary-notice"
+                    className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-xl text-xs text-emerald-950 dark:text-emerald-200 space-y-1"
+                  >
+                    <p className="font-semibold flex items-center gap-1.5">
+                      <Database className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                      <span>Your CRM data is securely stored in PostgreSQL.</span>
+                    </p>
+                    <p className="text-emerald-900 dark:text-emerald-200/85 leading-relaxed">
+                      Your changes are saved directly to your database and remain available across browser refreshes and devices. Personal cloud archival (Google Drive) is optional and currently disconnected.
+                    </p>
+                  </div>
+                )
               )}
 
             {!isDemoMode &&

@@ -53,18 +53,18 @@ export function deriveConnectionPersistenceState(
   if (input.driveVerificationFailed || input.archivalStatus === 'auth_expired') {
     return 'drive-verification-failed';
   }
-  if (!input.driveConnected) return 'not-connected';
   if (input.archivalStatus === 'error' || (input.openConflictsCount ?? 0) > 0) {
     return 'recovery-required';
   }
-  if (input.archivalStatus === 'archiving' || input.archivalStatus === 'verifying') {
-    return 'drive-persistence-in-progress';
-  }
-  if (input.saveFailedPermanent) return 'save-failed';
-  if (input.saveRetryAvailable) return 'save-retry-available';
   if (!input.postgresAvailable) return 'postgres-unavailable';
   if (input.restoring) return 'restoring-workspace';
   if (input.initializing) return 'initializing-workspace';
+  if (input.saveFailedPermanent) return 'save-failed';
+  if (input.saveRetryAvailable) return 'save-retry-available';
+  if (!input.driveConnected) return 'workspace-ready';
+  if (input.archivalStatus === 'archiving' || input.archivalStatus === 'verifying') {
+    return 'drive-persistence-in-progress';
+  }
   if (
     input.pendingTemporaryOpsCount > 0 ||
     input.lastAcceptedSeqNo > input.lastVerifiedSeqWatermark

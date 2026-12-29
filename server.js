@@ -12738,21 +12738,23 @@ async function purgeWorkspaceSeededRecords(params) {
       });
       summary.workspaceSeededCleared = true;
     }
-    for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
-      try {
-        const snap = await wsRef.collection(subcol).get();
-        const refsToDelete = snap.docs.filter((d) => isSeededRecord(subcol, d.id, d.data() || {})).map((d) => d.ref);
-        for (let i = 0; i < refsToDelete.length; i += 400) {
-          const batch = db2.batch();
-          for (const ref of refsToDelete.slice(i, i + 400)) {
-            batch.delete(ref);
+    if (wsData.seeded === true) {
+      for (const subcol of SEEDED_CRM_SUBCOLLECTIONS) {
+        try {
+          const snap = await wsRef.collection(subcol).get();
+          const refsToDelete = snap.docs.filter((d) => isSeededRecord(subcol, d.id, d.data() || {})).map((d) => d.ref);
+          for (let i = 0; i < refsToDelete.length; i += 400) {
+            const batch = db2.batch();
+            for (const ref of refsToDelete.slice(i, i + 400)) {
+              batch.delete(ref);
+            }
+            await batch.commit();
           }
-          await batch.commit();
+          summary.deletedByCollection[subcol] = refsToDelete.length;
+          summary.totalDeleted += refsToDelete.length;
+        } catch {
+          summary.deletedByCollection[subcol] = 0;
         }
-        summary.deletedByCollection[subcol] = refsToDelete.length;
-        summary.totalDeleted += refsToDelete.length;
-      } catch {
-        summary.deletedByCollection[subcol] = 0;
       }
     }
     if (summary.totalDeleted > 0 || summary.removedFileLinksCount > 0 || summary.workspaceSeededCleared) {
@@ -19699,12 +19701,25 @@ function resolveSafeScreenshotPath(baseDir, filename) {
   return target;
 }
 function createFeedbackService(options = {}) {
-  const useFirestore = options.useFirestore ?? false;
   const ttlMs = options.screenshotTtlMs ?? FEEDBACK_SCREENSHOT_TTL_MS;
   const storeFilePath = options.storeFilePath === void 0 ? path3.join(os3.tmpdir(), "veylo-feedback-reports.json") : options.storeFilePath;
   const screenshotsDir = path3.resolve(
     options.screenshotsDir || path3.join(os3.tmpdir(), "veylo-feedback-screenshots")
   );
+  const resolvePg = async () => {
+    const pg2 = typeof options.getPostgresExecutor === "function" ? options.getPostgresExecutor() : options.postgresExecutor ?? null;
+    if (!pg2) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg2;
+  };
+  const parsePayload = (raw, id) => {
+    if (!raw) return null;
+    const obj = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!obj || typeof obj !== "object") return null;
+    return { ...obj, id: obj.id || id };
+  };
   let inMemoryReports = [];
   let loadedFromDisk = false;
   const ensureLoaded = async () => {
@@ -19729,26 +19744,43 @@ function createFeedbackService(options = {}) {
     await fs3.writeFile(storeFilePath, JSON.stringify(items.slice(0, 500), null, 2), "utf8");
   };
   const readRecordById = async (reportId) => {
-    if (useFirestore) {
-      try {
-        const db2 = getAdminFirestore();
-        const snap = await db2.collection("feedback_reports").doc(reportId).get();
-        if (snap.exists) {
-          return { ...snap.data(), id: snap.id };
-        }
-      } catch {
+    const pg2 = await resolvePg().catch(() => null);
+    if (pg2) {
+      const res = await pg2.query(
+        "SELECT id, payload_json FROM feedback_reports WHERE id = $1 LIMIT 1",
+        [reportId]
+      );
+      if (res.rows.length > 0) {
+        return parsePayload(res.rows[0].payload_json, String(res.rows[0].id));
       }
+      return null;
     }
     const list = await ensureLoaded();
     return list.find((r) => r.id === reportId) || null;
   };
   const upsertRecord = async (record) => {
-    if (useFirestore) {
-      try {
-        const db2 = getAdminFirestore();
-        await db2.collection("feedback_reports").doc(record.id).set(record, { merge: true });
-      } catch {
-      }
+    const pg2 = await resolvePg().catch(() => null);
+    if (pg2) {
+      await pg2.query(
+        `INSERT INTO feedback_reports (id, user_id, workspace_id, status, admin_read, created_at, updated_at, payload_json)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz, $8::jsonb)
+         ON CONFLICT (id) DO UPDATE SET
+           status = EXCLUDED.status,
+           admin_read = EXCLUDED.admin_read,
+           updated_at = EXCLUDED.updated_at,
+           payload_json = EXCLUDED.payload_json`,
+        [
+          record.id,
+          record.userId,
+          record.workspaceId,
+          record.status,
+          record.adminRead,
+          record.createdAt,
+          record.updatedAt,
+          JSON.stringify(record)
+        ]
+      );
+      return;
     }
     const list = await ensureLoaded();
     const idx = list.findIndex((r) => r.id === record.id);
@@ -19768,13 +19800,12 @@ function createFeedbackService(options = {}) {
     }
   };
   const listAllRaw = async () => {
-    if (useFirestore) {
-      try {
-        const db2 = getAdminFirestore();
-        const snap = await db2.collection("feedback_reports").orderBy("createdAt", "desc").limit(300).get();
-        return snap.docs.map((d) => ({ ...d.data(), id: d.id }));
-      } catch {
-      }
+    const pg2 = await resolvePg().catch(() => null);
+    if (pg2) {
+      const res = await pg2.query(
+        "SELECT id, payload_json FROM feedback_reports ORDER BY created_at DESC LIMIT 300"
+      );
+      return res.rows.map((r) => parsePayload(r.payload_json, String(r.id))).filter((r) => Boolean(r));
     }
     const list = await ensureLoaded();
     return [...list].sort(
@@ -19807,6 +19838,29 @@ function createFeedbackService(options = {}) {
     purgeExpiredScreenshots,
     async deleteReportsForDeletion({ userId, workspaceId }) {
       let deletedCount = 0;
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          `SELECT id, payload_json FROM feedback_reports
+           WHERE ($1::text <> '' AND user_id = $1::text)
+              OR ($2::text <> '' AND workspace_id = $2::text)`,
+          [userId || "", workspaceId || ""]
+        );
+        for (const row of res.rows) {
+          const rec = parsePayload(row.payload_json, String(row.id));
+          await deleteScreenshotFile(rec?.screenshotFilename);
+          deletedCount += 1;
+        }
+        if (deletedCount > 0) {
+          await pg2.query(
+            `DELETE FROM feedback_reports
+             WHERE ($1::text <> '' AND user_id = $1::text)
+                OR ($2::text <> '' AND workspace_id = $2::text)`,
+            [userId || "", workspaceId || ""]
+          );
+        }
+        return { deletedCount };
+      }
       const all = await listAllRaw();
       const matching = all.filter(
         (r) => userId && r.userId === userId || workspaceId && r.workspaceId === workspaceId
@@ -19814,13 +19868,6 @@ function createFeedbackService(options = {}) {
       for (const rec of matching) {
         await deleteScreenshotFile(rec.screenshotFilename);
         deletedCount += 1;
-        if (useFirestore) {
-          try {
-            const db2 = getAdminFirestore();
-            await db2.collection("feedback_reports").doc(rec.id).delete().catch(() => void 0);
-          } catch {
-          }
-        }
       }
       const list = await ensureLoaded();
       const remaining = list.filter(
@@ -19897,14 +19944,13 @@ function createFeedbackService(options = {}) {
     },
     async listUserReports(userId) {
       const cleanUid = userId.trim();
-      if (useFirestore) {
-        try {
-          const db2 = getAdminFirestore();
-          const snap = await db2.collection("feedback_reports").where("userId", "==", cleanUid).limit(100).get();
-          const items = snap.docs.map((d) => ({ ...d.data(), id: d.id })).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-          return items.map(toPublicDto);
-        } catch {
-        }
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT id, payload_json FROM feedback_reports WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100",
+          [cleanUid]
+        );
+        return res.rows.map((r) => parsePayload(r.payload_json, String(r.id))).filter((r) => Boolean(r)).map(toPublicDto);
       }
       const list = await ensureLoaded();
       return list.filter((r) => r.userId === cleanUid).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).map(toPublicDto);
@@ -20124,8 +20170,19 @@ function verifyTallyWebhookSignature(rawBody, signatureHeader, secret) {
   if (a.length !== b.length) return false;
   return crypto16.timingSafeEqual(a, b);
 }
-function toSafeDocId(dedupKey) {
-  return crypto16.createHash("sha256").update(dedupKey, "utf8").digest("hex").slice(0, 48);
+function parseJsonPayload2(raw) {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === "object") {
+    return raw;
+  }
+  return null;
 }
 function findMatchingFieldValue(fields, candidateKeys) {
   if (!Array.isArray(fields)) return null;
@@ -20171,9 +20228,16 @@ function resolveDefaultTallyReceiptStorePath() {
   return path4.join(dir, "tally-support-receipts.json");
 }
 function createTallySupportReceiptStore(options = {}) {
-  const useFirestore = options.useFirestore ?? false;
   const storeFilePath = options.storeFilePath === void 0 ? resolveDefaultTallyReceiptStorePath() : options.storeFilePath;
   const memoryReceipts = /* @__PURE__ */ new Map();
+  const resolvePg = async () => {
+    const pg2 = typeof options.getPostgresExecutor === "function" ? options.getPostgresExecutor() : options.postgresExecutor ?? null;
+    if (!pg2) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg2;
+  };
   const loadFromDisk = async () => {
     const map = new Map(memoryReceipts);
     if (!storeFilePath) return map;
@@ -20204,23 +20268,24 @@ function createTallySupportReceiptStore(options = {}) {
   };
   return {
     async recordReceipt(receipt) {
-      if (useFirestore) {
-        const db2 = getAdminFirestore();
-        const docId = toSafeDocId(receipt.dedupKey);
-        const docRef = db2.collection("tally_support_receipts").doc(docId);
-        try {
-          await docRef.create(receipt);
-          return { duplicate: false, receipt };
-        } catch (err) {
-          const code = err && typeof err === "object" && "code" in err ? String(err.code) : "";
-          const msg = err instanceof Error ? err.message.toLowerCase() : "";
-          if (code === "6" || code.includes("already-exists") || msg.includes("already exists")) {
-            const snap = await docRef.get();
-            const existing2 = snap.exists ? snap.data() : receipt;
-            return { duplicate: true, receipt: existing2 };
-          }
-          throw err;
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const inserted = await pg2.query(
+          `INSERT INTO tally_support_receipts (dedup_key, payload_json, received_at)
+           VALUES ($1, $2::jsonb, $3::timestamptz)
+           ON CONFLICT (dedup_key) DO NOTHING
+           RETURNING dedup_key`,
+          [receipt.dedupKey, JSON.stringify(receipt), receipt.receivedAt]
+        );
+        if (inserted.rows.length === 0) {
+          const existingRes = await pg2.query(
+            "SELECT payload_json FROM tally_support_receipts WHERE dedup_key = $1 LIMIT 1",
+            [receipt.dedupKey]
+          );
+          const existing2 = existingRes.rows.length > 0 ? parseJsonPayload2(existingRes.rows[0].payload_json) : null;
+          return { duplicate: true, receipt: existing2 || receipt };
         }
+        return { duplicate: false, receipt };
       }
       const existingMap = await loadFromDisk();
       const existing = existingMap.get(receipt.dedupKey);
@@ -20232,10 +20297,12 @@ function createTallySupportReceiptStore(options = {}) {
       return { duplicate: false, receipt };
     },
     async listReceipts() {
-      if (useFirestore) {
-        const db2 = getAdminFirestore();
-        const snap = await db2.collection("tally_support_receipts").orderBy("receivedAt", "desc").limit(200).get();
-        return snap.docs.map((d) => d.data());
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM tally_support_receipts ORDER BY received_at DESC LIMIT 200"
+        );
+        return res.rows.map((r) => parseJsonPayload2(r.payload_json)).filter((r) => Boolean(r));
       }
       const map = await loadFromDisk();
       return Array.from(map.values()).sort(
@@ -20249,9 +20316,16 @@ function resolveDefaultTallyConfigPath() {
   return path4.join(dir, "tally-runtime-config.json");
 }
 function createTallyConfigStore(options = {}) {
-  const useFirestore = options.useFirestore ?? false;
   const storeFilePath = options.storeFilePath === void 0 ? resolveDefaultTallyConfigPath() : options.storeFilePath;
   let memoryOverride = null;
+  const resolvePg = async () => {
+    const pg2 = typeof options.getPostgresExecutor === "function" ? options.getPostgresExecutor() : options.postgresExecutor ?? null;
+    if (!pg2) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg2;
+  };
   const normalize = (raw) => {
     if (!raw || typeof raw !== "object") return null;
     const obj = raw;
@@ -20279,11 +20353,14 @@ function createTallyConfigStore(options = {}) {
   };
   return {
     async getOverride() {
-      if (useFirestore) {
-        const db2 = getAdminFirestore();
-        const snap = await db2.collection("platform_config").doc("tally_integrations").get();
-        if (!snap.exists) return null;
-        return normalize(snap.data());
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM tally_runtime_config WHERE config_key = $1 LIMIT 1",
+          ["tally_integrations"]
+        );
+        if (res.rows.length === 0) return null;
+        return normalize(parseJsonPayload2(res.rows[0].payload_json));
       }
       if (memoryOverride) return memoryOverride;
       if (!storeFilePath) return null;
@@ -20306,9 +20383,17 @@ function createTallyConfigStore(options = {}) {
         updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
         updatedByEmail: null
       };
-      if (useFirestore) {
-        const db2 = getAdminFirestore();
-        await db2.collection("platform_config").doc("tally_integrations").set(normalized);
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query(
+          `INSERT INTO tally_runtime_config (config_key, payload_json, updated_at)
+           VALUES ($1, $2::jsonb, $3::timestamptz)
+           ON CONFLICT (config_key) DO UPDATE SET
+             payload_json = EXCLUDED.payload_json,
+             updated_at = EXCLUDED.updated_at`,
+          ["tally_integrations", JSON.stringify(normalized), normalized.updatedAt || (/* @__PURE__ */ new Date()).toISOString()]
+        );
+        memoryOverride = normalized;
         return normalized;
       }
       memoryOverride = normalized;
@@ -20325,9 +20410,11 @@ function createTallyConfigStore(options = {}) {
     },
     async clearOverride() {
       memoryOverride = null;
-      if (useFirestore) {
-        const db2 = getAdminFirestore();
-        await db2.collection("platform_config").doc("tally_integrations").delete().catch(() => void 0);
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query("DELETE FROM tally_runtime_config WHERE config_key = $1", [
+          "tally_integrations"
+        ]);
         return;
       }
       if (storeFilePath) {
@@ -21433,77 +21520,99 @@ function buildCalendarStorageKey(params) {
 function createGoogleCalendarTokenStore(options = {}) {
   const previousSecrets = options.previousSecrets ?? (process.env.BYOS_TOKEN_ENCRYPTION_KEY_PREV ? [process.env.BYOS_TOKEN_ENCRYPTION_KEY_PREV] : []);
   const memoryStore = /* @__PURE__ */ new Map();
-  const resolveMode = () => {
-    if (options.useFirestore === true) return "firestore";
+  const resolvePg = async () => {
+    const pg2 = typeof options.getPostgresExecutor === "function" ? options.getPostgresExecutor() : options.postgresExecutor ?? null;
+    if (!pg2) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg2;
+  };
+  const resolveFallbackMode = () => {
     const explicitDir = (options.durableStoreDir || process.env.BYOS_CREDENTIAL_STORE_DIR || "").trim();
     if (explicitDir) return "directory";
     if (isTestRuntime3()) return "memory";
-    const credCfg = resolveFirebaseAdminCredentialConfig();
-    if (options.useFirestore !== false && (credCfg.serviceAccount || credCfg.projectId || process.env.NODE_ENV === "production")) {
-      return "firestore";
-    }
     return "directory";
   };
   const getDir = () => path7.resolve(
     options.durableStoreDir || process.env.BYOS_CREDENTIAL_STORE_DIR || path7.join(process.cwd(), ".veylo-data", "calendar-credentials")
   );
-  const getDb = options.firestoreDbGetter || getFirebaseAdminFirestore;
   const putEnvelope = async (storageKey, env) => {
-    const mode = resolveMode();
+    const pg2 = await resolvePg().catch(() => null);
+    if (pg2) {
+      await pg2.query(
+        `INSERT INTO calendar_oauth_tokens (workspace_id, storage_key, provider, envelope_json, updated_at)
+         VALUES ($1, $2, 'google-calendar', $3::jsonb, $4::timestamptz)
+         ON CONFLICT (workspace_id, storage_key) DO UPDATE SET
+           envelope_json = EXCLUDED.envelope_json,
+           updated_at = EXCLUDED.updated_at`,
+        [env.workspaceId, storageKey, JSON.stringify(env), env.updatedAtIso]
+      );
+      return;
+    }
+    const mode = resolveFallbackMode();
     if (mode === "memory") {
       memoryStore.set(`${env.workspaceId}:${storageKey}`, env);
       return;
     }
-    if (mode === "directory") {
-      const dir = getDir();
-      await fs7.mkdir(dir, { recursive: true, mode: 448 });
-      const file = path7.join(dir, `${sanitizeDocSegment(env.workspaceId)}__${storageKey}.enc.json`);
-      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-      await fs7.writeFile(tmp, JSON.stringify(env), { encoding: "utf8", mode: 384 });
-      await fs7.rename(tmp, file);
-      return;
-    }
-    await getDb().collection("workspaces").doc(sanitizeDocSegment(env.workspaceId)).collection("byos_tokens").doc(storageKey).set(env);
+    const dir = getDir();
+    await fs7.mkdir(dir, { recursive: true, mode: 448 });
+    const file = path7.join(dir, `${sanitizeDocSegment(env.workspaceId)}__${storageKey}.enc.json`);
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await fs7.writeFile(tmp, JSON.stringify(env), { encoding: "utf8", mode: 384 });
+    await fs7.rename(tmp, file);
   };
   const getEnvelope = async (workspaceId, storageKey) => {
-    const mode = resolveMode();
+    const pg2 = await resolvePg().catch(() => null);
+    if (pg2) {
+      const res = await pg2.query(
+        `SELECT envelope_json FROM calendar_oauth_tokens
+         WHERE workspace_id = $1 AND storage_key = $2 AND provider = 'google-calendar'
+         LIMIT 1`,
+        [workspaceId, storageKey]
+      );
+      if (res.rows.length === 0) return null;
+      const raw = res.rows[0].envelope_json;
+      const data = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (!data?.ciphertext || !data?.iv || !data?.authTag) return null;
+      return data;
+    }
+    const mode = resolveFallbackMode();
     if (mode === "memory") {
       return memoryStore.get(`${workspaceId}:${storageKey}`) ?? null;
     }
-    if (mode === "directory") {
-      try {
-        const file = path7.join(
-          getDir(),
-          `${sanitizeDocSegment(workspaceId)}__${storageKey}.enc.json`
-        );
-        const raw = await fs7.readFile(file, "utf8");
-        const parsed = JSON.parse(raw);
-        return parsed?.provider === "google-calendar" ? parsed : null;
-      } catch {
-        return null;
-      }
-    }
-    const snap = await getDb().collection("workspaces").doc(sanitizeDocSegment(workspaceId)).collection("byos_tokens").doc(storageKey).get();
-    if (!snap.exists) return null;
-    const data = snap.data();
-    if (!data?.ciphertext || !data?.iv || !data?.authTag) return null;
-    return data;
-  };
-  const deleteEnvelope = async (workspaceId, storageKey) => {
-    const mode = resolveMode();
-    if (mode === "memory") {
-      memoryStore.delete(`${workspaceId}:${storageKey}`);
-      return;
-    }
-    if (mode === "directory") {
+    try {
       const file = path7.join(
         getDir(),
         `${sanitizeDocSegment(workspaceId)}__${storageKey}.enc.json`
       );
-      await fs7.unlink(file).catch(() => void 0);
+      const raw = await fs7.readFile(file, "utf8");
+      const parsed = JSON.parse(raw);
+      return parsed?.provider === "google-calendar" ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  const deleteEnvelope = async (workspaceId, storageKey) => {
+    const pg2 = await resolvePg().catch(() => null);
+    if (pg2) {
+      await pg2.query(
+        `DELETE FROM calendar_oauth_tokens
+         WHERE workspace_id = $1 AND storage_key = $2 AND provider = 'google-calendar'`,
+        [workspaceId, storageKey]
+      );
       return;
     }
-    await getDb().collection("workspaces").doc(sanitizeDocSegment(workspaceId)).collection("byos_tokens").doc(storageKey).delete().catch(() => void 0);
+    const mode = resolveFallbackMode();
+    if (mode === "memory") {
+      memoryStore.delete(`${workspaceId}:${storageKey}`);
+      return;
+    }
+    const file = path7.join(
+      getDir(),
+      `${sanitizeDocSegment(workspaceId)}__${storageKey}.enc.json`
+    );
+    await fs7.unlink(file).catch(() => void 0);
   };
   const encryptRecord = (params) => {
     const secret = resolveCalendarEncryptionSecret(options.encryptionSecret);
@@ -21661,28 +21770,27 @@ function createGoogleCalendarTokenStore(options = {}) {
       await deleteEnvelope(workspaceId, storageKey);
     },
     async deleteWorkspaceTokens(workspaceId) {
-      const mode = resolveMode();
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query(
+          `DELETE FROM calendar_oauth_tokens WHERE workspace_id = $1 AND provider = 'google-calendar'`,
+          [workspaceId]
+        );
+        return;
+      }
+      const mode = resolveFallbackMode();
       if (mode === "memory") {
         for (const key of memoryStore.keys()) {
           if (key.startsWith(`${workspaceId}:`)) memoryStore.delete(key);
         }
         return;
       }
-      if (mode === "directory") {
-        const dir = getDir();
-        const files = await fs7.readdir(dir).catch(() => []);
-        const prefix = `${sanitizeDocSegment(workspaceId)}__gcal_`;
-        for (const f of files) {
-          if (f.startsWith(prefix)) {
-            await fs7.unlink(path7.join(dir, f)).catch(() => void 0);
-          }
-        }
-        return;
-      }
-      const snap = await getDb().collection("workspaces").doc(sanitizeDocSegment(workspaceId)).collection("byos_tokens").where("provider", "==", "google-calendar").limit(200).get().catch(() => null);
-      if (snap && !snap.empty) {
-        for (const docSnap of snap.docs) {
-          await docSnap.ref.delete().catch(() => void 0);
+      const dir = getDir();
+      const files = await fs7.readdir(dir).catch(() => []);
+      const prefix = `${sanitizeDocSegment(workspaceId)}__gcal_`;
+      for (const f of files) {
+        if (f.startsWith(prefix)) {
+          await fs7.unlink(path7.join(dir, f)).catch(() => void 0);
         }
       }
     }
@@ -22431,19 +22539,31 @@ function createGoogleCalendarBookingStore(options = {}) {
   };
   const slotLocks = /* @__PURE__ */ new Map();
   let diskHydrated = false;
+  const resolvePg = async () => {
+    const pg2 = typeof options.getPostgresExecutor === "function" ? options.getPostgresExecutor() : options.postgresExecutor ?? null;
+    if (!pg2) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg2;
+  };
+  const parseJson = (raw) => {
+    if (!raw) return null;
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    }
+    return typeof raw === "object" ? raw : null;
+  };
   const resolveSpoolFile = () => {
     if (options.storeFilePath) return path7.resolve(options.storeFilePath);
     if (isTestRuntime3() && !process.env.VEYLO_SPOOL_DIR) return null;
     const baseDir = process.env.VEYLO_SPOOL_DIR?.trim() || path7.join(process.cwd(), ".veylo-data", "scheduler");
     return path7.join(path7.resolve(baseDir), "calendar_bookings.enc.json");
   };
-  const useFirestoreMode = () => {
-    if (options.useFirestore !== void 0) return options.useFirestore;
-    if (isTestRuntime3()) return false;
-    const cfg = resolveFirebaseAdminCredentialConfig();
-    return Boolean(cfg.serviceAccount || cfg.projectId || process.env.NODE_ENV === "production");
-  };
-  const getDb = options.firestoreDbGetter || getFirebaseAdminFirestore;
   const hydrateFromDisk = async () => {
     if (diskHydrated) return;
     diskHydrated = true;
@@ -22504,28 +22624,43 @@ function createGoogleCalendarBookingStore(options = {}) {
       memoryState.linksById[link.id] = link;
       memoryState.tokenToLinkId[link.publicToken] = link.id;
       await persistToDisk();
-      if (useFirestoreMode()) {
-        const db2 = getDb();
-        await db2.collection("scheduler_links").doc(sanitizeDocSegment(link.id)).set(link);
-        await db2.collection("scheduler_public_tokens").doc(sanitizeDocSegment(link.publicToken)).set({ linkId: link.id, workspaceId: link.workspaceId });
-        if (prev && prev.publicToken !== link.publicToken) {
-          await db2.collection("scheduler_public_tokens").doc(sanitizeDocSegment(prev.publicToken)).delete().catch(() => void 0);
-        }
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query(
+          `INSERT INTO scheduler_links (id, workspace_id, public_token, active, updated_at, payload_json)
+           VALUES ($1, $2, $3, $4, $5::timestamptz, $6::jsonb)
+           ON CONFLICT (id) DO UPDATE SET
+             workspace_id = EXCLUDED.workspace_id,
+             public_token = EXCLUDED.public_token,
+             active = EXCLUDED.active,
+             updated_at = EXCLUDED.updated_at,
+             payload_json = EXCLUDED.payload_json`,
+          [
+            link.id,
+            link.workspaceId,
+            link.publicToken,
+            Boolean(link.active),
+            link.updatedAtIso || (/* @__PURE__ */ new Date()).toISOString(),
+            JSON.stringify(link)
+          ]
+        );
       }
       return link;
     },
     async listWorkspaceLinks(workspaceId) {
       await hydrateFromDisk();
-      if (useFirestoreMode()) {
-        const snap = await getDb().collection("scheduler_links").where("workspaceId", "==", workspaceId).limit(200).get().catch(() => null);
-        if (snap) {
-          const rows = snap.docs.map((d) => d.data());
-          for (const row of rows) {
-            memoryState.linksById[row.id] = row;
-            memoryState.tokenToLinkId[row.publicToken] = row.id;
-          }
-          return rows.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_links WHERE workspace_id = $1 ORDER BY updated_at DESC LIMIT 200",
+          [workspaceId]
+        );
+        const rows = res.rows.map((r) => parseJson(r.payload_json)).filter((r) => Boolean(r));
+        for (const row of rows) {
+          memoryState.linksById[row.id] = row;
+          memoryState.tokenToLinkId[row.publicToken] = row.id;
         }
+        return rows.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
       }
       return Object.values(memoryState.linksById).filter((l) => l.workspaceId === workspaceId).sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
     },
@@ -22533,11 +22668,15 @@ function createGoogleCalendarBookingStore(options = {}) {
       await hydrateFromDisk();
       const cached = memoryState.linksById[linkId];
       if (cached && cached.workspaceId === workspaceId) return cached;
-      if (useFirestoreMode()) {
-        const snap = await getDb().collection("scheduler_links").doc(sanitizeDocSegment(linkId)).get().catch(() => null);
-        if (snap?.exists) {
-          const row = snap.data();
-          if (row.workspaceId === workspaceId) {
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_links WHERE id = $1 AND workspace_id = $2 LIMIT 1",
+          [linkId, workspaceId]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson(res.rows[0].payload_json);
+          if (row && row.workspaceId === workspaceId) {
             memoryState.linksById[row.id] = row;
             memoryState.tokenToLinkId[row.publicToken] = row.id;
             return row;
@@ -22553,13 +22692,15 @@ function createGoogleCalendarBookingStore(options = {}) {
       if (cachedId && memoryState.linksById[cachedId]) {
         return memoryState.linksById[cachedId];
       }
-      if (useFirestoreMode()) {
-        const tokenSnap = await getDb().collection("scheduler_public_tokens").doc(cleanToken).get().catch(() => null);
-        const linkId = tokenSnap?.exists ? String(tokenSnap.data()?.linkId || "") : "";
-        if (linkId) {
-          const linkSnap = await getDb().collection("scheduler_links").doc(sanitizeDocSegment(linkId)).get().catch(() => null);
-          if (linkSnap?.exists) {
-            const row = linkSnap.data();
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_links WHERE public_token = $1 OR public_token = $2 LIMIT 1",
+          [publicToken, cleanToken]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson(res.rows[0].payload_json);
+          if (row) {
             memoryState.linksById[row.id] = row;
             memoryState.tokenToLinkId[row.publicToken] = row.id;
             return row;
@@ -22575,10 +22716,12 @@ function createGoogleCalendarBookingStore(options = {}) {
       delete memoryState.linksById[linkId];
       delete memoryState.tokenToLinkId[existing.publicToken];
       await persistToDisk();
-      if (useFirestoreMode()) {
-        const db2 = getDb();
-        await db2.collection("scheduler_links").doc(sanitizeDocSegment(linkId)).delete().catch(() => void 0);
-        await db2.collection("scheduler_public_tokens").doc(sanitizeDocSegment(existing.publicToken)).delete().catch(() => void 0);
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query(
+          "DELETE FROM scheduler_links WHERE id = $1 AND workspace_id = $2",
+          [linkId, workspaceId]
+        );
       }
       return true;
     },
@@ -22588,19 +22731,34 @@ function createGoogleCalendarBookingStore(options = {}) {
       if (booking.manageTokenHash) {
         memoryState.manageHashToBookingId[booking.manageTokenHash] = booking.id;
       }
-      if (idempotencyKey) {
-        memoryState.idempotencyCache[`${booking.workspaceId}:${idempotencyKey}`] = booking.id;
+      const idemComposite = idempotencyKey ? `${booking.workspaceId}:${idempotencyKey}` : null;
+      if (idemComposite) {
+        memoryState.idempotencyCache[idemComposite] = booking.id;
       }
       await persistToDisk();
-      if (useFirestoreMode()) {
-        const db2 = getDb();
-        await db2.collection("scheduler_bookings").doc(sanitizeDocSegment(booking.id)).set(booking);
-        if (booking.manageTokenHash) {
-          await db2.collection("scheduler_manage_tokens").doc(booking.manageTokenHash).set({ bookingId: booking.id, workspaceId: booking.workspaceId });
-        }
-        if (idempotencyKey) {
-          await db2.collection("scheduler_idempotency").doc(hashManageToken(`${booking.workspaceId}:${idempotencyKey}`)).set({ bookingId: booking.id, workspaceId: booking.workspaceId });
-        }
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query(
+          `INSERT INTO scheduler_bookings
+             (id, workspace_id, booking_link_id, manage_token_hash, idempotency_composite, start_iso, updated_at, payload_json)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::jsonb)
+           ON CONFLICT (id) DO UPDATE SET
+             manage_token_hash = COALESCE(EXCLUDED.manage_token_hash, scheduler_bookings.manage_token_hash),
+             idempotency_composite = COALESCE(EXCLUDED.idempotency_composite, scheduler_bookings.idempotency_composite),
+             start_iso = EXCLUDED.start_iso,
+             updated_at = EXCLUDED.updated_at,
+             payload_json = EXCLUDED.payload_json`,
+          [
+            booking.id,
+            booking.workspaceId,
+            booking.bookingLinkId || "",
+            booking.manageTokenHash || null,
+            idemComposite,
+            booking.startIso,
+            booking.updatedAtIso || (/* @__PURE__ */ new Date()).toISOString(),
+            JSON.stringify(booking)
+          ]
+        );
       }
       return booking;
     },
@@ -22608,11 +22766,15 @@ function createGoogleCalendarBookingStore(options = {}) {
       await hydrateFromDisk();
       const cached = memoryState.bookingsById[bookingId];
       if (cached && cached.workspaceId === workspaceId) return cached;
-      if (useFirestoreMode()) {
-        const snap = await getDb().collection("scheduler_bookings").doc(sanitizeDocSegment(bookingId)).get().catch(() => null);
-        if (snap?.exists) {
-          const row = snap.data();
-          if (row.workspaceId === workspaceId) {
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_bookings WHERE id = $1 AND workspace_id = $2 LIMIT 1",
+          [bookingId, workspaceId]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson(res.rows[0].payload_json);
+          if (row && row.workspaceId === workspaceId) {
             memoryState.bookingsById[row.id] = row;
             return row;
           }
@@ -22627,13 +22789,15 @@ function createGoogleCalendarBookingStore(options = {}) {
       if (cachedId && memoryState.bookingsById[cachedId]) {
         return memoryState.bookingsById[cachedId];
       }
-      if (useFirestoreMode()) {
-        const tokenSnap = await getDb().collection("scheduler_manage_tokens").doc(tokenHash).get().catch(() => null);
-        const bookingId = tokenSnap?.exists ? String(tokenSnap.data()?.bookingId || "") : "";
-        if (bookingId) {
-          const bookingSnap = await getDb().collection("scheduler_bookings").doc(sanitizeDocSegment(bookingId)).get().catch(() => null);
-          if (bookingSnap?.exists) {
-            const row = bookingSnap.data();
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_bookings WHERE manage_token_hash = $1 LIMIT 1",
+          [tokenHash]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson(res.rows[0].payload_json);
+          if (row) {
             memoryState.bookingsById[row.id] = row;
             memoryState.manageHashToBookingId[tokenHash] = row.id;
             return row;
@@ -22644,30 +22808,41 @@ function createGoogleCalendarBookingStore(options = {}) {
     },
     async findBookingByIdempotencyKey(workspaceId, key) {
       await hydrateFromDisk();
-      const cachedId = memoryState.idempotencyCache[`${workspaceId}:${key}`];
+      const idemComposite = `${workspaceId}:${key}`;
+      const cachedId = memoryState.idempotencyCache[idemComposite];
       if (cachedId && memoryState.bookingsById[cachedId]) {
         return memoryState.bookingsById[cachedId];
       }
-      if (useFirestoreMode()) {
-        const idemDoc = await getDb().collection("scheduler_idempotency").doc(hashManageToken(`${workspaceId}:${key}`)).get().catch(() => null);
-        const bookingId = idemDoc?.exists ? String(idemDoc.data()?.bookingId || "") : "";
-        if (bookingId) {
-          return this.getBookingById(workspaceId, bookingId);
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_bookings WHERE idempotency_composite = $1 AND workspace_id = $2 LIMIT 1",
+          [idemComposite, workspaceId]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson(res.rows[0].payload_json);
+          if (row) {
+            memoryState.bookingsById[row.id] = row;
+            memoryState.idempotencyCache[idemComposite] = row.id;
+            return row;
+          }
         }
       }
       return null;
     },
     async listWorkspaceBookings(workspaceId) {
       await hydrateFromDisk();
-      if (useFirestoreMode()) {
-        const snap = await getDb().collection("scheduler_bookings").where("workspaceId", "==", workspaceId).limit(400).get().catch(() => null);
-        if (snap) {
-          const rows = snap.docs.map((d) => d.data());
-          for (const row of rows) {
-            memoryState.bookingsById[row.id] = row;
-          }
-          return rows.sort((a, b) => a.startIso.localeCompare(b.startIso));
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_bookings WHERE workspace_id = $1 ORDER BY start_iso ASC LIMIT 400",
+          [workspaceId]
+        );
+        const rows = res.rows.map((r) => parseJson(r.payload_json)).filter((r) => Boolean(r));
+        for (const row of rows) {
+          memoryState.bookingsById[row.id] = row;
         }
+        return rows.sort((a, b) => a.startIso.localeCompare(b.startIso));
       }
       return Object.values(memoryState.bookingsById).filter((b) => b.workspaceId === workspaceId).sort((a, b) => a.startIso.localeCompare(b.startIso));
     },
@@ -22675,25 +22850,44 @@ function createGoogleCalendarBookingStore(options = {}) {
       await hydrateFromDisk();
       memoryState.pendingSpool[`${entry.workspaceId}:${entry.bookingId}`] = entry;
       await persistToDisk();
-      if (useFirestoreMode()) {
-        await getDb().collection("scheduler_sync_spool").doc(`${sanitizeDocSegment(entry.workspaceId)}__${sanitizeDocSegment(entry.bookingId)}`).set(entry);
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query(
+          `INSERT INTO scheduler_sync_spool (workspace_id, booking_id, payload_json, updated_at)
+           VALUES ($1, $2, $3::jsonb, $4::timestamptz)
+           ON CONFLICT (workspace_id, booking_id) DO UPDATE SET
+             payload_json = EXCLUDED.payload_json,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            entry.workspaceId,
+            entry.bookingId,
+            JSON.stringify(entry),
+            entry.updatedAtIso || (/* @__PURE__ */ new Date()).toISOString()
+          ]
+        );
       }
     },
     async ackPendingSpool(workspaceId, bookingId) {
       await hydrateFromDisk();
       delete memoryState.pendingSpool[`${workspaceId}:${bookingId}`];
       await persistToDisk();
-      if (useFirestoreMode()) {
-        await getDb().collection("scheduler_sync_spool").doc(`${sanitizeDocSegment(workspaceId)}__${sanitizeDocSegment(bookingId)}`).delete().catch(() => void 0);
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query(
+          "DELETE FROM scheduler_sync_spool WHERE workspace_id = $1 AND booking_id = $2",
+          [workspaceId, bookingId]
+        );
       }
     },
     async listPendingSpool(workspaceId) {
       await hydrateFromDisk();
-      if (useFirestoreMode()) {
-        const snap = await getDb().collection("scheduler_sync_spool").where("workspaceId", "==", workspaceId).limit(200).get().catch(() => null);
-        if (snap) {
-          return snap.docs.map((d) => d.data());
-        }
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        const res = await pg2.query(
+          "SELECT payload_json FROM scheduler_sync_spool WHERE workspace_id = $1 LIMIT 200",
+          [workspaceId]
+        );
+        return res.rows.map((r) => parseJson(r.payload_json)).filter((r) => Boolean(r));
       }
       return Object.values(memoryState.pendingSpool).filter(
         (e) => e.workspaceId === workspaceId
@@ -22720,16 +22914,11 @@ function createGoogleCalendarBookingStore(options = {}) {
         if (k.startsWith(`${workspaceId}:`)) delete memoryState.pendingSpool[k];
       }
       await persistToDisk();
-      if (useFirestoreMode()) {
-        const db2 = getDb();
-        for (const col of ["scheduler_links", "scheduler_bookings", "scheduler_sync_spool"]) {
-          const snap = await db2.collection(col).where("workspaceId", "==", workspaceId).limit(400).get().catch(() => null);
-          if (snap && !snap.empty) {
-            for (const docSnap of snap.docs) {
-              await docSnap.ref.delete().catch(() => void 0);
-            }
-          }
-        }
+      const pg2 = await resolvePg().catch(() => null);
+      if (pg2) {
+        await pg2.query("DELETE FROM scheduler_links WHERE workspace_id = $1", [workspaceId]);
+        await pg2.query("DELETE FROM scheduler_bookings WHERE workspace_id = $1", [workspaceId]);
+        await pg2.query("DELETE FROM scheduler_sync_spool WHERE workspace_id = $1", [workspaceId]);
       }
     }
   };
@@ -29783,6 +29972,88 @@ var POSTGRES_SYNC_MIGRATIONS = [
       `CREATE INDEX IF NOT EXISTS idx_sync_ws_dirty_since
         ON sync_workspace_state (dirty_since_at, archival_status)`
     ]
+  },
+  {
+    version: 3,
+    name: "003_migrate_ops_and_scheduler_to_postgres",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS feedback_reports (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'under_review',
+        admin_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_feedback_reports_user_created
+        ON feedback_reports (user_id, created_at DESC)`,
+      `CREATE INDEX IF NOT EXISTS idx_feedback_reports_ws
+        ON feedback_reports (workspace_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_feedback_reports_created
+        ON feedback_reports (created_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS tally_support_receipts (
+        dedup_key TEXT PRIMARY KEY,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_tally_support_receipts_received
+        ON tally_support_receipts (received_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS tally_runtime_config (
+        config_key TEXT PRIMARY KEY,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE TABLE IF NOT EXISTS system_announcements (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        message TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'info',
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_system_announcements_active_updated
+        ON system_announcements (active, updated_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS scheduler_links (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        public_token TEXT NOT NULL UNIQUE,
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_scheduler_links_ws_updated
+        ON scheduler_links (workspace_id, updated_at DESC)`,
+      `CREATE TABLE IF NOT EXISTS scheduler_bookings (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        booking_link_id TEXT NOT NULL,
+        manage_token_hash TEXT UNIQUE,
+        idempotency_composite TEXT UNIQUE,
+        start_iso TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_scheduler_bookings_ws_start
+        ON scheduler_bookings (workspace_id, start_iso ASC)`,
+      `CREATE TABLE IF NOT EXISTS scheduler_sync_spool (
+        workspace_id TEXT NOT NULL,
+        booking_id TEXT NOT NULL,
+        payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, booking_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS calendar_oauth_tokens (
+        workspace_id TEXT NOT NULL,
+        storage_key TEXT NOT NULL,
+        provider TEXT NOT NULL DEFAULT 'google-calendar',
+        envelope_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, storage_key)
+      )`
+    ]
   }
 ];
 async function runPostgresSyncMigrations(executor) {
@@ -29837,7 +30108,15 @@ var REQUIRED_SYNC_TABLES = [
   "sync_conflicts",
   "sync_archives",
   "sync_consumer_cursors",
-  "sync_sse_tickets"
+  "sync_sse_tickets",
+  "feedback_reports",
+  "tally_support_receipts",
+  "tally_runtime_config",
+  "system_announcements",
+  "scheduler_links",
+  "scheduler_bookings",
+  "scheduler_sync_spool",
+  "calendar_oauth_tokens"
 ];
 async function getPostgresMigrationStatus(executor) {
   const latestExpectedVersion = POSTGRES_SYNC_MIGRATIONS.reduce(
@@ -36046,6 +36325,48 @@ async function createApp(options = {}) {
     true
   );
   const SERVER_READ_CACHE_TTL_MS = 6e4;
+  const ACCESS_CHECK_CACHE_TTL_MS = 45e3;
+  const MAX_BOUNDED_CACHE_ENTRIES = 2e3;
+  const setBoundedMapEntry = (map, key, value) => {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    if (map.size > MAX_BOUNDED_CACHE_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest !== void 0) map.delete(oldest);
+    }
+  };
+  const workspaceAccessCache = /* @__PURE__ */ new Map();
+  const workspaceAccessInFlight = /* @__PURE__ */ new Map();
+  const memberAccessCache = /* @__PURE__ */ new Map();
+  const memberAccessInFlight = /* @__PURE__ */ new Map();
+  const handoverSnapshotCache = /* @__PURE__ */ new Map();
+  const handoverSnapshotInFlight = /* @__PURE__ */ new Map();
+  let teamBillingSyncCacheInvalidator = null;
+  let serverPgExecutorRef = null;
+  let serverEnsurePgMigrationsRef = null;
+  const invalidateWorkspaceAccessCache = (workspaceId) => {
+    if (!workspaceId) {
+      workspaceAccessCache.clear();
+      return;
+    }
+    workspaceAccessCache.delete(workspaceId);
+  };
+  const invalidateMemberAccessCache = (workspaceId, uid) => {
+    if (uid) {
+      memberAccessCache.delete(`${workspaceId}:${uid}`);
+      return;
+    }
+    const prefix = `${workspaceId}:`;
+    for (const k of Array.from(memberAccessCache.keys())) {
+      if (k.startsWith(prefix)) memberAccessCache.delete(k);
+    }
+  };
+  const invalidateHandoverSnapshotCache = (workspaceId) => {
+    handoverSnapshotCache.delete(workspaceId);
+  };
+  const invalidateTeamBillingSyncCache = (workspaceId) => {
+    teamBillingSyncCacheInvalidator?.(workspaceId);
+  };
   let masterDirectoryCache = null;
   let masterDirectoryInFlight = null;
   let announcementsCache = null;
@@ -36169,6 +36490,10 @@ async function createApp(options = {}) {
         }
         if (!result.duplicate) {
           invalidateMasterDirectoryWorkspace(result.workspaceId);
+          if (result.workspaceId) {
+            invalidateWorkspaceAccessCache(result.workspaceId);
+            invalidateTeamBillingSyncCache(result.workspaceId);
+          }
         }
         res.status(200).json({
           ok: true,
@@ -36190,11 +36515,17 @@ async function createApp(options = {}) {
     }
   );
   const tallyReceiptStore = options.tallyReceiptStore ?? createTallySupportReceiptStore({
-    useFirestore: process.env.NODE_ENV !== "test" && process.env.VITEST !== "true",
+    getPostgresExecutor: () => serverPgExecutorRef,
+    ensureMigrations: async () => {
+      if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+    },
     ...process.env.NODE_ENV === "test" || process.env.VITEST === "true" ? { storeFilePath: null } : {}
   });
   const tallyConfigStore = options.tallyConfigStore ?? createTallyConfigStore({
-    useFirestore: process.env.NODE_ENV !== "test" && process.env.VITEST !== "true",
+    getPostgresExecutor: () => serverPgExecutorRef,
+    ensureMigrations: async () => {
+      if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+    },
     ...process.env.NODE_ENV === "test" || process.env.VITEST === "true" ? { storeFilePath: null } : {}
   });
   const resolveCurrentTallyRuntimeConfig = async () => {
@@ -36602,8 +36933,18 @@ async function createApp(options = {}) {
   });
   const googleByosTokenStore = options.googleByosTokenStore ?? createGoogleByosTokenStore();
   const emailSenderStore = options.emailSenderStore ?? createEmailSenderStore();
-  const googleCalendarTokenStore = options.googleCalendarTokenStore ?? createGoogleCalendarTokenStore();
-  const googleCalendarBookingStore = options.googleCalendarBookingStore ?? createGoogleCalendarBookingStore();
+  const googleCalendarTokenStore = options.googleCalendarTokenStore ?? createGoogleCalendarTokenStore({
+    getPostgresExecutor: () => serverPgExecutorRef,
+    ensureMigrations: async () => {
+      if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+    }
+  });
+  const googleCalendarBookingStore = options.googleCalendarBookingStore ?? createGoogleCalendarBookingStore({
+    getPostgresExecutor: () => serverPgExecutorRef,
+    ensureMigrations: async () => {
+      if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+    }
+  });
   const calendarFetchImpl = options.calendarFetch || oauthFetchImpl;
   const byosCoordinator = options.byosCoordinator ?? createByosWorkspaceCoordinator({
     tokenStore: googleByosTokenStore
@@ -36660,6 +37001,8 @@ async function createApp(options = {}) {
       pgMigrationInFlight = null;
     }
   };
+  serverPgExecutorRef = postgresExecutor;
+  serverEnsurePgMigrationsRef = ensurePgMigrations;
   if (postgresExecutor) {
     try {
       const startupProbe = await postgresExecutor.healthCheck(5e3);
@@ -36737,52 +37080,83 @@ async function createApp(options = {}) {
       const isPlanActive = suspended ? false : options.firestoreApi.isWorkspacePassActive ? await options.firestoreApi.isWorkspacePassActive(workspaceId, idToken) : true;
       return { exists: true, isPlanActive, suspended, ownerId: workspaceId };
     }
-    try {
-      return await getWorkspaceAccessStatus(workspaceId);
-    } catch (err) {
-      if (!(err instanceof BillingHttpError) || err.status !== 503 || !idToken) {
-        return { exists: false, isPlanActive: false, suspended: false, ownerId: "" };
-      }
-      const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
-      if (!projectId) {
-        return { exists: false, isPlanActive: false, suspended: false, ownerId: "" };
-      }
+    const nowMs = Date.now();
+    const cached = workspaceAccessCache.get(workspaceId);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.value;
+    }
+    const inFlight = workspaceAccessInFlight.get(workspaceId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const fetchState = (async () => {
       try {
-        const resp = await fetch(
-          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-          {
-            method: "GET",
-            headers: { Authorization: `Bearer ${idToken}` }
-          }
-        );
-        if (!resp.ok) {
+        const res = await getWorkspaceAccessStatus(workspaceId);
+        if (res.exists) {
+          setBoundedMapEntry(workspaceAccessCache, workspaceId, {
+            value: res,
+            expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS
+          });
+        }
+        return res;
+      } catch (err) {
+        if (!(err instanceof BillingHttpError) || err.status !== 503 || !idToken) {
           return { exists: false, isPlanActive: false, suspended: false, ownerId: "" };
         }
-        const doc = await resp.json().catch(() => null);
-        const fields = doc?.fields || {};
-        const suspended = Boolean(fields.suspended?.booleanValue);
-        const ownerId = String(fields.ownerId?.stringValue || "");
-        const licenseExpiresAt = fields.licenseExpiresAt?.timestampValue ? coerceDateOrNull(fields.licenseExpiresAt.timestampValue) : null;
-        const summary = computeWorkspaceBillingSummary(
-          {
-            plan: fields.plan?.stringValue,
-            licenseStatus: fields.licenseStatus?.stringValue,
-            baseSeats: Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0),
-            extraSeats: Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0),
-            licenseExpiresAt,
-            suspended
-          },
-          0,
-          0
-        );
-        return {
-          exists: true,
-          isPlanActive: summary.isPlanActive,
-          suspended: suspended || fields.licenseStatus?.stringValue === "suspended",
-          ownerId
-        };
-      } catch {
-        return { exists: false, isPlanActive: false, suspended: false, ownerId: "" };
+        const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+        if (!projectId) {
+          return { exists: false, isPlanActive: false, suspended: false, ownerId: "" };
+        }
+        try {
+          const resp = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+            {
+              method: "GET",
+              headers: { Authorization: `Bearer ${idToken}` }
+            }
+          );
+          if (!resp.ok) {
+            return { exists: false, isPlanActive: false, suspended: false, ownerId: "" };
+          }
+          const doc = await resp.json().catch(() => null);
+          const fields = doc?.fields || {};
+          const suspended = Boolean(fields.suspended?.booleanValue);
+          const ownerId = String(fields.ownerId?.stringValue || "");
+          const licenseExpiresAt = fields.licenseExpiresAt?.timestampValue ? coerceDateOrNull(fields.licenseExpiresAt.timestampValue) : null;
+          const summary = computeWorkspaceBillingSummary(
+            {
+              plan: fields.plan?.stringValue,
+              licenseStatus: fields.licenseStatus?.stringValue,
+              baseSeats: Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0),
+              extraSeats: Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0),
+              licenseExpiresAt,
+              suspended
+            },
+            0,
+            0
+          );
+          const snapshot = {
+            exists: true,
+            isPlanActive: summary.isPlanActive,
+            suspended: suspended || fields.licenseStatus?.stringValue === "suspended",
+            ownerId
+          };
+          setBoundedMapEntry(workspaceAccessCache, workspaceId, {
+            value: snapshot,
+            expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS
+          });
+          return snapshot;
+        } catch {
+          return { exists: false, isPlanActive: false, suspended: false, ownerId: "" };
+        }
+      }
+    })();
+    workspaceAccessInFlight.set(workspaceId, fetchState);
+    try {
+      return await fetchState;
+    } finally {
+      if (workspaceAccessInFlight.get(workspaceId) === fetchState) {
+        workspaceAccessInFlight.delete(workspaceId);
       }
     }
   };
@@ -36794,49 +37168,98 @@ async function createApp(options = {}) {
     if (cachedStatus === "suspended" || cachedStatus === "revoked") {
       return false;
     }
-    if (handoverPersistenceStore.isConfigured()) {
-      try {
-        const persistedMember = await handoverPersistenceStore.getMember(workspaceId, caller.uid);
-        if (persistedMember && (persistedMember.status === "suspended" || persistedMember.status === "revoked")) {
-          teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
-          return false;
-        }
-      } catch {
-      }
-    }
     if (options.checkWorkspaceMember) {
+      if (handoverPersistenceStore.isConfigured()) {
+        try {
+          const persistedMember = await handoverPersistenceStore.getMember(workspaceId, caller.uid);
+          if (persistedMember && (persistedMember.status === "suspended" || persistedMember.status === "revoked")) {
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
+            return false;
+          }
+        } catch {
+        }
+      }
       const verdict = await options.checkWorkspaceMember(workspaceId, caller.uid, idToken);
       if (verdict === "active" || verdict === "owner") return true;
       if (verdict === "inactive" || verdict === "none") return false;
     }
-    const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
-    if (!projectId) {
-      return caller.companyId === workspaceId && (caller.role === "company_admin" || caller.role === "company_staff");
+    const cacheKey = `${workspaceId}:${caller.uid}`;
+    const nowMs = Date.now();
+    const cached = memberAccessCache.get(cacheKey);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.allowed;
     }
-    try {
-      const memberResp = await fetch(
-        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(caller.uid)}`,
-        { method: "GET", headers: { Authorization: `Bearer ${idToken}` } }
-      );
-      if (memberResp.ok) {
-        const mDoc = await memberResp.json().catch(() => null);
-        return Boolean(
-          mDoc?.fields?.status?.stringValue === "active" && (mDoc.fields.role?.stringValue === "company_admin" || mDoc.fields.role?.stringValue === "company_staff")
-        );
-      }
-      if (memberResp.status === 404) {
-        const wsResp = await fetch(
-          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-          { method: "GET", headers: { Authorization: `Bearer ${idToken}` } }
-        );
-        if (wsResp.ok) {
-          const wDoc = await wsResp.json().catch(() => null);
-          return wDoc?.fields?.ownerId?.stringValue === caller.uid;
+    const inFlight = memberAccessInFlight.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+    const verifyRun = (async () => {
+      if (handoverPersistenceStore.isConfigured()) {
+        try {
+          const persistedMember = await handoverPersistenceStore.getMember(workspaceId, caller.uid);
+          if (persistedMember && (persistedMember.status === "suspended" || persistedMember.status === "revoked")) {
+            teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, persistedMember);
+            setBoundedMapEntry(memberAccessCache, cacheKey, {
+              allowed: false,
+              expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS
+            });
+            return false;
+          }
+        } catch {
         }
       }
-      return false;
-    } catch {
-      return false;
+      const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+      if (!projectId) {
+        const allowed = caller.companyId === workspaceId && (caller.role === "company_admin" || caller.role === "company_staff");
+        setBoundedMapEntry(memberAccessCache, cacheKey, {
+          allowed,
+          expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS
+        });
+        return allowed;
+      }
+      try {
+        const memberResp = await fetch(
+          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(caller.uid)}`,
+          { method: "GET", headers: { Authorization: `Bearer ${idToken}` } }
+        );
+        if (memberResp.ok) {
+          const mDoc = await memberResp.json().catch(() => null);
+          const allowed = Boolean(
+            mDoc?.fields?.status?.stringValue === "active" && (mDoc.fields.role?.stringValue === "company_admin" || mDoc.fields.role?.stringValue === "company_staff")
+          );
+          setBoundedMapEntry(memberAccessCache, cacheKey, {
+            allowed,
+            expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS
+          });
+          return allowed;
+        }
+        if (memberResp.status === 404) {
+          const wsResp = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+            { method: "GET", headers: { Authorization: `Bearer ${idToken}` } }
+          );
+          if (wsResp.ok) {
+            const wDoc = await wsResp.json().catch(() => null);
+            const allowed = wDoc?.fields?.ownerId?.stringValue === caller.uid;
+            setBoundedMapEntry(memberAccessCache, cacheKey, {
+              allowed,
+              expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS
+            });
+            return allowed;
+          }
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })();
+    memberAccessInFlight.set(cacheKey, verifyRun);
+    try {
+      return await verifyRun;
+    } finally {
+      if (memberAccessInFlight.get(cacheKey) === verifyRun) {
+        memberAccessInFlight.delete(cacheKey);
+      }
     }
   };
   const requirePaidWorkspaceAccess = async (req, res, next) => {
@@ -38377,7 +38800,10 @@ async function createApp(options = {}) {
   });
   const masterDirectoryService = options.masterDirectoryService ?? createFirebaseMasterDirectoryService();
   const feedbackService = options.feedbackService ?? createFeedbackService({
-    useFirestore: !isTestRuntime7 && process.env.NODE_ENV !== "test"
+    getPostgresExecutor: () => serverPgExecutorRef,
+    ensureMigrations: async () => {
+      if (serverEnsurePgMigrationsRef) await serverEnsurePgMigrationsRef();
+    }
   });
   const resolveMasterBearerCaller = async (req) => {
     const authHeader = req.headers.authorization || "";
@@ -38569,26 +38995,29 @@ async function createApp(options = {}) {
     }
   };
   const activeAnnouncementsStore = await loadPersistedAnnouncements();
-  const loadFirestoreActiveAnnouncements = async () => {
-    if (isTestRuntime7 || process.env.NODE_ENV === "test") return [];
+  const loadPostgresAnnouncements = async (activeOnly) => {
+    if (!postgresExecutor) return null;
     try {
-      const db2 = getAdminFirestore();
-      const snap = await db2.collection("system_announcements").where("active", "==", true).limit(10).get();
-      return snap.docs.map((docSnap) => {
-        const d = docSnap.data() || {};
-        const rawUpdated = d.updatedAt || d.createdAt;
-        const updatedIso = rawUpdated && typeof rawUpdated.toDate === "function" ? rawUpdated.toDate().toISOString() : typeof rawUpdated === "string" && rawUpdated ? rawUpdated : (/* @__PURE__ */ new Date(0)).toISOString();
-        return {
-          id: docSnap.id,
-          title: sanitizeExternalText(typeof d.title === "string" ? d.title : "", 160),
-          message: sanitizeExternalText(typeof d.message === "string" ? d.message : "", 2e3),
-          severity: d.severity === "warning" ? "warning" : "info",
-          active: Boolean(d.active),
-          updatedAt: updatedIso
-        };
-      }).filter((a) => a.title && a.message && a.active);
+      await ensurePgMigrations();
+      const sql = activeOnly ? `SELECT id, title, message, severity, active, updated_at
+           FROM system_announcements
+           WHERE active = TRUE
+           ORDER BY updated_at DESC
+           LIMIT 10` : `SELECT id, title, message, severity, active, updated_at
+           FROM system_announcements
+           ORDER BY updated_at DESC
+           LIMIT 50`;
+      const res = await postgresExecutor.query(sql);
+      return res.rows.map((row) => ({
+        id: String(row.id),
+        title: sanitizeExternalText(String(row.title || ""), 160),
+        message: sanitizeExternalText(String(row.message || ""), 2e3),
+        severity: row.severity === "warning" ? "warning" : "info",
+        active: Boolean(row.active),
+        updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : typeof row.updated_at === "string" && row.updated_at ? new Date(row.updated_at).toISOString() : (/* @__PURE__ */ new Date(0)).toISOString()
+      })).filter((a) => a.title && a.message && (!activeOnly || a.active));
     } catch {
-      return [];
+      return null;
     }
   };
   app2.get("/api/system/announcements", readEndpointLimiter, async (_req, res) => {
@@ -38597,28 +39026,8 @@ async function createApp(options = {}) {
       res.json({ announcements: announcementsCache.list });
       return;
     }
-    const mergedById = /* @__PURE__ */ new Map();
-    const fsItems = await loadFirestoreActiveAnnouncements();
-    for (const item of fsItems) {
-      mergedById.set(item.id, item);
-    }
-    for (const item of activeAnnouncementsStore) {
-      const existing = mergedById.get(item.id);
-      if (!existing) {
-        if (item.active) mergedById.set(item.id, item);
-      } else {
-        const storeTime = new Date(item.updatedAt).getTime() || 0;
-        const fsTime = new Date(existing.updatedAt).getTime() || 0;
-        if (storeTime >= fsTime) {
-          if (item.active) {
-            mergedById.set(item.id, item);
-          } else {
-            mergedById.delete(item.id);
-          }
-        }
-      }
-    }
-    const list = Array.from(mergedById.values()).filter((a) => a.active).sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()).slice(0, 5);
+    const pgList = await loadPostgresAnnouncements(true);
+    const list = (pgList ?? activeAnnouncementsStore.filter((a) => a.active && a.title && a.message).sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())).slice(0, 5);
     announcementsCache = {
       list,
       expiresAt: nowMs + SERVER_READ_CACHE_TTL_MS
@@ -39070,6 +39479,8 @@ async function createApp(options = {}) {
         callerName: caller.email.split("@")[0] || "Company Admin"
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(parsed.data.workspaceId);
+      invalidateTeamBillingSyncCache(parsed.data.workspaceId);
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -39116,6 +39527,8 @@ async function createApp(options = {}) {
         callerUid: caller.uid
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(parsed.data.workspaceId);
+      invalidateTeamBillingSyncCache(parsed.data.workspaceId);
       const workspace = result.workspace ?? {
         id: result.workspaceId,
         plan: result.planId,
@@ -39481,6 +39894,8 @@ async function createApp(options = {}) {
           };
         }
       );
+      invalidateMemberAccessCache(parsed.data.workspaceId, caller.uid);
+      invalidateTeamBillingSyncCache(parsed.data.workspaceId);
       res.status(200).json(outcome);
     } catch (err) {
       if (err instanceof DriveFolderRepairError) {
@@ -39696,6 +40111,9 @@ async function createApp(options = {}) {
         newOwnerUid: parsed.data.newOwnerUid
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateMemberAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
       res.status(200).json(result);
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -40070,6 +40488,8 @@ async function createApp(options = {}) {
         }
       });
       invalidateMasterDirectoryCache();
+      invalidateWorkspaceAccessCache(workspaceId);
+      invalidateTeamBillingSyncCache(workspaceId);
       res.json({ ok: true, ...result });
     } catch (err) {
       if (err instanceof BillingHttpError) {
@@ -40127,6 +40547,8 @@ async function createApp(options = {}) {
           reason: parsed.data.reason
         });
         invalidateMasterDirectoryCache();
+        invalidateWorkspaceAccessCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
         res.status(200).json(result);
       } catch (err) {
         if (err instanceof BillingHttpError) {
@@ -40141,6 +40563,13 @@ async function createApp(options = {}) {
       }
     }
   );
+  app2.get("/api/master/announcements", async (_req, res) => {
+    const pgList = await loadPostgresAnnouncements(false);
+    const list = pgList ?? [...activeAnnouncementsStore].sort(
+      (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+    );
+    res.json({ ok: true, announcements: list });
+  });
   app2.post("/api/master/announcements", async (req, res) => {
     const parsed = announcementPublishSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -40166,21 +40595,26 @@ async function createApp(options = {}) {
       if (activeAnnouncementsStore.length > 20) activeAnnouncementsStore.pop();
     }
     await persistAnnouncements(activeAnnouncementsStore);
-    if (!isTestRuntime7 && process.env.NODE_ENV !== "test") {
-      try {
-        const db2 = getAdminFirestore();
-        await db2.collection("system_announcements").doc(id).set(
-          {
-            title: cleanItem.title,
-            message: cleanItem.message,
-            severity: cleanItem.severity,
-            active: cleanItem.active,
-            updatedAt: cleanItem.updatedAt
-          },
-          { merge: true }
-        );
-      } catch {
-      }
+    if (postgresExecutor) {
+      await ensurePgMigrations();
+      await postgresExecutor.query(
+        `INSERT INTO system_announcements (id, title, message, severity, active, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $6::timestamptz)
+         ON CONFLICT (id) DO UPDATE SET
+           title = EXCLUDED.title,
+           message = EXCLUDED.message,
+           severity = EXCLUDED.severity,
+           active = EXCLUDED.active,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          cleanItem.id,
+          cleanItem.title,
+          cleanItem.message,
+          cleanItem.severity,
+          cleanItem.active,
+          cleanItem.updatedAt
+        ]
+      );
     }
     invalidateAnnouncementsCache();
     res.status(201).json({ ok: true, announcement: cleanItem });
@@ -40202,12 +40636,9 @@ async function createApp(options = {}) {
       activeAnnouncementsStore.splice(idx, 1);
       await persistAnnouncements(activeAnnouncementsStore);
     }
-    if (!isTestRuntime7 && process.env.NODE_ENV !== "test") {
-      try {
-        const db2 = getAdminFirestore();
-        await db2.collection("system_announcements").doc(targetId).delete();
-      } catch {
-      }
+    if (postgresExecutor) {
+      await ensurePgMigrations();
+      await postgresExecutor.query("DELETE FROM system_announcements WHERE id = $1", [targetId]);
     }
     invalidateAnnouncementsCache();
     res.json({ ok: true });
@@ -44634,7 +45065,34 @@ View details in Veylo CRM.`,
   };
   const teamBillingSyncInFlight = /* @__PURE__ */ new Map();
   const teamBillingSyncLastAt = /* @__PURE__ */ new Map();
-  const TEAM_BILLING_SYNC_TTL_MS = 5e3;
+  const TEAM_BILLING_SYNC_TTL_MS = 6e4;
+  teamBillingSyncCacheInvalidator = (workspaceId) => {
+    teamBillingSyncLastAt.delete(workspaceId);
+  };
+  const getCachedHandoverSnapshot = async (workspaceId) => {
+    const nowMs = Date.now();
+    const cached = handoverSnapshotCache.get(workspaceId);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.value;
+    }
+    const inFlight = handoverSnapshotInFlight.get(workspaceId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const promise = handoverPersistenceStore.listWorkspaceHandoverState(workspaceId).then((value) => {
+      setBoundedMapEntry(handoverSnapshotCache, workspaceId, {
+        value,
+        expiresAt: Date.now() + ACCESS_CHECK_CACHE_TTL_MS
+      });
+      return value;
+    }).finally(() => {
+      if (handoverSnapshotInFlight.get(workspaceId) === promise) {
+        handoverSnapshotInFlight.delete(workspaceId);
+      }
+    });
+    handoverSnapshotInFlight.set(workspaceId, promise);
+    return promise;
+  };
   const syncTeamHubAuthoritativeBilling = async (workspaceId, idToken, opts = {}) => {
     const now = Date.now();
     if (!opts.force && now - (teamBillingSyncLastAt.get(workspaceId) ?? 0) < TEAM_BILLING_SYNC_TTL_MS) {
@@ -44646,98 +45104,100 @@ View details in Veylo CRM.`,
     }
     const run = (async () => {
       try {
-        const db2 = getFirebaseAdminFirestore();
-        const wsRef = db2.collection("workspaces").doc(workspaceId);
-        const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
-          wsRef.get(),
-          wsRef.collection("members").get(),
-          wsRef.collection("inviteCodes").get(),
-          wsRef.collection("entitlements").get()
-        ]);
-        if (!wsSnap.exists) return;
-        const wsData = wsSnap.data() || {};
-        const ownerId = String(wsData.ownerId || workspaceId);
-        const nowMs = Date.now();
-        let activeStaffCount = 0;
-        let suspendedMembersCount = 0;
-        for (const mDoc of membersSnap.docs) {
-          const m = mDoc.data() || {};
-          if (mDoc.id === ownerId || m.uid === ownerId) continue;
-          if (m.status === "active") activeStaffCount += 1;
-          else if (m.status === "suspended") suspendedMembersCount += 1;
-        }
-        let pendingInvitesCount = 0;
-        for (const iDoc of invitesSnap.docs) {
-          const inv = iDoc.data() || {};
-          const exp = coerceDateOrNull(inv.expiresAt);
-          if (inv.status === "pending" && (!exp || exp.getTime() > nowMs)) {
-            pendingInvitesCount += 1;
+        try {
+          const db2 = getFirebaseAdminFirestore();
+          const wsRef = db2.collection("workspaces").doc(workspaceId);
+          const [wsSnap, membersSnap, invitesSnap, entSnap] = await Promise.all([
+            wsRef.get(),
+            wsRef.collection("members").get(),
+            wsRef.collection("inviteCodes").get(),
+            wsRef.collection("entitlements").get()
+          ]);
+          if (!wsSnap.exists) return;
+          const wsData = wsSnap.data() || {};
+          const ownerId = String(wsData.ownerId || workspaceId);
+          const nowMs = Date.now();
+          let activeStaffCount = 0;
+          let suspendedMembersCount = 0;
+          for (const mDoc of membersSnap.docs) {
+            const m = mDoc.data() || {};
+            if (mDoc.id === ownerId || m.uid === ownerId) continue;
+            if (m.status === "active") activeStaffCount += 1;
+            else if (m.status === "suspended") suspendedMembersCount += 1;
           }
-        }
-        const entitlements = entSnap.docs.map((d) => {
-          const data = d.data() || {};
-          return {
-            ...data,
-            id: d.id,
-            startsAt: coerceDateOrNull(data.startsAt),
-            expiresAt: coerceDateOrNull(data.expiresAt),
-            graceEndsAt: coerceDateOrNull(data.graceEndsAt),
-            activatedAt: coerceDateOrNull(data.activatedAt),
-            createdAt: coerceDateOrNull(data.createdAt)
-          };
-        });
-        teamHubService.syncWorkspaceBilling(workspaceId, {
-          ownerId,
-          ownerEmail: typeof wsData.ownerEmail === "string" ? wsData.ownerEmail : void 0,
-          ownerName: typeof wsData.ownerName === "string" ? wsData.ownerName : void 0,
-          plan: typeof wsData.plan === "string" ? wsData.plan : void 0,
-          licenseStatus: typeof wsData.licenseStatus === "string" ? wsData.licenseStatus : void 0,
-          baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
-          extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
-          licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
-          licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
-          suspended: Boolean(wsData.suspended),
-          activeStaffCount,
-          pendingInvitesCount,
-          suspendedMembersCount,
-          entitlements: entitlements.length > 0 ? entitlements : void 0
-        });
-        return;
-      } catch {
-      }
-      if (!idToken) return;
-      const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
-      if (!projectId) return;
-      try {
-        const resp = await fetch(
-          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
-          {
-            method: "GET",
-            headers: { Authorization: `Bearer ${idToken}` }
+          let pendingInvitesCount = 0;
+          for (const iDoc of invitesSnap.docs) {
+            const inv = iDoc.data() || {};
+            const exp = coerceDateOrNull(inv.expiresAt);
+            if (inv.status === "pending" && (!exp || exp.getTime() > nowMs)) {
+              pendingInvitesCount += 1;
+            }
           }
-        );
-        if (!resp.ok) return;
-        const docJson = await resp.json().catch(() => null);
-        const fields = docJson?.fields || {};
-        teamHubService.syncWorkspaceBilling(workspaceId, {
-          ownerId: fields.ownerId?.stringValue || workspaceId,
-          ownerEmail: fields.ownerEmail?.stringValue || void 0,
-          ownerName: fields.ownerName?.stringValue || void 0,
-          plan: fields.plan?.stringValue || void 0,
-          licenseStatus: fields.licenseStatus?.stringValue || void 0,
-          baseSeats: Math.max(
-            0,
-            Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
-          ),
-          extraSeats: Math.max(
-            0,
-            Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
-          ),
-          licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
-          licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
-          suspended: Boolean(fields.suspended?.booleanValue)
-        });
-      } catch {
+          const entitlements = entSnap.docs.map((d) => {
+            const data = d.data() || {};
+            return {
+              ...data,
+              id: d.id,
+              startsAt: coerceDateOrNull(data.startsAt),
+              expiresAt: coerceDateOrNull(data.expiresAt),
+              graceEndsAt: coerceDateOrNull(data.graceEndsAt),
+              activatedAt: coerceDateOrNull(data.activatedAt),
+              createdAt: coerceDateOrNull(data.createdAt)
+            };
+          });
+          teamHubService.syncWorkspaceBilling(workspaceId, {
+            ownerId,
+            ownerEmail: typeof wsData.ownerEmail === "string" ? wsData.ownerEmail : void 0,
+            ownerName: typeof wsData.ownerName === "string" ? wsData.ownerName : void 0,
+            plan: typeof wsData.plan === "string" ? wsData.plan : void 0,
+            licenseStatus: typeof wsData.licenseStatus === "string" ? wsData.licenseStatus : void 0,
+            baseSeats: Math.max(0, Math.floor(Number(wsData.baseSeats) || 0)),
+            extraSeats: Math.max(0, Math.floor(Number(wsData.extraSeats) || 0)),
+            licenseExpiresAt: coerceDateOrNull(wsData.licenseExpiresAt),
+            licenseGraceEndsAt: coerceDateOrNull(wsData.licenseGraceEndsAt),
+            suspended: Boolean(wsData.suspended),
+            activeStaffCount,
+            pendingInvitesCount,
+            suspendedMembersCount,
+            entitlements: entitlements.length > 0 ? entitlements : void 0
+          });
+          return;
+        } catch {
+        }
+        if (!idToken) return;
+        const { projectId, firestoreDatabaseId: databaseId } = getFirebaseServerConfig();
+        if (!projectId) return;
+        try {
+          const resp = await fetch(
+            `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/workspaces/${encodeURIComponent(workspaceId)}`,
+            {
+              method: "GET",
+              headers: { Authorization: `Bearer ${idToken}` }
+            }
+          );
+          if (!resp.ok) return;
+          const docJson = await resp.json().catch(() => null);
+          const fields = docJson?.fields || {};
+          teamHubService.syncWorkspaceBilling(workspaceId, {
+            ownerId: fields.ownerId?.stringValue || workspaceId,
+            ownerEmail: fields.ownerEmail?.stringValue || void 0,
+            ownerName: fields.ownerName?.stringValue || void 0,
+            plan: fields.plan?.stringValue || void 0,
+            licenseStatus: fields.licenseStatus?.stringValue || void 0,
+            baseSeats: Math.max(
+              0,
+              Math.floor(Number(fields.baseSeats?.integerValue ?? fields.baseSeats?.doubleValue ?? 0))
+            ),
+            extraSeats: Math.max(
+              0,
+              Math.floor(Number(fields.extraSeats?.integerValue ?? fields.extraSeats?.doubleValue ?? 0))
+            ),
+            licenseExpiresAt: coerceDateOrNull(fields.licenseExpiresAt?.timestampValue),
+            licenseGraceEndsAt: coerceDateOrNull(fields.licenseGraceEndsAt?.timestampValue),
+            suspended: Boolean(fields.suspended?.booleanValue)
+          });
+        } catch {
+        }
       } finally {
         teamBillingSyncLastAt.set(workspaceId, Date.now());
       }
@@ -44782,7 +45242,7 @@ View details in Veylo CRM.`,
       const persistence = await teamHubService.hydrateWorkspace(workspaceId);
       await syncTeamHubAuthoritativeBilling(workspaceId, auth2.idToken);
       if (handoverPersistenceStore.isConfigured()) {
-        const fsHandoverState = await handoverPersistenceStore.listWorkspaceHandoverState(workspaceId);
+        const fsHandoverState = await getCachedHandoverSnapshot(workspaceId);
         teamHubService.applyAuthoritativeHandoverSnapshot(workspaceId, fsHandoverState);
       }
       const data = teamHubService.listMembersAndInvites(workspaceId, auth2.teamCaller);
@@ -44909,6 +45369,8 @@ View details in Veylo CRM.`,
         displayName: parsed.data.displayName || caller.displayName
       });
       await teamHubService.persistWorkspace(workspaceId);
+      invalidateMemberAccessCache(workspaceId, caller.uid);
+      invalidateTeamBillingSyncCache(workspaceId);
       res.json({ ok: true, member });
     } catch (err) {
       handleTeamRouteError(res, err, "Unable to redeem invite.");
@@ -44939,6 +45401,8 @@ View details in Veylo CRM.`,
       await teamHubService.hydrateWorkspace(workspaceId);
       const member = teamHubService.updateMember(workspaceId, auth2.teamCaller, memberUid, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      invalidateMemberAccessCache(workspaceId, memberUid);
+      invalidateTeamBillingSyncCache(workspaceId);
       if (member.status === "suspended" || member.status === "revoked") {
         syncSseBroker?.disconnectUser(workspaceId, memberUid, "access_revoked");
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => void 0);
@@ -45016,6 +45480,9 @@ View details in Veylo CRM.`,
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        invalidateMemberAccessCache(workspaceId, memberUid);
+        invalidateHandoverSnapshotCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
         syncSseBroker?.disconnectUser(workspaceId, memberUid, "access_revoked");
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => void 0);
         res.json({
@@ -45160,6 +45627,9 @@ View details in Veylo CRM.`,
           persistedFs.operation
         );
         const persistedByos = await teamHubService.persistWorkspace(workspaceId);
+        invalidateMemberAccessCache(workspaceId, memberUid);
+        invalidateHandoverSnapshotCache(workspaceId);
+        invalidateTeamBillingSyncCache(workspaceId);
         syncSseBroker?.disconnectUser(workspaceId, memberUid, "access_revoked");
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => void 0);
         res.json({
@@ -45806,6 +46276,8 @@ View details in Veylo CRM.`,
             callerUid: caller.uid,
             deleteAuthAccount
           });
+          invalidateMemberAccessCache(wsId, caller.uid);
+          invalidateTeamBillingSyncCache(wsId);
           syncSseBroker?.disconnectUser(wsId, caller.uid, "access_revoked");
           await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => void 0);
           res.json({ ok: true, scope: "self", ...result, deletedWorkspace: false });
@@ -45836,6 +46308,8 @@ View details in Veylo CRM.`,
         await adminDb2.collection("user_memberships").doc(caller.uid).delete().catch(() => void 0);
         await feedbackService.deleteReportsForDeletion({ userId: caller.uid }).catch(() => void 0);
         await getFirebaseAdminAuth().revokeRefreshTokens(caller.uid).catch(() => void 0);
+        invalidateMemberAccessCache(wsId, caller.uid);
+        invalidateTeamBillingSyncCache(wsId);
         syncSseBroker?.disconnectUser(wsId, caller.uid, "access_revoked");
         await syncHub?.revokeSseTicketsForUser(wsId, caller.uid).catch(() => void 0);
         let deletedAuthAccount2 = false;
@@ -45869,6 +46343,9 @@ View details in Veylo CRM.`,
           callerUid: caller.uid,
           deleteAuthAccount
         });
+        invalidateWorkspaceAccessCache(wsId);
+        invalidateMemberAccessCache(wsId);
+        invalidateTeamBillingSyncCache(wsId);
         syncSseBroker?.disconnectWorkspaceAll(wsId, "workspace_removed");
         res.json({ ok: true, ...result });
         return;
@@ -45982,6 +46459,10 @@ View details in Veylo CRM.`,
       await googleCalendarBookingStore.purgeWorkspace(wsId).catch(() => void 0);
       await feedbackService.deleteReportsForDeletion({ userId: caller.uid, workspaceId: wsId }).catch(() => void 0);
       teamHubService.removeWorkspaceState(wsId);
+      invalidateWorkspaceAccessCache(wsId);
+      invalidateMemberAccessCache(wsId);
+      invalidateHandoverSnapshotCache(wsId);
+      invalidateTeamBillingSyncCache(wsId);
       syncSseBroker?.disconnectWorkspaceAll(wsId, "workspace_removed");
       await adminDb.collection("byos_google_tokens").doc(`${wsId}__${caller.uid}`).delete().catch(() => void 0);
       await adminDb.collection("byos_google_tokens").doc(`${wsId}_${caller.uid}`).delete().catch(() => void 0);

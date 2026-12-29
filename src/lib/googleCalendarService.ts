@@ -14,7 +14,7 @@ import type {
 } from '../types/crm';
 import { DEFAULT_PIPELINES } from '../types/crm.ts';
 import { decryptGoogleRefreshToken, encryptGoogleRefreshToken, ByosCredentialStoreError } from './googleByosTokens.ts';
-import { getFirebaseAdminFirestore, resolveFirebaseAdminCredentialConfig } from './firebaseAdmin.ts';
+import type { PostgresExecutor } from './postgresPool.ts';
 import { sanitizeExternalText } from './sanitization.ts';
 
 export const GOOGLE_CALENDAR_OAUTH_SCOPES = [
@@ -226,8 +226,12 @@ export function createGoogleCalendarTokenStore(options: {
   previousSecrets?: string[];
   keyVersion?: number;
   durableStoreDir?: string;
+  /** Deprecated: calendar OAuth tokens are persisted in PostgreSQL (or encrypted disk/memory). */
   useFirestore?: boolean;
-  firestoreDbGetter?: () => ReturnType<typeof getFirebaseAdminFirestore>;
+  postgresExecutor?: PostgresExecutor | null;
+  getPostgresExecutor?: () => PostgresExecutor | null;
+  ensureMigrations?: () => Promise<void>;
+  firestoreDbGetter?: () => unknown;
 } = {}): GoogleCalendarTokenStore {
   const previousSecrets =
     options.previousSecrets ??
@@ -235,18 +239,22 @@ export function createGoogleCalendarTokenStore(options: {
 
   const memoryStore = new Map<string, EncryptedCalendarEnvelope>();
 
-  const resolveMode = (): 'firestore' | 'directory' | 'memory' => {
-    if (options.useFirestore === true) return 'firestore';
+  const resolvePg = async (): Promise<PostgresExecutor | null> => {
+    const pg =
+      typeof options.getPostgresExecutor === 'function'
+        ? options.getPostgresExecutor()
+        : (options.postgresExecutor ?? null);
+    if (!pg) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg;
+  };
+
+  const resolveFallbackMode = (): 'directory' | 'memory' => {
     const explicitDir = (options.durableStoreDir || process.env.BYOS_CREDENTIAL_STORE_DIR || '').trim();
     if (explicitDir) return 'directory';
     if (isTestRuntime()) return 'memory';
-    const credCfg = resolveFirebaseAdminCredentialConfig();
-    if (
-      options.useFirestore !== false &&
-      (credCfg.serviceAccount || credCfg.projectId || process.env.NODE_ENV === 'production')
-    ) {
-      return 'firestore';
-    }
     return 'directory';
   };
 
@@ -257,85 +265,90 @@ export function createGoogleCalendarTokenStore(options: {
         path.join(process.cwd(), '.veylo-data', 'calendar-credentials')
     );
 
-  const getDb = options.firestoreDbGetter || getFirebaseAdminFirestore;
-
   const putEnvelope = async (storageKey: string, env: EncryptedCalendarEnvelope): Promise<void> => {
-    const mode = resolveMode();
+    const pg = await resolvePg().catch(() => null);
+    if (pg) {
+      await pg.query(
+        `INSERT INTO calendar_oauth_tokens (workspace_id, storage_key, provider, envelope_json, updated_at)
+         VALUES ($1, $2, 'google-calendar', $3::jsonb, $4::timestamptz)
+         ON CONFLICT (workspace_id, storage_key) DO UPDATE SET
+           envelope_json = EXCLUDED.envelope_json,
+           updated_at = EXCLUDED.updated_at`,
+        [env.workspaceId, storageKey, JSON.stringify(env), env.updatedAtIso]
+      );
+      return;
+    }
+    const mode = resolveFallbackMode();
     if (mode === 'memory') {
       memoryStore.set(`${env.workspaceId}:${storageKey}`, env);
       return;
     }
-    if (mode === 'directory') {
-      const dir = getDir();
-      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-      const file = path.join(dir, `${sanitizeDocSegment(env.workspaceId)}__${storageKey}.enc.json`);
-      const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-      await fs.writeFile(tmp, JSON.stringify(env), { encoding: 'utf8', mode: 0o600 });
-      await fs.rename(tmp, file);
-      return;
-    }
-    await getDb()
-      .collection('workspaces')
-      .doc(sanitizeDocSegment(env.workspaceId))
-      .collection('byos_tokens')
-      .doc(storageKey)
-      .set(env);
+    const dir = getDir();
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `${sanitizeDocSegment(env.workspaceId)}__${storageKey}.enc.json`);
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(env), { encoding: 'utf8', mode: 0o600 });
+    await fs.rename(tmp, file);
   };
 
   const getEnvelope = async (
     workspaceId: string,
     storageKey: string
   ): Promise<EncryptedCalendarEnvelope | null> => {
-    const mode = resolveMode();
+    const pg = await resolvePg().catch(() => null);
+    if (pg) {
+      const res = await pg.query<{ envelope_json: unknown }>(
+        `SELECT envelope_json FROM calendar_oauth_tokens
+         WHERE workspace_id = $1 AND storage_key = $2 AND provider = 'google-calendar'
+         LIMIT 1`,
+        [workspaceId, storageKey]
+      );
+      if (res.rows.length === 0) return null;
+      const raw = res.rows[0].envelope_json;
+      const data =
+        typeof raw === 'string'
+          ? (JSON.parse(raw) as Partial<EncryptedCalendarEnvelope>)
+          : (raw as Partial<EncryptedCalendarEnvelope> | null);
+      if (!data?.ciphertext || !data?.iv || !data?.authTag) return null;
+      return data as EncryptedCalendarEnvelope;
+    }
+    const mode = resolveFallbackMode();
     if (mode === 'memory') {
       return memoryStore.get(`${workspaceId}:${storageKey}`) ?? null;
     }
-    if (mode === 'directory') {
-      try {
-        const file = path.join(
-          getDir(),
-          `${sanitizeDocSegment(workspaceId)}__${storageKey}.enc.json`
-        );
-        const raw = await fs.readFile(file, 'utf8');
-        const parsed = JSON.parse(raw) as EncryptedCalendarEnvelope;
-        return parsed?.provider === 'google-calendar' ? parsed : null;
-      } catch {
-        return null;
-      }
-    }
-    const snap = await getDb()
-      .collection('workspaces')
-      .doc(sanitizeDocSegment(workspaceId))
-      .collection('byos_tokens')
-      .doc(storageKey)
-      .get();
-    if (!snap.exists) return null;
-    const data = snap.data() as Partial<EncryptedCalendarEnvelope> | undefined;
-    if (!data?.ciphertext || !data?.iv || !data?.authTag) return null;
-    return data as EncryptedCalendarEnvelope;
-  };
-
-  const deleteEnvelope = async (workspaceId: string, storageKey: string): Promise<void> => {
-    const mode = resolveMode();
-    if (mode === 'memory') {
-      memoryStore.delete(`${workspaceId}:${storageKey}`);
-      return;
-    }
-    if (mode === 'directory') {
+    try {
       const file = path.join(
         getDir(),
         `${sanitizeDocSegment(workspaceId)}__${storageKey}.enc.json`
       );
-      await fs.unlink(file).catch(() => undefined);
+      const raw = await fs.readFile(file, 'utf8');
+      const parsed = JSON.parse(raw) as EncryptedCalendarEnvelope;
+      return parsed?.provider === 'google-calendar' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const deleteEnvelope = async (workspaceId: string, storageKey: string): Promise<void> => {
+    const pg = await resolvePg().catch(() => null);
+    if (pg) {
+      await pg.query(
+        `DELETE FROM calendar_oauth_tokens
+         WHERE workspace_id = $1 AND storage_key = $2 AND provider = 'google-calendar'`,
+        [workspaceId, storageKey]
+      );
       return;
     }
-    await getDb()
-      .collection('workspaces')
-      .doc(sanitizeDocSegment(workspaceId))
-      .collection('byos_tokens')
-      .doc(storageKey)
-      .delete()
-      .catch(() => undefined);
+    const mode = resolveFallbackMode();
+    if (mode === 'memory') {
+      memoryStore.delete(`${workspaceId}:${storageKey}`);
+      return;
+    }
+    const file = path.join(
+      getDir(),
+      `${sanitizeDocSegment(workspaceId)}__${storageKey}.enc.json`
+    );
+    await fs.unlink(file).catch(() => undefined);
   };
 
   const encryptRecord = (params: {
@@ -528,35 +541,27 @@ export function createGoogleCalendarTokenStore(options: {
     },
 
     async deleteWorkspaceTokens(workspaceId: string) {
-      const mode = resolveMode();
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query(
+          `DELETE FROM calendar_oauth_tokens WHERE workspace_id = $1 AND provider = 'google-calendar'`,
+          [workspaceId]
+        );
+        return;
+      }
+      const mode = resolveFallbackMode();
       if (mode === 'memory') {
         for (const key of memoryStore.keys()) {
           if (key.startsWith(`${workspaceId}:`)) memoryStore.delete(key);
         }
         return;
       }
-      if (mode === 'directory') {
-        const dir = getDir();
-        const files = await fs.readdir(dir).catch(() => []);
-        const prefix = `${sanitizeDocSegment(workspaceId)}__gcal_`;
-        for (const f of files) {
-          if (f.startsWith(prefix)) {
-            await fs.unlink(path.join(dir, f)).catch(() => undefined);
-          }
-        }
-        return;
-      }
-      const snap = await getDb()
-        .collection('workspaces')
-        .doc(sanitizeDocSegment(workspaceId))
-        .collection('byos_tokens')
-        .where('provider', '==', 'google-calendar')
-        .limit(200)
-        .get()
-        .catch(() => null);
-      if (snap && !snap.empty) {
-        for (const docSnap of snap.docs) {
-          await docSnap.ref.delete().catch(() => undefined);
+      const dir = getDir();
+      const files = await fs.readdir(dir).catch(() => []);
+      const prefix = `${sanitizeDocSegment(workspaceId)}__gcal_`;
+      for (const f of files) {
+        if (f.startsWith(prefix)) {
+          await fs.unlink(path.join(dir, f)).catch(() => undefined);
         }
       }
     },
@@ -1610,8 +1615,12 @@ export function hashManageToken(rawToken: string): string {
 export function createGoogleCalendarBookingStore(options: {
   storeFilePath?: string;
   encryptionSecret?: string;
+  /** Deprecated: scheduler links, bookings & spool are stored in PostgreSQL (or encrypted disk/memory). */
   useFirestore?: boolean;
-  firestoreDbGetter?: () => ReturnType<typeof getFirebaseAdminFirestore>;
+  postgresExecutor?: PostgresExecutor | null;
+  getPostgresExecutor?: () => PostgresExecutor | null;
+  ensureMigrations?: () => Promise<void>;
+  firestoreDbGetter?: () => unknown;
 } = {}): GoogleCalendarBookingStore {
   let memoryState: CalendarPersistenceState = {
     linksById: {},
@@ -1625,6 +1634,30 @@ export function createGoogleCalendarBookingStore(options: {
   const slotLocks = new Map<string, Promise<unknown>>();
   let diskHydrated = false;
 
+  const resolvePg = async (): Promise<PostgresExecutor | null> => {
+    const pg =
+      typeof options.getPostgresExecutor === 'function'
+        ? options.getPostgresExecutor()
+        : (options.postgresExecutor ?? null);
+    if (!pg) return null;
+    if (options.ensureMigrations) {
+      await options.ensureMigrations();
+    }
+    return pg;
+  };
+
+  const parseJson = <T>(raw: unknown): T | null => {
+    if (!raw) return null;
+    if (typeof raw === 'string') {
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return null;
+      }
+    }
+    return typeof raw === 'object' ? (raw as T) : null;
+  };
+
   const resolveSpoolFile = (): string | null => {
     if (options.storeFilePath) return path.resolve(options.storeFilePath);
     if (isTestRuntime() && !process.env.VEYLO_SPOOL_DIR) return null;
@@ -1633,15 +1666,6 @@ export function createGoogleCalendarBookingStore(options: {
       path.join(process.cwd(), '.veylo-data', 'scheduler');
     return path.join(path.resolve(baseDir), 'calendar_bookings.enc.json');
   };
-
-  const useFirestoreMode = (): boolean => {
-    if (options.useFirestore !== undefined) return options.useFirestore;
-    if (isTestRuntime()) return false;
-    const cfg = resolveFirebaseAdminCredentialConfig();
-    return Boolean(cfg.serviceAccount || cfg.projectId || process.env.NODE_ENV === 'production');
-  };
-
-  const getDb = options.firestoreDbGetter || getFirebaseAdminFirestore;
 
   const hydrateFromDisk = async (): Promise<void> => {
     if (diskHydrated) return;
@@ -1708,41 +1732,46 @@ export function createGoogleCalendarBookingStore(options: {
       memoryState.tokenToLinkId[link.publicToken] = link.id;
       await persistToDisk();
 
-      if (useFirestoreMode()) {
-        const db = getDb();
-        await db.collection('scheduler_links').doc(sanitizeDocSegment(link.id)).set(link);
-        await db
-          .collection('scheduler_public_tokens')
-          .doc(sanitizeDocSegment(link.publicToken))
-          .set({ linkId: link.id, workspaceId: link.workspaceId });
-        if (prev && prev.publicToken !== link.publicToken) {
-          await db
-            .collection('scheduler_public_tokens')
-            .doc(sanitizeDocSegment(prev.publicToken))
-            .delete()
-            .catch(() => undefined);
-        }
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query(
+          `INSERT INTO scheduler_links (id, workspace_id, public_token, active, updated_at, payload_json)
+           VALUES ($1, $2, $3, $4, $5::timestamptz, $6::jsonb)
+           ON CONFLICT (id) DO UPDATE SET
+             workspace_id = EXCLUDED.workspace_id,
+             public_token = EXCLUDED.public_token,
+             active = EXCLUDED.active,
+             updated_at = EXCLUDED.updated_at,
+             payload_json = EXCLUDED.payload_json`,
+          [
+            link.id,
+            link.workspaceId,
+            link.publicToken,
+            Boolean(link.active),
+            link.updatedAtIso || new Date().toISOString(),
+            JSON.stringify(link),
+          ]
+        );
       }
       return link;
     },
 
     async listWorkspaceLinks(workspaceId) {
       await hydrateFromDisk();
-      if (useFirestoreMode()) {
-        const snap = await getDb()
-          .collection('scheduler_links')
-          .where('workspaceId', '==', workspaceId)
-          .limit(200)
-          .get()
-          .catch(() => null);
-        if (snap) {
-          const rows = snap.docs.map((d) => d.data() as NativeBookingLinkRecord);
-          for (const row of rows) {
-            memoryState.linksById[row.id] = row;
-            memoryState.tokenToLinkId[row.publicToken] = row.id;
-          }
-          return rows.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_links WHERE workspace_id = $1 ORDER BY updated_at DESC LIMIT 200',
+          [workspaceId]
+        );
+        const rows = res.rows
+          .map((r) => parseJson<NativeBookingLinkRecord>(r.payload_json))
+          .filter((r): r is NativeBookingLinkRecord => Boolean(r));
+        for (const row of rows) {
+          memoryState.linksById[row.id] = row;
+          memoryState.tokenToLinkId[row.publicToken] = row.id;
         }
+        return rows.sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso));
       }
       return Object.values(memoryState.linksById)
         .filter((l) => l.workspaceId === workspaceId)
@@ -1753,15 +1782,15 @@ export function createGoogleCalendarBookingStore(options: {
       await hydrateFromDisk();
       const cached = memoryState.linksById[linkId];
       if (cached && cached.workspaceId === workspaceId) return cached;
-      if (useFirestoreMode()) {
-        const snap = await getDb()
-          .collection('scheduler_links')
-          .doc(sanitizeDocSegment(linkId))
-          .get()
-          .catch(() => null);
-        if (snap?.exists) {
-          const row = snap.data() as NativeBookingLinkRecord;
-          if (row.workspaceId === workspaceId) {
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_links WHERE id = $1 AND workspace_id = $2 LIMIT 1',
+          [linkId, workspaceId]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson<NativeBookingLinkRecord>(res.rows[0].payload_json);
+          if (row && row.workspaceId === workspaceId) {
             memoryState.linksById[row.id] = row;
             memoryState.tokenToLinkId[row.publicToken] = row.id;
             return row;
@@ -1778,21 +1807,15 @@ export function createGoogleCalendarBookingStore(options: {
       if (cachedId && memoryState.linksById[cachedId]) {
         return memoryState.linksById[cachedId];
       }
-      if (useFirestoreMode()) {
-        const tokenSnap = await getDb()
-          .collection('scheduler_public_tokens')
-          .doc(cleanToken)
-          .get()
-          .catch(() => null);
-        const linkId = tokenSnap?.exists ? String((tokenSnap.data() as { linkId?: string })?.linkId || '') : '';
-        if (linkId) {
-          const linkSnap = await getDb()
-            .collection('scheduler_links')
-            .doc(sanitizeDocSegment(linkId))
-            .get()
-            .catch(() => null);
-          if (linkSnap?.exists) {
-            const row = linkSnap.data() as NativeBookingLinkRecord;
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_links WHERE public_token = $1 OR public_token = $2 LIMIT 1',
+          [publicToken, cleanToken]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson<NativeBookingLinkRecord>(res.rows[0].payload_json);
+          if (row) {
             memoryState.linksById[row.id] = row;
             memoryState.tokenToLinkId[row.publicToken] = row.id;
             return row;
@@ -1809,14 +1832,12 @@ export function createGoogleCalendarBookingStore(options: {
       delete memoryState.linksById[linkId];
       delete memoryState.tokenToLinkId[existing.publicToken];
       await persistToDisk();
-      if (useFirestoreMode()) {
-        const db = getDb();
-        await db.collection('scheduler_links').doc(sanitizeDocSegment(linkId)).delete().catch(() => undefined);
-        await db
-          .collection('scheduler_public_tokens')
-          .doc(sanitizeDocSegment(existing.publicToken))
-          .delete()
-          .catch(() => undefined);
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query(
+          'DELETE FROM scheduler_links WHERE id = $1 AND workspace_id = $2',
+          [linkId, workspaceId]
+        );
       }
       return true;
     },
@@ -1827,29 +1848,35 @@ export function createGoogleCalendarBookingStore(options: {
       if (booking.manageTokenHash) {
         memoryState.manageHashToBookingId[booking.manageTokenHash] = booking.id;
       }
-      if (idempotencyKey) {
-        memoryState.idempotencyCache[`${booking.workspaceId}:${idempotencyKey}`] = booking.id;
+      const idemComposite = idempotencyKey ? `${booking.workspaceId}:${idempotencyKey}` : null;
+      if (idemComposite) {
+        memoryState.idempotencyCache[idemComposite] = booking.id;
       }
       await persistToDisk();
 
-      if (useFirestoreMode()) {
-        const db = getDb();
-        await db
-          .collection('scheduler_bookings')
-          .doc(sanitizeDocSegment(booking.id))
-          .set(booking);
-        if (booking.manageTokenHash) {
-          await db
-            .collection('scheduler_manage_tokens')
-            .doc(booking.manageTokenHash)
-            .set({ bookingId: booking.id, workspaceId: booking.workspaceId });
-        }
-        if (idempotencyKey) {
-          await db
-            .collection('scheduler_idempotency')
-            .doc(hashManageToken(`${booking.workspaceId}:${idempotencyKey}`))
-            .set({ bookingId: booking.id, workspaceId: booking.workspaceId });
-        }
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query(
+          `INSERT INTO scheduler_bookings
+             (id, workspace_id, booking_link_id, manage_token_hash, idempotency_composite, start_iso, updated_at, payload_json)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8::jsonb)
+           ON CONFLICT (id) DO UPDATE SET
+             manage_token_hash = COALESCE(EXCLUDED.manage_token_hash, scheduler_bookings.manage_token_hash),
+             idempotency_composite = COALESCE(EXCLUDED.idempotency_composite, scheduler_bookings.idempotency_composite),
+             start_iso = EXCLUDED.start_iso,
+             updated_at = EXCLUDED.updated_at,
+             payload_json = EXCLUDED.payload_json`,
+          [
+            booking.id,
+            booking.workspaceId,
+            booking.bookingLinkId || '',
+            booking.manageTokenHash || null,
+            idemComposite,
+            booking.startIso,
+            booking.updatedAtIso || new Date().toISOString(),
+            JSON.stringify(booking),
+          ]
+        );
       }
       return booking;
     },
@@ -1858,15 +1885,15 @@ export function createGoogleCalendarBookingStore(options: {
       await hydrateFromDisk();
       const cached = memoryState.bookingsById[bookingId];
       if (cached && cached.workspaceId === workspaceId) return cached;
-      if (useFirestoreMode()) {
-        const snap = await getDb()
-          .collection('scheduler_bookings')
-          .doc(sanitizeDocSegment(bookingId))
-          .get()
-          .catch(() => null);
-        if (snap?.exists) {
-          const row = snap.data() as SchedulerBookingRecord;
-          if (row.workspaceId === workspaceId) {
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_bookings WHERE id = $1 AND workspace_id = $2 LIMIT 1',
+          [bookingId, workspaceId]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson<SchedulerBookingRecord>(res.rows[0].payload_json);
+          if (row && row.workspaceId === workspaceId) {
             memoryState.bookingsById[row.id] = row;
             return row;
           }
@@ -1882,23 +1909,15 @@ export function createGoogleCalendarBookingStore(options: {
       if (cachedId && memoryState.bookingsById[cachedId]) {
         return memoryState.bookingsById[cachedId];
       }
-      if (useFirestoreMode()) {
-        const tokenSnap = await getDb()
-          .collection('scheduler_manage_tokens')
-          .doc(tokenHash)
-          .get()
-          .catch(() => null);
-        const bookingId = tokenSnap?.exists
-          ? String((tokenSnap.data() as { bookingId?: string })?.bookingId || '')
-          : '';
-        if (bookingId) {
-          const bookingSnap = await getDb()
-            .collection('scheduler_bookings')
-            .doc(sanitizeDocSegment(bookingId))
-            .get()
-            .catch(() => null);
-          if (bookingSnap?.exists) {
-            const row = bookingSnap.data() as SchedulerBookingRecord;
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_bookings WHERE manage_token_hash = $1 LIMIT 1',
+          [tokenHash]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson<SchedulerBookingRecord>(res.rows[0].payload_json);
+          if (row) {
             memoryState.bookingsById[row.id] = row;
             memoryState.manageHashToBookingId[tokenHash] = row.id;
             return row;
@@ -1910,21 +1929,24 @@ export function createGoogleCalendarBookingStore(options: {
 
     async findBookingByIdempotencyKey(workspaceId, key) {
       await hydrateFromDisk();
-      const cachedId = memoryState.idempotencyCache[`${workspaceId}:${key}`];
+      const idemComposite = `${workspaceId}:${key}`;
+      const cachedId = memoryState.idempotencyCache[idemComposite];
       if (cachedId && memoryState.bookingsById[cachedId]) {
         return memoryState.bookingsById[cachedId];
       }
-      if (useFirestoreMode()) {
-        const idemDoc = await getDb()
-          .collection('scheduler_idempotency')
-          .doc(hashManageToken(`${workspaceId}:${key}`))
-          .get()
-          .catch(() => null);
-        const bookingId = idemDoc?.exists
-          ? String((idemDoc.data() as { bookingId?: string })?.bookingId || '')
-          : '';
-        if (bookingId) {
-          return this.getBookingById(workspaceId, bookingId);
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_bookings WHERE idempotency_composite = $1 AND workspace_id = $2 LIMIT 1',
+          [idemComposite, workspaceId]
+        );
+        if (res.rows.length > 0) {
+          const row = parseJson<SchedulerBookingRecord>(res.rows[0].payload_json);
+          if (row) {
+            memoryState.bookingsById[row.id] = row;
+            memoryState.idempotencyCache[idemComposite] = row.id;
+            return row;
+          }
         }
       }
       return null;
@@ -1932,20 +1954,19 @@ export function createGoogleCalendarBookingStore(options: {
 
     async listWorkspaceBookings(workspaceId) {
       await hydrateFromDisk();
-      if (useFirestoreMode()) {
-        const snap = await getDb()
-          .collection('scheduler_bookings')
-          .where('workspaceId', '==', workspaceId)
-          .limit(400)
-          .get()
-          .catch(() => null);
-        if (snap) {
-          const rows = snap.docs.map((d) => d.data() as SchedulerBookingRecord);
-          for (const row of rows) {
-            memoryState.bookingsById[row.id] = row;
-          }
-          return rows.sort((a, b) => a.startIso.localeCompare(b.startIso));
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_bookings WHERE workspace_id = $1 ORDER BY start_iso ASC LIMIT 400',
+          [workspaceId]
+        );
+        const rows = res.rows
+          .map((r) => parseJson<SchedulerBookingRecord>(r.payload_json))
+          .filter((r): r is SchedulerBookingRecord => Boolean(r));
+        for (const row of rows) {
+          memoryState.bookingsById[row.id] = row;
         }
+        return rows.sort((a, b) => a.startIso.localeCompare(b.startIso));
       }
       return Object.values(memoryState.bookingsById)
         .filter((b) => b.workspaceId === workspaceId)
@@ -1956,11 +1977,21 @@ export function createGoogleCalendarBookingStore(options: {
       await hydrateFromDisk();
       memoryState.pendingSpool[`${entry.workspaceId}:${entry.bookingId}`] = entry;
       await persistToDisk();
-      if (useFirestoreMode()) {
-        await getDb()
-          .collection('scheduler_sync_spool')
-          .doc(`${sanitizeDocSegment(entry.workspaceId)}__${sanitizeDocSegment(entry.bookingId)}`)
-          .set(entry);
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query(
+          `INSERT INTO scheduler_sync_spool (workspace_id, booking_id, payload_json, updated_at)
+           VALUES ($1, $2, $3::jsonb, $4::timestamptz)
+           ON CONFLICT (workspace_id, booking_id) DO UPDATE SET
+             payload_json = EXCLUDED.payload_json,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            entry.workspaceId,
+            entry.bookingId,
+            JSON.stringify(entry),
+            entry.updatedAtIso || new Date().toISOString(),
+          ]
+        );
       }
     },
 
@@ -1968,27 +1999,26 @@ export function createGoogleCalendarBookingStore(options: {
       await hydrateFromDisk();
       delete memoryState.pendingSpool[`${workspaceId}:${bookingId}`];
       await persistToDisk();
-      if (useFirestoreMode()) {
-        await getDb()
-          .collection('scheduler_sync_spool')
-          .doc(`${sanitizeDocSegment(workspaceId)}__${sanitizeDocSegment(bookingId)}`)
-          .delete()
-          .catch(() => undefined);
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query(
+          'DELETE FROM scheduler_sync_spool WHERE workspace_id = $1 AND booking_id = $2',
+          [workspaceId, bookingId]
+        );
       }
     },
 
     async listPendingSpool(workspaceId) {
       await hydrateFromDisk();
-      if (useFirestoreMode()) {
-        const snap = await getDb()
-          .collection('scheduler_sync_spool')
-          .where('workspaceId', '==', workspaceId)
-          .limit(200)
-          .get()
-          .catch(() => null);
-        if (snap) {
-          return snap.docs.map((d) => d.data() as PendingBookingCrmSpoolEntry);
-        }
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        const res = await pg.query<{ payload_json: unknown }>(
+          'SELECT payload_json FROM scheduler_sync_spool WHERE workspace_id = $1 LIMIT 200',
+          [workspaceId]
+        );
+        return res.rows
+          .map((r) => parseJson<PendingBookingCrmSpoolEntry>(r.payload_json))
+          .filter((r): r is PendingBookingCrmSpoolEntry => Boolean(r));
       }
       return Object.values(memoryState.pendingSpool).filter(
         (e) => e.workspaceId === workspaceId
@@ -2017,21 +2047,11 @@ export function createGoogleCalendarBookingStore(options: {
       }
       await persistToDisk();
 
-      if (useFirestoreMode()) {
-        const db = getDb();
-        for (const col of ['scheduler_links', 'scheduler_bookings', 'scheduler_sync_spool']) {
-          const snap = await db
-            .collection(col)
-            .where('workspaceId', '==', workspaceId)
-            .limit(400)
-            .get()
-            .catch(() => null);
-          if (snap && !snap.empty) {
-            for (const docSnap of snap.docs) {
-              await docSnap.ref.delete().catch(() => undefined);
-            }
-          }
-        }
+      const pg = await resolvePg().catch(() => null);
+      if (pg) {
+        await pg.query('DELETE FROM scheduler_links WHERE workspace_id = $1', [workspaceId]);
+        await pg.query('DELETE FROM scheduler_bookings WHERE workspace_id = $1', [workspaceId]);
+        await pg.query('DELETE FROM scheduler_sync_spool WHERE workspace_id = $1', [workspaceId]);
       }
     },
   };

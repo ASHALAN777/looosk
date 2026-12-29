@@ -139,10 +139,6 @@ service cloud.firestore {
       return val is int || val is float;
     }
 
-    function isValidCurrencyCode(code) {
-      return code is string && code.size() == 3 && code.matches('^[A-Z]{3}$');
-    }
-
     // Master Admin Blueprint Validators
     function isValidLicense(data) {
       return data.keys().hasAll(['companyId', 'companyName', 'ownerEmail', 'plan', 'status', 'seatsLimit', 'notes', 'createdAt', 'updatedAt'])
@@ -175,18 +171,6 @@ service cloud.firestore {
         && data.status in ['active', 'suspended']
         && isNum(data.userCount) && data.userCount >= 0 && data.userCount <= 10000
         && data.lastActiveAt is timestamp
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
-        && data.updatedAt == request.time;
-    }
-
-    function isValidSystemAnnouncement(data) {
-      return data.keys().hasAll(['title', 'message', 'severity', 'active', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['title', 'message', 'severity', 'active', 'createdAt', 'updatedAt'])
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
-        && data.severity in ['info', 'warning']
-        && data.active is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -517,12 +501,9 @@ service cloud.firestore {
       allow delete: if isMasterAdmin() && isValidId(tenantId);
     }
 
+    // Migrated to PostgreSQL + Express API (strictly blocked in Firestore)
     match /system_announcements/{announcementId} {
-      allow get: if (isPlatformOperator() || (isSignedIn() && isVerified() && resource != null && resource.data.active == true)) && isValidId(announcementId);
-      allow list: if isPlatformOperator() || (isSignedIn() && isVerified() && resource.data.active == true);
-      allow create: if isPlatformOperator() && isValidId(announcementId) && isValidSystemAnnouncement(incoming()) && incoming().createdAt == request.time;
-      allow update: if isPlatformOperator() && isValidId(announcementId) && isValidSystemAnnouncement(incoming()) && incoming().createdAt == existing().createdAt;
-      allow delete: if isMasterAdmin() && isValidId(announcementId);
+      allow read, write: if false;
     }
 
     // Legacy OAuth token & public_form Firestore paths strictly disabled
@@ -849,6 +830,42 @@ service cloud.firestore {
       match /teamMembers/{memberId} {
         allow read, write: if false;
       }
+      match /savedViews/{viewId} {
+        allow read, write: if false;
+      }
+      match /fileLinks/{linkId} {
+        allow read, write: if false;
+      }
+      match /customFields/{fieldId} {
+        allow read, write: if false;
+      }
+      match /pipelines/{pipelineId} {
+        allow read, write: if false;
+      }
+      match /customStages/{stageId} {
+        allow read, write: if false;
+      }
+      match /teamActivity/{activityId} {
+        allow read, write: if false;
+      }
+      match /teamShares/{shareId} {
+        allow read, write: if false;
+      }
+      match /ownershipTransfers/{transferId} {
+        allow read, write: if false;
+      }
+      match /leadAssignments/{assignId} {
+        allow read, write: if false;
+      }
+      match /teamSeats/{seatId} {
+        allow read, write: if false;
+      }
+      match /teamSettings/{settingId} {
+        allow read, write: if false;
+      }
+      match /teamNotifications/{notifId} {
+        allow read, write: if false;
+      }
 
       // Staff invite links/codes — locked to company_admin + master_admin (plus single-use self-accept by matching email)
       match /inviteCodes/{inviteId} {
@@ -895,12 +912,22 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Isolated customer bug bounty / feedback reports (server Admin SDK writes only; reporters can read own reports; Master Console admins can read all)
+    // Bug bounty / feedback reports migrated to PostgreSQL (strictly blocked in Firestore)
     match /feedback_reports/{reportId} {
-      allow get, list: if isMasterAdmin()
-        || isPlatformOperator()
-        || (isSignedIn() && isVerified() && resource != null && resource.data.userId == request.auth.uid);
-      allow create, update, delete: if false;
+      allow read, write: if false;
+    }
+
+    // Tally webhooks & runtime configuration migrated to PostgreSQL (strictly blocked in Firestore)
+    match /tally_support_receipts/{receiptId} {
+      allow read, write: if false;
+    }
+    match /tally_runtime_config/{configId} {
+      allow read, write: if false;
+    }
+
+    // Google Calendar OAuth tokens migrated to PostgreSQL (strictly blocked in Firestore)
+    match /calendar_oauth_tokens/{tokenId} {
+      allow read, write: if false;
     }
 
     // Server-written Master Admin plan lifecycle & directory audit trail
