@@ -122,10 +122,6 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
 
   const inlineEditCommittedRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    if (editingCell) inlineEditCommittedRef.current = null;
-  }, [editingCell]);
-
   const commitInlineEdit = async (company: Company) => {
     if (!editingCell || editingCell.id !== company.id || !actions) {
       setEditingCell(null);
@@ -610,6 +606,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                     onClick={(e) => {
                       e.stopPropagation();
                       if (!actions) return;
+                      inlineEditCommittedRef.current = null;
                       setEditingCell({ id: c.id, field: 'industry' });
                       setEditDraft(c.industry);
                     }}
@@ -628,11 +625,11 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                 {actions ? (
                   <select
                     value={c.accountType}
-                    onChange={(e) =>
-                      actions.updateCompany(c.id, {
-                        accountType: e.target.value as AccountType,
-                      })
-                    }
+                    onChange={(e) => {
+                      const nextType = e.target.value as AccountType;
+                      if (nextType === c.accountType) return;
+                      void actions.updateCompany(c.id, { accountType: nextType });
+                    }}
                     aria-label={`Account type for ${c.name}`}
                     className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer"
                   >
@@ -688,6 +685,7 @@ export const CompaniesView: React.FC<CompaniesViewProps> = ({
                     onClick={(e) => {
                       e.stopPropagation();
                       if (!actions) return;
+                      inlineEditCommittedRef.current = null;
                       setEditingCell({ id: c.id, field: 'city' });
                       setEditDraft(c.city);
                     }}

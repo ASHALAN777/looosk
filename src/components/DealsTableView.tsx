@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Lock, Trash2 } from 'lucide-react';
 import { CrmActions } from '../hooks/useCrmData';
 import { usePerformanceMonitor } from '../hooks/usePerformanceMonitor';
@@ -98,8 +98,12 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
     [deals, selectedIds]
   );
 
+  const inlineEditCommittedRef = useRef<string | null>(null);
+
   const commitValueEdit = async (deal: Deal) => {
     if (editingValueId !== deal.id) return;
+    if (inlineEditCommittedRef.current === deal.id) return;
+    inlineEditCommittedRef.current = deal.id;
     setEditingValueId(null);
     const dealCurr = deal.currencyCode || currency;
     const parsed = roundCurrencyAmount(
@@ -373,6 +377,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          inlineEditCommittedRef.current = null;
                           setEditingValueId(deal.id);
                           setValueDraft(String(deal.value));
                         }}
@@ -424,6 +429,7 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                       value={normalizeDateInputValue(deal.expectedCloseDate)}
                       onChange={(e) => {
                         if (!e.target.value || !canManageDeals) return;
+                        if (e.target.value === normalizeDateInputValue(deal.expectedCloseDate)) return;
                         void actions.updateDeal(deal.id, {
                           expectedCloseDate: e.target.value,
                         });
@@ -441,12 +447,11 @@ export const DealsTableView: React.FC<DealsTableViewProps> = ({
                       <select
                         value={deal.priority}
                         disabled={!canManageDeals}
-                        onChange={(e) =>
-                          canManageDeals &&
-                          actions.updateDeal(deal.id, {
-                            priority: e.target.value as Deal['priority'],
-                          })
-                        }
+                        onChange={(e) => {
+                          const nextPriority = e.target.value as Deal['priority'];
+                          if (!canManageDeals || nextPriority === deal.priority) return;
+                          void actions.updateDeal(deal.id, { priority: nextPriority });
+                        }}
                         aria-label={`Priority for ${deal.title}`}
                         className="h-7 px-2 text-xs border border-slate-200 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-100 focus:outline-none focus:border-blue-600 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                       >

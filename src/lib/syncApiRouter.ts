@@ -639,14 +639,17 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
 
   // 2. Commit Local Outbox Operation into PostgreSQL + SSE Broadcast
   router.post('/api/workspaces/:workspaceId/sync/operations', async (req, res) => {
+    const routeStartedAt = performance.now();
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!deps.isValidWorkspaceId(workspaceId)) {
       res.status(400).json({ error: 'Invalid workspaceId format.' });
       return;
     }
+    const tAuthStart = performance.now();
     const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
       requireActivePass: deps.enforcePaidPass,
     });
+    const authMs = performance.now() - tAuthStart;
     if (!auth) return;
     const ready = getReadySyncDeps(res);
     if (!ready) return;
@@ -665,7 +668,11 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
 
     try {
       // Custom Role, RBAC, assigned-record ownership, and notification authorization
+      const tPermsStart = performance.now();
       const perms = await deps.getEffectivePermissions(workspaceId, auth.teamCaller);
+      const permsMs = performance.now() - tPermsStart;
+
+      const tPreLookupStart = performance.now();
       const needsFullWorkspaceScan = !isAdmin && op.module === 'crmHistory';
       const needsRecordLookup =
         needsFullWorkspaceScan ||
@@ -676,8 +683,10 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         ((op.module === 'contacts' || op.module === 'companies' || op.module === 'deals') &&
           (op.opType === 'update' || op.opType === 'restore') &&
           (op.changedFields?.includes('ownerId') || typeof op.payload.ownerId === 'string'));
+      const hasSseListeners = ready.sseBroker.getConnectedCount(workspaceId) > 0;
+      const needsVisModeLookup = !isAdmin || hasSseListeners;
 
-      let visMode: 'all' | 'assigned';
+      let visMode: 'all' | 'assigned' = 'all';
       let existingRec: SyncRecordHead | null = null;
       let visibleRecordIdsByKind: Record<string, Set<string>> | undefined;
 
@@ -696,15 +705,20 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           visMode
         );
       } else if (needsRecordLookup) {
-        const [directRec, directVisMode] = await Promise.all([
-          ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId),
-          resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId),
-        ]);
-        existingRec = directRec;
-        visMode = directVisMode;
-      } else {
+        if (needsVisModeLookup) {
+          const [directRec, directVisMode] = await Promise.all([
+            ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId),
+            resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId),
+          ]);
+          existingRec = directRec;
+          visMode = directVisMode;
+        } else {
+          existingRec = await ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId);
+        }
+      } else if (needsVisModeLookup) {
         visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
       }
+      const preLookupMs = performance.now() - tPreLookupStart;
 
       const authDenial = checkOperationWriteAuthorization({
         op,
@@ -727,7 +741,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || auth.caller.uid;
 
       const saveReqId = globalSyncTimingRecorder.newRequestId();
-      const saveStarted = Date.now();
+      const saveStarted = performance.now();
       const result = await ready.syncHub.commitOperation({
         workspaceId,
         operationId: op.operationId,
@@ -744,16 +758,40 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         clientCreatedAt: op.clientCreatedAt,
         schemaVersion: op.schemaVersion,
       });
+      const pgTxMs = performance.now() - saveStarted;
       globalSyncTimingRecorder.record({
         requestId: saveReqId,
         workspaceId,
         stage: 'first_save',
-        durationMs: Date.now() - saveStarted,
+        durationMs: Math.round(pgTxMs),
         outcome: result.status === 'conflict' ? 'error' : 'ok',
         errorCode: result.status === 'conflict' ? 'SYNC_CONFLICT' : null,
       });
 
+      const formatServerTiming = (sseMs: number) => {
+        const totalMs = performance.now() - routeStartedAt;
+        return [
+          `auth;dur=${authMs.toFixed(1)}`,
+          `perms;dur=${permsMs.toFixed(1)}`,
+          `pre;dur=${preLookupMs.toFixed(1)}`,
+          `pg;dur=${pgTxMs.toFixed(1)}`,
+          ...(result.timings
+            ? [
+                `pg_lock;dur=${result.timings.stateLockMs.toFixed(1)}`,
+                `pg_idem;dur=${result.timings.idempotencyLookupMs.toFixed(1)}`,
+                `pg_rec;dur=${result.timings.existingRecordLockMs.toFixed(1)}`,
+                `pg_op;dur=${result.timings.opInsertMs.toFixed(1)}`,
+                `pg_upsert;dur=${result.timings.recordUpsertMs.toFixed(1)}`,
+                `pg_state;dur=${result.timings.stateUpdateMs.toFixed(1)}`,
+              ]
+            : []),
+          `sse;dur=${sseMs.toFixed(1)}`,
+          `total;dur=${totalMs.toFixed(1)}`,
+        ].join(', ');
+      };
+
       if (result.status === 'conflict') {
+        const tSse = performance.now();
         const conflictExistingRec =
           existingRec ??
           (result.currentRecord
@@ -763,6 +801,8 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
               }
             : null);
         ready.sseBroker.publishConflict(result.conflict, visMode, conflictExistingRec);
+        const sseMs = performance.now() - tSse;
+        res.setHeader('Server-Timing', formatServerTiming(sseMs));
         const sanitizedConflict = isAdmin
           ? result.conflict
           : sanitizeConflictForCaller(
@@ -794,8 +834,9 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         return;
       }
 
+      let sseMs = 0;
       if (result.status === 'accepted') {
-        const sseStarted = Date.now();
+        const sseStarted = performance.now();
         if (op.module === 'workspace' && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
           const latestRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
           const nextVisMode = await resolveStaffVisibilityMode(workspaceId, latestRecs);
@@ -806,15 +847,18 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         } else {
           ready.sseBroker.publishOperation(result.operation, visMode);
         }
+        sseMs = performance.now() - sseStarted;
         globalSyncTimingRecorder.record({
           requestId: saveReqId,
           workspaceId,
           stage: 'first_sse_broadcast',
-          durationMs: Date.now() - sseStarted,
+          durationMs: Math.round(sseMs),
           outcome: 'ok',
           errorCode: null,
         });
       }
+
+      res.setHeader('Server-Timing', formatServerTiming(sseMs));
 
       const sanitizedOperation = isAdmin
         ? result.operation
