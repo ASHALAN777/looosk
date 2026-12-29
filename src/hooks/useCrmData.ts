@@ -4936,6 +4936,18 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
             now,
           })
         : prevContacts;
+      const baseSnap = options?.baseSnapshot
+        ? stripDatesToJsonPayload(options.baseSnapshot)
+        : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
+      const cleanUpdatePayload = stripDatesToJsonPayload(updatedFields as Record<string, unknown>);
+      const changedFields = computeChangedFields(baseSnap, {
+        ...baseSnap,
+        ...cleanUpdatePayload,
+      });
+      const meaningfulCompanyChanges = changedFields.filter((f) => f !== 'updatedAt');
+      if (meaningfulCompanyChanges.length === 0) {
+        return;
+      }
       latestCrmStateRef.current = {
         ...latestCrmStateRef.current,
         companies: nextCompanies,
@@ -4944,14 +4956,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setCompanies(nextCompanies);
       if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
-        const baseSnap = options?.baseSnapshot
-          ? stripDatesToJsonPayload(options.baseSnapshot)
-          : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
-        const cleanUpdatePayload = stripDatesToJsonPayload(updatedFields as Record<string, unknown>);
-        const changedFields = computeChangedFields(baseSnap, {
-          ...baseSnap,
-          ...cleanUpdatePayload,
-        });
         await enqueueByosOperation({
           entityType: 'company',
           operation: 'update',
@@ -5194,24 +5198,32 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         leadScore: breakdown.totalScore,
         leadScoreBreakdown: breakdown,
       };
+      const baseSnap = options?.baseSnapshot
+        ? stripDatesToJsonPayload(options.baseSnapshot)
+        : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
+      const updatePayload = stripDatesToJsonPayload({
+        ...updatedFields,
+        leadScore: breakdown.totalScore,
+        leadScoreBreakdown: breakdown,
+      } as Record<string, unknown>);
+      // Diff against the merged full record so untouched keys like id/ownerId/ownerName
+      // are never falsely reported in changedFields.
+      const changedFields = computeChangedFields(baseSnap, {
+        ...baseSnap,
+        ...updatePayload,
+      });
+      // Ignore pure derived-timestamp churn (updatedAt / leadScoreBreakdown.evaluatedAtIso)
+      // so unchanged saves and repeated same-day lastContactedAt touches do not trigger redundant writes.
+      const meaningfulContactChanges = changedFields.filter(
+        (f) => f !== 'updatedAt' && f !== 'leadScoreBreakdown'
+      );
+      if (meaningfulContactChanges.length === 0) {
+        return;
+      }
       const nextContacts = prevContacts.map((c) => (c.id === id ? scoredContact : c));
       latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
       setContacts(nextContacts);
       if (user && !isDemoMode) {
-        const baseSnap = options?.baseSnapshot
-          ? stripDatesToJsonPayload(options.baseSnapshot)
-          : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
-        const updatePayload = stripDatesToJsonPayload({
-          ...updatedFields,
-          leadScore: breakdown.totalScore,
-          leadScoreBreakdown: breakdown,
-        } as Record<string, unknown>);
-        // Diff against the merged full record so untouched keys like id/ownerId/ownerName
-        // are never falsely reported in changedFields.
-        const changedFields = computeChangedFields(baseSnap, {
-          ...baseSnap,
-          ...updatePayload,
-        });
         await enqueueByosOperation({
           entityType: 'contact',
           operation: 'update',
@@ -5395,17 +5407,38 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
         now,
       });
       const updated = nextContacts.find((c) => c.id === contactId);
+      if (!updated) return;
+      const stripEvalTs = (b: Contact['leadScoreBreakdown']) => {
+        if (!b) return null;
+        const { evaluatedAtIso: _ignored, ...rest } = b;
+        return rest;
+      };
+      const scoreUnchanged =
+        updated.leadScore === target.leadScore &&
+        JSON.stringify(stripEvalTs(updated.leadScoreBreakdown)) ===
+          JSON.stringify(stripEvalTs(target.leadScoreBreakdown));
+      if (scoreUnchanged) {
+        return;
+      }
       latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: nextContacts };
       setContacts(nextContacts);
-      if (user && !isDemoMode && updated) {
+      if (user && !isDemoMode) {
+        const baseSnap = stripDatesToJsonPayload(target as unknown as Record<string, unknown>);
+        const scorePayload = stripDatesToJsonPayload({
+          leadScore: updated.leadScore,
+          leadScoreBreakdown: updated.leadScoreBreakdown,
+        } as Record<string, unknown>);
+        const changedFields = computeChangedFields(baseSnap, {
+          ...baseSnap,
+          ...scorePayload,
+        });
         await enqueueByosOperation({
           entityType: 'contact',
           operation: 'update',
           recordId: contactId,
-          payload: {
-            leadScore: updated.leadScore,
-            leadScoreBreakdown: updated.leadScoreBreakdown,
-          },
+          payload: scorePayload,
+          baseSnapshot: baseSnap,
+          changedFields,
           snapshotOverride: buildSnapshotFromState({ contacts: nextContacts }),
           rollback: () => {
             latestCrmStateRef.current = { ...latestCrmStateRef.current, contacts: prevContacts };
@@ -6153,11 +6186,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       } else if (patch.exchangeRateSnapshot !== undefined && patchFx) {
         nextFx = patchFx;
       } else if (patch.currencyCode === undefined || nextCurrency === existingCurrency) {
-        nextFx = existingFx || {
-          rateToBase: getBaselineRateToBase(nextCurrency, baseCurrency),
-          baseCurrency,
-          capturedAt: new Date().toISOString(),
-        };
+        nextFx = existingFx;
       } else {
         nextFx = {
           rateToBase: getBaselineRateToBase(nextCurrency, baseCurrency),
@@ -6242,6 +6271,18 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
               activities: latestCrmStateRef.current.activities,
             })
           : prevContacts;
+      const baseSnap = options?.baseSnapshot
+        ? stripDatesToJsonPayload(options.baseSnapshot)
+        : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
+      const cleanUpdatePayload = stripDatesToJsonPayload(updatedFields);
+      const changedFields = computeChangedFields(baseSnap, {
+        ...baseSnap,
+        ...cleanUpdatePayload,
+      });
+      const meaningfulDealChanges = changedFields.filter((f) => f !== 'updatedAt');
+      if (!closingNow && meaningfulDealChanges.length === 0) {
+        return;
+      }
       latestCrmStateRef.current = {
         ...latestCrmStateRef.current,
         deals: nextDeals,
@@ -6250,14 +6291,6 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       setDeals(nextDeals);
       if (nextContacts !== prevContacts) setContacts(nextContacts);
       if (user && !isDemoMode) {
-        const baseSnap = options?.baseSnapshot
-          ? stripDatesToJsonPayload(options.baseSnapshot)
-          : stripDatesToJsonPayload(existing as unknown as Record<string, unknown>);
-        const cleanUpdatePayload = stripDatesToJsonPayload(updatedFields);
-        const changedFields = computeChangedFields(baseSnap, {
-          ...baseSnap,
-          ...cleanUpdatePayload,
-        });
         await enqueueByosOperation({
           entityType: 'deal',
           operation: 'update',

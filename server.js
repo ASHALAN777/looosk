@@ -30580,7 +30580,12 @@ function createPostgresSyncHub(executor, options = {}) {
     const maxDirtyDueMs = effectiveDirtySinceMs + maxDirtyAgeMs;
     return new Date(Math.min(idleDueMs, maxDirtyDueMs)).toISOString();
   };
-  const ensureWorkspaceStateTx = async (tx, workspaceId, lockForUpdate) => {
+  const ensureWorkspaceStateWithCountTx = async (tx, workspaceId, lockForUpdate) => {
+    const selectSql = `SELECT * FROM sync_workspace_state WHERE workspace_id = $1${lockForUpdate ? " FOR UPDATE" : ""}`;
+    const existingRes = await tx.query(selectSql, [workspaceId]);
+    if (existingRes.rows.length > 0) {
+      return { state: mapWorkspaceStateRow(existingRes.rows[0]), queryCount: 1 };
+    }
     const nowIso2 = new Date(nowMs()).toISOString();
     await tx.query(
       `INSERT INTO sync_workspace_state (workspace_id, schema_version, updated_at)
@@ -30588,11 +30593,11 @@ function createPostgresSyncHub(executor, options = {}) {
        ON CONFLICT (workspace_id) DO NOTHING`,
       [workspaceId, SYNC_SCHEMA_VERSION, nowIso2]
     );
-    const res = await tx.query(
-      `SELECT * FROM sync_workspace_state WHERE workspace_id = $1${lockForUpdate ? " FOR UPDATE" : ""}`,
-      [workspaceId]
-    );
-    return mapWorkspaceStateRow(res.rows[0]);
+    const res = await tx.query(selectSql, [workspaceId]);
+    return { state: mapWorkspaceStateRow(res.rows[0]), queryCount: 3 };
+  };
+  const ensureWorkspaceStateTx = async (tx, workspaceId, lockForUpdate) => {
+    return (await ensureWorkspaceStateWithCountTx(tx, workspaceId, lockForUpdate)).state;
   };
   return {
     getInactivityThresholdMs() {
@@ -30611,16 +30616,34 @@ function createPostgresSyncHub(executor, options = {}) {
       const idempotencyKey = (input.idempotencyKey || input.operationId).trim();
       const nowEpoch = nowMs();
       const nowIso2 = new Date(nowEpoch).toISOString();
-      const archiveDueIso = new Date(nowEpoch + archiveInactivityMs).toISOString();
       const clientCreatedIso = input.clientCreatedAt || nowIso2;
       return executor.transaction(async (tx) => {
-        const wsState = await ensureWorkspaceStateTx(tx, input.workspaceId, true);
+        const txStartedAt = performance.now();
+        const timings = {
+          stateLockMs: 0,
+          idempotencyLookupMs: 0,
+          existingRecordLockMs: 0,
+          opInsertMs: 0,
+          recordUpsertMs: 0,
+          conflictInsertMs: 0,
+          stateUpdateMs: 0,
+          totalMs: 0
+        };
+        let queryCount = 0;
+        const tStateLock = performance.now();
+        const ensured = await ensureWorkspaceStateWithCountTx(tx, input.workspaceId, true);
+        const wsState = ensured.state;
+        queryCount += ensured.queryCount;
+        timings.stateLockMs = performance.now() - tStateLock;
+        const tIdem = performance.now();
         const dupRes = await tx.query(
           `SELECT * FROM sync_operations
            WHERE workspace_id = $1 AND (operation_id = $2 OR idempotency_key = $3)
            LIMIT 1`,
           [input.workspaceId, input.operationId, idempotencyKey]
         );
+        queryCount += 1;
+        timings.idempotencyLookupMs = performance.now() - tIdem;
         if (dupRes.rows.length > 0) {
           const existingOp = mapOperationRow(dupRes.rows[0]);
           const recRes = await tx.query(
@@ -30628,19 +30651,26 @@ function createPostgresSyncHub(executor, options = {}) {
              WHERE workspace_id = $1 AND module = $2 AND record_id = $3`,
             [input.workspaceId, existingOp.module, existingOp.recordId]
           );
+          queryCount += 1;
+          timings.totalMs = performance.now() - txStartedAt;
           return {
             status: "duplicate",
             operation: existingOp,
             record: recRes.rows[0] ? mapRecordRow(recRes.rows[0]) : null,
-            workspaceState: wsState
+            workspaceState: wsState,
+            queryCount,
+            timings
           };
         }
+        const tRecLock = performance.now();
         const existingRecRes = await tx.query(
           `SELECT * FROM sync_records
            WHERE workspace_id = $1 AND module = $2 AND record_id = $3
            FOR UPDATE`,
           [input.workspaceId, input.module, input.recordId]
         );
+        queryCount += 1;
+        timings.existingRecordLockMs = performance.now() - tRecLock;
         const existingRec = existingRecRes.rows[0] ? mapRecordRow(existingRecRes.rows[0]) : null;
         const detection = detectAndMergeSyncConflict({
           module: input.module,
@@ -30658,6 +30688,7 @@ function createPostgresSyncHub(executor, options = {}) {
           lastActorUid: existingRec?.ownerUid ?? void 0
         });
         if (detection.hasConflict && existingRec) {
+          const tConf = performance.now();
           const conflictId = `conf_${crypto23.randomBytes(10).toString("hex")}`;
           const existingOpenRes = await tx.query(
             `SELECT * FROM sync_conflicts
@@ -30666,12 +30697,17 @@ function createPostgresSyncHub(executor, options = {}) {
              LIMIT 1`,
             [input.workspaceId, input.module, input.recordId, input.operationId]
           );
+          queryCount += 1;
           if (existingOpenRes.rows.length > 0) {
+            timings.conflictInsertMs = performance.now() - tConf;
+            timings.totalMs = performance.now() - txStartedAt;
             return {
               status: "conflict",
               conflict: mapConflictRow(existingOpenRes.rows[0]),
               currentRecord: existingRec,
-              workspaceState: wsState
+              workspaceState: wsState,
+              queryCount,
+              timings
             };
           }
           const insertedConflict = await tx.query(
@@ -30703,11 +30739,16 @@ function createPostgresSyncHub(executor, options = {}) {
               nowIso2
             ]
           );
+          queryCount += 1;
+          timings.conflictInsertMs = performance.now() - tConf;
+          timings.totalMs = performance.now() - txStartedAt;
           return {
             status: "conflict",
             conflict: mapConflictRow(insertedConflict.rows[0]),
             currentRecord: existingRec,
-            workspaceState: wsState
+            workspaceState: wsState,
+            queryCount,
+            timings
           };
         }
         const seqNo = wsState.nextSeqNo;
@@ -30724,6 +30765,7 @@ function createPostgresSyncHub(executor, options = {}) {
           delete cleanData.deletedAt;
         }
         const ownerUid = extractOwnerUid(cleanData, existingRec?.ownerUid ?? null, input.actorUid);
+        const tOpInsert = performance.now();
         const opInsert = await tx.query(
           `INSERT INTO sync_operations (
              workspace_id, operation_id, seq_no, actor_uid, actor_name,
@@ -30755,6 +30797,9 @@ function createPostgresSyncHub(executor, options = {}) {
             idempotencyKey
           ]
         );
+        queryCount += 1;
+        timings.opInsertMs = performance.now() - tOpInsert;
+        const tRecUpsert = performance.now();
         const recUpsert = await tx.query(
           `INSERT INTO sync_records (
              workspace_id, module, record_id, current_revision, owner_uid,
@@ -30792,6 +30837,9 @@ function createPostgresSyncHub(executor, options = {}) {
             nowIso2
           ]
         );
+        queryCount += 1;
+        timings.recordUpsertMs = performance.now() - tRecUpsert;
+        const tStateUpdate = performance.now();
         const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
         const wsUpdate = await tx.query(
           `UPDATE sync_workspace_state
@@ -30805,12 +30853,17 @@ function createPostgresSyncHub(executor, options = {}) {
            RETURNING *`,
           [input.workspaceId, seqNo + 1, seqNo, nowIso2, cappedArchiveDueIso]
         );
+        queryCount += 1;
+        timings.stateUpdateMs = performance.now() - tStateUpdate;
+        timings.totalMs = performance.now() - txStartedAt;
         return {
           status: "accepted",
           operation: mapOperationRow(opInsert.rows[0]),
           record: mapRecordRow(recUpsert.rows[0]),
           workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0]),
-          autoMergedFields: detection.autoMergedFields
+          autoMergedFields: detection.autoMergedFields,
+          queryCount,
+          timings
         };
       });
     },
@@ -34106,14 +34159,17 @@ function createSyncApiRouter(deps) {
     }
   });
   router.post("/api/workspaces/:workspaceId/sync/operations", async (req, res) => {
+    const routeStartedAt = performance.now();
     const workspaceId = String(req.params.workspaceId || "").trim();
     if (!deps.isValidWorkspaceId(workspaceId)) {
       res.status(400).json({ error: "Invalid workspaceId format." });
       return;
     }
+    const tAuthStart = performance.now();
     const auth2 = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
       requireActivePass: deps.enforcePaidPass
     });
+    const authMs = performance.now() - tAuthStart;
     if (!auth2) return;
     const ready = getReadySyncDeps(res);
     if (!ready) return;
@@ -34127,10 +34183,15 @@ function createSyncApiRouter(deps) {
     const op = parsed.data;
     const isAdmin = auth2.teamCaller.isMaster || auth2.teamCaller.role === "company_admin";
     try {
+      const tPermsStart = performance.now();
       const perms = await deps.getEffectivePermissions(workspaceId, auth2.teamCaller);
+      const permsMs = performance.now() - tPermsStart;
+      const tPreLookupStart = performance.now();
       const needsFullWorkspaceScan = !isAdmin && op.module === "crmHistory";
       const needsRecordLookup = needsFullWorkspaceScan || !isAdmin && (op.module === "teamNotifications" || STAFF_ASSIGNED_RESTRICTED_MODULES.has(op.module)) || op.module === "deals" && op.opType === "update" || (op.module === "contacts" || op.module === "companies" || op.module === "deals") && (op.opType === "update" || op.opType === "restore") && (op.changedFields?.includes("ownerId") || typeof op.payload.ownerId === "string");
-      let visMode;
+      const hasSseListeners = ready.sseBroker.getConnectedCount(workspaceId) > 0;
+      const needsVisModeLookup = !isAdmin || hasSseListeners;
+      let visMode = "all";
       let existingRec = null;
       let visibleRecordIdsByKind;
       if (needsFullWorkspaceScan) {
@@ -34147,15 +34208,20 @@ function createSyncApiRouter(deps) {
           visMode
         );
       } else if (needsRecordLookup) {
-        const [directRec, directVisMode] = await Promise.all([
-          ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId),
-          resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId)
-        ]);
-        existingRec = directRec;
-        visMode = directVisMode;
-      } else {
+        if (needsVisModeLookup) {
+          const [directRec, directVisMode] = await Promise.all([
+            ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId),
+            resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId)
+          ]);
+          existingRec = directRec;
+          visMode = directVisMode;
+        } else {
+          existingRec = await ready.syncHub.getRecordByKey(workspaceId, op.module, op.recordId);
+        }
+      } else if (needsVisModeLookup) {
         visMode = await resolveStaffVisibilityModeDirect(ready.syncHub, workspaceId);
       }
+      const preLookupMs = performance.now() - tPreLookupStart;
       const authDenial = checkOperationWriteAuthorization({
         op,
         auth: auth2,
@@ -34174,7 +34240,7 @@ function createSyncApiRouter(deps) {
       }
       const actorName = auth2.teamCaller.displayName || auth2.caller.displayName || auth2.caller.email || auth2.caller.uid;
       const saveReqId = globalSyncTimingRecorder.newRequestId();
-      const saveStarted = Date.now();
+      const saveStarted = performance.now();
       const result = await ready.syncHub.commitOperation({
         workspaceId,
         operationId: op.operationId,
@@ -34191,20 +34257,43 @@ function createSyncApiRouter(deps) {
         clientCreatedAt: op.clientCreatedAt,
         schemaVersion: op.schemaVersion
       });
+      const pgTxMs = performance.now() - saveStarted;
       globalSyncTimingRecorder.record({
         requestId: saveReqId,
         workspaceId,
         stage: "first_save",
-        durationMs: Date.now() - saveStarted,
+        durationMs: Math.round(pgTxMs),
         outcome: result.status === "conflict" ? "error" : "ok",
         errorCode: result.status === "conflict" ? "SYNC_CONFLICT" : null
       });
+      const formatServerTiming = (sseMs2) => {
+        const totalMs = performance.now() - routeStartedAt;
+        return [
+          `auth;dur=${authMs.toFixed(1)}`,
+          `perms;dur=${permsMs.toFixed(1)}`,
+          `pre;dur=${preLookupMs.toFixed(1)}`,
+          `pg;dur=${pgTxMs.toFixed(1)}`,
+          ...result.timings ? [
+            `pg_lock;dur=${result.timings.stateLockMs.toFixed(1)}`,
+            `pg_idem;dur=${result.timings.idempotencyLookupMs.toFixed(1)}`,
+            `pg_rec;dur=${result.timings.existingRecordLockMs.toFixed(1)}`,
+            `pg_op;dur=${result.timings.opInsertMs.toFixed(1)}`,
+            `pg_upsert;dur=${result.timings.recordUpsertMs.toFixed(1)}`,
+            `pg_state;dur=${result.timings.stateUpdateMs.toFixed(1)}`
+          ] : [],
+          `sse;dur=${sseMs2.toFixed(1)}`,
+          `total;dur=${totalMs.toFixed(1)}`
+        ].join(", ");
+      };
       if (result.status === "conflict") {
+        const tSse = performance.now();
         const conflictExistingRec = existingRec ?? (result.currentRecord ? {
           ownerUid: result.currentRecord.ownerUid,
           data: result.currentRecord.data
         } : null);
         ready.sseBroker.publishConflict(result.conflict, visMode, conflictExistingRec);
+        const sseMs2 = performance.now() - tSse;
+        res.setHeader("Server-Timing", formatServerTiming(sseMs2));
         const sanitizedConflict = isAdmin ? result.conflict : sanitizeConflictForCaller(
           result.conflict,
           {
@@ -34229,8 +34318,9 @@ function createSyncApiRouter(deps) {
         });
         return;
       }
+      let sseMs = 0;
       if (result.status === "accepted") {
-        const sseStarted = Date.now();
+        const sseStarted = performance.now();
         if (op.module === "workspace" && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
           const latestRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
           const nextVisMode = await resolveStaffVisibilityMode(workspaceId, latestRecs);
@@ -34243,15 +34333,17 @@ function createSyncApiRouter(deps) {
         } else {
           ready.sseBroker.publishOperation(result.operation, visMode);
         }
+        sseMs = performance.now() - sseStarted;
         globalSyncTimingRecorder.record({
           requestId: saveReqId,
           workspaceId,
           stage: "first_sse_broadcast",
-          durationMs: Date.now() - sseStarted,
+          durationMs: Math.round(sseMs),
           outcome: "ok",
           errorCode: null
         });
       }
+      res.setHeader("Server-Timing", formatServerTiming(sseMs));
       const sanitizedOperation = isAdmin ? result.operation : {
         ...result.operation,
         payload: stripPrivateNoteFields(result.operation.payload)

@@ -119,6 +119,17 @@ export interface CommitSyncOperationInput {
   schemaVersion?: number;
 }
 
+export interface CommitOperationTimings {
+  stateLockMs: number;
+  idempotencyLookupMs: number;
+  existingRecordLockMs: number;
+  opInsertMs: number;
+  recordUpsertMs: number;
+  conflictInsertMs: number;
+  stateUpdateMs: number;
+  totalMs: number;
+}
+
 export type CommitSyncOperationResult =
   | {
       status: 'accepted';
@@ -126,18 +137,24 @@ export type CommitSyncOperationResult =
       record: SyncRecordHead;
       workspaceState: WorkspaceSyncStateRow;
       autoMergedFields: string[];
+      queryCount?: number;
+      timings?: CommitOperationTimings;
     }
   | {
       status: 'duplicate';
       operation: SyncOperationRecord;
       record: SyncRecordHead | null;
       workspaceState: WorkspaceSyncStateRow;
+      queryCount?: number;
+      timings?: CommitOperationTimings;
     }
   | {
       status: 'conflict';
       conflict: SyncConflictItem;
       currentRecord: SyncRecordHead;
       workspaceState: WorkspaceSyncStateRow;
+      queryCount?: number;
+      timings?: CommitOperationTimings;
     };
 
 export interface CommitBatchTimings {
@@ -384,11 +401,16 @@ export function createPostgresSyncHub(
     return new Date(Math.min(idleDueMs, maxDirtyDueMs)).toISOString();
   };
 
-  const ensureWorkspaceStateTx = async (
+  const ensureWorkspaceStateWithCountTx = async (
     tx: PostgresQueryable,
     workspaceId: string,
     lockForUpdate: boolean
-  ): Promise<WorkspaceSyncStateRow> => {
+  ): Promise<{ state: WorkspaceSyncStateRow; queryCount: number }> => {
+    const selectSql = `SELECT * FROM sync_workspace_state WHERE workspace_id = $1${lockForUpdate ? ' FOR UPDATE' : ''}`;
+    const existingRes = await tx.query<Record<string, unknown>>(selectSql, [workspaceId]);
+    if (existingRes.rows.length > 0) {
+      return { state: mapWorkspaceStateRow(existingRes.rows[0]!), queryCount: 1 };
+    }
     const nowIso = new Date(nowMs()).toISOString();
     await tx.query(
       `INSERT INTO sync_workspace_state (workspace_id, schema_version, updated_at)
@@ -396,11 +418,16 @@ export function createPostgresSyncHub(
        ON CONFLICT (workspace_id) DO NOTHING`,
       [workspaceId, SYNC_SCHEMA_VERSION, nowIso]
     );
-    const res = await tx.query<Record<string, unknown>>(
-      `SELECT * FROM sync_workspace_state WHERE workspace_id = $1${lockForUpdate ? ' FOR UPDATE' : ''}`,
-      [workspaceId]
-    );
-    return mapWorkspaceStateRow(res.rows[0]!);
+    const res = await tx.query<Record<string, unknown>>(selectSql, [workspaceId]);
+    return { state: mapWorkspaceStateRow(res.rows[0]!), queryCount: 3 };
+  };
+
+  const ensureWorkspaceStateTx = async (
+    tx: PostgresQueryable,
+    workspaceId: string,
+    lockForUpdate: boolean
+  ): Promise<WorkspaceSyncStateRow> => {
+    return (await ensureWorkspaceStateWithCountTx(tx, workspaceId, lockForUpdate)).state;
   };
 
   return {
@@ -426,19 +453,38 @@ export function createPostgresSyncHub(
       const idempotencyKey = (input.idempotencyKey || input.operationId).trim();
       const nowEpoch = nowMs();
       const nowIso = new Date(nowEpoch).toISOString();
-      const archiveDueIso = new Date(nowEpoch + archiveInactivityMs).toISOString();
       const clientCreatedIso = input.clientCreatedAt || nowIso;
 
       return executor.transaction(async (tx) => {
-        const wsState = await ensureWorkspaceStateTx(tx, input.workspaceId, true);
+        const txStartedAt = performance.now();
+        const timings: CommitOperationTimings = {
+          stateLockMs: 0,
+          idempotencyLookupMs: 0,
+          existingRecordLockMs: 0,
+          opInsertMs: 0,
+          recordUpsertMs: 0,
+          conflictInsertMs: 0,
+          stateUpdateMs: 0,
+          totalMs: 0,
+        };
+        let queryCount = 0;
+
+        const tStateLock = performance.now();
+        const ensured = await ensureWorkspaceStateWithCountTx(tx, input.workspaceId, true);
+        const wsState = ensured.state;
+        queryCount += ensured.queryCount;
+        timings.stateLockMs = performance.now() - tStateLock;
 
         // Idempotency / duplicate operation protection
+        const tIdem = performance.now();
         const dupRes = await tx.query<Record<string, unknown>>(
           `SELECT * FROM sync_operations
            WHERE workspace_id = $1 AND (operation_id = $2 OR idempotency_key = $3)
            LIMIT 1`,
           [input.workspaceId, input.operationId, idempotencyKey]
         );
+        queryCount += 1;
+        timings.idempotencyLookupMs = performance.now() - tIdem;
         if (dupRes.rows.length > 0) {
           const existingOp = mapOperationRow(dupRes.rows[0]!);
           const recRes = await tx.query<Record<string, unknown>>(
@@ -446,20 +492,27 @@ export function createPostgresSyncHub(
              WHERE workspace_id = $1 AND module = $2 AND record_id = $3`,
             [input.workspaceId, existingOp.module, existingOp.recordId]
           );
+          queryCount += 1;
+          timings.totalMs = performance.now() - txStartedAt;
           return {
             status: 'duplicate',
             operation: existingOp,
             record: recRes.rows[0] ? mapRecordRow(recRes.rows[0]) : null,
             workspaceState: wsState,
+            queryCount,
+            timings,
           };
         }
 
+        const tRecLock = performance.now();
         const existingRecRes = await tx.query<Record<string, unknown>>(
           `SELECT * FROM sync_records
            WHERE workspace_id = $1 AND module = $2 AND record_id = $3
            FOR UPDATE`,
           [input.workspaceId, input.module, input.recordId]
         );
+        queryCount += 1;
+        timings.existingRecordLockMs = performance.now() - tRecLock;
         const existingRec = existingRecRes.rows[0]
           ? mapRecordRow(existingRecRes.rows[0])
           : null;
@@ -481,6 +534,7 @@ export function createPostgresSyncHub(
         });
 
         if (detection.hasConflict && existingRec) {
+          const tConf = performance.now();
           const conflictId = `conf_${crypto.randomBytes(10).toString('hex')}`;
           const existingOpenRes = await tx.query<Record<string, unknown>>(
             `SELECT * FROM sync_conflicts
@@ -489,12 +543,17 @@ export function createPostgresSyncHub(
              LIMIT 1`,
             [input.workspaceId, input.module, input.recordId, input.operationId]
           );
+          queryCount += 1;
           if (existingOpenRes.rows.length > 0) {
+            timings.conflictInsertMs = performance.now() - tConf;
+            timings.totalMs = performance.now() - txStartedAt;
             return {
               status: 'conflict',
               conflict: mapConflictRow(existingOpenRes.rows[0]!),
               currentRecord: existingRec,
               workspaceState: wsState,
+              queryCount,
+              timings,
             };
           }
           const insertedConflict = await tx.query<Record<string, unknown>>(
@@ -526,11 +585,16 @@ export function createPostgresSyncHub(
               nowIso,
             ]
           );
+          queryCount += 1;
+          timings.conflictInsertMs = performance.now() - tConf;
+          timings.totalMs = performance.now() - txStartedAt;
           return {
             status: 'conflict',
             conflict: mapConflictRow(insertedConflict.rows[0]!),
             currentRecord: existingRec,
             workspaceState: wsState,
+            queryCount,
+            timings,
           };
         }
 
@@ -563,6 +627,7 @@ export function createPostgresSyncHub(
 
         const ownerUid = extractOwnerUid(cleanData, existingRec?.ownerUid ?? null, input.actorUid);
 
+        const tOpInsert = performance.now();
         const opInsert = await tx.query<Record<string, unknown>>(
           `INSERT INTO sync_operations (
              workspace_id, operation_id, seq_no, actor_uid, actor_name,
@@ -594,7 +659,10 @@ export function createPostgresSyncHub(
             idempotencyKey,
           ]
         );
+        queryCount += 1;
+        timings.opInsertMs = performance.now() - tOpInsert;
 
+        const tRecUpsert = performance.now();
         const recUpsert = await tx.query<Record<string, unknown>>(
           `INSERT INTO sync_records (
              workspace_id, module, record_id, current_revision, owner_uid,
@@ -632,7 +700,10 @@ export function createPostgresSyncHub(
             nowIso,
           ]
         );
+        queryCount += 1;
+        timings.recordUpsertMs = performance.now() - tRecUpsert;
 
+        const tStateUpdate = performance.now();
         const cappedArchiveDueIso = computeCappedArchiveDueIso(wsState.dirtySinceAt, nowEpoch);
         const wsUpdate = await tx.query<Record<string, unknown>>(
           `UPDATE sync_workspace_state
@@ -646,6 +717,9 @@ export function createPostgresSyncHub(
            RETURNING *`,
           [input.workspaceId, seqNo + 1, seqNo, nowIso, cappedArchiveDueIso]
         );
+        queryCount += 1;
+        timings.stateUpdateMs = performance.now() - tStateUpdate;
+        timings.totalMs = performance.now() - txStartedAt;
 
         return {
           status: 'accepted',
@@ -653,6 +727,8 @@ export function createPostgresSyncHub(
           record: mapRecordRow(recUpsert.rows[0]!),
           workspaceState: mapWorkspaceStateRow(wsUpdate.rows[0]!),
           autoMergedFields: detection.autoMergedFields,
+          queryCount,
+          timings,
         };
       });
     },

@@ -692,10 +692,14 @@ export const OutreachView: React.FC<OutreachViewProps> = ({
             dealId: '',
             dealTitle: '',
           });
-          await actions.updateContact(target.id, {
-            lastContactedAt: todayISO(),
-            leadStatus: target.leadStatus === 'New' ? 'Attempted' : target.leadStatus,
-          });
+          const today = todayISO();
+          const nextLeadStatus = target.leadStatus === 'New' ? 'Attempted' : target.leadStatus;
+          if (target.lastContactedAt !== today || nextLeadStatus !== target.leadStatus) {
+            await actions.updateContact(target.id, {
+              lastContactedAt: today,
+              leadStatus: nextLeadStatus,
+            });
+          }
           await persistSingleRunToByos({
             contact: target,
             emailSubject: renderedSubject,

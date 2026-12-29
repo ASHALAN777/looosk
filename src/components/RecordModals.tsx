@@ -1147,14 +1147,17 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
   const [companyId, setCompanyId] = useState(defaultCompanyId);
   const [dealId, setDealId] = useState(defaultDealId);
   const [saving, setSaving] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     if (!subject.trim()) {
       setError('Subject is required.');
       return;
     }
+    submittingRef.current = true;
     setSaving(true);
     setError(null);
     const contact = contacts.find((c) => c.id === contactId);
@@ -1180,6 +1183,7 @@ export const ActivityModal: React.FC<ActivityModalProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save activity.');
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };

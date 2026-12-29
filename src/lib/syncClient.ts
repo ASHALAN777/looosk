@@ -277,7 +277,7 @@ export class WorkspaceSyncController {
   private inFlightByRecord = new Map<string, Promise<unknown>>();
   private inFlightIdenticalOps = new Map<
     string,
-    { signature: string; promise: Promise<DirectCommitResult> }
+    Map<string, Promise<DirectCommitResult>>
   >();
   private restoreError: string | null = null;
   private hasCompletedInitialRestore = false;
@@ -637,18 +637,23 @@ export class WorkspaceSyncController {
       if (k === 'updatedAt' || k === 'leadScoreBreakdown') continue;
       signaturePayload[k] = cleanPayload[k];
     }
+    const normalizedChangedFields = input.changedFields
+      ? input.changedFields
+          .filter((f) => f !== 'updatedAt' && f !== 'leadScoreBreakdown')
+          .sort()
+      : null;
     const opSignature = JSON.stringify({
       module: mappedModule,
       recordId: input.recordId,
       opType: mappedOpType,
       baseRevision: hasExplicitBaseRevision ? input.baseRevision : null,
-      changedFields: input.changedFields ? [...input.changedFields].sort() : null,
+      changedFields: normalizedChangedFields,
       payload: signaturePayload,
     });
 
-    const existingIdentical = this.inFlightIdenticalOps.get(revKey);
-    if (existingIdentical && existingIdentical.signature === opSignature) {
-      return existingIdentical.promise;
+    const existingIdentical = this.inFlightIdenticalOps.get(revKey)?.get(opSignature);
+    if (existingIdentical) {
+      return existingIdentical;
     }
 
     // Capture the base revision at the moment this call started so we NEVER silently
@@ -771,16 +776,24 @@ export class WorkspaceSyncController {
     };
 
     const opPromise = runOperation();
-    const trackedIdentical = { signature: opSignature, promise: opPromise };
-    this.inFlightIdenticalOps.set(revKey, trackedIdentical);
+    let recSigMap = this.inFlightIdenticalOps.get(revKey);
+    if (!recSigMap) {
+      recSigMap = new Map();
+      this.inFlightIdenticalOps.set(revKey, recSigMap);
+    }
+    recSigMap.set(opSignature, opPromise);
     if (!hasExplicitBaseRevision) {
       this.inFlightByRecord.set(revKey, opPromise);
     }
     try {
       return await opPromise;
     } finally {
-      if (this.inFlightIdenticalOps.get(revKey) === trackedIdentical) {
-        this.inFlightIdenticalOps.delete(revKey);
+      const currentMap = this.inFlightIdenticalOps.get(revKey);
+      if (currentMap?.get(opSignature) === opPromise) {
+        currentMap.delete(opSignature);
+        if (currentMap.size === 0) {
+          this.inFlightIdenticalOps.delete(revKey);
+        }
       }
       if (this.inFlightByRecord.get(revKey) === opPromise) {
         this.inFlightByRecord.delete(revKey);

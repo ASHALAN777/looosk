@@ -233,6 +233,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   }, [teamMembers, contacts]);
 
   const inlineEditCommittedRef = useRef<string | null>(null);
+  const qualifySavingRef = useRef(false);
 
   const startInlineEdit = (
     e: React.MouseEvent,
@@ -1280,19 +1281,25 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     type="button"
                     disabled={qualifyLoading}
                     onClick={async () => {
-                      const nextTags = Array.from(
-                        new Set([
-                          ...(qualifyTarget.tags || []),
-                          qualifyDraft.tier === 'Hot' ? 'AI Hot Fit' : qualifyDraft.tier === 'Warm' ? 'AI Warm Fit' : 'AI Nurture Fit',
-                        ])
-                      );
-                      await actions.updateContact(qualifyTarget.id, {
-                        tags: nextTags,
-                        notes: qualifyTarget.notes
-                          ? `${qualifyTarget.notes}\n\n[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`
-                          : `[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`,
-                      });
-                      setQualifyTarget(null);
+                      if (qualifySavingRef.current) return;
+                      qualifySavingRef.current = true;
+                      try {
+                        const nextTags = Array.from(
+                          new Set([
+                            ...(qualifyTarget.tags || []),
+                            qualifyDraft.tier === 'Hot' ? 'AI Hot Fit' : qualifyDraft.tier === 'Warm' ? 'AI Warm Fit' : 'AI Nurture Fit',
+                          ])
+                        );
+                        await actions.updateContact(qualifyTarget.id, {
+                          tags: nextTags,
+                          notes: qualifyTarget.notes
+                            ? `${qualifyTarget.notes}\n\n[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`
+                            : `[Veylo AI Qualification · ${qualifyDraft.tier}]: ${qualifyDraft.rationale}`,
+                        });
+                        setQualifyTarget(null);
+                      } finally {
+                        qualifySavingRef.current = false;
+                      }
                     }}
                     className="px-3.5 py-1.5 rounded-[6px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white font-medium cursor-pointer"
                   >

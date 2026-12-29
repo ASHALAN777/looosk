@@ -336,6 +336,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
     >;
 
   const handleCustomFieldChange = async (fieldId: string, val: string) => {
+    if ((currentCustomValues[fieldId] ?? '') === val) return;
     const nextValues = { ...currentCustomValues, [fieldId]: val };
     if (contact) await actions.updateContact(contact.id, { customValues: nextValues });
     if (company) await actions.updateCompany(company.id, { customValues: nextValues });
@@ -535,7 +536,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
       dealId: deal?.id || '',
       dealTitle: deal?.title || '',
     });
-    if (c) {
+    if (c && c.lastContactedAt !== todayISO()) {
       await actions.updateContact(c.id, { lastContactedAt: todayISO() });
     }
     try {
@@ -653,7 +654,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
         dealId: deal?.id || '',
         dealTitle: deal?.title || '',
       });
-      if (targetContactForOutreach) {
+      if (targetContactForOutreach && targetContactForOutreach.lastContactedAt !== todayISO()) {
         await actions.updateContact(targetContactForOutreach.id, {
           lastContactedAt: todayISO(),
         });
@@ -694,7 +695,7 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
         dealId: deal?.id || '',
         dealTitle: deal?.title || '',
       });
-      if (contact && composerType !== 'Task') {
+      if (contact && composerType !== 'Task' && contact.lastContactedAt !== todayISO()) {
         await actions.updateContact(contact.id, { lastContactedAt: todayISO() });
       }
       setComposerSubject('');
@@ -1050,11 +1051,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   <select
                     disabled={readOnly}
                     value={contact.lifecycleStage}
-                    onChange={(e) =>
-                      actions.updateContact(contact.id, {
-                        lifecycleStage: e.target.value as Contact['lifecycleStage'],
-                      })
-                    }
+                    onChange={(e) => {
+                      const nextStage = e.target.value as Contact['lifecycleStage'];
+                      if (nextStage === contact.lifecycleStage) return;
+                      void actions.updateContact(contact.id, { lifecycleStage: nextStage });
+                    }}
                     className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100 disabled:bg-[#F1F5F9] dark:disabled:bg-slate-800/60 disabled:text-[#64748B] dark:disabled:text-slate-400"
                   >
                     {LIFECYCLE_STAGES.map((s) => (
@@ -1069,11 +1070,11 @@ export const RecordDetailDrawer: React.FC<RecordDetailDrawerProps> = ({
                   <select
                     disabled={readOnly}
                     value={contact.leadStatus}
-                    onChange={(e) =>
-                      actions.updateContact(contact.id, {
-                        leadStatus: e.target.value as Contact['leadStatus'],
-                      })
-                    }
+                    onChange={(e) => {
+                      const nextStatus = e.target.value as Contact['leadStatus'];
+                      if (nextStatus === contact.leadStatus) return;
+                      void actions.updateContact(contact.id, { leadStatus: nextStatus });
+                    }}
                     className="studio-input w-full h-8 px-2.5 text-xs text-[#0F172A] dark:text-slate-100 disabled:bg-[#F1F5F9] dark:disabled:bg-slate-800/60 disabled:text-[#64748B] dark:disabled:text-slate-400"
                   >
                     {LEAD_STATUSES.map((s) => (
