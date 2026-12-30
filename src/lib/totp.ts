@@ -170,25 +170,31 @@ export class TotpReplayGuard {
 
     if (this.redisPool && this.redisPool.isConfigured()) {
       try {
-        const resStep = await this.redisPool.executeCommand([
-          'SET',
-          stepKey,
-          '1',
-          'EX',
-          String(ttlSeconds),
-          'NX',
-        ]);
+        const resStep = await this.redisPool.executeCommand(
+          [
+            'SET',
+            stepKey,
+            '1',
+            'EX',
+            String(ttlSeconds),
+            'NX',
+          ],
+          'totp'
+        );
         if (resStep !== 'OK') {
           return false;
         }
-        const resCode = await this.redisPool.executeCommand([
-          'SET',
-          codeKey,
-          '1',
-          'EX',
-          String(ttlSeconds),
-          'NX',
-        ]);
+        const resCode = await this.redisPool.executeCommand(
+          [
+            'SET',
+            codeKey,
+            '1',
+            'EX',
+            String(ttlSeconds),
+            'NX',
+          ],
+          'totp'
+        );
         if (resCode !== 'OK') {
           return false;
         }

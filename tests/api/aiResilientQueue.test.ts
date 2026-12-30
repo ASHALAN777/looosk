@@ -6,6 +6,7 @@ import { createApp } from '../../server';
 import { createInMemoryAiCreditStoreForTests } from '../../src/lib/aiCredits';
 import {
   AI_STALE_RESERVATION_MS,
+  AI_WORKER_DRAIN_DELAY_SEC,
   AI_WORKER_STALLED_INTERVAL_MS,
   DEFAULT_AI_JOB_OPTIONS,
   parseAiQueueConcurrency,
@@ -85,7 +86,8 @@ describe('Upstash Redis TLS, Low-Command BullMQ Settings & Resilient In-Memory F
 
     expect(DEFAULT_AI_JOB_OPTIONS.removeOnComplete).toEqual({ count: 100 });
     expect(DEFAULT_AI_JOB_OPTIONS.removeOnFail).toEqual({ count: 200 });
-    expect(AI_WORKER_STALLED_INTERVAL_MS).toBe(60_000);
+    expect(AI_WORKER_STALLED_INTERVAL_MS).toBe(300_000);
+    expect(AI_WORKER_DRAIN_DELAY_SEC).toBe(300);
     expect(AI_STALE_RESERVATION_MS).toBe(3 * 60_000);
   });
 

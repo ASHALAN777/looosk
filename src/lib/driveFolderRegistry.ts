@@ -1375,6 +1375,48 @@ export function createDriveFolderRegistry(options: CreateDriveFolderRegistryOpti
       return current.canonicalFileIds[key] ?? null;
     },
 
+    async deleteCanonicalFileId(params: {
+      workspaceId: string;
+      uid: string;
+      relativePath: string;
+    }): Promise<boolean> {
+      const key = `${params.uid}::${params.relativePath.replace(/^\/+/, '')}`;
+      let removed = false;
+      await withLock(`${params.workspaceId}::files`, async () => {
+        const current = await this.getRecord(params.workspaceId);
+        if (!(key in current.canonicalFileIds)) return;
+        const nextFiles = { ...current.canonicalFileIds };
+        delete nextFiles[key];
+        await this.saveRecord({
+          ...current,
+          canonicalFileIds: nextFiles,
+        });
+        removed = true;
+      });
+      return removed;
+    },
+
+    async listCanonicalFileIds(workspaceId: string): Promise<CanonicalDriveFileEntry[]> {
+      const current = await this.getRecord(workspaceId);
+      return Object.values(current.canonicalFileIds || {}).filter(
+        (entry) => entry.workspaceId === workspaceId
+      );
+    },
+
+    async markConnectionNeedsReconnect(
+      workspaceId: string,
+      reason: string
+    ): Promise<DriveFolderRegistryRecord> {
+      return withLock(`${workspaceId}::connection`, async () => {
+        const current = await this.getRecord(workspaceId);
+        return this.saveRecord({
+          ...current,
+          connectionStatus: 'needs_reconnect',
+          repairReason: reason,
+        });
+      });
+    },
+
     async detectLegacyHierarchy(workspaceId: string): Promise<{
       isLegacyThreeLevel: boolean;
       legacyRootFolderName: string | null;

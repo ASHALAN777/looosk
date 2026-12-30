@@ -175,6 +175,7 @@ export async function launchOAuthPopup(
             expiresIn?: number;
             accountEmail?: string | null;
             senderId?: string | null;
+            verified?: boolean;
             error?: string;
           }
         | undefined;
@@ -182,13 +183,13 @@ export async function launchOAuthPopup(
 
       if (
         (msg.type === 'VEYLO_OAUTH_SUCCESS' || msg.type === 'KESTREL_OAUTH_SUCCESS') &&
-        (msg.accessToken || msg.senderId)
+        (msg.verified === true || msg.accessToken || msg.senderId)
       ) {
         settled = true;
         cleanup();
         resolve({
           provider,
-          accessToken: msg.accessToken || 'server_managed',
+          accessToken: 'server_managed',
           expiresIn: Number(msg.expiresIn) || 3500,
           accountEmail: typeof msg.accountEmail === 'string' ? msg.accountEmail : null,
           senderId: typeof msg.senderId === 'string' ? msg.senderId : null,

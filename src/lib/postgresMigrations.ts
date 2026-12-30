@@ -250,6 +250,107 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
       )`,
     ],
   },
+  {
+    version: 4,
+    name: '004_workspace_drive_folder_registry',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS workspace_drive_connections (
+        workspace_id TEXT PRIMARY KEY,
+        google_account_id TEXT,
+        root_folder_id TEXT,
+        workspace_root_folder_id TEXT,
+        members_folder_id TEXT,
+        connection_status TEXT NOT NULL DEFAULT 'disconnected',
+        encrypted_refresh_token_reference TEXT,
+        connected_by_user_id TEXT,
+        last_error TEXT,
+        connected_at TIMESTAMPTZ,
+        verified_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_connections_status
+        ON workspace_drive_connections (connection_status)`,
+      `CREATE TABLE IF NOT EXISTS workspace_member_drive_folders (
+        id BIGSERIAL PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspace_drive_connections(workspace_id) ON DELETE RESTRICT,
+        user_id TEXT NOT NULL,
+        membership_id TEXT,
+        member_role TEXT NOT NULL DEFAULT 'company_staff',
+        member_root_folder_id TEXT,
+        crm_folder_id TEXT,
+        imports_folder_id TEXT,
+        attachments_folder_id TEXT,
+        exports_folder_id TEXT,
+        documents_folder_id TEXT,
+        provision_status TEXT NOT NULL DEFAULT 'pending_drive_connection',
+        access_status TEXT NOT NULL DEFAULT 'active',
+        last_error TEXT,
+        verified_at TIMESTAMPTZ,
+        revoked_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT uq_workspace_member_drive_folders_ws_user UNIQUE (workspace_id, user_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_member_drive_folders_ws_status
+        ON workspace_member_drive_folders (workspace_id, provision_status)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_member_drive_folders_user
+        ON workspace_member_drive_folders (user_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_member_drive_folders_root_id
+        ON workspace_member_drive_folders (member_root_folder_id)`,
+      `CREATE TABLE IF NOT EXISTS workspace_shared_drive_folders (
+        workspace_id TEXT PRIMARY KEY REFERENCES workspace_drive_connections(workspace_id) ON DELETE RESTRICT,
+        shared_root_folder_id TEXT,
+        shared_files_folder_id TEXT,
+        shared_documents_folder_id TEXT,
+        verified_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE TABLE IF NOT EXISTS workspace_drive_files (
+        id BIGSERIAL PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspace_drive_connections(workspace_id) ON DELETE RESTRICT,
+        owner_uid TEXT NOT NULL,
+        member_folder_id TEXT,
+        parent_folder_id TEXT NOT NULL,
+        subfolder_kind TEXT NOT NULL,
+        drive_file_id TEXT NOT NULL,
+        original_filename TEXT NOT NULL,
+        content_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size_bytes BIGINT NOT NULL DEFAULT 0,
+        sha256_checksum TEXT,
+        revision INTEGER NOT NULL DEFAULT 1,
+        source_category TEXT NOT NULL DEFAULT 'attachment',
+        is_shared BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CONSTRAINT uq_workspace_drive_files_ws_file UNIQUE (workspace_id, drive_file_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_files_ws_owner_kind
+        ON workspace_drive_files (workspace_id, owner_uid, subfolder_kind)`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_files_ws_parent
+        ON workspace_drive_files (workspace_id, parent_folder_id)`,
+    ],
+  },
+  {
+    version: 5,
+    name: '005_oauth_pending_states',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS oauth_pending_states (
+        state_hash TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        uid TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        code_verifier TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        opener_origin TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        consumed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_oauth_pending_states_exp
+        ON oauth_pending_states (expires_at)`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -319,6 +420,11 @@ export const REQUIRED_SYNC_TABLES = [
   'scheduler_bookings',
   'scheduler_sync_spool',
   'calendar_oauth_tokens',
+  'workspace_drive_connections',
+  'workspace_member_drive_folders',
+  'workspace_shared_drive_folders',
+  'workspace_drive_files',
+  'oauth_pending_states',
 ] as const;
 
 export interface PostgresMigrationStatus {

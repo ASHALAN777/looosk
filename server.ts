@@ -22,8 +22,10 @@ import {
 } from './src/lib/firebaseAdmin.ts';
 import { validateDodoCheckoutUrl } from './src/lib/checkoutUrlSecurity.ts';
 import {
+  createFixedWindowRateLimiter,
   createRateLimiter,
   createRedisExpressRateLimitStore,
+  FixedWindowRateLimiter,
   RateCheckResult,
   SlidingWindowRateLimiter,
 } from './src/lib/rateLimiter.ts';
@@ -45,6 +47,7 @@ import {
   createRedisPool,
   RedisConnectionPool,
 } from './src/lib/redisPool.ts';
+import { getRedisTelemetrySnapshot } from './src/lib/redisTelemetry.ts';
 import {
   BackgroundJobProcessor,
   createBackgroundJobProcessor,
@@ -77,11 +80,21 @@ import {
 } from './src/lib/aiCredits.ts';
 import {
   AiUserLockManager,
+  createInMemoryLockBackend,
+  createIoRedisLockBackend,
+  createPooledRedisLockBackend,
   createResilientAiLockManager,
 } from './src/lib/redisLock.ts';
 import {
+  createOAuthPendingStateStore,
+  createWorkspaceDistributedLockRunner,
+  OAuthStateStoreError,
+  type OAuthPendingStateStore,
+} from './src/lib/oauthPendingStateStore.ts';
+import {
   createResilientAiQueueManager,
   type AiQueueManager,
+  type AiQueueTelemetry,
 } from './src/lib/aiQueue.ts';
 import { processAiQueueJob } from './src/workers/aiWorker.ts';
 import {
@@ -245,6 +258,14 @@ import {
   createServerByosBroker,
 } from './src/lib/serverByosBroker.ts';
 import type { DriveProvisioningCheckpoint } from './src/lib/driveFolderRegistry.ts';
+import {
+  WorkspaceDriveRepository,
+  type WorkspaceDriveSubfolderKind,
+} from './src/lib/workspaceDriveRepository.ts';
+import {
+  createWorkspaceDriveProvisioner,
+  WorkspaceDriveAccessError,
+} from './src/lib/workspaceDriveProvisioner.ts';
 import {
   resolveAuthoritativeOnboardingState,
   type AuthoritativeOnboardingStateResponse,
@@ -482,6 +503,8 @@ export interface CreateAppOptions {
     workspaceId: string;
     adminUid: string;
   }) => Promise<{ rootFolderId: string; adminFolderId: string }>;
+  workspaceDriveProvisioner?: ReturnType<typeof createWorkspaceDriveProvisioner>;
+  oauthPendingStateStore?: OAuthPendingStateStore;
 }
 
 const workspaceBootstrapSchema = z
@@ -1186,9 +1209,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     redisConfigError = null;
   }
 
-  const apiLimiter =
+  const apiLimiter: SlidingWindowRateLimiter | FixedWindowRateLimiter =
     options.apiRateLimiter ||
-    createRateLimiter({
+    createFixedWindowRateLimiter({
       namespace: 'api',
       windowMs: API_RATE_WINDOW_MS,
       maxRequests: API_RATE_MAX_REQUESTS,
@@ -1196,12 +1219,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       redisPool,
     });
 
-  const readStatusLimiter = createRateLimiter({
+  const readStatusLimiter = createFixedWindowRateLimiter({
     namespace: 'api-read-status',
     windowMs: API_RATE_WINDOW_MS,
     maxRequests: 600,
     maxMemoryBuckets: 10_000,
     redisPool,
+  });
+
+  // Liveness/readiness probes use a local in-memory limiter when apiLimiter isn't overridden in tests
+  // so high-frequency platform health checks emit zero Redis rate-limit commands.
+  const healthProbeLimiter = createRateLimiter({
+    namespace: 'api-health-local',
+    windowMs: API_RATE_WINDOW_MS,
+    maxRequests: 600,
+    maxMemoryBuckets: 5_000,
   });
 
   const aiLimiter =
@@ -1381,6 +1413,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
 
+    const isLivenessProbe =
+      !options.apiRateLimiter &&
+      req.method === 'GET' &&
+      (req.path === '/health' || req.path === '/ready');
+
     const isReadOrSyncEndpoint =
       !options.apiRateLimiter &&
       ((req.method === 'GET' &&
@@ -1401,7 +1438,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           /^\/workspaces\/[^/]+\/quotes\/[^/]+\/share-status$/.test(req.path))) ||
         (req.method === 'POST' && req.path === '/billing/sync-entitlements'));
 
-    const activeGlobalLimiter = isReadOrSyncEndpoint ? readStatusLimiter : apiLimiter;
+    const activeGlobalLimiter = isLivenessProbe
+      ? healthProbeLimiter
+      : isReadOrSyncEndpoint
+        ? readStatusLimiter
+        : apiLimiter;
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const globalBucketKey =
       isReadOrSyncEndpoint &&
@@ -2123,10 +2164,54 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   app.locals.isDraining = false;
 
+  const READY_PROBE_CACHE_TTL_MS = 10_000;
+  let cachedReadyProbe: {
+    redisHealthy: boolean | null;
+    aiQueueTelemetry: AiQueueTelemetry | null;
+    expiresAt: number;
+  } | null = null;
+  let readyProbeInFlight: Promise<{
+    redisHealthy: boolean | null;
+    aiQueueTelemetry: AiQueueTelemetry | null;
+  }> | null = null;
+
   app.get('/api/ready', async (_req, res) => {
     const isDraining = Boolean(app.locals.isDraining);
     const redisConfigured = apiLimiter.hasRedisConfigured();
-    const redisHealthy = redisConfigured ? await apiLimiter.isRedisHealthy() : null;
+    const now = Date.now();
+
+    let probeResult: {
+      redisHealthy: boolean | null;
+      aiQueueTelemetry: AiQueueTelemetry | null;
+    };
+    if (cachedReadyProbe && cachedReadyProbe.expiresAt > now) {
+      probeResult = {
+        redisHealthy: cachedReadyProbe.redisHealthy,
+        aiQueueTelemetry: cachedReadyProbe.aiQueueTelemetry,
+      };
+    } else if (readyProbeInFlight) {
+      probeResult = await readyProbeInFlight;
+    } else {
+      readyProbeInFlight = (async () => {
+        const [redisHealthy, aiQueueTelemetry] = await Promise.all([
+          redisConfigured ? apiLimiter.isRedisHealthy() : Promise.resolve(null),
+          (app.locals.aiQueueManager as AiQueueManager | undefined)
+            ?.getTelemetry()
+            .catch(() => null) ?? Promise.resolve(null),
+        ]);
+        cachedReadyProbe = {
+          redisHealthy,
+          aiQueueTelemetry,
+          expiresAt: Date.now() + READY_PROBE_CACHE_TTL_MS,
+        };
+        return { redisHealthy, aiQueueTelemetry };
+      })().finally(() => {
+        readyProbeInFlight = null;
+      });
+      probeResult = await readyProbeInFlight;
+    }
+
+    const { redisHealthy, aiQueueTelemetry } = probeResult;
     const poolStats = redisPool.getStats();
     const aiConfigured = isGeminiApiKeyConfigured(options.aiChatOptions ?? options.aiChat);
     const aiSpoolSecretConfigured = Boolean(
@@ -2135,11 +2220,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         process.env.MASTER_SESSION_SECRET?.trim()
     );
     const firebaseAdminConfigured = hasFirebaseAdminCredentials();
-    const aiQueueTelemetry = await (
-      app.locals.aiQueueManager as AiQueueManager | undefined
-    )
-      ?.getTelemetry()
-      .catch(() => null);
     const redisConnectionError = redisPool.getLastError();
     const redisConfigStatus:
       | 'missing'
@@ -2182,6 +2262,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       redisAlternateEnvKeysPresent: redisDiag.detectedAlternateKeys,
       redisHealthy,
       redisPool: poolStats,
+      redisCommandStats: getRedisTelemetrySnapshot(),
       jobQueue: jobProcessor.getStats(),
       activeAiJobs,
       maxConcurrentAiJobs,
@@ -2348,6 +2429,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     createByosWorkspaceCoordinator({
       tokenStore: googleByosTokenStore,
     });
+  let workspaceDriveRepositoryRef: WorkspaceDriveRepository | null = null;
   const serverByosBroker =
     options.byosBroker ??
     createServerByosBroker({
@@ -2355,6 +2437,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       byosCoordinator,
       oauthFetch: oauthFetchImpl,
       getOAuthCreds,
+      onNeedsReconnect: async (wsId, reason) => {
+        if (workspaceDriveRepositoryRef) {
+          await workspaceDriveRepositoryRef
+            .markConnectionStatus(wsId, 'needs_reconnect', { lastError: reason })
+            .catch(() => undefined);
+        }
+      },
     });
   const teamHubService =
     options.teamHubService ??
@@ -2433,6 +2522,45 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   }
 
+  // Stage 2: Workspace-rooted Google Drive canonical folder ID registry backed by PostgreSQL
+  const workspaceDriveRepository: WorkspaceDriveRepository | null = postgresExecutor
+    ? new WorkspaceDriveRepository(postgresExecutor)
+    : null;
+  workspaceDriveRepositoryRef = workspaceDriveRepository;
+
+  const driveRedisLockBackend =
+    !options.workspaceDriveProvisioner && redisPool.isConfigured()
+      ? createPooledRedisLockBackend(redisPool, 'driveLock')
+      : !options.workspaceDriveProvisioner && resolvedAiRedisConfig?.configured
+        ? createIoRedisLockBackend(undefined, resolvedAiRedisConfig)
+        : null;
+  const driveDistributedLock = driveRedisLockBackend
+    ? createWorkspaceDistributedLockRunner({ lockBackend: driveRedisLockBackend })
+    : undefined;
+
+  const workspaceDriveProvisioner =
+    options.workspaceDriveProvisioner ??
+    (workspaceDriveRepository
+      ? createWorkspaceDriveProvisioner({
+          repository: workspaceDriveRepository,
+          fetchImpl: oauthFetchImpl,
+          withDistributedLock: driveDistributedLock,
+        })
+      : null);
+  const ensureWorkspaceDriveProvisionerReady = async () => {
+    if (!workspaceDriveProvisioner) return null;
+    if (postgresExecutor && !pgMigrationsApplied) {
+      await ensurePgMigrations().catch(() => undefined);
+    }
+    return workspaceDriveProvisioner;
+  };
+  const oauthPendingStateStore: OAuthPendingStateStore =
+    options.oauthPendingStateStore ??
+    createOAuthPendingStateStore({
+      postgresExecutor,
+      ensurePgMigrations,
+    });
+
   // Fail startup immediately if VEYLO_DRIVE_PERSISTENCE_IDLE_MINUTES is explicitly invalid.
   const drivePersistenceIdleConfig = resolveDrivePersistenceIdleConfig(process.env);
   const resolvedArchiveInactivityMs =
@@ -2462,7 +2590,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         ): Promise<{ acquired: boolean; result?: T }> {
           const token = crypto.randomBytes(16).toString('hex');
           const [setRes] = await redisPool
-            .executePipeline([['SET', key, token, 'PX', String(ttlMs), 'NX']])
+            .executePipeline([['SET', key, token, 'PX', String(ttlMs), 'NX']], 'archiveLock')
             .catch(() => [null]);
           if (setRes !== 'OK') {
             return { acquired: false };
@@ -2472,15 +2600,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             return { acquired: true, result };
           } finally {
             await redisPool
-              .executePipeline([
+              .executePipeline(
                 [
-                  'EVAL',
-                  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
-                  '1',
-                  key,
-                  token,
+                  [
+                    'EVAL',
+                    'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
+                    '1',
+                    key,
+                    token,
+                  ],
                 ],
-              ])
+                'archiveLock'
+              )
               .catch(() => undefined);
           }
         },
@@ -2963,13 +3094,21 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   // (Individual Per-UID Wallets, Zero BYOK, Zero CRM/Prompt Storage in Firestore)
   // ===========================================================================
   const aiLockManager: AiUserLockManager =
-    options.aiLockManager ?? createResilientAiLockManager(undefined, resolvedAiRedisConfig);
+    options.aiLockManager ??
+    (redisPool.isConfigured()
+      ? new AiUserLockManager(
+          createPooledRedisLockBackend(redisPool, 'aiLock'),
+          createInMemoryLockBackend()
+        )
+      : createResilientAiLockManager(undefined, resolvedAiRedisConfig));
   const aiSpool: EncryptedTtlSpool = options.encryptedSpool ?? defaultEncryptedSpool;
   const aiQueueManager: AiQueueManager =
     options.aiQueueManager ??
     createResilientAiQueueManager({
       parsedConfigOverride: resolvedAiRedisConfig,
-      startInProcessWorker: process.env.NODE_ENV !== 'test',
+      startInProcessWorker:
+        process.env.NODE_ENV !== 'test' &&
+        process.env.AI_DISABLE_IN_PROCESS_WORKER !== 'true',
       processor: (data, attemptNumber, maxAttempts) =>
         processAiQueueJob(data, attemptNumber, maxAttempts, {
           creditStore: aiCreditStore,
@@ -5825,44 +5964,90 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const outcome = await withRedeemLock(
         `${parsed.data.workspaceId}::${caller.uid}`,
         async () => {
-          // Step 1: Provision & verify Staff's personal UID folder directly inside Admin's canonical Veylo CRM root
-          // BEFORE activating Staff membership in Firestore.
-          const provisionFn =
-            options.provisionStaffDriveFolder ??
-            (async (p: {
-              workspaceId: string;
-              memberUid: string;
-              onCheckpoint?: (cp: DriveProvisioningCheckpoint) => void | Promise<void>;
-            }) => {
-              const out = await serverByosBroker.ensureMemberFolder({
-                workspaceId: p.workspaceId,
-                memberUid: p.memberUid,
-                onCheckpoint: p.onCheckpoint,
+          // Step 1: Provision & verify Staff's personal UID folder.
+          // If the PG-backed workspace-rooted provisioner is active and Drive is NOT connected yet,
+          // record `pending_drive_connection` and allow invite acceptance cleanly so no invite is lost.
+          // Once Admin connects Drive, pending Staff folders are provisioned automatically.
+          let provisionedRootFolderId: string | null = null;
+          let provisionedFolderId: string | null = null;
+          let provisioningStatus: 'completed' | 'pending_drive_connection' = 'completed';
+          let verificationStatus: 'verified' | 'pending' = 'verified';
+
+          const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+          const useStage2PendingFallback = Boolean(stage2Provisioner) && !options.provisionStaffDriveFolder;
+
+          if (useStage2PendingFallback && stage2Provisioner) {
+            let validToken: string | null = null;
+            try {
+              const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(parsed.data.workspaceId);
+              validToken = tokenCtx.accessToken;
+            } catch (tokErr) {
+              const tokCode = tokErr instanceof ByosBrokerError ? tokErr.code : '';
+              if (tokCode !== 'BYOS_DISCONNECTED') {
+                throw tokErr;
+              }
+            }
+            const stage2Outcome = await stage2Provisioner.provisionMemberFolder({
+              workspaceId: parsed.data.workspaceId,
+              userId: caller.uid,
+              role: 'company_staff',
+              accessToken: validToken,
+            });
+            if (stage2Outcome.status === 'pending_drive_connection') {
+              provisioningStatus = 'pending_drive_connection';
+              verificationStatus = 'pending';
+              provisionedRootFolderId = stage2Outcome.workspaceRootFolderId;
+              provisionedFolderId = null;
+            } else {
+              provisionedRootFolderId = stage2Outcome.workspaceRootFolderId;
+              provisionedFolderId = stage2Outcome.memberFolder.memberRootFolderId;
+              if (!provisionedFolderId || !provisionedRootFolderId) {
+                throw new DriveFolderRepairError(
+                  'DRIVE_FOLDER_REPAIR_REQUIRED',
+                  'Staff Google Drive folder mapping could not be verified before activation.'
+                );
+              }
+            }
+          } else {
+            const provisionFn =
+              options.provisionStaffDriveFolder ??
+              (async (p: {
+                workspaceId: string;
+                memberUid: string;
+                onCheckpoint?: (cp: DriveProvisioningCheckpoint) => void | Promise<void>;
+              }) => {
+                const out = await serverByosBroker.ensureMemberFolder({
+                  workspaceId: p.workspaceId,
+                  memberUid: p.memberUid,
+                  onCheckpoint: p.onCheckpoint,
+                });
+                return {
+                  rootFolderId: out.rootFolderId,
+                  folderId: out.folderId,
+                  verified: out.meta.verificationStatus === 'verified',
+                };
               });
-              return {
-                rootFolderId: out.rootFolderId,
-                folderId: out.folderId,
-                verified: out.meta.verificationStatus === 'verified',
-              };
+
+            const provisioned = await provisionFn({
+              workspaceId: parsed.data.workspaceId,
+              memberUid: caller.uid,
+              onCheckpoint: (cp) => {
+                lastCheckpoint = cp;
+                checkpoints.push(cp);
+              },
             });
 
-          const provisioned = await provisionFn({
-            workspaceId: parsed.data.workspaceId,
-            memberUid: caller.uid,
-            onCheckpoint: (cp) => {
-              lastCheckpoint = cp;
-              checkpoints.push(cp);
-            },
-          });
-
-          if (!provisioned?.folderId || !provisioned?.rootFolderId || !provisioned.verified) {
-            throw new DriveFolderRepairError(
-              'DRIVE_FOLDER_REPAIR_REQUIRED',
-              'Staff Google Drive folder mapping could not be verified before activation.'
-            );
+            if (!provisioned?.folderId || !provisioned?.rootFolderId || !provisioned.verified) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                'Staff Google Drive folder mapping could not be verified before activation.'
+              );
+            }
+            provisionedRootFolderId = provisioned.rootFolderId;
+            provisionedFolderId = provisioned.folderId;
           }
 
-          // Step 2: Activate membership transactionally in Firestore only after verified folder provisioning
+          // Step 2: Activate membership transactionally in Firestore
           const result = await billingStore.redeemStaffInvite({
             workspaceId: parsed.data.workspaceId,
             code: parsed.data.code,
@@ -5873,10 +6058,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
           return {
             ...result,
-            rootFolderId: provisioned.rootFolderId,
-            folderId: provisioned.folderId,
-            provisioningStatus: 'completed' as const,
-            verificationStatus: 'verified' as const,
+            rootFolderId: provisionedRootFolderId,
+            folderId: provisionedFolderId,
+            provisioningStatus,
+            verificationStatus,
             checkpoints,
           };
         }
@@ -6123,6 +6308,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         callerName: caller.email.split('@')[0] || 'Company Admin',
         newOwnerUid: parsed.data.newOwnerUid,
       });
+      // Stage 2: Preserve workspace root, Members, WorkspaceShared, and all member folder IDs across Admin handover
+      const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+      if (stage2Provisioner) {
+        try {
+          const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+          await stage2Provisioner.replaceCompanyAdmin({
+            workspaceId,
+            newAdminUid: parsed.data.newOwnerUid,
+            googleAccountId: tokenCtx.email,
+            encryptedRefreshTokenReference: tokenCtx.tokenRef,
+            accessToken: tokenCtx.accessToken,
+          });
+        } catch {
+          // If Drive is disconnected or needs reconnect, still record the new admin on PG metadata if present
+          await stage2Provisioner.repository
+            .markConnectionStatus(workspaceId, 'needs_reconnect', {
+              connectedByUserId: parsed.data.newOwnerUid,
+              lastError: 'Admin ownership transferred; reconnect Google Drive to verify new Admin folder.',
+            })
+            .catch(() => undefined);
+        }
+      }
       invalidateMasterDirectoryCache();
       invalidateWorkspaceAccessCache(workspaceId);
       invalidateMemberAccessCache(workspaceId);
@@ -6952,15 +7159,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   // 9b. Server-Side Google Drive BYOS OAuth 2.0 + PKCE (offline refresh_token + silent access_token refresh)
 
-  interface PendingGoogleByosState {
-    uid: string;
-    workspaceId: string;
-    codeVerifier: string;
-    redirectUri: string;
-    openerOrigin: string;
-    expiresAtMs: number;
-  }
-  const pendingGoogleByosStates = new Map<string, PendingGoogleByosState>();
+  // Durable single-use OAuth state storage (PostgreSQL oauth_pending_states; test-memory only in tests).
+  // No access or refresh tokens are ever persisted in pending state records.
 
   const resolveGoogleByosCaller = async (
     req: express.Request
@@ -7064,14 +7264,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
 
     const now = Date.now();
-    for (const [key, entry] of pendingGoogleByosStates.entries()) {
-      if (entry.expiresAtMs <= now) pendingGoogleByosStates.delete(key);
-    }
-    if (pendingGoogleByosStates.size > 250) {
-      const oldestKey = pendingGoogleByosStates.keys().next().value;
-      if (oldestKey) pendingGoogleByosStates.delete(oldestKey);
-    }
-
     const requestedOrigin =
       typeof req.query.origin === 'string' ? req.query.origin.trim().replace(/\/+$/, '') : '';
     const openerOrigin = isTrustedOpenerOrigin(requestedOrigin, baseUrl)
@@ -7082,14 +7274,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
 
-    pendingGoogleByosStates.set(state, {
-      uid,
-      workspaceId,
-      codeVerifier,
-      redirectUri,
-      openerOrigin,
-      expiresAtMs: now + 10 * 60_000,
-    });
+    try {
+      await oauthPendingStateStore.save(state, {
+        provider: 'google-drive',
+        uid,
+        workspaceId,
+        codeVerifier,
+        redirectUri,
+        openerOrigin,
+        expiresAtMs: now + 10 * 60_000,
+      });
+    } catch (stateErr) {
+      res.status(stateErr instanceof OAuthStateStoreError ? stateErr.status : 503).json({
+        code: stateErr instanceof OAuthStateStoreError ? stateErr.code : 'OAUTH_STATE_STORE_UNAVAILABLE',
+        error: 'Unable to initialize secure OAuth state storage. Please try again.',
+      });
+      return;
+    }
 
     const params = new URLSearchParams({
       client_id: creds.googleClientId,
@@ -7112,8 +7313,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const handleGoogleByosCallback: express.RequestHandler = async (req, res) => {
     const stateParam = typeof req.query.state === 'string' ? req.query.state.trim() : '';
-    const pending = stateParam ? pendingGoogleByosStates.get(stateParam) : undefined;
-    if (stateParam) pendingGoogleByosStates.delete(stateParam);
+    let pending = null;
+    if (stateParam) {
+      try {
+        pending = await oauthPendingStateStore.consume(stateParam);
+      } catch (stateErr) {
+        const fallbackOrigin = new URL(resolveAppBaseUrl(req)).origin;
+        res
+          .status(stateErr instanceof OAuthStateStoreError ? stateErr.status : 503)
+          .type('text/html')
+          .send(
+            renderOAuthCallbackHtml(
+              {
+                type: 'VEYLO_OAUTH_ERROR',
+                provider: 'google-drive',
+                error: 'OAuth state storage is temporarily unavailable. Please retry connecting.',
+              },
+              fallbackOrigin
+            )
+          );
+        return;
+      }
+    }
 
     const targetOrigin = pending?.openerOrigin || new URL(resolveAppBaseUrl(req)).origin;
 
@@ -7283,6 +7504,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const effectiveRefreshToken =
         tokenData.refresh_token || existingStoredToken?.refreshToken || '';
 
+      const actualTokenRef = googleByosTokenStore.resolveStorageReference
+        ? googleByosTokenStore.resolveStorageReference({
+            workspaceId: pending.workspaceId,
+            uid: pending.uid,
+            provider: 'google-drive',
+            credentialScope: 'owner_workspace_shared',
+          }).reference
+        : `unknown:${pending.workspaceId}:google-drive`;
+
       await byosCoordinator.commitConnection(pending.workspaceId, 'google-drive', {
         email: accountEmail,
         onExclusiveReady: async () => {
@@ -7309,28 +7539,61 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         },
       });
 
-      // Enforce BOTH verified token persistence AND canonical two-level `Veylo CRM` root + Admin UID folder check
-      // before reporting Google Drive as Connected.
+      // Enforce verified folder provisioning BEFORE marking connection ready.
+      // For newly connected Stage 2 workspaces (no legacy Firestore folder record), skip creating a
+      // parallel legacy two-level tree; preserve legacy provisioning ONLY for existing legacy workspaces.
       try {
-        const provisionAdmin =
-          options.provisionAdminDriveRoot ??
-          ((p: { workspaceId: string; adminUid: string }) =>
-            serverByosBroker.ensureRootAndAdminFolder({
-              workspaceId: p.workspaceId,
-              adminUid: p.adminUid,
-            }));
-        await globalSyncTimingRecorder.measure(
-          {
-            requestId: oauthReqId,
-            workspaceId: pending.workspaceId,
-            stage: 'drive_folder_resolution',
-          },
-          () =>
-            provisionAdmin({
+        const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+        const existingLegacyRecord = await serverByosBroker
+          .getFolderRegistry()
+          .getRecord(pending.workspaceId)
+          .catch(() => null);
+        const shouldRunLegacyRoot =
+          Boolean(options.provisionAdminDriveRoot) ||
+          !stage2Provisioner ||
+          Boolean(existingLegacyRecord?.rootFolderId);
+
+        if (shouldRunLegacyRoot) {
+          const provisionAdmin =
+            options.provisionAdminDriveRoot ??
+            ((p: { workspaceId: string; adminUid: string }) =>
+              serverByosBroker.ensureRootAndAdminFolder({
+                workspaceId: p.workspaceId,
+                adminUid: p.adminUid,
+              }));
+          await globalSyncTimingRecorder.measure(
+            {
+              requestId: oauthReqId,
               workspaceId: pending.workspaceId,
-              adminUid: pending.uid,
-            })
-        );
+              stage: 'drive_folder_resolution',
+            },
+            () =>
+              provisionAdmin({
+                workspaceId: pending.workspaceId,
+                adminUid: pending.uid,
+              })
+          );
+        }
+
+        if (stage2Provisioner) {
+          await stage2Provisioner.provisionWorkspaceRootAndAdmin({
+            workspaceId: pending.workspaceId,
+            adminUid: pending.uid,
+            googleAccountId: accountEmail,
+            encryptedRefreshTokenReference: actualTokenRef,
+            accessToken: tokenData.access_token,
+          });
+          const pendingResult = await stage2Provisioner.provisionPendingMembersAfterConnect({
+            workspaceId: pending.workspaceId,
+            accessToken: tokenData.access_token,
+          });
+          if (pendingResult.failed.length > 0) {
+            console.warn(
+              'Some pending Staff Drive folders could not be provisioned immediately:',
+              pendingResult.failed.length
+            );
+          }
+        }
       } catch (folderErr) {
         const folderErrorCode =
           folderErr instanceof DriveFolderRepairError
@@ -7340,6 +7603,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           folderErr instanceof Error ? folderErr.message : String(folderErr),
           280
         );
+        // Never leave PG claiming ready when folder verification fails
+        if (workspaceDriveRepository) {
+          await workspaceDriveRepository
+            .markConnectionStatus(pending.workspaceId, 'needs_reconnect', {
+              lastError: folderMessage || folderErrorCode,
+            })
+            .catch(() => undefined);
+        }
         console.warn(
           'Google Drive verification failed during OAuth callback:',
           folderErrorCode,
@@ -7381,6 +7652,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         errorCode: null,
       });
 
+      // Security: Never expose OAuth access tokens or refresh tokens to the frontend popup.
       res
         .status(200)
         .type('text/html')
@@ -7389,7 +7661,6 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             {
               type: 'VEYLO_OAUTH_SUCCESS',
               provider: 'google-drive',
-              accessToken: tokenData.access_token,
               expiresIn: Number(tokenData.expires_in) || 3500,
               accountEmail,
               hasRefreshToken: Boolean(effectiveRefreshToken),
@@ -7743,8 +8014,45 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       return;
     }
     try {
+      let googleRevoked = false;
+      let revokeWarning: string | null = null;
+
       await byosCoordinator.disconnectProvider(resolvedCaller.workspaceId, 'google-drive', {
         onDisconnectCleanup: async () => {
+          // Immediately mark PG disconnected so subsequent Drive ops are blocked even if Google revoke fails
+          if (workspaceDriveRepository) {
+            await workspaceDriveRepository
+              .markConnectionStatus(resolvedCaller.workspaceId, 'disconnected', {
+                lastError: 'Disconnected by Company Admin.',
+              })
+              .catch(() => undefined);
+          }
+
+          // Attempt server-side OAuth grant revocation at Google before deleting local credential
+          const stored = await googleByosTokenStore
+            .getWorkspaceSharedToken({
+              workspaceId: resolvedCaller.workspaceId,
+              provider: 'google-drive',
+            })
+            .catch(() => null);
+          const tokenToRevoke = stored?.refreshToken || stored?.accessToken || '';
+          if (tokenToRevoke) {
+            try {
+              const revokeResp = await oauthFetchImpl('https://oauth2.googleapis.com/revoke', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ token: tokenToRevoke }).toString(),
+              });
+              googleRevoked = revokeResp.ok;
+              if (!revokeResp.ok) {
+                revokeWarning = `Google returned HTTP ${revokeResp.status} during token revocation; local credentials were removed.`;
+              }
+            } catch {
+              googleRevoked = false;
+              revokeWarning = 'Could not reach Google to revoke the OAuth grant; local credentials were removed.';
+            }
+          }
+
           await googleByosTokenStore.deleteToken({
             workspaceId: resolvedCaller.workspaceId,
             uid: resolvedCaller.caller.uid,
@@ -7752,7 +8060,13 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           });
         },
       });
-      res.status(200).json({ ok: true, provider: 'google-drive' });
+      res.status(200).json({
+        ok: true,
+        provider: 'google-drive',
+        connectionStatus: 'disconnected',
+        googleRevoked,
+        ...(revokeWarning ? { warning: revokeWarning } : {}),
+      });
     } catch (err) {
       if (err instanceof ByosExclusiveConflictError) {
         res.status(409).json({
@@ -11351,7 +11665,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(403).json({ error: 'Forbidden: workspace access denied.' });
       return null;
     }
-    if (opts.requireCompanyAdmin && !isMaster && caller.role === 'company_staff') {
+    if (opts.requireCompanyAdmin && !isMaster && caller.role !== 'company_admin') {
       res.status(403).json({ error: 'Forbidden: only Company Admins may perform this action.' });
       return null;
     }
@@ -12204,9 +12518,35 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         displayName: parsed.data.displayName || caller.displayName,
       });
       await teamHubService.persistWorkspace(workspaceId);
+      let driveProvisionStatus: 'completed' | 'pending_drive_connection' | null = null;
+      const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+      if (stage2Provisioner) {
+        try {
+          let validToken: string | null = null;
+          try {
+            const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+            validToken = tokenCtx.accessToken;
+          } catch {
+            validToken = null;
+          }
+          const out = await stage2Provisioner.provisionMemberFolder({
+            workspaceId,
+            userId: caller.uid,
+            role: 'company_staff',
+            accessToken: validToken,
+          });
+          driveProvisionStatus = out.status;
+        } catch (provErr) {
+          console.warn(
+            'Deferred Drive folder provisioning after team invite redeem:',
+            redactSecretsForLog(provErr instanceof Error ? provErr.message : String(provErr))
+          );
+          driveProvisionStatus = 'pending_drive_connection';
+        }
+      }
       invalidateMemberAccessCache(workspaceId, caller.uid);
       invalidateTeamBillingSyncCache(workspaceId);
-      res.json({ ok: true, member });
+      res.json({ ok: true, member, driveProvisionStatus });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to redeem invite.');
     }
@@ -12244,6 +12584,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       if (member.status === 'suspended' || member.status === 'revoked') {
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
+        if (workspaceDriveProvisioner) {
+          if (member.status === 'revoked') {
+            await workspaceDriveProvisioner
+              .handleStaffDeparture({ workspaceId, departingUserId: memberUid })
+              .catch(() => undefined);
+          } else {
+            await workspaceDriveProvisioner
+              .handleStaffSuspension({ workspaceId, userId: memberUid })
+              .catch(() => undefined);
+          }
+        }
       } else if (parsed.data.customRoleId !== undefined || parsed.data.status !== undefined) {
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'permissions_changed');
       }
@@ -12329,6 +12680,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         invalidateTeamBillingSyncCache(workspaceId);
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
+        if (workspaceDriveProvisioner) {
+          await workspaceDriveProvisioner
+            .handleStaffSuspension({ workspaceId, userId: memberUid })
+            .catch(() => undefined);
+        }
 
         res.json({
           ok: true,
@@ -12495,6 +12851,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         invalidateTeamBillingSyncCache(workspaceId);
         syncSseBroker?.disconnectUser(workspaceId, memberUid, 'access_revoked');
         await syncHub?.revokeSseTicketsForUser(workspaceId, memberUid).catch(() => undefined);
+        if (workspaceDriveProvisioner) {
+          await workspaceDriveProvisioner
+            .handleStaffDeparture({ workspaceId, departingUserId: memberUid })
+            .catch(() => undefined);
+        }
 
         res.json({
           ok: true,
@@ -13588,6 +13949,499 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
       res.status(500).json({
         error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to bind canonical Drive folder ID.'),
+      });
+    }
+  });
+
+  // Stage 2: PostgreSQL-backed workspace-rooted Google Drive folder hierarchy & isolated upload routes
+  app.get('/api/byos/:workspaceId/drive/workspace-folders', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const requestedUserId =
+      typeof req.query.userId === 'string' && req.query.userId.trim()
+        ? req.query.userId.trim()
+        : null;
+    const isWorkspaceAdmin =
+      auth.teamCaller.role === 'company_admin' ||
+      auth.teamCaller.role === 'master_admin' ||
+      Boolean(auth.teamCaller.isMaster);
+    if (requestedUserId && requestedUserId !== auth.caller.uid && !isWorkspaceAdmin) {
+      res.status(403).json({
+        code: 'CROSS_USER_DRIVE_ACCESS_FORBIDDEN',
+        error: 'Forbidden: you can only access your own personal Drive folder mapping.',
+      });
+      return;
+    }
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const snapshot = await stage2Provisioner.repository.getWorkspaceFolderSnapshot(workspaceId);
+      if (isWorkspaceAdmin) {
+        res.json({
+          ok: true,
+          workspaceId,
+          connection: snapshot.connection,
+          sharedFolders: snapshot.sharedFolders,
+          memberFolders: requestedUserId
+            ? snapshot.memberFolders.filter((m) => m.userId === requestedUserId)
+            : snapshot.memberFolders,
+        });
+        return;
+      }
+      const ownMember =
+        snapshot.memberFolders.find((m) => m.userId === auth.caller.uid) || null;
+      if (ownMember && ownMember.accessStatus !== 'active') {
+        res.status(403).json({
+          code: 'MEMBER_ACCESS_REVOKED',
+          error: 'Your access to this workspace Drive storage has been revoked.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        workspaceId,
+        connectionStatus: snapshot.connection?.connectionStatus || 'disconnected',
+        memberFolder: ownMember,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to read workspace Drive folders.'),
+      });
+    }
+  });
+
+  app.get('/api/byos/:workspaceId/drive/member-folder', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const requestedUserId =
+      typeof req.query.userId === 'string' && req.query.userId.trim()
+        ? req.query.userId.trim()
+        : null;
+    if (requestedUserId && requestedUserId !== auth.caller.uid) {
+      res.status(403).json({
+        code: 'CROSS_USER_DRIVE_ACCESS_FORBIDDEN',
+        error: 'Forbidden: cannot request another user\'s personal Drive folder.',
+      });
+      return;
+    }
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const member = await stage2Provisioner.repository.getMemberFolder(
+        workspaceId,
+        auth.caller.uid
+      );
+      if (!member) {
+        res.status(404).json({
+          code: 'MEMBER_FOLDER_NOT_PROVISIONED',
+          error: 'No personal Google Drive folder is registered for your account yet.',
+        });
+        return;
+      }
+      if (member.accessStatus !== 'active') {
+        res.status(403).json({
+          code: 'MEMBER_ACCESS_REVOKED',
+          error: 'Your access to this workspace Drive storage has been revoked.',
+        });
+        return;
+      }
+      res.json({ ok: true, workspaceId, memberFolder: member });
+    } catch (err) {
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to resolve member folder.'),
+      });
+    }
+  });
+
+  app.post('/api/byos/:workspaceId/drive/provision-member', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+
+    const targetUserId =
+      typeof req.body?.userId === 'string' && req.body.userId.trim()
+        ? req.body.userId.trim()
+        : auth.caller.uid;
+    if (!isValidFirestoreId(targetUserId)) {
+      res.status(400).json({ error: 'Invalid target userId format.' });
+      return;
+    }
+
+    // Never trust req.body.role or unverified target userIds — resolve authoritative membership strictly server-side.
+    await teamHubService.hydrateWorkspace(workspaceId);
+    const wsState = teamHubService.getOrSeedWorkspace(workspaceId);
+    let targetMember = wsState.members.get(targetUserId) ?? null;
+    if (!targetMember && handoverPersistenceStore.isConfigured()) {
+      const fsMember = await handoverPersistenceStore.getMember(workspaceId, targetUserId).catch(() => null);
+      if (fsMember) {
+        targetMember = teamHubService.applyAuthoritativeHandoverMemberState(workspaceId, fsMember);
+      }
+    }
+    if (!targetMember) {
+      res.status(404).json({
+        code: 'MEMBER_NOT_FOUND_IN_WORKSPACE',
+        error: 'Target user is not a verified member of this workspace.',
+      });
+      return;
+    }
+    if (targetMember.status !== 'active') {
+      res.status(403).json({
+        code: targetMember.status === 'suspended' ? 'MEMBER_ACCESS_SUSPENDED' : 'MEMBER_ACCESS_REVOKED',
+        error: `Cannot provision Google Drive folder for ${targetMember.status} member.`,
+      });
+      return;
+    }
+    const authoritativeRole: 'company_admin' | 'company_staff' =
+      targetMember.systemRole === 'company_admin' ? 'company_admin' : 'company_staff';
+
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      let accessToken: string | null = null;
+      try {
+        const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+        accessToken = tokenCtx.accessToken;
+      } catch (tokErr) {
+        if (!(tokErr instanceof ByosBrokerError && tokErr.code === 'BYOS_DISCONNECTED')) {
+          throw tokErr;
+        }
+      }
+      const outcome = await stage2Provisioner.provisionMemberFolder({
+        workspaceId,
+        userId: targetUserId,
+        role: authoritativeRole,
+        accessToken,
+      });
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to provision member Drive folder.'),
+      });
+    }
+  });
+
+  app.post('/api/byos/:workspaceId/drive/reconcile', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+      const result = await stage2Provisioner.reconcileWorkspaceFolders({
+        workspaceId,
+        accessToken: tokenCtx.accessToken,
+      });
+      res.json({ ...result });
+    } catch (err) {
+      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to reconcile Drive folders.'),
+      });
+    }
+  });
+
+  app.post(
+    '/api/byos/:workspaceId/drive/upload',
+    workspaceWriteLimiter,
+    express.raw({ type: '*/*', limit: '25mb' }),
+    async (req, res) => {
+      const workspaceId = String(req.params.workspaceId || '').trim();
+      if (!isValidFirestoreId(workspaceId)) {
+        res.status(400).json({ error: 'Invalid workspaceId format.' });
+        return;
+      }
+      const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+        requireCompanyAdmin: false,
+        requireActivePass: false,
+      });
+      if (!auth) return;
+
+      // Never trust client-supplied userId or target folder IDs.
+      if (
+        (typeof req.query.userId === 'string' && req.query.userId.trim() && req.query.userId.trim() !== auth.caller.uid) ||
+        (typeof req.headers['x-owner-uid'] === 'string' && req.headers['x-owner-uid'].trim() && req.headers['x-owner-uid'].trim() !== auth.caller.uid)
+      ) {
+        res.status(403).json({
+          code: 'CROSS_USER_UPLOAD_FORBIDDEN',
+          error: 'Forbidden: uploads are strictly isolated to the authenticated user\'s folder.',
+        });
+        return;
+      }
+      const subfolderRaw = String(req.query.subfolder || 'attachments').trim().toLowerCase();
+      const allowedSubfolders = new Set<WorkspaceDriveSubfolderKind>([
+        'crm',
+        'imports',
+        'attachments',
+        'exports',
+        'documents',
+        'shared_files',
+        'shared_documents',
+      ]);
+      if (!allowedSubfolders.has(subfolderRaw as WorkspaceDriveSubfolderKind)) {
+        res.status(400).json({ error: 'Invalid subfolder parameter.' });
+        return;
+      }
+      const subfolder = subfolderRaw as WorkspaceDriveSubfolderKind;
+      const isSharedRequest = subfolder === 'shared_files' || subfolder === 'shared_documents';
+      const isWorkspaceAdmin =
+        auth.teamCaller.role === 'company_admin' ||
+        auth.teamCaller.role === 'master_admin' ||
+        Boolean(auth.teamCaller.isMaster);
+      if (isSharedRequest && !isWorkspaceAdmin) {
+        res.status(403).json({
+          code: 'SHARED_FOLDER_FORBIDDEN',
+          error: 'Forbidden: only Company Admin may upload directly to workspace shared folders.',
+        });
+        return;
+      }
+      const filename = String(req.query.filename || req.headers['x-filename'] || '').trim();
+      if (!filename) {
+        res.status(400).json({ error: 'filename query parameter or X-Filename header is required.' });
+        return;
+      }
+      const rawBody = req.body;
+      const bytes = Buffer.isBuffer(rawBody)
+        ? rawBody
+        : typeof rawBody === 'string'
+          ? Buffer.from(rawBody, 'utf8')
+          : null;
+      if (!bytes || bytes.byteLength === 0) {
+        res.status(400).json({ error: 'Non-empty binary or CSV request body is required.' });
+        return;
+      }
+      const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+      if (!stage2Provisioner) {
+        res.status(503).json({
+          code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+          error: 'PostgreSQL Drive folder registry is not configured on this server.',
+        });
+        return;
+      }
+      try {
+        const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+        const fileRecord = await stage2Provisioner.uploadFileToAuthorizedSubfolder({
+          workspaceId,
+          authenticatedUserId: auth.caller.uid,
+          subfolder,
+          filename,
+          contentType: String(req.headers['content-type'] || 'application/octet-stream'),
+          bytes,
+          sourceCategory: String(req.query.category || subfolder),
+          allowShared: isSharedRequest && isWorkspaceAdmin,
+          accessToken: tokenCtx.accessToken,
+        });
+        res.status(201).json({ ok: true, file: fileRecord });
+      } catch (err) {
+        if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+          res.status(err.status).json({ code: err.code, error: err.message });
+          return;
+        }
+        res.status(500).json({
+          error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to upload file to Google Drive.'),
+        });
+      }
+    }
+  );
+
+  // Stage 2: Canonical PostgreSQL-authorized file list, download, and delete endpoints
+  app.get('/api/byos/:workspaceId/drive/files', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const isWorkspaceAdmin =
+      auth.teamCaller.role === 'company_admin' ||
+      auth.teamCaller.role === 'master_admin' ||
+      Boolean(auth.teamCaller.isMaster);
+    const subfolderRaw =
+      typeof req.query.subfolder === 'string' && req.query.subfolder.trim()
+        ? (req.query.subfolder.trim().toLowerCase() as WorkspaceDriveSubfolderKind)
+        : undefined;
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const files = await stage2Provisioner.listAuthorizedFiles({
+        workspaceId,
+        authenticatedUserId: auth.caller.uid,
+        isWorkspaceAdmin,
+        subfolder: subfolderRaw,
+        includeWorkspaceShared: req.query.includeShared === 'true',
+      });
+      res.json({ ok: true, workspaceId, files });
+    } catch (err) {
+      if (err instanceof WorkspaceDriveAccessError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to list Drive files.'),
+      });
+    }
+  });
+
+  app.get('/api/byos/:workspaceId/drive/files/:driveFileId/download', readEndpointLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const driveFileId = String(req.params.driveFileId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !driveFileId || driveFileId.length > 200) {
+      res.status(400).json({ error: 'Invalid workspaceId or driveFileId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const isWorkspaceAdmin =
+      auth.teamCaller.role === 'company_admin' ||
+      auth.teamCaller.role === 'master_admin' ||
+      Boolean(auth.teamCaller.isMaster);
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+      const out = await stage2Provisioner.downloadAuthorizedFile({
+        workspaceId,
+        authenticatedUserId: auth.caller.uid,
+        isWorkspaceAdmin,
+        driveFileId,
+        accessToken: tokenCtx.accessToken,
+      });
+      const buf = await out.bytes();
+      res.setHeader('Content-Type', out.file.contentType || 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${out.file.originalFilename.replace(/"/g, '')}"`);
+      res.status(200).send(buf);
+    } catch (err) {
+      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to download Drive file.'),
+      });
+    }
+  });
+
+  app.delete('/api/byos/:workspaceId/drive/files/:driveFileId', workspaceWriteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const driveFileId = String(req.params.driveFileId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !driveFileId || driveFileId.length > 200) {
+      res.status(400).json({ error: 'Invalid workspaceId or driveFileId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const isWorkspaceAdmin =
+      auth.teamCaller.role === 'company_admin' ||
+      auth.teamCaller.role === 'master_admin' ||
+      Boolean(auth.teamCaller.isMaster);
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+      const result = await stage2Provisioner.deleteAuthorizedFile({
+        workspaceId,
+        authenticatedUserId: auth.caller.uid,
+        isWorkspaceAdmin,
+        driveFileId,
+        accessToken: tokenCtx.accessToken,
+      });
+      res.status(200).json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to delete Drive file.'),
       });
     }
   });

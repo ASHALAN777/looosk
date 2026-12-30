@@ -5,9 +5,10 @@ import { executeVeyloAiTask, toPublicAiError } from '../lib/aiChatService.ts';
 import { createFirestoreAiCreditStore, type AiCreditStore } from '../lib/aiCredits.ts';
 import {
   AI_QUEUE_NAME,
-  AI_WORKER_STALLED_INTERVAL_MS,
   createBullMqRedisConnection,
   parseAiQueueConcurrency,
+  parseAiWorkerDrainDelaySec,
+  parseAiWorkerStalledIntervalMs,
   type AiQueueJobData,
 } from '../lib/aiQueue.ts';
 import { defaultEncryptedSpool, type EncryptedTtlSpool } from '../lib/encryptedTtlSpool.ts';
@@ -15,7 +16,7 @@ import { AiUserLockManager, createIoRedisLockBackend } from '../lib/redisLock.ts
 import { redactSecretsForLog } from '../lib/sanitization.ts';
 
 const WORKER_LEASE_DURATION_MS = 120_000;
-const LOCK_RENEW_INTERVAL_MS = 30_000;
+const LOCK_RENEW_INTERVAL_MS = 60_000;
 
 export interface AiWorkerProcessorDeps {
   creditStore: AiCreditStore;
@@ -213,7 +214,8 @@ async function startWorker(): Promise<void> {
       connection: redisConn,
       concurrency,
       lockDuration: WORKER_LEASE_DURATION_MS,
-      stalledInterval: AI_WORKER_STALLED_INTERVAL_MS,
+      stalledInterval: parseAiWorkerStalledIntervalMs(),
+      drainDelay: parseAiWorkerDrainDelaySec(),
     }
   );
 

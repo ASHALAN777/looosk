@@ -425,13 +425,16 @@ export class BackgroundJobProcessor {
     this.memoryPayloads.set(jobId, structuredClone(payload));
     if (!this.redisPool?.isConfigured()) return;
     try {
-      await this.redisPool.executeCommand([
-        'SET',
-        this.jobPayloadRedisKey(jobId),
-        JSON.stringify(payload),
-        'EX',
-        String(JOB_TTL_SECONDS),
-      ]);
+      await this.redisPool.executeCommand(
+        [
+          'SET',
+          this.jobPayloadRedisKey(jobId),
+          JSON.stringify(payload),
+          'EX',
+          String(JOB_TTL_SECONDS),
+        ],
+        'jobQueue'
+      );
     } catch {
       // Non-fatal fallback to in-memory payload during transient Redis outage
     }
@@ -442,7 +445,10 @@ export class BackgroundJobProcessor {
     if (cached) return structuredClone(cached);
     if (!this.redisPool?.isConfigured()) return null;
     try {
-      const raw = await this.redisPool.executeCommand(['GET', this.jobPayloadRedisKey(jobId)]);
+      const raw = await this.redisPool.executeCommand(
+        ['GET', this.jobPayloadRedisKey(jobId)],
+        'jobQueue'
+      );
       if (typeof raw === 'string' && raw) {
         const parsed = JSON.parse(raw) as EnqueueJobInput['payload'];
         this.memoryPayloads.set(jobId, parsed);
@@ -458,7 +464,7 @@ export class BackgroundJobProcessor {
     this.memoryPayloads.delete(jobId);
     if (!this.redisPool?.isConfigured()) return;
     try {
-      await this.redisPool.executeCommand(['DEL', this.jobPayloadRedisKey(jobId)]);
+      await this.redisPool.executeCommand(['DEL', this.jobPayloadRedisKey(jobId)], 'jobQueue');
     } catch {
       // Non-fatal
     }
@@ -474,17 +480,13 @@ export class BackgroundJobProcessor {
     map.set(key, structuredClone(item));
     if (!this.redisPool?.isConfigured()) return;
     try {
-      await this.redisPool.executeCommand([
-        'HSET',
-        this.jobAttemptsRedisKey(jobId),
-        key,
-        JSON.stringify(item),
-      ]);
-      await this.redisPool.executeCommand([
-        'EXPIRE',
-        this.jobAttemptsRedisKey(jobId),
-        String(JOB_TTL_SECONDS),
-      ]);
+      await this.redisPool.executePipeline(
+        [
+          ['HSET', this.jobAttemptsRedisKey(jobId), key, JSON.stringify(item)],
+          ['EXPIRE', this.jobAttemptsRedisKey(jobId), String(JOB_TTL_SECONDS)],
+        ],
+        'jobQueue'
+      );
     } catch {
       // Non-fatal
     }
@@ -494,10 +496,10 @@ export class BackgroundJobProcessor {
     const map = new Map<string, RenderedOutreachItem>(this.memoryAttempts.get(jobId) || []);
     if (!this.redisPool?.isConfigured()) return map;
     try {
-      const raw = await this.redisPool.executeCommand([
-        'HGETALL',
-        this.jobAttemptsRedisKey(jobId),
-      ]);
+      const raw = await this.redisPool.executeCommand(
+        ['HGETALL', this.jobAttemptsRedisKey(jobId)],
+        'jobQueue'
+      );
       if (Array.isArray(raw)) {
         for (let i = 0; i + 1 < raw.length; i += 2) {
           const field = String(raw[i]);
@@ -555,12 +557,10 @@ export class BackgroundJobProcessor {
     let requeued = 0;
     let reconciledUnknown = 0;
     try {
-      const pendingIds = await this.redisPool.executeCommand([
-        'LRANGE',
-        this.pendingRedisQueueKey(),
-        '0',
-        '200',
-      ]);
+      const pendingIds = await this.redisPool.executeCommand(
+        ['LRANGE', this.pendingRedisQueueKey(), '0', '200'],
+        'jobQueue'
+      );
       if (!Array.isArray(pendingIds)) {
         return { requeued: 0, reconciledUnknown: 0 };
       }
@@ -571,7 +571,10 @@ export class BackgroundJobProcessor {
         seen.add(jobId);
         if (this.pendingQueue.some((e) => e.job.id === jobId)) continue;
 
-        const rawJob = await this.redisPool.executeCommand(['GET', this.jobRedisKey(jobId)]);
+        const rawJob = await this.redisPool.executeCommand(
+          ['GET', this.jobRedisKey(jobId)],
+          'jobQueue'
+        );
         if (typeof rawJob !== 'string' || !rawJob) continue;
         const job = JSON.parse(rawJob) as BackgroundJobRecord;
         if (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled') {
@@ -629,7 +632,10 @@ export class BackgroundJobProcessor {
     if (this.cancelledIds.has(jobId)) return true;
     if (!this.redisPool?.isConfigured()) return false;
     try {
-      const flag = await this.redisPool.executeCommand(['GET', this.jobCancelRedisKey(jobId)]);
+      const flag = await this.redisPool.executeCommand(
+        ['GET', this.jobCancelRedisKey(jobId)],
+        'jobQueue'
+      );
       if (flag === '1') {
         this.cancelledIds.add(jobId);
         return true;
@@ -644,7 +650,10 @@ export class BackgroundJobProcessor {
     if (this.pausedIds.has(jobId)) return true;
     if (!this.redisPool?.isConfigured()) return false;
     try {
-      const flag = await this.redisPool.executeCommand(['GET', this.jobPauseRedisKey(jobId)]);
+      const flag = await this.redisPool.executeCommand(
+        ['GET', this.jobPauseRedisKey(jobId)],
+        'jobQueue'
+      );
       if (flag === '1') {
         this.pausedIds.add(jobId);
         return true;
@@ -708,9 +717,10 @@ export class BackgroundJobProcessor {
 
     if (this.redisPool?.isConfigured()) {
       try {
-        await this.redisPool.executePipeline([
-          ['SET', this.jobRedisKey(job.id), JSON.stringify(job), 'EX', String(JOB_TTL_SECONDS)],
-        ]);
+        await this.redisPool.executePipeline(
+          [['SET', this.jobRedisKey(job.id), JSON.stringify(job), 'EX', String(JOB_TTL_SECONDS)]],
+          'jobQueue'
+        );
       } catch {
         // Keep in-memory state intact on transient Redis errors
       }
@@ -721,12 +731,15 @@ export class BackgroundJobProcessor {
     if (!this.redisPool?.isConfigured()) return;
     try {
       const wsKey = this.workspaceListKey(workspaceId);
-      await this.redisPool.executePipeline([
-        ['LPUSH', wsKey, jobId],
-        ['LTRIM', wsKey, '0', String(MAX_JOBS_PER_WORKSPACE - 1)],
-        ['EXPIRE', wsKey, String(JOB_TTL_SECONDS)],
-        ['RPUSH', this.pendingRedisQueueKey(), jobId],
-      ]);
+      await this.redisPool.executePipeline(
+        [
+          ['LPUSH', wsKey, jobId],
+          ['LTRIM', wsKey, '0', String(MAX_JOBS_PER_WORKSPACE - 1)],
+          ['EXPIRE', wsKey, String(JOB_TTL_SECONDS)],
+          ['RPUSH', this.pendingRedisQueueKey(), jobId],
+        ],
+        'jobQueue'
+      );
     } catch {
       // Fallback safely to in-memory tracking
     }
@@ -736,9 +749,12 @@ export class BackgroundJobProcessor {
     if (!this.redisPool?.isConfigured()) return;
     try {
       if (jobId) {
-        await this.redisPool.executeCommand(['LREM', this.pendingRedisQueueKey(), '1', jobId]);
+        await this.redisPool.executeCommand(
+          ['LREM', this.pendingRedisQueueKey(), '1', jobId],
+          'jobQueue'
+        );
       } else {
-        await this.redisPool.executeCommand(['LPOP', this.pendingRedisQueueKey()]);
+        await this.redisPool.executeCommand(['LPOP', this.pendingRedisQueueKey()], 'jobQueue');
       }
     } catch {
       // Non-fatal
@@ -754,10 +770,10 @@ export class BackgroundJobProcessor {
 
     if (!this.redisPool?.isConfigured()) return localCount;
     try {
-      const remoteCount = await this.redisPool.executeCommand([
-        'SCARD',
-        this.workspaceActiveKey(workspaceId),
-      ]);
+      const remoteCount = await this.redisPool.executeCommand(
+        ['SCARD', this.workspaceActiveKey(workspaceId)],
+        'jobQueue'
+      );
       const parsed = Number(remoteCount);
       if (Number.isFinite(parsed) && parsed >= 0) {
         return Math.max(localCount, parsed);
@@ -772,10 +788,13 @@ export class BackgroundJobProcessor {
     if (!this.redisPool?.isConfigured()) return;
     try {
       const key = this.workspaceActiveKey(workspaceId);
-      await this.redisPool.executePipeline([
-        ['SADD', key, jobId],
-        ['EXPIRE', key, String(JOB_TTL_SECONDS)],
-      ]);
+      await this.redisPool.executePipeline(
+        [
+          ['SADD', key, jobId],
+          ['EXPIRE', key, String(JOB_TTL_SECONDS)],
+        ],
+        'jobQueue'
+      );
     } catch {
       // Non-fatal
     }
@@ -784,7 +803,10 @@ export class BackgroundJobProcessor {
   private async unmarkJobActiveInRedis(workspaceId: string, jobId: string): Promise<void> {
     if (!this.redisPool?.isConfigured()) return;
     try {
-      await this.redisPool.executeCommand(['SREM', this.workspaceActiveKey(workspaceId), jobId]);
+      await this.redisPool.executeCommand(
+        ['SREM', this.workspaceActiveKey(workspaceId), jobId],
+        'jobQueue'
+      );
     } catch {
       // Non-fatal
     }
@@ -917,7 +939,10 @@ export class BackgroundJobProcessor {
 
     if (this.redisPool?.isConfigured()) {
       try {
-        const raw = await this.redisPool.executeCommand(['GET', this.jobRedisKey(jobId)]);
+        const raw = await this.redisPool.executeCommand(
+          ['GET', this.jobRedisKey(jobId)],
+          'jobQueue'
+        );
         if (typeof raw === 'string' && raw) {
           const parsed = JSON.parse(raw) as BackgroundJobRecord;
           if (parsed.workspaceId !== workspaceId) return null;
@@ -937,12 +962,10 @@ export class BackgroundJobProcessor {
 
     if (ids.length === 0 && this.redisPool?.isConfigured()) {
       try {
-        const redisIds = await this.redisPool.executeCommand([
-          'LRANGE',
-          this.workspaceListKey(workspaceId),
-          '0',
-          String(cap - 1),
-        ]);
+        const redisIds = await this.redisPool.executeCommand(
+          ['LRANGE', this.workspaceListKey(workspaceId), '0', String(cap - 1)],
+          'jobQueue'
+        );
         if (Array.isArray(redisIds)) {
           ids = redisIds.map(String);
         }
@@ -970,10 +993,10 @@ export class BackgroundJobProcessor {
 
     if (missingIds.length > 0 && this.redisPool?.isConfigured()) {
       try {
-        const rawList = await this.redisPool.executeCommand([
-          'MGET',
-          ...missingIds.map((id) => this.jobRedisKey(id)),
-        ]);
+        const rawList = await this.redisPool.executeCommand(
+          ['MGET', ...missingIds.map((id) => this.jobRedisKey(id))],
+          'jobQueue'
+        );
         if (Array.isArray(rawList)) {
           for (let i = 0; i < missingIds.length; i++) {
             const raw = rawList[i];
@@ -1017,7 +1040,10 @@ export class BackgroundJobProcessor {
     }
     if (this.redisPool?.isConfigured()) {
       await this.redisPool
-        .executeCommand(['SET', this.jobCancelRedisKey(jobId), '1', 'EX', String(JOB_TTL_SECONDS)])
+        .executeCommand(
+          ['SET', this.jobCancelRedisKey(jobId), '1', 'EX', String(JOB_TTL_SECONDS)],
+          'jobQueue'
+        )
         .catch(() => undefined);
     }
     const queueIdx = this.pendingQueue.findIndex((entry) => entry.job.id === jobId);
@@ -1047,7 +1073,10 @@ export class BackgroundJobProcessor {
     this.pausedIds.add(jobId);
     if (this.redisPool?.isConfigured()) {
       await this.redisPool
-        .executeCommand(['SET', this.jobPauseRedisKey(jobId), '1', 'EX', String(JOB_TTL_SECONDS)])
+        .executeCommand(
+          ['SET', this.jobPauseRedisKey(jobId), '1', 'EX', String(JOB_TTL_SECONDS)],
+          'jobQueue'
+        )
         .catch(() => undefined);
     }
 
@@ -1068,7 +1097,7 @@ export class BackgroundJobProcessor {
     this.pausedIds.delete(jobId);
     if (this.redisPool?.isConfigured()) {
       await this.redisPool
-        .executeCommand(['DEL', this.jobPauseRedisKey(jobId)])
+        .executeCommand(['DEL', this.jobPauseRedisKey(jobId)], 'jobQueue')
         .catch(() => undefined);
     }
 

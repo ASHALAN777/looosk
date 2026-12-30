@@ -303,6 +303,44 @@ export function CrmWorkspace() {
     actions,
   } = useCrmData({ isDemoMode: demoEntryActive });
   const [conflictDrawerOpen, setConflictDrawerOpen] = useState(false);
+  const [saveToast, setSaveToast] = useState<{
+    message: string;
+    tone: 'success' | 'error';
+  } | null>(null);
+  const saveToastTimerRef = useRef<number | null>(null);
+
+  const showSaveToast = useCallback(
+    (message: string, tone: 'success' | 'error' = 'success') => {
+      if (saveToastTimerRef.current !== null) {
+        window.clearTimeout(saveToastTimerRef.current);
+      }
+      setSaveToast({ message, tone });
+      saveToastTimerRef.current = window.setTimeout(() => {
+        setSaveToast(null);
+        saveToastTimerRef.current = null;
+      }, 3200);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (saveToastTimerRef.current !== null) {
+        window.clearTimeout(saveToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const isAuthenticatedLive = Boolean(!demoEntryActive && user && !needsEmailVerification);
+  const isHydrating = Boolean(
+    isAuthenticatedLive &&
+      (loadingData ||
+        (!workspace && !syncUiState.restoreError && syncUiState.postgresAvailable))
+  );
+  const hydrationError = isAuthenticatedLive
+    ? syncUiState.restoreError ||
+      (!syncUiState.postgresAvailable ? 'Unable to reach PostgreSQL database.' : null)
+    : null;
 
   const backgroundJobs = useBackgroundJobs({
     actions,
@@ -1336,6 +1374,7 @@ export function CrmWorkspace() {
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         unreadTeamNotifications={teamNotifications.filter((n) => !n.read).length}
+        isHydrating={isHydrating}
       />
 
       <div className="flex-1 min-w-0 w-full flex flex-col overflow-x-clip">
@@ -2033,6 +2072,9 @@ export function CrmWorkspace() {
                     canCreateContacts={canCreateContactsPerm}
                     canManageDeals={canManageDealsPerm}
                     canViewCompanyRevenue={canViewCompanyRevenuePerm}
+                    isHydrating={isHydrating}
+                    hydrationError={hydrationError}
+                    onRetryHydration={() => void actions.refreshSyncState()}
                   />
                 ) : (
                   <DashboardView
@@ -2055,6 +2097,10 @@ export function CrmWorkspace() {
                     canCreateCompanies={canCreateCompaniesPerm}
                     canManageDeals={canManageDealsPerm}
                     canViewCompanyRevenue={canViewCompanyRevenuePerm}
+                    isHydrating={isHydrating}
+                    hydrationError={hydrationError}
+                    onRetryHydration={() => void actions.refreshSyncState()}
+                    onNotify={showSaveToast}
                   />
                 ))}
 
@@ -2600,9 +2646,11 @@ export function CrmWorkspace() {
                 baseRevision: activeModal.baseRevision,
                 baseSnapshot: activeModal.editing as unknown as Record<string, unknown>,
               });
+              showSaveToast('Contact updated.');
             } else {
               const id = await actions.createContact(payload);
               setSelectedRecord({ kind: 'contact', id });
+              showSaveToast('Contact created.');
             }
           }}
         />
@@ -2620,9 +2668,11 @@ export function CrmWorkspace() {
                 baseRevision: activeModal.baseRevision,
                 baseSnapshot: activeModal.editing as unknown as Record<string, unknown>,
               });
+              showSaveToast('Company updated.');
             } else {
               const id = await actions.createCompany(payload);
               setSelectedRecord({ kind: 'company', id });
+              showSaveToast('Company created.');
             }
           }}
         />
@@ -2649,9 +2699,11 @@ export function CrmWorkspace() {
                 baseRevision: activeModal.baseRevision,
                 baseSnapshot: activeModal.editing as unknown as Record<string, unknown>,
               });
+              showSaveToast('Deal updated.');
             } else {
               const id = await actions.createDeal(payload);
               setSelectedRecord({ kind: 'deal', id });
+              showSaveToast('Deal created.');
             }
           }}
         />
@@ -2668,6 +2720,7 @@ export function CrmWorkspace() {
           onClose={() => setActiveModal(null)}
           onSave={async (payload) => {
             await actions.createActivity(payload);
+            showSaveToast('Activity saved.');
           }}
         />
       )}
@@ -2993,6 +3046,21 @@ export function CrmWorkspace() {
           <span>Menu</span>
         </button>
       </nav>
+
+      {saveToast && (
+        <div
+          role={saveToast.tone === 'error' ? 'alert' : 'status'}
+          aria-live="polite"
+          data-testid="crm-save-toast"
+          className={`fixed bottom-20 lg:bottom-5 right-4 z-50 px-4 py-2.5 rounded-xl border shadow-lg text-xs font-medium flex items-center gap-2 ${
+            saveToast.tone === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+              : 'bg-emerald-50 dark:bg-emerald-950 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+          }`}
+        >
+          <span>{saveToast.message}</span>
+        </div>
+      )}
     </div>
   );
 }

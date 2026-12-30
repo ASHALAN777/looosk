@@ -65,6 +65,7 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   unreadTeamNotifications?: number;
+  isHydrating?: boolean;
 }
 
 const SIDEBAR_COLLAPSE_KEY = VEYLO_STORAGE_KEYS.sidebarCollapsed;
@@ -173,6 +174,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mobileOpen,
   onCloseMobile,
   unreadTeamNotifications = 0,
+  isHydrating = false,
 }) => {
   const mobileNavRef = useAccessibleDialog<HTMLDivElement>({
     isOpen: Boolean(mobileOpen),
@@ -366,15 +368,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </span>
                       )}
                       {!isRail && !isTeamHubItem && count !== null && (
-                        <span
-                          className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-[6px] shrink-0 ${
-                            isActive
-                              ? 'bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary font-semibold'
-                              : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
-                          }`}
-                        >
-                          {count}
-                        </span>
+                        isHydrating ? (
+                          <span
+                            data-testid={`sidebar-count-skeleton-${item.id}`}
+                            aria-label={`Loading ${item.label} count`}
+                            className="inline-block w-5 h-4 rounded-[6px] bg-light-surface-container dark:bg-dark-surface-container animate-pulse shrink-0"
+                          />
+                        ) : (
+                          <span
+                            className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded-[6px] shrink-0 ${
+                              isActive
+                                ? 'bg-light-primary/10 dark:bg-dark-primary/20 text-light-primary dark:text-dark-primary font-semibold'
+                                : 'bg-light-surface-container dark:bg-dark-surface-container text-light-on-surface-variant dark:text-dark-on-surface-variant'
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        )
                       )}
                     </button>
                   );
